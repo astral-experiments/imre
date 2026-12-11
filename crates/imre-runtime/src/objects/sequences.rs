@@ -143,18 +143,18 @@ impl Iterator for SliceIndices {
 
 impl ExactSizeIterator for SliceIndices {}
 
-/// Returns an independently owned one-code-point string. Negative indices walk
-/// backward through UTF-8, without first scanning the complete input for length.
+/// Returns an independently owned one-code-point string.
 ///
 /// # Safety
-/// `value` and the exact canonical integer index remain rooted for this call.
+/// `value` points to a live native string owner. It and the canonical integer
+/// index remain rooted for this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn imre_str_get(value: *const Str, at: usize) -> *const Str {
     // SAFETY: the caller roots the integer throughout conversion.
     let at = unsafe { Int::borrow(at) };
     // SAFETY: the string is immutable and rooted throughout the read.
-    let value = unsafe { &*value };
-    let character = match string_character(value, &at) {
+    let owner = std::mem::ManuallyDrop::new(unsafe { StrOwner::from_raw(value) });
+    let character = match string_character(&owner, &at) {
         Ok(character) => character,
         Err(error) => return error.returning(std::ptr::null()),
     };
@@ -162,8 +162,8 @@ pub unsafe extern "C" fn imre_str_get(value: *const Str, at: usize) -> *const St
 }
 
 /// Shares Unicode indexing and exact failure messages between owned strings and
-/// caller-buffer fragments; negative indices avoid a complete length scan.
-pub(super) fn string_character(value: &Str, at: &Int) -> Result<char> {
+/// caller-buffer fragments.
+pub(super) fn string_character(value: &StrOwner, at: &Int) -> Result<char> {
     let at = crate::decode_index(at).map_err(|_| {
         Error::new(
             Kind::IndexError,

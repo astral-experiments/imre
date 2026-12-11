@@ -1157,7 +1157,7 @@ pub unsafe extern "C" fn imre_str_find(
         && at > 0
         && let Ok(at) = usize::try_from(at)
     {
-        // SAFETY: the caller owns the strong reference. Only a weak observer persists.
+        // SAFETY: the caller roots the string owner for the duration of this search.
         let owner = ManuallyDrop::new(unsafe { StrOwner::from_raw(value) });
         return crate::string_cursor::find(&owner, needle, at)
             .map_or_else(|| Int::small(-1).unwrap(), Int::from_usize)

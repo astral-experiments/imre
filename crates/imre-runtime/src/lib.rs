@@ -1480,11 +1480,12 @@ pub unsafe extern "C" fn imre_print_str(value: *const Str) {
 }
 
 /// # Safety
-/// The argument must be a live string handle.
+/// The argument must point to a rooted native string owner.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn imre_str_len(value: *const Str) -> usize {
     // SAFETY: the caller roots this immutable string for the duration of the call.
-    Int::from_usize(string_cursor::length(unsafe { &*value })).into_raw()
+    let owner = ManuallyDrop::new(unsafe { StrOwner::from_raw(value) });
+    Int::from_usize(string_cursor::length(&owner)).into_raw()
 }
 
 /// Tests emptiness without counting Unicode code points.

@@ -850,7 +850,7 @@ impl StringPart {
 /// outputs untouched. The fragment remains valid after releasing both inputs.
 ///
 /// # Safety
-/// `value` and the canonical integer `at` remain rooted for this call. `buffer`
+/// The native string owner `value` and canonical integer `at` stay rooted. `buffer`
 /// points to four writable bytes and `part` to one aligned writable descriptor;
 /// both are disjoint from each other and from every input. Enter with no pending
 /// error and check the status before reading either output. Keep the written
@@ -863,7 +863,7 @@ pub unsafe extern "C" fn imre_str_get_part(
     part: *mut StringPart,
 ) -> u32 {
     // SAFETY: the caller roots the immutable string and canonical integer.
-    let value = unsafe { &*value };
+    let value = std::mem::ManuallyDrop::new(unsafe { StrOwner::from_raw(value) });
     let character = if at == 1
         && let Some(&first) = value.as_bytes().first()
         && first.is_ascii()
@@ -872,7 +872,7 @@ pub unsafe extern "C" fn imre_str_get_part(
     } else {
         // SAFETY: the caller roots the index throughout Unicode indexing.
         let at = unsafe { Int::borrow(at) };
-        match sequences::string_character(value, &at) {
+        match sequences::string_character(&value, &at) {
             Ok(character) => character,
             Err(error) => return error.returning(0),
         }
@@ -1053,7 +1053,7 @@ pub unsafe extern "C" fn imre_str_concat_parts_owned(
             part.length != 0 && part_start < end && start < part_start.saturating_add(part.length)
         }
     });
-    if !borrows_left && let Some(value) = StrOwner::get_mut(&mut owner) {
+    if !borrows_left && let Some(value) = StrOwner::get_mut_for_append(&mut owner) {
         if value.try_reserve(length - value.len()).is_err() {
             return failed_append(owner);
         }
@@ -1161,7 +1161,7 @@ pub unsafe extern "C" fn imre_str_append_utf8_owned(
 /// The readable nonempty UTF-8 span must be disjoint from a writable heap buffer.
 #[inline]
 unsafe fn append_reserved(owner: &mut StrOwner, data: *const u8, length: usize) -> bool {
-    if let Some(value) = StrOwner::get_mut(owner)
+    if let Some(value) = StrOwner::get_mut_for_append(owner)
         && value.is_heap_allocated()
     {
         let initial = value.len();
@@ -1191,7 +1191,7 @@ unsafe fn append_utf8_slow(mut owner: StrOwner, data: *const u8, length: usize) 
     let Some(total) = concatenated_length(owner.len(), [length]) else {
         return failed_append(owner);
     };
-    if let Some(value) = StrOwner::get_mut(&mut owner) {
+    if let Some(value) = StrOwner::get_mut_for_append(&mut owner) {
         if value.capacity() < total && value.try_reserve(length).is_err() {
             return failed_append(owner);
         }

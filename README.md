@@ -116,9 +116,10 @@ operation in it is supported.
 ## Performance
 
 The goal is to run much faster than CPython and approach Rust performance on
-compute-heavy tasks. Compilation alone cannot guarantee a speedup. For example,
-indexing a Unicode string in a loop can scan the text repeatedly. Prefer
-`for char in text` for a linear scan.
+compute-heavy tasks. Compilation alone cannot guarantee a speedup. Both
+indexed scans and direct iteration over a Unicode string run in linear time.
+Use `for char in text` when the index is unnecessary to avoid building
+[character offset metadata](docs/subset.md#conditional-expressions-and-sequence-access).
 
 The [application benchmarks](benchmarks/applications/README.md) compare Python
 CLIs with Rust implementations and validate their output. The published
