@@ -1389,6 +1389,15 @@ Capturing an outer local preserves its value and shared object identity; field a
 
 ## Ownership and errors
 
+If the result of pure integer arithmetic is masked with a nonnegative
+literal below `2**62`, Imre can compute only the low bits that survive.
+For example, `(x * x + i) & 0xFFFFFFFF` is exact even when the product
+exceeds a machine word. A positive power-of-two remainder admits the same
+optimization. Division and right shifts within the expression can depend
+on high bits and keep their ordinary semantics. In a unit-step range
+loop, a single masked update can keep the accumulator and index unboxed
+between interrupt checks.
+
 Assignment and return expressions produce owned references when their type needs one. Operator and call operands may borrow a direct local only when later expression evaluation cannot replace that binding; earlier operands retain separate owners across assignment expressions. Parameters that can own a file take a reference on entry, so rebinding can close the previous value inside the function. Other unchanged parameters can borrow the caller's root. Owned local slots release their values on exit. A return acquires or transfers ownership even when returning a borrowed parameter. List-element reads generally remain owned across later evaluation; field and tuple reads, optional unwrapping, pops, and computed results are also owned, so mutation cannot invalidate an intermediate value. This also keeps a method receiver alive if later arguments replace its original field. An assignment publishes the replacement before dropping the old value. Ordinary subscript and field assignment evaluate the RHS first; augmented assignment instead captures the target and old value before evaluating its RHS.
 
 Integer representation is canonical: values from `-2**62` through `2**62 - 1` always use tagged machine words; values outside that range use `num-bigint`. Checked arithmetic promotes and demotes as needed. Foreign adapters must preserve this invariant before passing integers to generated code.

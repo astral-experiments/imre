@@ -6,6 +6,7 @@ mod dictionaries;
 mod handlers;
 mod iteration;
 mod join;
+mod modular;
 mod sequences;
 
 pub(super) use iteration::LoopEdges;
@@ -588,6 +589,9 @@ impl Emitter<'_, '_> {
         right: &Expr,
         expression: &Expr,
     ) -> Option<Value> {
+        if let Some(result) = self.masked_integer(expression) {
+            return Some(result);
+        }
         if expression.string_addends().is_some() {
             let parts = super::concat_leaves(self, expression);
             return Some(self.concat(parts));

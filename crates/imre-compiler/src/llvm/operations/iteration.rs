@@ -122,6 +122,9 @@ impl Emitter<'_, '_> {
         if !self.body.terminated {
             if unit_step {
                 self.batch_modular_writes(body, target, cursor, stop);
+                if small_cursor {
+                    self.masked_recurrence(body, target, cursor, stop);
+                }
             }
             self.jump(&increment);
         }

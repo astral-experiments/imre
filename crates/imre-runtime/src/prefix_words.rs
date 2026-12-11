@@ -56,6 +56,29 @@ pub(super) fn number(n: &Int) -> BigInt {
     from_words(row(n))
 }
 
+/// Borrow the low two's-complement word without copying the remaining digits.
+///
+/// # Safety
+/// The caller roots a canonical integer. The result is raw bits, not a handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn imre_int_low_word(value: usize) -> u64 {
+    // SAFETY: the input remains live throughout this immutable borrow.
+    let n = unsafe { Int::borrow(value) };
+    if let Some(small) = n.as_small() {
+        return small as u64;
+    }
+    if n.is_prefix() {
+        return row(&n)[0];
+    }
+    let big = n.big();
+    let low = big.iter_u64_digits().next().unwrap_or(0);
+    if big.sign() == Sign::Minus {
+        low.wrapping_neg()
+    } else {
+        low
+    }
+}
+
 fn from_words(words: &[u64]) -> BigInt {
     #[cfg(target_endian = "little")]
     {
@@ -288,6 +311,9 @@ mod tests {
         drop(items);
         for (i, n) in survivors {
             assert_eq!(n.big().as_ref(), &expected[i]);
+            // SAFETY: n still owns the possibly packed digits.
+            let low = unsafe { imre_int_low_word(n.0) };
+            assert_eq!(BigInt::from(low), &expected[i] & BigInt::from(u64::MAX));
         }
     }
 }

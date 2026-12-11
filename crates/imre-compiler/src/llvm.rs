@@ -10413,6 +10413,7 @@ declare i64 @imre_math_comb(i64, i64)
 declare i64 @imre_math_perm(i64, i64)
 declare i64 @imre_math_factorial(i64)
 declare i64 @imre_int_bit_count(i64)
+declare i64 @imre_int_low_word(i64) nounwind
 declare i64 @imre_int_bit_length(i64)
 declare i64 @imre_int_hash(i64)
 declare double @imre_int_float(i64)
