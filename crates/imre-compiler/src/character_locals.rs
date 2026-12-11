@@ -107,7 +107,7 @@ fn specialize_function(function: &mut Function) {
             }
         }
         ExprKind::Compare(values, ops)
-            if !ir::Compare::uses_python_protocol(expr.ty, ops)
+            if !ir::Compare::has_identity_or_membership(ops)
                 && values
                     .iter()
                     .all(|v| result_slot(v).is_some() || one_character(v).is_some()) =>
@@ -172,7 +172,7 @@ fn specialize_function(function: &mut Function) {
             }
         }
         ExprKind::Compare(values, ops)
-            if !ir::Compare::uses_python_protocol(expr.ty, ops)
+            if !ir::Compare::has_identity_or_membership(ops)
                 && values.iter().filter_map(result_slot).any(|i| scalars[i]) =>
         {
             for value in values {

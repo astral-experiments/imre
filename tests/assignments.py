@@ -15,11 +15,12 @@ from comprehensions import BOOTSTRAP, cases, check_programs, require_result, run
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "assignments"
 
 REJECTED = {
-    "boxed_literal_initializer": 'values = {1} ^ {2}\nunits: int = "three"\n',
-    "boxed_alias_initializer": (
+    "conditional_list_rebind": 'def bad(flag: bool) -> None:\n    values = ["a"]\n    items = [b"b"]\n    if flag:\n        values = items\n',
+    "invalid_literal_initializer": 'values = {1} ^ {2}\nunits: int = "three"\n',
+    "invalid_alias_initializer": (
         'values = {1} ^ {2}\ntype Count = int\ntype Units = Count\nunits: Units = "three"\n'
     ),
-    "boxed_unused_initializer": (
+    "invalid_unused_initializer": (
         "from fractions import Fraction\n"
         "def active() -> bool:\n    return Fraction(1, 2) < 1\n"
         'def unused() -> int:\n    units: int = "three"\n    return units\n'
@@ -62,7 +63,6 @@ REJECTED = {
 }
 
 CHECKED = {
-    "conditional_list_rebind": 'def bad(flag: bool) -> None:\n    values = ["a"]\n    items = [b"b"]\n    if flag:\n        values = items\n',
     "recursive_comprehension": "def recurse() -> list[int]:\n    saved = 0\n    return [(saved := recurse()[0]) for index in range(0)]\n",
 }
 
@@ -208,7 +208,7 @@ def main(
                 [compiler, "check", str(case / "main.py"), "--module-root", str(case)],
                 temporary,
             )
-            assert result.returncode > 0 and result.stderr, (name, result)
+            assert result.returncode == 1 and result.stderr, (name, result)
             assert (
                 "panicked" not in result.stderr
                 and "AddressSanitizer" not in result.stderr

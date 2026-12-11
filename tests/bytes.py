@@ -191,8 +191,10 @@ def main() -> None:
             script = temporary / "format_contract.py"
             script.write_text("\n".join((*definitions, "print(version(3))\n")))
             result = run([compiler, "-B", str(script)], temporary)
-            assert result.returncode > 0 and not result.stdout, result
-            assert "expected int, got str; annotations are enforced contracts" in result.stderr, result
+            assert result.returncode == 1 and not result.stdout, result
+            line = 5 if definitions[0] == formatter else 2
+            assert f"format_contract.py:{line}:12" in result.stderr, result
+            assert "invalid-return-type" in result.stderr or "expected int, got str" in result.stderr, result
             checks += 1
 
         rejected = {name: {"main.py": source} for name, source in REJECTED.items()}
@@ -204,7 +206,7 @@ def main() -> None:
                 [compiler, "check", str(case / "main.py"), "--module-root", str(case)],
                 temporary,
             )
-            assert result.returncode > 0 and result.stderr, (name, result)
+            assert result.returncode == 1 and result.stderr, (name, result)
             assert (
                 "panicked" not in result.stderr
                 and "AddressSanitizer" not in result.stderr

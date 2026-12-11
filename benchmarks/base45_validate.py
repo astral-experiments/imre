@@ -236,10 +236,7 @@ def validate(binary: Path, compiler: Path, directory: Path) -> dict:
                 check=False,
             )
             expected_type = "bytes" if operation == "encode" else "str | bytes"
-            diagnostic = (
-                f"Imre: expected {expected_type}, got int; "
-                "annotations are enforced contracts"
-            )
+            diagnostic = f"Imre: expected {expected_type}, got int"
             assert checked.returncode == 1 and not checked.stdout, checked
             assert checked.stderr.strip() == f"{source.resolve()}:2:11: {diagnostic}", (
                 checked.stderr

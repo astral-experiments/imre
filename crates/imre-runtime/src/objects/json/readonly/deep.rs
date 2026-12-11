@@ -223,7 +223,8 @@ impl<E> Problem<E> {
 
 /// Scan one value at a validated UTF-8 byte boundary. String bodies and the end
 /// of the root (before trailing whitespace) are byte offsets in the original document.
-pub(crate) fn decode_json_tokens_at<T, E>(
+#[cfg(test)]
+fn decode_json_tokens_at<T, E>(
     text: &str,
     start: usize,
     owner: impl FnOnce() -> Option<StrOwner>,

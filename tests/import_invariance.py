@@ -62,9 +62,9 @@ NATIVE_FIXTURES = (
 PEER = "_imre_probe_peer"
 UNUSED = "_imre_probe_import"
 IMPORTS = (
-    "import unittest",
+    "import math",
     f"import {PEER}",
-    "from unittest import TestCase",
+    "from math import sqrt",
     f"from {PEER} import value",
 )
 
@@ -151,9 +151,9 @@ def compare(compiler, case, parity_only):
             changes.append("baseline")
         for statement in IMPORTS:
             if PEER in statement:
-                peer = "print(bytearray(b'initialized'))\n"
+                peer = "print('initialized')\n"
                 if statement.startswith("from"):
-                    peer = "value = bytearray(b'initialized')\nprint(value)\n"
+                    peer = "value = 'initialized'\nprint(value)\n"
                 (root / f"{PEER}.py").write_text(peer)
             modified = lines[:at] + [f"{statement} as {UNUSED}\n"] + lines[at:]
             (root / "main.py").write_text("".join(modified))

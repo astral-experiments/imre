@@ -14,8 +14,6 @@ verify-ir = []
 imre-ast = { path = "../imre-ast" }
 imre-regex = { path = "../imre-regex" }
 blake3 = "1"
-csv = "1"
-sha2 = { version = "=0.11.1", default-features = false }
 indexmap = "=2.14.2"
 notify = "8.2.0"
 same-file = "1"
@@ -39,20 +37,14 @@ ty_site_packages.workspace = true
 ty_vendored.workspace = true
 salsa.workspace = true
 salsa-macro-rules.workspace = true
-fancy-regex.workspace = true
 regex.workspace = true
 tempfile = "=3.23.0"
-zip = { version = "8", default-features = false, features = ["deflate-flate2-zlib-rs"] }
-
-[build-dependencies]
-zip = { version = "8", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "=1.1.5", features = ["fs"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "=0.2.190"
-object = { version = "=0.39.1", default-features = false, features = ["read_core", "std", "archive", "elf", "macho"] }
 
 [[bin]]
 name = "imre"

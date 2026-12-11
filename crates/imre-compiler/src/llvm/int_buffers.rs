@@ -66,10 +66,10 @@ fn scalar(e: &Expr) -> bool {
         ExprKind::Binary(_, a, b) => {
             a.ty == Type::Int && b.ty == Type::Int && scalar(a) && scalar(b)
         }
-        ExprKind::Unary(_, v) => !e.uses_python_unary_protocol() && scalar(v),
+        ExprKind::Unary(_, v) => scalar(v),
         ExprKind::Boolean(_, args) => args.iter().all(scalar),
         ExprKind::Compare(args, ops) => {
-            !Compare::uses_python_protocol(e.ty, ops) && args.iter().all(scalar)
+            !Compare::has_identity_or_membership(ops) && args.iter().all(scalar)
         }
         ExprKind::Builtin(Builtin::ListGet(_) | Builtin::Len | Builtin::Bool, args) => {
             args.iter().all(scalar)
@@ -109,10 +109,7 @@ fn updates(emit: &Emitter<'_, '_>, st: &Statement, targets: &mut BTreeSet<usize>
         Statement::While(test, a, b) | Statement::If(test, a, b) => {
             scalar(test) && a.iter().chain(b).all(|s| updates(emit, s, targets))
         }
-        Statement::Position(..)
-        | Statement::Break(_)
-        | Statement::Continue(_)
-        | Statement::Exhaust => true,
+        Statement::Break | Statement::Continue | Statement::Exhaust => true,
         _ => false,
     }
 }
@@ -137,10 +134,7 @@ impl Emitter<'_, '_> {
                     scalar(test) && yes.iter().chain(no).all(|s| fixed_region(s, types))
                 }
                 Statement::Return(value) => scalar(value) || matches!(value.kind, ExprKind::None),
-                Statement::Position(..)
-                | Statement::Break(_)
-                | Statement::Continue(_)
-                | Statement::Exhaust => true,
+                Statement::Break | Statement::Continue | Statement::Exhaust => true,
                 _ => false,
             }
         }

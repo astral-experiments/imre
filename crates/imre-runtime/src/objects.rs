@@ -10,69 +10,39 @@ use crate::StrOwner;
 mod annotations;
 mod argparse;
 mod args;
-mod source_calls;
-pub(crate) use args::python_executable_text;
 mod asyncio;
 pub(crate) mod base32;
 mod base85;
-pub(crate) use base85::encode as base85_encode;
 mod binascii;
-pub(crate) use binascii::{
-    adler32, binascii_decode, binascii_encode, checksum_seed, crc32, decode_quoted_printable,
-    decode_uu, encode_quoted_printable, encode_uu, unhexlify,
-};
-pub(crate) use binascii::{base64_decode, urlsafe_encode};
 mod boxed_values;
 pub(crate) mod builtin_module_names;
 mod builtins;
 mod bytes;
-pub(crate) use bytes::DecodeIssue;
+mod source_calls;
 pub(crate) use bytes::write_repr as write_bytes_repr;
-pub(crate) use bytes::{
-    bytes_contains, bytes_contains_int, concat_bytes, integer_bytes, integer_from_bytes,
-    repeat_bytes, split_bytes, strip_bytes,
-};
 pub(crate) mod cache_paths;
 mod calendar;
-pub(crate) use calendar::boxed::{Calendar, CalendarNumber};
-pub(crate) use calendar::iso;
 mod chainmap;
 mod charmaps;
 mod codecs;
-pub(crate) use codecs::{
-    Codec, DoubleByte, FixedUnicode, StrEncoder, Utf16Order, decoding_error, idna,
-    normalize as normalize_codec, unknown_handler, utf8_prefix,
-};
+pub(crate) use codecs::{Codec, StrEncoder};
 mod contexts;
 mod contextvars;
-pub(crate) use contextvars::{consume_context_token, replace_context_binding};
 mod copying;
 pub(crate) mod csv;
 mod deferred_diff;
 mod deque;
-mod digit_sums;
-pub(crate) use deque::Ring as DequeRing;
 mod difflib;
-#[cfg(target_os = "linux")]
-pub(crate) mod epoll;
+mod digit_sums;
 mod errno;
 pub(crate) mod exceptions;
 mod files;
-#[cfg(test)]
-pub(crate) use files::open_file;
-pub(crate) use files::{
-    append_read_ahead, append_read_bytes, peek_bytes, read_path_bytes_interruptible,
-};
-mod text_file;
-pub(crate) use text_file::{MemoryText, TextFile};
 pub(crate) mod fnmatch;
 mod format_cursors;
 mod functools;
 mod hashlib;
 pub(crate) mod scalar_format;
-pub(crate) use hashlib::{
-    State as HashState, hex_text as hash_hex, hex_with_separator, uppercase_hex_bytes,
-};
+pub(crate) use hashlib::hex_text as hash_hex;
 pub(crate) mod hmac;
 mod inspect;
 pub(crate) mod interpreter_stdlib;
@@ -81,46 +51,25 @@ pub(crate) use itertools::Repeat;
 mod join_buffer;
 mod joined_lines;
 mod json;
-pub(crate) use json::{
-    DecodedJson, Indent as JsonIndent, JsonNumber, JsonTokenError, decode_json_tokens_at,
-    string_end as json_string_end, write_codepoints as write_json_codepoints,
-    write_fragment as write_json_fragment, write_string as write_json_string,
-};
 mod linecache;
-pub(crate) use linecache::{SourceDecodeError, decode_compile_source, decode_source_lines};
 pub(crate) mod locks;
 pub(crate) mod logging;
-pub(crate) use logging::record::{
-    brace_float_field, brace_integer_field, percent_float_field, percent_integer_field,
-};
+pub(crate) use logging::record::{brace_float_field, brace_integer_field};
 mod mappings;
 mod matching_fields;
 mod module_specs;
 mod namespaces;
 pub(crate) mod os;
-pub(crate) use os::os_separator;
 mod pair_tables;
 mod patchset;
 mod paths;
-pub(crate) use paths::{directory_entries, path_utf8};
 pub(crate) mod posixpath;
 mod processes;
-pub(crate) use processes::{
-    BoxedPipe, BoxedPopen, BoxedPreparation, CStrings, ForkExec, PreExec, change_environment,
-    initial_environment,
-};
 mod random;
-#[cfg(target_os = "linux")]
-pub(crate) use random::reseed_after_fork;
-pub(crate) use random::{
-    Generator, choice_index, imre_random_float, randint, random_below, random_bits, seed_shared,
-    shuffle_swaps,
-};
 pub(crate) mod readiness;
 pub(crate) mod records;
 mod regexes;
 mod sequences;
-pub(crate) use sequences::string_integer_values;
 mod shutil;
 pub(crate) mod socket;
 mod sorted_split_fields;
@@ -128,41 +77,25 @@ mod source_modules;
 pub(crate) mod stdio;
 use sorted_split_fields::SortedSplitFields;
 mod stdlib;
-pub(crate) use stdlib::comparator::sort_by_less;
-pub(crate) use stdlib::{format_fixed_float, join_utf8, replace_text};
+pub(crate) use stdlib::format_fixed_float;
 mod string_enums;
 mod structs;
 mod sumprod;
 pub(crate) mod tempdirs;
 mod text;
 pub(crate) use imre_ast::strings::{is_line_boundary, python_whitespace};
-pub(crate) use text::{StripChars, translate, zfill};
-pub(crate) use text::{codepoint_search_window, hexadecimal, indexed_search_bounds, search_window};
 pub(crate) mod time;
-pub(crate) use text::{Case, UrlInput, case_map, case_map_points, urlquote, urlsplit};
-pub(crate) use text::{
-    count_codepoints, count_text, east_asian_width, expand_tabs, find_codepoints, find_text,
-    normalize_unicode, ord_byte, ord_char, partition_text, python_alnum, python_isalpha,
-    python_isdecimal, python_isdigit, python_isidentifier, python_islower, python_isnumeric,
-    python_isprintable, python_isspace, python_istitle, python_isupper, split_parts,
-};
+pub(crate) use text::{Case, case_map};
 mod typing;
-pub(crate) use text::{
-    Form, bidirectional, chr_scalar, general_category, legacy, short_index, short_string,
-    ucd_character,
-};
+pub(crate) use text::{Form, legacy, short_string};
 mod unions;
 mod values;
 pub(crate) mod warnings;
 pub(crate) use warnings::runtime_warning;
 mod words;
 mod zipfile;
-pub(crate) use zipfile::Archive as ZipArchive;
 
-pub(crate) use errno::{DOC as ERRNO_DOC, platform_entries as errno_entries};
-pub(crate) use files::{
-    FileState, GzipDecoder, Memory, Random, errno_error, file_flags, os_error as gzip_read_error,
-};
+pub(crate) use files::{FileState, errno_error};
 
 use super::{
     Bytes, Error, Int, Kind, List, MAX_LIST_LEN, StorageCell, Str, decode_index, fail, finish,
@@ -202,10 +135,6 @@ pub(crate) fn literal_string(text: &str) -> StrOwner {
     self::text::owned_string(text)
 }
 
-/// Make a native owner when a boxed cache can fall back to its original string.
-pub(crate) fn try_literal_string(text: &str) -> crate::Result<StrOwner> {
-    self::text::try_owned_string(text)
-}
 use words::{OwnedWord, Words};
 
 fn c_int(word: usize) -> exceptions::Result<libc::c_int> {
@@ -256,7 +185,7 @@ enum Storage {
         name: crate::StrOwner,
         filename: crate::StrOwner,
     },
-    Hash(allocator_api2::boxed::Box<crate::dynamic::DigestState>),
+    Hash(allocator_api2::boxed::Box<hashlib::DigestState>),
     Poll(Rc<std::cell::RefCell<readiness::Poll>>),
     NativeModule(errno::Module),
     ModuleNamespace(Rc<errno::Registry>),
@@ -1512,30 +1441,6 @@ fn plain_ascii_line(bytes: &[u8]) -> bool {
     }) && tail.iter().all(|byte| (32..128).contains(byte))
 }
 
-/// Split the next field of a string retaining lone Python surrogates.
-pub(crate) fn codepoint_line<'a>(
-    points: &'a [u32],
-    start: &mut usize,
-    keep: bool,
-) -> Option<&'a [u32]> {
-    let points = &points[*start..];
-    if points.is_empty() {
-        return None;
-    }
-    let end = points
-        .iter()
-        .position(|&p| is_line_boundary(p))
-        .unwrap_or(points.len());
-    let next = end
-        + match &points[end..] {
-            [0x0d, 0x0a, ..] => 2,
-            [] => 0,
-            _ => 1,
-        };
-    *start += next;
-    Some(&points[..if keep { next } else { end }])
-}
-
 /// Python line offsets computed once per delimiter, with the common physical
 /// ASCII-line and ordinary CR/LF inputs staying on byte-oriented paths.
 struct LineOffsets {
@@ -1759,14 +1664,6 @@ unsafe fn split_string_lines<const KEEP: bool>(value: *const Str) -> *const Obje
         }),
         std::ptr::null(),
     )
-}
-
-/// Retrieve one field using Python's str.splitlines boundaries.
-pub(crate) fn line_field(value: &str, index: usize) -> Option<&str> {
-    let mut offsets = LineOffsets::new(value);
-    std::iter::from_fn(|| offsets.next(value))
-        .nth(index)
-        .map(|range| &value[range])
 }
 
 /// Visit line fields using the same scanner as native str.splitlines.

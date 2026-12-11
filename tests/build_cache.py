@@ -1,4 +1,4 @@
-"""Exercise native cache invalidation, command behavior, publication, and fallback."""
+"""Exercise native cache invalidation, command behavior, publication, and bypass."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -220,7 +220,7 @@ def main():
         ir = root / "out.ll"
         ok(cli("build", "--emit-llvm", ir), BYPASS)
         assert "define " in ir.read_text()
-        ok(cli("build", "--clang", shutil.which("clang-18")), BYPASS)
+        ok(cli("build", "--clang", shutil.which("clang-18") or shutil.which("clang")), BYPASS)
         unavailable = root / "regular-file"
         unavailable.touch()
         ok(cli("run", e=dict(env, IMRE_CACHE_DIR=str(unavailable))), BYPASS, expected("alpha"))

@@ -256,14 +256,13 @@ impl Types {
     }
 }
 
-#[cfg(any(debug_assertions, test, feature = "verify-ir"))]
 impl Types {
     /// Checks an identity without using the unchecked shape accessors below.
     pub(crate) fn verify_type(&self, ty: Type, classes: usize) -> Result<(), String> {
         let storage = self.0.borrow();
         let valid = match ty {
-            // Registered object handles cannot enter a fixed-layout module.
-            Type::PythonObject => false,
+            // A temporary inference marker cannot be emitted.
+            Type::Unrepresented => false,
             Type::StrLiteral(id) => {
                 matches!(storage.shapes.get(id), Some(Shape::StringLiterals(_)))
             }
@@ -721,10 +720,10 @@ impl Types {
         }
     }
 
-    /// A selected Python result can hold either operand when one already uses an object handle.
+    /// Preserve unresolved storage during inference across conditional results.
     pub(crate) fn join_results(&self, left: Type, right: Type) -> Option<Type> {
-        if left == Type::PythonObject || right == Type::PythonObject {
-            Some(Type::PythonObject)
+        if left == Type::Unrepresented || right == Type::Unrepresented {
+            Some(Type::Unrepresented)
         } else {
             self.join(left, right)
         }
@@ -1484,18 +1483,10 @@ impl Types {
             Shape::Callable(_, Type::Coroutine(_))))
     }
 
-    /// Inspect the synchronous positional signature that a Python frame can call directly.
-    pub(crate) fn with_callback_signature<T>(
-        &self,
-        ty: Type,
-        read: impl FnOnce(&[Type], Type) -> T,
-    ) -> Option<T> {
-        let Type::Callable(id) = ty else { return None };
-        let shapes = self.0.borrow();
-        let Shape::Callable(params, returns) = &shapes.shapes[id] else {
-            return None;
-        };
-        (!matches!(returns, Type::Coroutine(_))).then(|| read(params, *returns))
+    /// Whether an ordinary dictionary can store this synchronous callback.
+    pub(crate) fn is_synchronous_callback(&self, ty: Type) -> bool {
+        let Type::Callable(id) = ty else { return false };
+        matches!(self.0.borrow().shapes[id], Shape::Callable(_, result) if !matches!(result, Type::Coroutine(_)))
     }
 
     /// A subscription method accepts booleans in its first positional integer slot.
@@ -1854,14 +1845,6 @@ impl Types {
         }
     }
 
-    /// Two set handles need Python's element protocol when either key layout is opaque.
-    pub(crate) fn sets_with_object_keys(&self, left: Type, right: Type) -> bool {
-        matches!(
-            (self.set_element(left), self.set_element(right)),
-            (Some(Type::PythonObject), Some(_)) | (Some(_), Some(Type::PythonObject))
-        )
-    }
-
     /// Element type for membership and iteration, including immutable set views.
     pub(crate) fn readable_set_element(&self, ty: Type) -> Option<Type> {
         match ty {
@@ -2033,21 +2016,6 @@ impl Types {
                     pending.extend(self.concrete_subclasses(class).iter().copied());
                 }
                 _ => pending.extend(self.children(ty)),
-            }
-        }
-        false
-    }
-
-    /// Whether any stored part of this operand requires a live Python handle.
-    pub(crate) fn stores_python_object(&self, ty: Type) -> bool {
-        let mut pending = vec![ty];
-        let mut visited = std::collections::HashSet::new();
-        while let Some(ty) = pending.pop() {
-            if ty == Type::PythonObject {
-                return true;
-            }
-            if visited.insert(ty) {
-                pending.extend(self.children(ty));
             }
         }
         false

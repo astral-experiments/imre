@@ -20,7 +20,7 @@ if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
       .github/workflows/*release*.yml|.github/scripts/select-macos-sdk.sh|\
       dist-workspace.toml|crates/*/dist.toml|pyproject.toml|uv.lock|scripts/release.sh|\
       scripts/bundle-linux-toolchain.py|scripts/prepare-shell-installer.py|\
-      stdlib/ensurepip/*|LICENSE-*|licenses/*|examples/conformance_report/upstream/LICENSE|crates/imre-runtime-jemalloc/*)
+      LICENSE-*|licenses/*|examples/conformance_report/upstream/LICENSE|crates/imre-runtime-jemalloc/*)
         RELEASE_ARTIFACTS=true ;;
       # module_values also imports helpers from assignments, comprehensions and imports.
       .github/scripts/ci-thinlto-ld.lld|tests/lto.py|tests/programs/short_strings.py|\
@@ -29,11 +29,7 @@ if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
         thinlto=true ;;
     esac
     case "$path" in
-      crates/imre-compiler/src/frontend.rs|crates/imre-compiler/src/frontend/*) ;;
-      crates/imre-compiler/src/*|crates/imre-runtime*/*|crates/imre-regex/*|\
-      tests/run_suites.py|tests/assignments.py|tests/containers.py|tests/differential.py|\
-      tests/imports.py|tests/module_values.py|\
-      tests/extension_wheel.py|tests/wheel_record.py)
+      crates/*|tests/*|stdlib/*)
         FULL_ASAN=true ;;
     esac
   done < "$RUNNER_TEMP/ci-paths"

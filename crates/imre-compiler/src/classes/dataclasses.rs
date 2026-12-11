@@ -6,7 +6,7 @@ use ruff_python_ast as ast;
 use ruff_text_size::Ranged;
 
 use super::Field;
-use crate::frontend::phase::{Diagnostic, Kind};
+use crate::frontend::phase::Diagnostic;
 use crate::modules::{Binding, DefinitionId, Intrinsic, SourceGraph, SourceModule};
 
 #[derive(Clone, Copy)]
@@ -262,7 +262,7 @@ fn factory(
     Err(graph.modules[module_id].diagnostic(
         value,
         "default_factory requires a supported container or a zero-argument dataclass constructor",
-    ).classified(Kind::ScopedClassLayout))
+    ))
 }
 
 /// Validate even defaults hidden behind an explicit initializer; later type

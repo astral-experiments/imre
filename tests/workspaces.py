@@ -191,7 +191,7 @@ def main() -> None:
             path = temporary / f"reject-{label}.py"
             path.write_text(IMPORTS + source + "\n", encoding="utf-8")
             result = files.run([compiler, "check", str(path)], temporary)
-            assert result.returncode > 0 and result.stderr, (label, result)
+            assert result.returncode == 1 and result.stderr, (label, result)
             assert b"panicked" not in result.stderr and b"Sanitizer" not in result.stderr, (label, result.stderr)
             checks += 1
         shadow = temporary / "shadow"
@@ -199,7 +199,7 @@ def main() -> None:
         (shadow / "tempfile.py").write_text("def TemporaryDirectory() -> str:\n    return 'local'\n")
         (shadow / "main.py").write_text("from tempfile import TemporaryDirectory\nwith TemporaryDirectory() as name:\n    print(name)\n")
         result = files.run([compiler, "check", str(shadow / "main.py")], temporary)
-        assert result.returncode > 0 and b"standard-library" in result.stderr, result.stderr
+        assert result.returncode == 1 and b"standard-library" in result.stderr, result.stderr
         checks += 1
         sources = [*sorted(FIXTURES.glob("*.py")), FIXTURES / "imported" / "main.py"]
         for source in sources:

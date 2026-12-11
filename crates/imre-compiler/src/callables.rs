@@ -2,8 +2,6 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use crate::{LoweringDiagnostic, LoweringKind};
-
 #[cfg(test)]
 use crate::ir::Module;
 use crate::ir::{self, ExprKind, Type};
@@ -249,7 +247,7 @@ pub(crate) struct Layouts {
 pub(crate) fn layouts(
     module: &ir::Module,
     mut targets: TargetCollector,
-) -> Result<Layouts, LoweringDiagnostic> {
+) -> Result<Layouts, String> {
     let wrapper_owners = std::mem::take(&mut targets.wrapper_owners);
     let mut link_types: HashSet<_> = wrapper_owners.iter().map(|&(_, ty)| ty).collect();
     let source_frames = std::mem::take(&mut targets.source_frames);
@@ -257,10 +255,7 @@ pub(crate) fn layouts(
     let callable_targets = &layouts.targets;
     let cached = |id| module.types.cache_adapter(id).is_some();
     let unknown_signature = || {
-        LoweringDiagnostic::plain(
-            "Imre: wrapper links require a callable signature with known native functions or source methods".to_owned(),
-        )
-        .classified(LoweringKind::Object)
+        "Imre: wrapper links require a callable signature with known native functions or source methods".to_owned()
     };
     if link_types
         .iter()
@@ -321,10 +316,9 @@ pub(crate) fn layouts(
         return Err(unknown_signature());
     }
     if !link_owners.is_empty() {
-        return Err(LoweringDiagnostic::plain(
+        return Err(
             "Imre: native wrapper links require a plain function as their owner".to_owned(),
-        )
-        .classified(LoweringKind::ScopedObject));
+        );
     }
     Ok(layouts)
 }
@@ -356,7 +350,6 @@ mod tests {
             class_fields: Vec::new(),
             class_metadata: Vec::new(),
             command_flags: None,
-            builtin_module_sources: None,
             json_records: Vec::new(),
             globals: Vec::new(),
             source_frames: Vec::new(),

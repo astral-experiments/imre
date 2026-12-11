@@ -16,8 +16,8 @@ fn initialize(ty: Type, receiver: Option<Expr>, bound: Expr) -> Expr {
     }
 }
 
-/// These deque slots invoke Python protocols in the boxed runtime.
-fn boxed_method(name: &str) -> bool {
+/// These deque slots have no native implementation.
+fn unsupported_method(name: &str) -> bool {
     matches!(
         name,
         "insert"
@@ -37,13 +37,13 @@ fn boxed_method(name: &str) -> bool {
 }
 
 impl Checker<'_> {
-    pub(super) fn boxed_deque_descriptor(&self, attr: &ast::ExprAttribute) -> bool {
-        boxed_method(attr.attr.as_str())
+    pub(super) fn unsupported_deque_descriptor(&self, attr: &ast::ExprAttribute) -> bool {
+        unsupported_method(attr.attr.as_str())
             && self.resolve(&attr.value) == Some(Binding::Intrinsic(Intrinsic::Deque))
     }
 
     /// Check each supplied expression before handing the invocation to the native descriptor.
-    pub(super) fn boxed_deque_call(
+    pub(super) fn unsupported_deque_call(
         &mut self,
         name: &str,
         call: &ast::ExprCall,
@@ -58,7 +58,7 @@ impl Checker<'_> {
         for keyword in &call.arguments.keywords {
             self.evaluated_argument(&keyword.value)?;
         }
-        Err(self.scoped_builtin_error(&format!("collections.deque.{name}"), call))
+        Err(self.unsupported_builtin(&format!("collections.deque.{name}"), call))
     }
 
     /// A saved method owns the receiver that was evaluated at attribute access.
@@ -70,8 +70,8 @@ impl Checker<'_> {
         element: Type,
     ) -> Result<Expr, String> {
         let name = attribute.attr.as_str();
-        if boxed_method(name) {
-            return Err(self.scoped_builtin_error(&format!("collections.deque.{name}"), attribute));
+        if unsupported_method(name) {
+            return Err(self.unsupported_builtin(&format!("collections.deque.{name}"), attribute));
         }
         let (builtin, parameters, returns) = match name {
             "maxlen" => {
@@ -410,19 +410,19 @@ impl Checker<'_> {
                 {
                     let value = self.expr(arg)?;
                     if !matches!(value.ty, Type::Int | Type::Bool | Type::IntEnum(_)) {
-                        return Err(self.scoped_builtin_error("collections.deque.rotate", call));
+                        return Err(self.unsupported_builtin("collections.deque.rotate", call));
                     }
                     self.index_value(value, arg)?
                 }
-                _ => return self.boxed_deque_call(name, call),
+                _ => return self.unsupported_deque_call(name, call),
             };
             return Ok(Expr {
                 ty: Type::None,
                 kind: ExprKind::Builtin(Builtin::DequeRotate, vec![receiver, count]),
             });
         }
-        if boxed_method(name) {
-            return self.boxed_deque_call(name, call);
+        if unsupported_method(name) {
+            return self.unsupported_deque_call(name, call);
         }
         if name == "__init__" {
             return self.deque_initialize(call, Some(element), Some(receiver));

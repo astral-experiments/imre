@@ -1,8 +1,11 @@
-# Executable prototype contract
+# Supported Python
 
-This is a deliberately restricted Python dialect for closed, statically typed source graphs, including selected unchanged pure-Python libraries. Imre targets 64-bit Linux with Clang 18 and Apple Silicon macOS with Apple Clang. Compilation uses Rust, Ruff, and ty; the executable links only the independent Rust runtime and system libraries. It does not import CPython or interpret unsupported operations.
-
-See the [standard library support table](stdlib.md) for module examples and native CPython test counts.
+Imre compiles a closed graph of Python source files. The compiler must choose
+a native layout for each value and a supported implementation for each
+operation. Use `imre check main.py` to check your program and its imports.
+A standard library module name below refers to selected native operations.
+See the [native-only policy](native-only.md) for unsupported features and
+migration guidance.
 
 ## Accepted source
 
@@ -59,7 +62,7 @@ Block indentation compares tab stops of eight columns with the alternate one-col
 
 The compiler bounds syntax complexity before parsing each module. Deeply nested blocks, delimiters, or long chains of operators can exceed the limit. Splitting a long expression into intermediate assignments reduces its depth.
 
-Fixed layouts exclude arbitrary decorators, reflection, dynamic attributes, general generator functions, escaping iterator values, slice assignment and deletion, open-ended argument expansion, untyped variadic parameters, nonscalar defaults and arbitrary object identity comparisons. An async comprehension can consume an async generator in a saved executable. By default the compiler checks every function and branch. A closed entry profile can select particular branches of reachable functions. Recursive calls with resolved signatures count active Python frames against the current recursion limit. The compiler grows the native stack at entries on checked call cycles.
+Fixed layouts exclude arbitrary decorators, reflection, dynamic attributes, general generator functions, escaping iterator values, slice assignment and deletion, open-ended argument expansion, untyped variadic parameters, nonscalar defaults and arbitrary object identity comparisons. By default the compiler checks every function and branch. A closed entry profile can select particular branches of reachable functions. Recursive calls with resolved signatures count active Python frames against the current recursion limit. The compiler grows the native stack at entries on checked call cycles.
 
 ## Inferred function signatures and iterable consumers
 
@@ -73,29 +76,14 @@ def checksum(text):
 print(checksum("12345"))
 ```
 
-For this call, Imre infers `checksum(str) -> int`. A function with a native signature needs a concrete type for each parameter and its result. The compiler can reuse the body it checked during inference. An uncalled function such as `def identity(value): return value` can appear in the same module even when no call supplies a type for `value`.
+For this call, Imre infers `checksum(str) -> int`. A function with a native signature needs a concrete type for each parameter and its result. If the compiler cannot infer the signature of an unused function, annotate it or pass `--reachable-only` to omit it.
 
-A function such as `def show(x): return x` can be called with both `show(1)`
-and `show("a")`. This also works for methods and parameters with scalar
-defaults. When the inputs, results or writes to an unannotated variable
-need different layouts, Imre can use Python object storage. Loop targets,
-unpacking, assignment expressions and writes to a global follow the same rule.
-A fresh unannotated list, set or dictionary can hold different kinds of values.
-An annotated alias still constrains the shared container, including list
-updates with `+=`. Functions with compatible layouts can use native arithmetic.
-
-In first-party code, Imre checks arguments against the selected source
-declaration, including a function or bound method saved under another name.
-An unrelated import can change where the compiler places a function. Its
-written argument, default, return and storage types still apply. When the
-compiler cannot determine a value's type, a registered frame can check a
-scalar return or a uniquely declared scalar variable at run time.
-
-An annotation constrains callers. Passing `"three"` to a parameter declared as `int` produces a build diagnostic. Write `value: int | None = None` to constrain a parameter to integers and `None`. An unresolved recursive return type or an unsupported return union can prevent the compiler from inferring a native signature.
-
-Imre compiles supported declared annotation expressions ahead of time; the selected compiler path reports unsupported forms at build time. For `annotationlib.get_annotations(..., eval_str=True)`, a manually supplied annotation string can resolve a name only when, after `eval` strips leading spaces and tabs, the entire remaining string is a non-keyword identifier. Other expressions require a checked body linked at build time. Imre rejects unlinked runtime source text with a hint to declare the annotation in source or avoid `eval_str`. When the compiler cannot prove which text reaches a mutable annotation mapping, that rejection occurs at runtime.
-
-The compiler chooses how to implement each operation from its operands. For example, a membership test against a tuple of exact strings can compare the strings directly. When the operands require Python comparison, the compiled test can invoke `__eq__` and then test the truth of its result. Both forms use the same LLVM emitter. [How Imre emits operations](design.md#emitting-operations)
+An unannotated function needs one compatible signature across its calls.
+Calling `def show(x): return x` with both an integer and a string does not
+give Imre a single parameter type. Split the function or use the same type
+at each call. An annotation constrains callers. For example, a function with
+`value: int | None = None` accepts an integer or `None`, and passing a
+string is a build error. Mutable aliases must agree on element storage.
 
 `list()` creates an empty list with the contextual element type, defaulting to `list[int]`. `list(source)` makes a shallow copy of a concrete list, string, bytes, dictionary keys/items, set, range, enumeration, or fixed tuple. All copied elements must fit one supported destination type; an existing source container retains its own layout and alias behavior.
 
@@ -204,8 +192,6 @@ print(sum(map(lambda value: value + 1, filter(None, [0, 2, 3]))))
 
 Indirect calls evaluate and retain the callable before evaluating arguments from left to right. A call through a fixed-layout callable takes all its arguments positionally. An annotation such as `Callable[[int, str], bool]` records their types and order. Parameter and result types must match exactly; callable variance and implicit numeric conversions are not supported. Functions with keyword-only parameters cannot become callable values.
 
-A dictionary can hold compiled module functions. In `handlers[key](n=value)`, the selected function binds the keyword against its own parameter list. If evaluating the argument replaces the dictionary entry, the current call still invokes the function it already selected.
-
 Noncapturing lambdas obtain parameter types from an expected callable annotation, parameter, or return type, or from the input elements of `map`, `filter`, `sorted`, or `list.sort`. Their bodies are checked against that signature. The fixed callable layout excludes captured locals, `nonlocal`, lambda defaults, variadic parameters, and keyword-only lambda parameters. `Callable[..., R]` is also rejected. The fixed-layout type system rejects `Callable` storage in imported module globals, class fields, containers, and tuples, including optional or nested storage. For example, `def use(values: dict[str, Callable[[int], int]]) -> None` still receives a build diagnostic.
 
 An annotated `def` directly inside another function can read enclosing typed
@@ -213,23 +199,6 @@ locals. Each direct call reads their current bindings after evaluating its
 explicit arguments. Mutable captured objects retain their identity. A local
 helper with positional parameters and no captures can also be a callback,
 including in `sorted(map(fingerprint, rows))`.
-
-A nested function with unannotated parameters or an escaping closure can use a
-registered, ahead-of-time compiled body. Its free variables refer to the
-enclosing call’s cells, which stay alive after that call returns. For example,
-the following file prints `5`.
-
-```python
-def factory(n):
-    def add(x):
-        return n + x
-    return add
-
-print(factory(2)(3))
-```
-
-An escaping lambda without a declared callable signature can use the same
-storage. Local definitions must be reached before they are used.
 
 `map(callback, source)` accepts one iterable and a one-argument exact callable, in addition to the existing `map(int, source)` conversion. `filter(predicate, source)` truth-tests each callback result and yields the original element; the predicate need not return `bool`. `filter(None, source)` truth-tests the elements themselves and preserves the source element type, including optional types. Both capture their callback and source at construction but invoke callbacks only when pulled. Short-circuit consumers skip later callbacks and failures. Source mutation remains visible under the ordinary list, dictionary, and set iteration rules. Callback errors use the existing exception and cleanup machinery.
 
@@ -414,10 +383,6 @@ field reads, default ISO formatting, datetime comparisons, shifting a datetime b
 timedelta, and fixed-zone names and offsets are supported. Timedelta construction accepts
 int, bool, and float units, normalizes negative durations, and checks overflow.
 
-The [datetime test inventory](../benchmarks/cpython_stdlib/full/datetime/README.md)
-lists the operations and original CPython cases checked. This does not change the typed
-TOML date boundary.
-
 ## CSV reader
 
 `csv.reader(lines)` returns a lazy iterator over lists of strings. The supported
@@ -482,11 +447,6 @@ greedy or lazy repetition. `\s` and `\S` use Python's Unicode whitespace.
 Verbose patterns ignore ASCII layout and comments outside character classes.
 Use `\A` or `^` for the start and `\Z` or `\z` for the strict end of the
 string. A terminal `$` also matches just before a final newline.
-Supported literal text lookaheads and fixed-width lookbehinds use the boxed matcher.
-Lookbehind alternatives must consume the same number of characters, and
-references inside a lookbehind can only use captures closed before it. Case-sensitive patterns on this path can
-refer to a closed capture by number or name. A conditional can also test
-a numbered capture defined later in the pattern.
 The fixed matcher rejects dynamic patterns, bytes, additional flags,
 backreferences, lookbehind, interior `$`, word shorthands, and repetitions
 whose capture or empty-match behavior falls outside this dialect.
@@ -522,17 +482,7 @@ def first_or_zero(values: list[int] | None) -> int:
 
 A true optional local is narrowed to its payload. A false optional number or container may still be present, so falsity does not prove `None`; use an explicit None check when that distinction matters. Truth testing never changes storage requirements: assigning an integer or container to a `bool` annotation still fails.
 
-A module can declare an immutable tuple class with `collections.namedtuple("Name", fields)`. Supply a literal field-name string, list, or tuple. Constructors accept positional and named fields and starred fixed tuples; field reads, indexing, unpacking, `_fields`, `__match_args__`, tuple equality for compatible immutable layouts, and named `repr` preserve tuple behavior. An annotated parameter or return must infer the corresponding class and a single concrete field layout. Typed lowering accepts this declaration without factory options. When it needs a concrete layout, it must diagnose an unresolved field list such as `Row = namedtuple("Row", sys.argv[1:])` at build time. Subclasses and generated methods such as `_replace` use boxed objects.
-
-In boxed code, the factory installs a Python function with the validated field names and defaults as its signature. Its precompiled body calls the tuple allocator with the bound values. This supports `rename`, keyword arguments and the named tuples created when `inspect` initializes.
-
-A loop can search a fixed tuple of up to eight differently typed fields. The tuple evaluates once before the first test. Imre checks the fresh loop variable at the corresponding field type each time.
-
-```python
-for group in (old_diagnostics, new_diagnostics, expected_errors):
-    if group:
-        return group[0].location.path
-```
+A module can declare an immutable tuple class with `collections.namedtuple("Name", fields)`. Supply a literal field-name string, list, or tuple. Constructors accept positional and named fields and starred fixed tuples; field reads, indexing, unpacking, `_fields`, `__match_args__`, tuple equality for compatible immutable layouts, and named `repr` preserve tuple behavior. An annotated parameter or return must infer the corresponding class and a single concrete field layout. Typed lowering accepts this declaration without factory options. When it needs a concrete layout, it must diagnose an unresolved field list such as `Row = namedtuple("Row", sys.argv[1:])` at build time.
 
 ## Assignment and container expansion
 
@@ -568,8 +518,7 @@ In module and function bodies, a tuple display consumes each `*source` completel
 ## Assignment expressions
 
 `(name := value)` evaluates its right-hand side once, stores it in a local, and
-returns that same value. An unannotated name can hold values of different
-types. Assigning a concrete value to optional storage does not
+returns that same value. Assigning a concrete value to optional storage does not
 make the expression result optional. An argument or container context can supply
 the type of an empty literal. Targets must be local names and cannot replace a
 fixed function, class, module binding, or builtin.
@@ -606,8 +555,6 @@ in a guard leaves later cases inspecting the original subject.
 
 A direct call can pass an exact `int` to a `float` parameter when that parameter appears only in two-operand comparisons with the integer literal `0`. For example, a function that tests `delta == 0` and `delta > 0` accepts integer counts of any size. Imre evaluates the argument once and compares the integer exactly to obtain its sign. Float arguments retain their original binary64 values, including NaN and signed zero. The proof requires at least one comparison and excludes rebinding, captures, and uses of the value elsewhere. Other `float` parameters, calls through `Callable` values, and defaults require exact floats.
 
-A precompiled boxed call can also pass an exact `int` when the parameter annotation resolves to the builtin `float`. The callee receives the original integer object, so a closure can retain its identity, type, and arbitrary precision. For example, `def capture(value: float): return lambda: value` preserves the caller's object. This rule applies to explicitly supplied arguments. Float return annotations keep their existing checks.
-
 Native arithmetic uses no fast-math flags. Signed zeros, infinities, NaNs, and ordinary rounding remain observable. Float division by either signed zero raises `ZeroDivisionError`. Floor division and modulo follow Python's corrected remainder convention, including `1.0 // 0.1 == 9.0` and the divisor's sign on a zero remainder. Overflow in ordinary float arithmetic can produce infinity. Comparisons with NaN are false except `!=`; mixed integer/float comparisons compare exact values without rounding the integer to binary64.
 
 Integer `/` computes the ratio directly and rounds once, including at the subnormal boundary. Neither operand needs to fit in a float: two equal 400-digit integers divide to `1.0`. A result too large for binary64 raises `OverflowError`; underflow preserves the result's zero sign. `int(float)` truncates toward zero, raises `ValueError` for NaN, and raises `OverflowError` for infinity.
@@ -624,11 +571,13 @@ Integer addition accepts booleans on either side of `+`, including two booleans.
 
 `yes if condition else no` tests its condition once and then evaluates only the selected arm. Both arms are checked, including dead arms, and must have the same concrete type or fit one supported `T | None`. A typed assignment, argument, or return supplies context to both arms, including empty containers. Local optional narrowing applies separately inside each arm and does not leak past the expression. For example, `value if value is not None else 0` has type `int` when `value` is `int | None`.
 
+Repeated indexing can be quadratic. Iterate directly over the string for a linear scan.
+
 String indexing uses an exact `int` and returns a one-code-point string. Negative indexes count from the end; out-of-range indexes raise `IndexError`. Strings remain valid UTF-8, so indexing, slicing and iteration operate on Unicode scalar values, including combining marks and supplementary characters, rather than bytes or grapheme clusters.
 
 `sequence[start:stop:step]` accepts a concrete list, string, or bytes and returns that same type. Typed boundaries supply context through a slice to literal receivers, so `return [][:]` works in a function returning `list[str]`; an existing list cannot change its element type. Each component may be an `int`, `None`, or `int | None`; omission is equivalent to `None`. Booleans are not integer bounds. Bounds and steps may have arbitrary precision, negative steps reverse traversal, bounds are clipped to the sequence, and a zero step raises `ValueError`. In particular, `values[::-1]` and `values[:-1:-1]` have different meanings. List slices create a separate list with shallow copies of the selected element references, preserving alias-visible mutations of contained objects.
 
-The receiver evaluates first, followed by start, stop and step in source order. All remain owned until the read completes; mutations performed by a bound expression affect the slice's current contents and length. A failed evaluation prevents later expressions and the read itself. List slice assignment can use a registered frame, preserving aliases to the original list. The fixed layout does not support slice assignment or deletion, slice objects as user values, or string item assignment.
+The receiver evaluates first, followed by start, stop and step in source order. All remain owned until the read completes; mutations performed by a bound expression affect the slice's current contents and length. A failed evaluation prevents later expressions and the read itself. The fixed layout does not support slice assignment or deletion, slice objects as user values, or string item assignment.
 
 String loops, comprehensions, and loop-head `enumerate` capture the original immutable string once and advance by code point in linear time. Each yielded character has its own owner; replacing the source binding or field cannot invalidate the iterator or an earlier character. Repeated arbitrary string indexing may scan UTF-8, so use iteration when visiting every character.
 
@@ -636,44 +585,10 @@ String loops, comprehensions, and loop-head `enumerate` capture the original imm
 
 ## First-party module graphs
 
-A file entry runs as `__main__`. When its object code imports a missing runtime module, the import raises `ModuleNotFoundError`. Ordinary and reachable file builds preserve return contracts from a resolved static graph when an imported operation requires the object runtime. An explicit `--entry-profile` requires a statically compiled graph.
-
-Use `--include-module myproject.plugins.csv` to link a Python source module that the program may select by name at runtime. Repeat the option to declare other modules. The usual import paths determine which source is linked, and importing it runs its initializer. A fully typed entry has no runtime module loader and rejects this option.
-
-A default file loader executes linked code for its registered qualified module name and origin, a name-preserving registered path alias, or an authenticated finite file-write alternative. With no candidate it raises `ImportError` before reading source. A finite candidate may be read once to authenticate its bytes; a mismatch raises instead of parsing the source. Reconstructing a `SourceFileLoader` under a different name is unsupported: for example, `pydoc.importfile(path)` names `pkg/real.py` as `real` rather than its registered `pkg.real`. Declare and import `pkg.real` instead. Pydoc's file-path operation can still work for a registered top-level module whose basename matches; Pydoc itself reads the file header before invoking the loader. A separately reconstructed loader for a virtual bundled origin has no issued body: its default `get_code` raises this `ImportError`, while its independent `get_data` operation still raises `FileNotFoundError` when the physical resource is absent.
-
-This compatibility boundary was surveyed against four saved uv/Ruff/ty scripts, 348 tracked stdlib overlay Python files, and focused import fixtures at Imre `8d627c443`. A separate survey of 70 tracked scripts at uv `4470c33`, Ruff `6bf6192`, and ty `d4e4bf9` found no direct loader/spec-factory uses. These source inventories do not establish usage across dependencies or dynamically constructed calls.
-
-For a Python entry, pass `--include-module` before the script, `-m` or `-c` to declare a module for that invocation. Declarations supplied through `IMREFLAGS` or `IMRE_ENCODED_FLAGS` also apply to child Imre processes that inherit those variables.
-
-For `-m unittest`, declare the modules that contain the tests. The standard unittest loader selects classes and methods from those modules.
-
-```sh
-IMREFLAGS='--opt-level 0' imre -B --include-module tests.test_rates -m unittest -v tests.test_rates
-imre --include-module tests.test_rates -m unittest discover -s tests -t . -p 'test_rates.py'
-```
-
-For a larger suite, repeat `--include-module` for each module that discovery will import by name. Declaring a package links its initializer. Its ordinary imports follow the usual dependency rules.
-
-When an imported package belongs to an installed distribution, its wheel's `RECORD` also supplies Python modules for runtime imports. This works when the distribution is in the script directory or the current directory used by `-m`. Filesystem discovery still requires the directory being enumerated.
-
-To build an application that uses a pure-Python wheel, install the dependency in a directory and pass that directory to `imre build`. For example, a caller of `packaging.version` can use:
-
-```sh
-python -m pip install --target build/site packaging
-imre build main.py --extension-path build/site -o app
-```
-
-The build follows the imports and links the selected Python code into the executable. In this example, the executable can import `packaging.version` after `build/site` is removed. Compiled directory modules retain their build-time origins. When a program changes `sys.path`, the import finder searches the active entries in order. Ship any files the application reads, including package resources and distribution metadata, at the locations its loaders use. For example, HTTPX can use the linked `certifi` package while still requiring `certifi/cacert.pem` under the declared installation directory.
-
-Repeat `--extension-path` for additional roots. After the explicit roots, `imre check`, `imre build`, and `imre run` search the directories and ZIP archives on `PYTHONPATH`. A filename launch uses the same search order unless `-E` or `-I` disables the Python environment. When a ZIP or wheel archive is an import root, ordinary imports of selected Python members use their checked, linked initializers and do not require the archive at runtime. The loader retains the archive/member origin in module metadata. Explicit resource or source access still requires the original archive; those bytes are not embedded. For native modules, install the typed declarations and compiled archive from an [Imre extension wheel](extensions.md) in a declared directory.
-
-For an installed console script or editable package, `--site-packages DIRECTORY` searches the site directory followed by existing directories from its sorted `.pth` files. Selected source modules in these roots retain application contract checks. This is a build-time operation: it never executes `.pth` code. If a path file contains an executable `import` line or names a non-directory file, the build stops with a diagnostic. Replace startup hooks with declarative paths or pass required roots and archives explicitly with `--extension-path`.
-
-An imported Python module may check its identity before other imports, for example
-`if __name__ != "pkg.helper": raise ValueError("unexpected module name")`.
-The guard compares a literal string and raises a supported builtin exception
-with literal string arguments. If it raises, subsequent dependencies do not initialize.
+For a package CLI, pass the path to its `__main__.py`. Put imports before
+executable statements. Use `--extension-path DIRECTORY` to search an
+additional directory for source modules or [native extensions](extensions.md).
+Any imported Python must itself fit the native subset.
 
 `imre check` and `imre build` resolve imports under one module root. By default this is the entry file's directory, or the parent of its outermost package when enclosing directories contain `__init__.py`. `--module-root DIRECTORY` selects the root explicitly. An entry inside a package follows `python -m package.program` semantics: enclosing package initializers are loaded and relative imports are valid. A package `__main__.py` can be the entry; `__init__.py` itself cannot.
 
@@ -800,7 +715,7 @@ Indexing uses exact integer indexes, including negative indexes, and returns an 
 
 ## Native paths and directory traversal
 
-On Linux and macOS, `stat` exposes the POSIX mode constants, `S_IFMT`, `S_IMODE`, the file-type predicates, and `filemode`. These accept positional integer modes, including arbitrary-precision inputs: the accelerated CPython rules raise `OverflowError` when a value does not fit the platform's unsigned mode type. Direct calls also accept booleans. Darwin's whiteout type and file flags use Darwin values. [CPython parity and exact test coverage](../benchmarks/cpython_stdlib/full/stat/README.md).
+On Linux and macOS, `stat` exposes the POSIX mode constants, `S_IFMT`, `S_IMODE`, the file-type predicates, and `filemode`. These accept positional integer modes, including arbitrary-precision inputs: the accelerated CPython rules raise `OverflowError` when a value does not fit the platform's unsigned mode type. Direct calls also accept booleans. Darwin's whiteout type and file flags use Darwin values.
 
 On POSIX, `os.devnull` is `"/dev/null"`. `os.path.commonpath(paths)` compares path components for lists of `str`, `bytes`, or native `Path` objects and literal list or tuple displays. It removes redundant separators and `.` components, preserves `..`, and rejects an empty sequence, mixed string and byte paths, or mixed absolute and relative paths.
 
@@ -889,7 +804,7 @@ Construction creates the directory immediately. A local can hold the manager bef
 
 ### Filename patterns
 
-The POSIX `fnmatch` module supports `fnmatch`, `fnmatchcase`, `filter`, `filterfalse`, and `translate`. Match filenames and patterns as strings or as bytes. A slash or leading dot is an ordinary character. The filters accept supported iterables, keep the original items in order, and raise `TypeError` at the first str/bytes mismatch. See the [complete CPython fnmatch cases and native results](../benchmarks/cpython_stdlib/full/fnmatch/README.md).
+The POSIX `fnmatch` module supports `fnmatch`, `fnmatchcase`, `filter`, `filterfalse`, and `translate`. Match filenames and patterns as strings or as bytes. A slash or leading dot is an ordinary character. The filters accept supported iterables, keep the original items in order, and raise `TypeError` at the first str/bytes mismatch.
 
 ## UTF-8 files and process arguments
 
@@ -903,7 +818,7 @@ The POSIX `fnmatch` module supports `fnmatch`, `fnmatchcase`, `filter`, `filterf
 
 Both reader types support `readline()` and line iteration. Text reads incrementally decode strict UTF-8 and translate CR, LF, and CRLF to LF, even across buffer boundaries. Binary lines retain their bytes and end at LF. A line includes its terminator when one exists. An empty read signals EOF, so a blank line and the last unterminated line are both observable. Aliases, `for` loops, comprehensions, and explicit reads advance the same cursor. Breaking a loop leaves the handle available to its owner. Binary `read(n)` accepts an exact integer, reads at most that many bytes, and returns the remainder for `-1`. Zero requests no bytes. Smaller negative sizes raise `ValueError`, and sizes outside the native signed index range raise `OverflowError`.
 
-`gzip.open(path, "rb")` and `gzip.open(path, "rt", encoding="utf-8")` accept a string or native path and expose the same buffered read operations. Runtime imports, including `importlib.import_module("gzip")`, also expose these sequential path reads and the binary reader as `gzip.GzipFile(path, "rb")`. Concatenated gzip members form a single stream. Consuming a malformed header or trailer can raise `gzip.BadGzipFile` (an `OSError`), a truncated member can raise `EOFError`, and invalid compressed data can raise `zlib.error`.
+`gzip.open(path, "rb")` and `gzip.open(path, "rt", encoding="utf-8")` accept a string or native path and expose the same buffered read operations. Concatenated gzip members form a single stream. Consuming a malformed header or trailer can raise `gzip.BadGzipFile` (an `OSError`), a truncated member can raise `EOFError`, and invalid compressed data can raise `zlib.error`.
 
 `zipfile.ZipFile(path)` opens a ZIP archive for reading from a string or native path. The mode may be omitted or given as the literal `"r"`. Each `namelist()` returns a fresh list of names in central-directory order, preserving duplicate names without inflating file contents. A `with` statement closes the archive on all exits; aliases share the descriptor, `close()` is idempotent, and the list of names remains available after close. Invalid directories raise `zipfile.BadZipFile`.
 
@@ -918,27 +833,6 @@ Invalid UTF-8 raises `UnicodeDecodeError`, matching `UnicodeError` and `ValueErr
 `imre [-I] [-B] [-O ...] [-X utf8[=0|1]] -c CODE [ARG ...]` compiles the command in memory and runs it as `__main__`. Python 3.14's command dedent applies before parsing. The program sees `['-c', *args]` in `sys.argv`; `sys.orig_argv` preserves the complete invocation, including the original indentation and option spelling. `sys.executable` identifies the Imre launcher. Commands may import supported source modules from the working directory and `PYTHONPATH`. `-I` excludes the working directory and ignores `PYTHONPATH` and other Python startup environment flags. The selected `isolated`, `ignore_environment`, `safe_path`, `no_user_site`, `dont_write_bytecode`, and `utf8_mode` fields are available through `sys.flags` in command mode. The native compiler's existing text, filesystem, and import restrictions still apply. `IMRE_ENCODED_FLAGS` and `IMREFLAGS` select the native compiler and linker settings independently of Python startup flags.
 
 In command mode, each `-O` raises `sys.flags.optimize` by one. `PYTHONOPTIMIZE` can raise that level unless `-I` ignores it. At level one or higher, `__debug__` is false and assertions do not evaluate their conditions or messages. At level two or higher, the module docstring is `None`. File builds use level zero, including when LLVM code generation uses `--opt-level 3`.
-
-## Logging configuration
-
-A legacy `logging.config.fileConfig` INI can supply Python expressions for
-formatter defaults and handler classes and arguments. For a handler known
-when building the application, use `dictConfig` to name the class and pass
-its settings as data. This example writes `ready` to standard output.
-
-```python
-import logging.config
-
-logging.config.dictConfig({
-    "version": 1,
-    "handlers": {"console": {
-        "class": "logging.StreamHandler",
-        "stream": "ext://sys.stdout",
-    }},
-    "root": {"level": "INFO", "handlers": ["console"]},
-})
-logging.info("ready")
-```
 
 ## Command-line options
 
@@ -994,8 +888,6 @@ An unshadowed builtin class such as `object` or `int` can be a `store_const` val
 `debug`, `info`, `warning`, `error`, `critical`, `fatal`, and `log(level, message, ...)` write to standard error. Scalar message arguments support literal `%s`, `%r`, `%d`, and `%%`. Arguments execute in source order and conversion waits until the event is enabled. The fallback handler emits warning and higher levels before configuration. The module-level convenience functions configure the root handler on first use.
 
 `logging.basicConfig` accepts `level`, `format`, `datefmt`, and `force`. A configured handler keeps its settings unless forced. Both configuration and `setLevel` resolve string levels in the native registry. `addLevelName` updates the integer label and the reverse name lookup; `getLevelNamesMapping()` returns a fresh dictionary. `getLevelName(number)` returns a string. For a string argument, use `isinstance(result, int)` to distinguish a registered name from the fallback text. The percent-style format accepts `name`, `levelname`, `levelno`, `message`, and local-time `asctime`. Custom handlers and filters are outside this surface.
-
-A direct `logging.shutdown()` call uses the object runtime’s weak handler registry. It visits live handlers in reverse registration order and respects each handler’s `flushOnClose` setting. Native lowering supports the no-argument form.
 
 ## Synchronous subprocesses
 
@@ -1056,7 +948,7 @@ exposed by this build. Both support integer descriptors, `register`, `modify`,
 `SelectorKey(fileobj, fd, events, data)` namedtuple. Ready results pair that same
 key with `EVENT_READ` and/or `EVENT_WRITE` restricted to its registered interests.
 Timeouts are seconds; a nonpositive timeout checks immediately. Opaque data can
-use the compiler's boxed values (`None`, booleans, integers, strings, bytes and
+use native payloads (`None`, booleans, integers, strings, bytes and
 supported tuples). `get_map`, arbitrary data objects and automatic `fileno()`
 conversion are outside this selector subset. Pass a socket's integer `fileno()`.
 
@@ -1101,7 +993,7 @@ Imre compiles before launch and cannot switch a running frame into a JIT.
 
 `sys.exit()` raises `SystemExit` through the ordinary exception and `finally` paths. It accepts an optional `None`, boolean, integer or string. An uncaught string prints to stderr and exits with status 1. An omitted or `None` code exits with status 0. A caught `SystemExit.code` preserves the scalar for printing, truth tests, equality, and type tests.
 
-On Linux with glibc 2.32 or later, `os.fork()` continues the calling interpreter in a real child and returns its PID to the parent. The caller must be the main thread in a process that glibc can prove is single-threaded. Once glibc loses that guarantee, including after a joined native worker, the call raises `NotImplementedError`. `os.register_at_fork()` accepts the keyword-only `before`, `after_in_parent`, and `after_in_child` callbacks. Before handlers run in reverse registration order. Parent and child handlers run in registration order.
+On Linux with glibc 2.32 or later, `os.fork()` continues the native program in a child process and returns its PID to the parent. The caller must be the main thread in a process that glibc can prove is single-threaded. Once glibc loses that guarantee, including after a joined native worker, the call raises `NotImplementedError`. `os.register_at_fork()` accepts the keyword-only `before`, `after_in_parent`, and `after_in_child` callbacks. Before handlers run in reverse registration order. Parent and child handlers run in registration order.
 
 `os.environ[key] = value` assigns a string in the current process. On POSIX, `os.environb[key] = value` accepts bytes. A string subscript reads the current value from `os.environ`. Deleting a subscript from either mapping removes the variable. New child processes inherit these changes. Both mappings support `clear()` and `update()` with a dictionary of matching key and value types. The text mapping also accepts keyword entries after the optional dictionary. Entries are assigned in order, so a failed update preserves earlier assignments. `os.environ.copy()` returns an independent `dict[str, str]` snapshot. Passing a dictionary as `env` replaces the child's environment; use a snapshot to preserve inherited variables before making overrides. `env=None` inherits the existing environment. Snapshotting undecodable Unix names or values raises `UnicodeDecodeError`; surrogateescaped strings remain outside Imre's string domain. NUL-containing arguments, directories, or environment entries, and environment keys containing `=`, raise `ValueError`. Imre accepts an empty environment name through `execve`, as does CPython's fork/exec path. CPython's `posix_spawn` path raises `ValueError` for that name.
 
@@ -1433,7 +1325,7 @@ The checker joins assignments from surviving break paths with the normally compl
 
 `for key in mapping` and `for key, value in mapping.items()` visit insertion order. `enumerate` accepts either form and creates the iterator after evaluating its start argument. `for value in mapping.values()` visits values in the same order. Each yielded key or value has its own owner before the body runs. If the loop replaces an existing value, later iterations see the replacement. A changed size at the next step reports `RuntimeError`, including after the last yielded item. Same-size structural mutation may report changed keys or skip entries.
 
-Loops and reductions can consume dictionary views directly. Saving a view or a bound `keys`, `items`, or `values` method uses the object runtime. Each read of a view’s `.mapping` attribute returns a fresh read-only proxy that reflects changes to the original dictionary.
+Loops and reductions can consume dictionary views directly. Use `keys()`, `items()` or `values()` at the point of consumption.
 
 Literal elements receive types from an annotated variable, an existing storage location, a function or method argument, or a return annotation. This also applies inside nested literals and list repetition: `rows: list[list[str]] = [[], []]` creates two independent string lists. It does not convert an existing container to a different element type.
 
@@ -1610,10 +1502,6 @@ runtime, and native link inputs are still current. Program arguments and the out
 path can change between invocations.
 
 The Linux releases use the private Clang and LLD 18 in `imre-toolchain/bin`.
-With that toolchain beside a source-built compiler,
-`python3 scripts/build-bundled-providers.py PATH/TO/imre` builds the O0 and O3
-stdlib archives used for matching boxed modules, with source compilation as the
-fallback.
 Imre passes the bundled startup objects and libraries to Clang when linking for
 the host. Executables use the host's glibc. On x86-64 Debian and Ubuntu, a source
 build checks for `/usr/bin/ld.lld-18` and otherwise uses the system GNU linker.
@@ -1647,7 +1535,7 @@ that cache directory is cleared.
 
 ## Build and validate
 
-Install the Rust toolchain specified in `rust-toolchain.toml`, Clang 18, and CPython 3.12 or later. Build the compiler and runtime together:
+Install the Rust toolchain specified in `rust-toolchain.toml`, Clang 18, and CPython 3.14.5 for differential tests. Build the compiler and runtime together:
 
 ```sh
 cargo build --workspace --release --locked
@@ -1658,7 +1546,7 @@ target/release/imre build tests/programs/ownership.py -o /tmp/ownership --emit-l
 
 Build the compiler and runtime archive from the same revision. Imre finds the archive beside the compiler executable, or accepts an explicit path with `--runtime`. `--clang` selects the Clang driver. An empty argument (`--clang ''`) restores the default toolchain, including after a driver was set in `IMREFLAGS`. `--opt-level` selects 0 through 3 (default 3). Every input module, executable, runtime, explicit ThinLTO linker, and saved LLVM output must have a distinct file identity; symlinks and hard links cannot bypass the input overwrite check.
 
-`--lto-linker PATH` enables optional cross-language ThinLTO and requires explicit `--runtime` and `--target TRIPLE`. Build that runtime with `RUSTFLAGS=-Clinker-plugin-lto` in a separate target directory, and select an LLVM linker that can read both the Rust and Clang bitcode. On Linux, use Clang 18 with the pinned Rust toolchain's bundled LLD. In boxed programs, Imre passes independent module initializers to the selected Clang as separate LLVM inputs. LLD can reuse their backends across programs through its ThinLTO cache. Typed programs, `--whole-program`, `--emit-llvm`, and sanitizer builds retain their existing ThinLTO input layout. At optimization level 3, Imre raises LLVM's import and inlining budgets to 1,000 so runtime accessors can inline across the language boundary; this trades additional code size and link work for fewer runtime calls. Other optimization levels retain LLVM's normal budgets. `--target` also works without ThinLTO; it does not expand the supported runtime platforms.
+`--lto-linker PATH` enables optional cross-language ThinLTO and requires explicit `--runtime` and `--target TRIPLE`. Build that runtime with `RUSTFLAGS=-Clinker-plugin-lto` in a separate target directory, and select an LLVM linker that can read both the Rust and Clang bitcode. On Linux, use Clang 18 with the pinned Rust toolchain's bundled LLD. At optimization level 3, Imre raises LLVM's import and inlining budgets to 1,000 so runtime accessors can inline across the language boundary; this trades additional code size and link work for fewer runtime calls. Other optimization levels retain LLVM's normal budgets. `--target` also works without ThinLTO; it does not expand the supported runtime platforms.
 
 On Apple Silicon, build the bitcode runtime with `--target aarch64-apple-darwin` so Cargo builds host tools normally. Pass the resulting `target/lto/aarch64-apple-darwin/release/libimre_runtime.a` to `--runtime`. Use the Mach-O linker `ld64.lld` from an LLVM release that reads both the Rust bitcode and your macOS SDK.
 
@@ -1688,22 +1576,12 @@ Pass a system-allocator archive when supplying a custom runtime to `--sanitize`.
 
 `--sanitize` marks generated functions for AddressSanitizer and links its runtime. On macOS, use `--clang` to select a Clang with a matching sanitizer runtime when you also instrument the Rust archive. To instrument Rust runtime code, build a separate sanitizer archive. The test suites accept `--sanitize --opt-levels 1` to exercise this configuration, including leak checks on normal exits.
 
-Run differential suites by name from the repository root. This example compares
-expressions and structural pattern matching with CPython at `-O0` and `-O3` and
-writes one log per suite. Choose a new log directory for each run.
-
-```sh
-python3.14 tests/run_suites.py --log-dir target/fixture-logs --suites expressions matching -- \
-  --compiler target/release/imre --runtime target/release/libimre_runtime.a --clang clang-18
-```
-
-Use CPython 3.14 or newer for the path and workspace suites. On versions before
-3.13, the dataclass suite skips shared-NaN equality. The [CI workflow](../.github/workflows/ci.yml)
-lists the suites run with the system allocator, ThinLTO, and AddressSanitizer.
+The [test guide](../tests/README.md) lists the toolchain and commands for
+comparing compiled programs with CPython.
 
 ### Closed entry profiles
 
-`--reachable-only` checks and compiles definitions used by the entrypoint. It can resolve selected standard-library declarations, such as `configparser.ConfigParser`, when only an unused function needs them. Using one in executable code still requires a native implementation. Unreferenced first-party module values built solely from builtin literals may omit their storage if their keys are statically hashable and their annotations contain only static types. Other first-party initializers and modules with observable import effects remain subject to normal checks; unknown exports are rejected. `--entry-profile FILE` also selects particular branch bodies in named functions. The JSON file maps each qualified function name to the condition and value it requires.
+`--reachable-only` checks and compiles definitions used by the entrypoint. Imre can skip calls in unused functions. Imports must resolve and each selected call needs a native implementation. Unreferenced first-party module values built solely from builtin literals may omit their storage if their keys are statically hashable and their annotations contain only static types. Other first-party initializers and modules with observable import effects remain subject to normal checks; unknown exports are rejected. `--entry-profile FILE` also selects particular branch bodies in named functions. The JSON file maps each qualified function name to the condition and value it requires.
 
 ```json
 {"tools.report.run": {"mode": "Mode.markdown", "args.debug": "False"}}
@@ -1722,86 +1600,8 @@ and `Context.run` support nested and exceptional execution.
 Contexts support shallow copies, lookup, membership and size. Callback arguments
 in `Context.run` currently need an exact positional signature. Thread startup,
 explicit task `context=`, context iteration and mapping equality remain outside
-the subset. See the [contextvars scope and CPython evidence](../benchmarks/cpython_stdlib/full/contextvars/README.md)
-for value layouts and test roles.
-
-### Future work: shared Python objects in thread workers
-
-Imre admits certified independent thread workers. Python worker entries run in
-fresh private boxed heaps and can capture only locks or selected builtins. A
-program containing `Thread(target=peer.recv, args=(1,))`, or a target that
-mutates a captured list or dictionary, can pass checking and compilation but
-currently raises `NotImplementedError` at `Thread.start()` in Imre.
-
-Generic socket- or fd-bearing workers and shared mutable identity are future
-work. The milestone is one checked compiled entry in which the creator and
-worker observe the same Python objects and aliases, with explicit ownership,
-rooting, reentry, and shutdown rules. It must not copy mutable objects or rely
-on target-specific whitelists.
-
-Parking a blocking socket `send` is a separate I/O safety and performance step;
-it cannot by itself admit a socket-bearing worker.
+the subset.
 
 ### Native asyncio subprocesses
 
 Typed coroutines support `await`, `asyncio.TaskGroup`, `asyncio.gather` and `asyncio.Semaphore` for subprocess-backed work. A coroutine starts when it is awaited or scheduled. A callback with an `Awaitable[T]` return type must be an `async def` function. A synchronous function that creates a coroutine can be called directly. A task retains its result across awaits. Exceptions returned by `gather(..., return_exceptions=True)` retain their positions among the results. Standard output and standard error are drained concurrently. Ruff’s live ecosystem checker also exercises loop signal handlers, `functools.cache`, suspended generator context managers, and `TemporaryDirectory` cleanup on exception paths.
-
-## Native unittest cases and results
-
-`from unittest import TestCase, TestResult, SkipTest` loads a small library
-compiled into the program. A fixed-layout subclass can use `fail`, `skipTest`,
-`countTestCases` and the default setup/teardown hooks. The boolean truth
-assertions and integer equality and ordering assertions accept an optional
-string message and honor the instance's `longMessage` setting. A result can
-count started cases, record skips and unexpected successes, stop a run, and
-receive run and test boundary notifications.
-
-`assertIs(expr1, expr2, msg=None)` and `assertIsNot(expr1, expr2, msg=None)`
-share the native `is` operator, including through stored bound assertions.
-They evaluate the receiver and arguments once, and only format operands on failure.
-A source instance whose `__repr__` raises an `Exception` uses its default object
-representation. The assertion honors `longMessage`, `fail` and `failureException`.
-The operands need supported native identity and failure representations. Equal but
-separately allocated lists are distinguishable, while arbitrary object boxes and nonempty fixed tuples
-cannot generally be compared by identity. See the [unchanged upstream cases](../benchmarks/cpython_stdlib/full/unittest/identity-assertions.md).
-
-`with case.assertRaises(Expected, msg=...) as caught:` catches builtin and
-declared exception categories using Imre's native exception hierarchy. It
-accepts nested tuples and exposes the original exception as `caught.exception`.
-A stored context can be entered later. Normal exit, return, break, and continue
-raise the missing-exception assertion; unrelated exceptions propagate.
-The callable form and runtime-selected exception classes need further support.
-
-`unittest.main()` discovers the compiled entry module's statically bound
-`TestCase` subclasses, including imports, aliases and inherited tests. It uses
-the default lexicographic order and makes a separate instance for each method.
-Its native runner calls `setUp`, the selected method and `tearDown`; a setup
-failure prevents the latter two. Skipped tests, assertion failures and other
-errors are reported separately. The default, `-v`, `-q` and `-f` modes return
-normal unittest exit codes, including 5 for an empty suite. Only zero-argument
-direct calls and the inherited initializer are supported. Custom loaders,
-module and class hooks, decorated tests, and named command-line selections
-require further support. Caught failures report their messages without CPython
-traceback frames.
-
-The [shared suite runner](../benchmarks/cpython_stdlib/SUITE_RUNNER.md) shows
-which parts of a complete pinned test run natively. The full CPython unittest
-API, dynamic method discovery in a native process, traceback reports, and
-arbitrary assertion operand types are not supported by this implementation.
-
-### Native errno registry
-
-`import errno` exposes the target platform's integer constants and one mutable
-`dict[int, str]` at `errno.errorcode`. Forward aliases stay distinct names;
-the reverse dictionary uses the last registered name for each value.
-Module aliases share the same registry and dictionary. `vars(errno)` and
-`errno.__dict__` provide insertion-ordered key iteration, membership, and lookup.
-The module supports dynamic `hasattr` and `getattr`, including scalar defaults.
-Changing the module namespace and calling bound module descriptors are outside
-this subset. The reverse dictionary supports ordinary insertion, replacement,
-and deletion.
-
-Native `TestCase.assertHasAttr` currently accepts a native module and a string;
-`assertIn` accepts a scalar or native module member and a `dict[int, str]`.
-Both use the normal assertion failure and optional test message. The errno
-suite runs every original method; see the [reference and native evidence](../benchmarks/cpython_stdlib/full/errno/README.md).

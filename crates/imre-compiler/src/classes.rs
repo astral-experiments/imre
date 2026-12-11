@@ -9,7 +9,7 @@ use ruff_python_ast as ast;
 use ruff_python_ast::visitor::{Visitor, walk_expr};
 use ty_python_core::ast_node_ref::AstNodeRef;
 
-use crate::frontend::phase::{Diagnostic, Kind};
+use crate::frontend::phase::Diagnostic;
 use crate::ir::Type;
 use crate::modules::{
     Binding, DefinitionId, Intrinsic, IntrinsicModule, SourceGraph, SourceModule,
@@ -106,8 +106,6 @@ pub(crate) struct Classes<'syntax> {
     /// Data members only need rebindable storage when some source writes that attribute.
     pub(crate) attribute_writes: HashMap<String, HashSet<Type>>,
     pub(crate) exceptions: HashMap<DefinitionId, u32>,
-    pub(crate) registered_classes: HashSet<DefinitionId>,
-    pub(crate) scoped_bases: HashMap<DefinitionId, (&'syntax ast::Expr, &'static str)>,
     pub(crate) exception_declarations: Vec<crate::types::NamedException>,
     pub(crate) ids: HashMap<DefinitionId, usize>,
 }
@@ -252,9 +250,6 @@ impl<'syntax> Classes<'syntax> {
 
     /// The entry module may need to execute class bodies even without module globals.
     pub(crate) fn has_class_values(&self, module: usize) -> bool {
-        if self.registered_classes.iter().any(|id| id.module == module) {
-            return true;
-        }
         self.definitions.iter().any(|class| {
             class.definition.module == module && (!class.skip_decorators.is_empty() || class.static_bindings.values().any(|value| {
                 matches!(value, ClassValue::Runtime { .. })
@@ -277,21 +272,10 @@ impl<'syntax> Classes<'syntax> {
         }
     }
 
-    #[cfg(test)]
+    /// Assign every admitted declaration a fixed layout in module and source order.
     pub(crate) fn collect(graph: &'syntax SourceGraph) -> Result<Self, Diagnostic> {
-        Self::collect_layouts(graph, None)
-    }
-
-    /// Assigns nominal identities in module and source order. A registered binder may
-    /// retain completed declarations when a fixed layout reports its first error.
-    pub(crate) fn collect_layouts(
-        graph: &'syntax SourceGraph,
-        first_layout: Option<&mut Option<Diagnostic>>,
-    ) -> Result<Self, Diagnostic> {
-        let mut resolved = exceptions::collect(graph)?;
-        let mut registered_classes = std::mem::take(&mut resolved.registered);
+        let resolved = exceptions::collect(graph)?;
         let mut source_nodes = Vec::new();
-        let mut scoped_bases = HashMap::new();
         let mut ids = HashMap::new();
         for (module_id, module) in graph.modules.iter().enumerate() {
             for (statement, node) in module.parsed.syntax().body.iter().enumerate() {
@@ -306,7 +290,6 @@ impl<'syntax> Classes<'syntax> {
                     {
                         continue;
                     }
-                    // Select the boxed base before inferring fixed layouts for any mixins.
                     if let Some((base, name)) = node
                         .arguments
                         .iter()
@@ -326,15 +309,7 @@ impl<'syntax> Classes<'syntax> {
                             Some((base, intrinsic.scoped_class_base()?))
                         })
                     {
-                        if graph.entry_profile.requires_fixed_entry() {
-                            return Err(module
-                                .diagnostic(base, &format!("{name} requires object lowering"))
-                                .classified(Kind::ScopedClassLayout));
-                        }
-                        if module.is_program_source() {
-                            scoped_bases.insert(definition, (base, name));
-                        }
-                        registered_classes.insert(definition);
+                        return Err(module.diagnostic(base, &format!("unsupported native base ({name}). Store the value in a field instead")));
                     }
                     ids.insert(definition, source_nodes.len());
                     let mut record = Cow::Borrowed(node);
@@ -375,18 +350,7 @@ impl<'syntax> Classes<'syntax> {
                 }
             }
         }
-        let (definitions, registered_classes) = inheritance::resolve(
-            graph,
-            &source_nodes,
-            &mut ids,
-            &resolved,
-            registered_classes,
-            first_layout,
-        )?;
-        // An inner class uses the object runtime, but every fixed class must validate first.
-        if let Some(error) = graph.class_layout_error.borrow().as_ref() {
-            return Err(error.clone());
-        }
+        let definitions = inheritance::resolve(graph, &source_nodes, &ids, &resolved)?;
         let data_names: HashSet<_> = definitions
             .iter()
             .flat_map(|class| {
@@ -401,9 +365,7 @@ impl<'syntax> Classes<'syntax> {
             attribute_writes,
             ids,
             exceptions: resolved.ids,
-            registered_classes,
             exception_declarations: resolved.named,
-            scoped_bases,
         })
     }
 }
@@ -433,36 +395,6 @@ pub(crate) fn mapping_base(graph: &SourceGraph, module: usize, expression: &ast:
             Intrinsic::Mapping | Intrinsic::TYPING_MAPPING
         ))
     )
-}
-
-/// Recognize a factory on an imported source module while the class namespace is still being built.
-fn source_method_factory(
-    graph: &SourceGraph,
-    module: usize,
-    decorator: &ast::Decorator,
-    class_names: &HashSet<String>,
-) -> bool {
-    let ast::Expr::Call(call) = &decorator.expression else {
-        return false;
-    };
-    let mut root = call.func.as_ref();
-    while let ast::Expr::Attribute(attr) = root {
-        root = &attr.value;
-    }
-    let Some(owner) = root.as_name_expr() else {
-        return false;
-    };
-    let Some(Binding::Definition(id)) = graph.resolve(module, &call.func) else {
-        return false;
-    };
-    let source = &graph.modules[id.module];
-    id.module != module
-        && !class_names.contains(owner.id.as_str())
-        && !source.bundled
-        && matches!(
-            source.parsed.syntax().body[id.statement],
-            ast::Stmt::FunctionDef(_)
-        )
 }
 
 fn unittest_skip_decorator(
@@ -580,13 +512,6 @@ pub(crate) fn defines_pickle_reducer(node: &ast::StmtClassDef) -> bool {
     })
 }
 
-// Keep a decorator error local to its class until we know how that class is built.
-#[derive(Default)]
-struct DeferredMethodDecorators {
-    has_runtime_method: bool,
-    unsupported: Option<Diagnostic>,
-}
-
 fn collect_class<'syntax>(
     graph: &SourceGraph,
     module: &SourceModule,
@@ -594,8 +519,7 @@ fn collect_class<'syntax>(
     source: &Cow<'syntax, ast::StmtClassDef>,
     parents: [Option<(usize, &Class)>; 2],
     declarations: &exceptions::Declarations,
-    decorators: &mut DeferredMethodDecorators,
-) -> Result<Option<Class<'syntax>>, Diagnostic> {
+) -> Result<Class<'syntax>, Diagnostic> {
     let node = source.as_ref();
     let exception_layout = declarations.layouts.contains(&definition);
     let exceptions = &declarations.ids;
@@ -612,11 +536,7 @@ fn collect_class<'syntax>(
         ));
     }
     if defines_pickle_reducer(node) {
-        graph.needs_object_runtime.set(true);
-        if !graph.entry_profile.requires_fixed_entry() {
-            return Ok(None);
-        }
-        return Err(module.diagnostic(node, "pickle reducers require the object runtime"));
+        return Err(module.diagnostic(node, "pickle reducers are unsupported on native classes"));
     }
     let http = enums::HttpEnum::bundled(module, node);
     let is_enum = http.is_some() || node.arguments.as_ref().is_some_and(|arguments| {
@@ -663,8 +583,10 @@ fn collect_class<'syntax>(
             })
         });
     if node.type_params.is_some() {
-        graph.needs_object_runtime.set(true);
-        return Err(module.diagnostic(node, "class type parameters require the object runtime"));
+        return Err(module.diagnostic(
+            node,
+            "generic classes are unsupported. Use a concrete field type",
+        ));
     }
     let mut enum_members = is_enum.then(enums::Members::default);
     if let Some(members) = &mut enum_members {
@@ -688,8 +610,10 @@ fn collect_class<'syntax>(
         } else if let Some(options) = dataclasses::options(graph, definition.module, node)? {
             Some(options)
         } else {
-            // An ordinary decorator can publish any value in place of the class.
-            return Ok(None);
+            return Err(module.diagnostic(
+                &node.decorator_list[0],
+                "unsupported class decorator. Use an undecorated class or a supported dataclass",
+            ));
         };
     let value_struct = dataclass.is_some_and(|options| options.value_struct);
     if base.is_some_and(|(_, parent)| parent.dataclass.is_some_and(|options| options.value_struct))
@@ -754,8 +678,6 @@ fn collect_class<'syntax>(
     }
     let mut methods: Vec<ClassMethod> = Vec::new();
     let mut method_kinds = Vec::new();
-    let mut needs_object_layout = false;
-    let mut builds_python_namespace = false;
     let mut initializer = None;
     let slot_root = !is_enum && dataclass.is_none() && !exception_layout && !abc && !mapping
         && parents.iter().all(Option::is_none)
@@ -807,11 +729,8 @@ fn collect_class<'syntax>(
         }
         match statement {
             ast::Stmt::Assign(member) if let Some(members) = &mut enum_members => {
-                let Some(name) =
-                    members.declare(graph, module, definition.module, member, &class_bindings)?
-                else {
-                    return Ok(None);
-                };
+                let name =
+                    members.declare(graph, module, definition.module, member, &class_bindings)?;
                 names.insert(name.clone());
                 class_bindings.insert(name);
             }
@@ -913,28 +832,6 @@ fn collect_class<'syntax>(
                     continue;
                 }
                 if method.type_params.is_some() {
-                    let postponed = imre_ast::future_annotations(&module.parsed.syntax().body);
-                    use crate::frontend::function_scope::{
-                        TypeParameterScope, type_parameter_scope,
-                    };
-                    match type_parameter_scope(method, postponed, true, None) {
-                        Some(TypeParameterScope::MethodClosure) => {
-                            let name = method.name.to_string();
-                            if !names.insert(name.clone()) {
-                                return Err(module.diagnostic(method, "duplicate class binding"));
-                            }
-                            class_bindings.insert(name);
-                            graph.class_layout_error.borrow_mut().get_or_insert_with(|| {
-                                module.diagnostic(method, "generic method requires a registered type-parameter scope")
-                                    .classified(Kind::ScopedClassLayout)
-                            });
-                            continue;
-                        }
-                        Some(TypeParameterScope::Function) if postponed => {
-                            graph.needs_object_runtime.set(true);
-                        }
-                        _ => {}
-                    }
                     return Err(module.diagnostic(method, "method type parameters are unsupported"));
                 }
                 let name = method.name.as_str();
@@ -987,40 +884,16 @@ fn collect_class<'syntax>(
                         "StrEnum methods cannot override member metadata or special behavior",
                     ));
                 }
-                if matches!(name, "__dir__" | "__next__")
-                    || (name == "__del__" && graph.command_startup.is_none())
-                {
-                    // These hooks use the Python class namespace. Continue checking the
-                    // other declarations before selecting its object representation.
-                    graph
-                        .class_layout_error
-                        .borrow_mut()
-                        .get_or_insert_with(|| {
-                            module
-                                .diagnostic(
-                                    method,
-                                    &format!("custom {name} requires native class construction"),
-                                )
-                                .classified(Kind::ScopedClassLayout)
-                        });
-                    needs_object_layout = true;
-                    class_bindings.insert(name.to_owned());
-                    continue;
+                if matches!(name, "__dir__" | "__next__" | "__del__" | "__aiter__") {
+                    return Err(module.diagnostic(
+                        method,
+                        &format!("custom {name} is unsupported on a fixed-layout class"),
+                    ));
                 }
-                if name == "__del__" && graph.command_startup.is_some() {
-                    let error =
-                        module.diagnostic(method, "class finalizers require the object runtime");
-                    return Err(error.classified(Kind::ClassLayout));
-                }
-                let async_iterator = name == "__aiter__"
-                    && method.is_async
-                    && imre_ast::code_flags::is_generator(&method.body);
-                let unary_protocol = async_iterator
-                    || matches!(
-                        name,
-                        "__str__" | "__repr__" | "__bool__" | "__index__" | "__iter__" | "__copy__"
-                    )
-                    || (mapping && name == "__len__");
+                let unary_protocol = matches!(
+                    name,
+                    "__str__" | "__repr__" | "__bool__" | "__index__" | "__iter__" | "__copy__"
+                ) || (mapping && name == "__len__");
                 if name.starts_with("__")
                     && !matches!(
                         name,
@@ -1037,63 +910,8 @@ fn collect_class<'syntax>(
                 }
                 let kind = if abstract_method {
                     MethodKind::Instance
-                } else if let [decorator] = method.decorator_list.as_slice()
-                    && unittest_skip_decorator(
-                        graph,
-                        definition.module,
-                        decorator,
-                        Some(&class_bindings),
-                    )?
-                    .is_some()
-                {
-                    // The public decorator can wrap even a direct method call and evaluates
-                    // its arguments while the class namespace is being constructed.
-                    let error = module.diagnostic(
-                        decorator,
-                        "unittest method skips require native class construction",
-                    );
-                    graph
-                        .class_layout_error
-                        .borrow_mut()
-                        .get_or_insert(error.classified(Kind::ClassLayout));
-                    graph.require_fallback_calls();
-                    decorators.has_runtime_method = true;
-                    MethodKind::Instance
                 } else {
-                    match method_kind(graph, definition.module, method, &class_bindings) {
-                        Err(error)
-                            if graph.command_startup.is_none() && !name.starts_with("__") =>
-                        {
-                            // An arbitrary decorator may bind a descriptor or a non-callable.
-                            // Preserve the class name without inventing a fixed method slot.
-                            if method.decorator_list.iter().any(|decorator| {
-                                source_method_factory(
-                                    graph,
-                                    definition.module,
-                                    decorator,
-                                    &class_bindings,
-                                )
-                            }) {
-                                // The class builder evaluates the factory and binds its result.
-                                graph
-                                    .class_layout_error
-                                    .borrow_mut()
-                                    .get_or_insert(error.clone().classified(Kind::ClassLayout));
-                                graph.check_method_factories.set(true);
-                                decorators.has_runtime_method = true;
-                            }
-                            decorators.unsupported.get_or_insert(error);
-                            if !names.insert(name.to_owned()) {
-                                return Err(module.diagnostic(
-                                    method,
-                                    &format!("duplicate class member {name:?}"),
-                                ));
-                            }
-                            class_bindings.insert(name.to_owned());
-                            continue;
-                        }
-                        kind => kind?,
-                    }
+                    method_kind(graph, definition.module, method, &class_bindings)?
                 };
                 if name == "__call__" && kind != MethodKind::Instance {
                     return Err(module.diagnostic(
@@ -1181,7 +999,6 @@ fn collect_class<'syntax>(
                         &format!("{name} must be an instance method taking only self"),
                     ));
                 }
-                builds_python_namespace |= async_iterator;
                 if name == "__init__" {
                     if kind != MethodKind::Instance {
                         return Err(
@@ -1219,8 +1036,12 @@ fn collect_class<'syntax>(
                 }
                 for (index, operand) in accessors.iter().enumerate() {
                     let Some(accessor) = operand.as_name_expr() else {
-                        // Reading a write-only property raises through the Python descriptor.
-                        builds_python_namespace |= index == 0;
+                        if index == 0 {
+                            return Err(module.diagnostic(
+                                operand,
+                                "a native property requires a getter defined in this class",
+                            ));
+                        }
                         continue;
                     };
                     let accessor = accessor.id.as_str();
@@ -1234,16 +1055,6 @@ fn collect_class<'syntax>(
                         .zip(&method_kinds)
                         .find(|(m, k)| m.name.as_str() == accessor && **k == MethodKind::Instance)
                     else {
-                        if !class_bindings.contains(accessor)
-                            && let Some(Binding::Definition(id)) =
-                                graph.resolve(definition.module, operand)
-                            && graph.modules[id.module].parsed.syntax().body[id.statement]
-                                .is_function_def_stmt()
-                        {
-                            // The class captures the existing function from its defining module.
-                            builds_python_namespace = true;
-                            continue;
-                        }
                         return Err(module.diagnostic(
                             assign,
                             "property accessors must be preceding instance methods",
@@ -1338,31 +1149,18 @@ fn collect_class<'syntax>(
                 class_bindings.insert(name.id.to_string());
                 exception_aliases.insert(name.id.to_string(), target);
             }
-            ast::Stmt::Assign(assign)
-                if !graph.entry_profile.requires_fixed_entry()
-                    && dataclass.is_none()
-                    && !exception_layout
-                    && assign.targets.len() > 1
-                    && assign.targets.iter().all(|target| target.is_name_expr()) =>
-            {
-                // A chained class assignment publishes the same evaluated value under each name.
-                return Ok(None);
+            ast::Stmt::Assign(assign) if assign.targets.len() > 1 => {
+                return Err(module.diagnostic(
+                    assign,
+                    "chained class assignments are unsupported. Assign each binding separately",
+                ));
             }
             ast::Stmt::Expr(value) if matches!(&*value.value, ast::Expr::StringLiteral(_)) => {}
-            ast::Stmt::ClassDef(nested) if !is_enum && dataclass.is_none() && !exception_layout => {
-                let name = nested.name.as_str();
-                if !names.insert(name.to_owned()) {
-                    return Err(module.diagnostic(nested, "duplicate class binding"));
-                }
-                class_bindings.insert(name.to_owned());
-                graph
-                    .class_layout_error
-                    .borrow_mut()
-                    .get_or_insert_with(|| {
-                        module
-                            .diagnostic(nested, "nested classes require native class construction")
-                            .classified(Kind::ClassLayout)
-                    });
+            ast::Stmt::ClassDef(nested) => {
+                return Err(module.diagnostic(
+                    nested,
+                    "nested classes are unsupported. Move the class definition to module scope",
+                ));
             }
             ast::Stmt::Pass(_) => {}
             ast::Stmt::If(branch)
@@ -1375,24 +1173,7 @@ fn collect_class<'syntax>(
                         if !method.is_async && method.type_params.is_none())
                     }) =>
             {
-                // Class layout cannot select a method until the class suite runs.
-                // The object emitter evaluates the test and binds only the chosen definitions.
-                let error = module.diagnostic(
-                    branch,
-                    "conditional method definitions require native class construction",
-                );
-                return Err(error.classified(Kind::ClassLayout));
-            }
-            ast::Stmt::Assign(assign)
-                if module.bundled
-                    && !graph.entry_profile.requires_fixed_entry()
-                    && matches!(assign.targets.as_slice(), [ast::Expr::Name(_)])
-                    && let ast::Expr::Name(value) = assign.value.as_ref()
-                    && class_bindings.contains(value.id.as_str()) =>
-            {
-                return Err(module
-                    .diagnostic(value, "class namespace aliases require object lowering")
-                    .classified(Kind::ScopedClassLayout));
+                return Err(module.diagnostic(branch, "conditional method definitions are unsupported. Move the condition into the method"));
             }
             _ => {
                 return Err(module.diagnostic(
@@ -1474,15 +1255,14 @@ fn collect_class<'syntax>(
             });
         }
     }
-    if let Some(slots) = &fixed_slots {
-        if slots.len() != fields.len()
+    if let Some(slots) = &fixed_slots
+        && (slots.len() != fields.len()
             || slots
                 .iter()
                 .any(|name| !fields.iter().any(|field| &field.name == name))
-            || slots.iter().any(|name| class_bindings.contains(name))
-        {
-            return Err(module.diagnostic(node, "fixed slots must exactly match the class's initialized fields and cannot conflict with class members"));
-        }
+            || slots.iter().any(|name| class_bindings.contains(name)))
+    {
+        return Err(module.diagnostic(node, "fixed slots must exactly match the class's initialized fields and cannot conflict with class members"));
     }
     if fields
         .iter()
@@ -1618,13 +1398,14 @@ fn collect_class<'syntax>(
     let mut init_exposes_self = base_exposes_self;
     if let Some(initializer) = initializer
         && method_origins[initializer] == definition
-        // An object-backed class can create new instance fields in its initializer.
-        && !needs_object_layout
         // A proven forwarding exception constructor writes each field through its plan.
         && forwarder.is_none()
     {
         if open_parameter_field && fields.is_empty() && base.is_none() && !exception_layout {
-            return Ok(None);
+            return Err(module.diagnostic(
+                &*methods[initializer].function,
+                "cannot infer a fixed field type. Annotate the constructor parameter or declare a typed field",
+            ));
         }
         init_exposes_self |= check_initializer(
             module,
@@ -1656,11 +1437,7 @@ fn collect_class<'syntax>(
             |name| hook_writes(name, None),
         )?;
     }
-    // Finish validating the declaration before constructing its Python namespace.
-    if builds_python_namespace {
-        return Ok(None);
-    }
-    Ok(Some(Class {
+    Ok(Class {
         definition,
         skip_decorators,
         forwarder,
@@ -1684,7 +1461,7 @@ fn collect_class<'syntax>(
         static_bindings,
         generated_initializer,
         initializer,
-    }))
+    })
 }
 
 /// Recognize a fixed property declared from locally named accessors.
@@ -1788,18 +1565,11 @@ pub(crate) fn method_kind(
     class_names: &HashSet<String>,
 ) -> Result<MethodKind, Diagnostic> {
     let module = &graph.modules[module_id];
-    let unsupported = |error: Diagnostic| {
-        Err(if graph.command_startup.is_some() {
-            error.classified(Kind::ClassLayout)
-        } else {
-            error
-        })
-    };
     let [decorator] = method.decorator_list.as_slice() else {
         return if method.decorator_list.is_empty() {
             Ok(MethodKind::Instance)
         } else {
-            unsupported(module.diagnostic(method, "method decorators cannot be stacked"))
+            Err(module.diagnostic(method, "method decorators cannot be stacked"))
         };
     };
     if graph.resolve(module_id, &decorator.expression)
@@ -1833,7 +1603,7 @@ pub(crate) fn method_kind(
     {
         return Ok(MethodKind::PropertySetter);
     }
-    unsupported(module.diagnostic(
+    Err(module.diagnostic(
         decorator,
         "unsupported method decorator on a fixed-layout class",
     ))

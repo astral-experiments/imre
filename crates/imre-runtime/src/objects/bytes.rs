@@ -384,7 +384,7 @@ pub(crate) fn integer_bytes(value: &Int, size: isize, little: bool, signed: bool
     Ok(output)
 }
 
-/// Convert exact typed operands using the same width and sign rules as boxed int.to_bytes.
+/// Convert exact typed operands using the width and sign rules of int.to_bytes.
 ///
 /// # Safety
 /// The caller roots both integer words and the byte order string throughout the call.
@@ -606,94 +606,6 @@ pub(crate) fn bytes_contains_int(haystack: &[u8], needle: &Int) -> Result<bool> 
     Ok(memchr::memchr(byte, haystack).is_some())
 }
 
-/// Split a byte buffer at a subsequence or runs of ASCII whitespace. A field
-/// covering the full input can reuse its owner only for immutable bytes.
-pub(crate) fn split_bytes(
-    data: &[u8],
-    separator: Option<&[u8]>,
-    limit: usize,
-    reverse: bool,
-    immutable: bool,
-) -> Result<Vec<Option<Bytes>>> {
-    let mut parts = Vec::new();
-    let mut push = |field: &[u8]| -> Result<()> {
-        parts.try_reserve(1).map_err(|_| Error::memory_error())?;
-        let owned = if immutable && field.len() == data.len() {
-            None
-        } else {
-            let mut bytes = allocate(field.len())?;
-            bytes.extend_from_slice(field);
-            Some(bytes)
-        };
-        parts.push(owned);
-        Ok(())
-    };
-    if let Some(sep) = separator {
-        if sep.is_empty() {
-            return Err(Error::new(Kind::ValueError, "empty separator"));
-        }
-        if reverse {
-            let mut end = data.len();
-            for start in memchr::memmem::rfind_iter(data, sep).take(limit) {
-                push(&data[start + sep.len()..end])?;
-                end = start;
-            }
-            push(&data[..end])?;
-        } else {
-            let mut start = 0;
-            for end in memchr::memmem::find_iter(data, sep).take(limit) {
-                push(&data[start..end])?;
-                start = end + sep.len();
-            }
-            push(&data[start..])?;
-        }
-    } else {
-        let whitespace = |b: u8| matches!(b, b' ' | b'\t'..=b'\r');
-        let mut rest = data;
-        for splits in 0.. {
-            rest = if reverse {
-                let end = rest
-                    .iter()
-                    .rposition(|&b| !whitespace(b))
-                    .map_or(0, |i| i + 1);
-                &rest[..end]
-            } else {
-                let start = rest
-                    .iter()
-                    .position(|&b| !whitespace(b))
-                    .unwrap_or(rest.len());
-                &rest[start..]
-            };
-            if rest.is_empty() {
-                break;
-            }
-            if splits == limit {
-                push(rest)?;
-                break;
-            }
-            if reverse {
-                let start = rest
-                    .iter()
-                    .rposition(|&b| whitespace(b))
-                    .map_or(0, |i| i + 1);
-                push(&rest[start..])?;
-                rest = &rest[..start];
-            } else {
-                let end = rest
-                    .iter()
-                    .position(|&b| whitespace(b))
-                    .unwrap_or(rest.len());
-                push(&rest[..end])?;
-                rest = &rest[end..];
-            }
-        }
-    }
-    if reverse {
-        parts.reverse();
-    }
-    Ok(parts)
-}
-
 /// Tests for an immutable subsequence; the empty needle matches even empty bytes.
 ///
 /// # Safety
@@ -897,38 +809,6 @@ pub(crate) fn repeat_bytes(bytes: &[u8], count: &Int) -> Result<Option<Bytes>> {
     for _ in 0..count {
         result.extend_from_slice(bytes);
     }
-    Ok(Some(result))
-}
-
-/// Trim a set of byte values, preserving unchanged exact bytes but copying other receivers.
-pub(crate) fn strip_bytes(
-    data: &[u8],
-    chars: &[u8],
-    left: bool,
-    right: bool,
-    reuse: bool,
-) -> Result<Option<Bytes>> {
-    let mut remove = [false; 256];
-    for &byte in chars {
-        remove[usize::from(byte)] = true;
-    }
-    let mut start = 0;
-    let mut end = data.len();
-    if left {
-        while start < end && remove[usize::from(data[start])] {
-            start += 1;
-        }
-    }
-    if right {
-        while end > start && remove[usize::from(data[end - 1])] {
-            end -= 1;
-        }
-    }
-    if reuse && start == 0 && end == data.len() {
-        return Ok(None);
-    }
-    let mut result = allocate(end - start)?;
-    result.extend_from_slice(&data[start..end]);
     Ok(Some(result))
 }
 

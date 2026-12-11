@@ -8,14 +8,13 @@ use std::fmt::Write;
 const CASE_PREFIX: &str = "_imre_compiled_doctest_";
 const RUNNER_MODULE: &str = "_imre_compiled_doctests";
 
-pub(crate) use crate::dynamic::Prompt;
 pub(super) type Docstring = (String, String, Option<TextSize>);
 
 /// The runner and the DocTest metadata use the same physical declarations in source order.
 pub(crate) fn documents<'a>(
     modules: &'a [SourceModule],
     target: Binding,
-    session: &Session,
+    _session: &Session,
 ) -> Option<(&'a str, Cow<'a, [Docstring]>)> {
     match target {
         Binding::Module(id) => {
@@ -33,7 +32,17 @@ pub(crate) fn documents<'a>(
             if sealed.entries.is_empty() {
                 docs.push((
                     sealed.module.into(),
-                    session.shipped_module_docstring(sealed.module)?,
+                    ruff_python_parser::parse_module(bundled_runtime_source(sealed.module)?.1)
+                        .ok()?
+                        .syntax()
+                        .body
+                        .first()?
+                        .as_expr_stmt()?
+                        .value
+                        .as_string_literal_expr()?
+                        .value
+                        .to_str()
+                        .to_owned(),
                     None,
                 ));
             } else {
@@ -108,14 +117,6 @@ pub(crate) struct SealedDocs {
 }
 
 impl SealedDocs {
-    /// The original Python docstring of a definition within this module.
-    pub(crate) fn object_docstring(&self, qualname: &str) -> Option<&'static str> {
-        self.entries.iter().find_map(|&(name, text)| {
-            let relative = name.strip_prefix(self.module)?.strip_prefix('.')?;
-            (relative == qualname).then_some(text)
-        })
-    }
-
     pub(crate) fn append_to(&self, docs: &mut Vec<(String, String, Option<TextSize>)>) {
         docs.extend(
             self.entries
@@ -324,67 +325,6 @@ impl<'a> Visitor<'a> for Interactive<'_> {
     }
 }
 
-/// Register sources mentioned only in prompts without executing their initializers.
-#[derive(Default)]
-struct Dependencies {
-    targets: std::collections::BTreeSet<String>,
-    needs_runtime: bool,
-}
-
-impl Dependencies {
-    fn extend(&mut self, other: Self) {
-        self.targets.extend(other.targets);
-        self.needs_runtime |= other.needs_runtime;
-    }
-}
-
-struct PromptImports<'a, 'fs> {
-    loader: &'a Loader<'fs>,
-    origin: Option<ModuleId>,
-    targets: Vec<(TextRange, String)>,
-    needs_runtime: bool,
-}
-
-impl PromptImports<'_, '_> {
-    fn module(&mut self, site: TextRange, name: &str) {
-        self.needs_runtime |= IntrinsicModule::named(name).is_none();
-        self.targets.push((site, name.to_owned()));
-    }
-}
-
-impl<'a> ruff_python_ast::statement_visitor::StatementVisitor<'a> for PromptImports<'_, '_> {
-    fn visit_stmt(&mut self, stmt: &'a ast::Stmt) {
-        match stmt {
-            ast::Stmt::Import(import) => {
-                for alias in &import.names {
-                    self.module(stmt.range(), alias.name.as_str());
-                }
-            }
-            ast::Stmt::ImportFrom(import) => {
-                let module = if import.level == 0 {
-                    import.module.as_ref().map(ToString::to_string)
-                } else {
-                    self.needs_runtime = true;
-                    self.origin
-                        .and_then(|id| self.loader.import_name(id, import).ok())
-                };
-                if let Some(module) = module {
-                    self.module(stmt.range(), &module);
-                    // A from-list may bind an existing attribute or load a child module.
-                    self.targets.extend(
-                        import
-                            .names
-                            .iter()
-                            .filter(|a| a.name.as_str() != "*")
-                            .map(|a| (stmt.range(), format!("{module}.{}", a.name))),
-                    );
-                }
-            }
-            _ => ruff_python_ast::statement_visitor::walk_stmt(self, stmt),
-        }
-    }
-}
-
 /// A sealed import has no initializer. It can be resolved at link time once
 /// the prompt is known to execute unconditionally and its binding is fresh.
 fn prompt_import(stmt: &ast::Stmt) -> Result<Vec<String>, String> {
@@ -579,28 +519,6 @@ fn case_program(
     Ok(header)
 }
 
-/// Keep direct string entries as candidates. Lift entries out of an unpacked display
-/// only while the subsequent writes to the dictionary are known.
-fn dictionary_strings(
-    dict: &ast::ExprDict,
-    direct: bool,
-    visit: &mut impl FnMut(&str, &ast::Expr),
-) -> bool {
-    let mut known = true;
-    for item in dict.items.iter().rev() {
-        match (&item.key, &item.value) {
-            (Some(ast::Expr::StringLiteral(key)), value) if direct || known => {
-                visit(key.value.to_str(), value);
-            }
-            (None, ast::Expr::Dict(nested)) if known => {
-                known = dictionary_strings(nested, false, visit);
-            }
-            _ => known = false,
-        }
-    }
-    known
-}
-
 impl Loader<'_> {
     fn add_doctest_module(&mut self, name: String, source: &str) -> Result<(), String> {
         let path = self.root.join(format!("{name}.py"));
@@ -612,19 +530,14 @@ impl Loader<'_> {
         self.scan(id)
     }
 
-    pub(super) fn doctest_program(
-        &mut self,
-        bundled: &mut HashMap<String, Vec<Prompt>>,
-    ) -> Result<Vec<String>, String> {
-        use ruff_python_ast::statement_visitor::StatementVisitor;
-
+    pub(super) fn doctest_program(&mut self) -> Result<(), String> {
         let Some(suite) = self
             .by_name
             .get("doctest")
             .and_then(|id| self.modules[*id].bindings.get("DocTestSuite"))
             .copied()
         else {
-            return Ok(Vec::new());
+            return Ok(());
         };
         let Binding::Definition(suite) = suite else {
             unreachable!()
@@ -645,12 +558,7 @@ impl Loader<'_> {
                 uses.visit_stmt(stmt);
             }
         }
-        let optimization = self
-            .options
-            .and_then(crate::CompileOptions::python_startup)
-            .map_or(0, |(flags, _)| flags.optimize);
         let mut cases = std::collections::BTreeMap::new();
-        let mut dependencies = Dependencies::default();
         for variable in uses.variables {
             if let Some(bindings) = uses.assignments.get(&variable) {
                 uses.targets.extend(bindings);
@@ -668,117 +576,24 @@ impl Loader<'_> {
         });
         let executes = uses.executes;
         for target in uses.targets.into_iter().rev() {
-            if let Binding::IntrinsicModule(module) = target
-                && let Some(catalog) = sealed(module)
-                && catalog.entries.is_empty()
-            {
-                self.session.prepare_shipped_source(catalog.module)?;
-            }
             if executes {
                 let Some((owner, docs)) = documents(&self.modules, target, &self.session) else {
                     continue;
                 };
-                let module = match target {
-                    Binding::Module(id) => Some(id),
-                    Binding::IntrinsicModule(_) => None,
-                    _ => continue,
-                };
-                let mut recorded = HashSet::new();
-                let mut prepared = Vec::new();
-                let mut record = |name: &str, sources: &[String], emit: bool| {
-                    let mut dependencies = Dependencies::default();
-                    let mut imports = PromptImports {
-                        loader: self,
-                        origin: module,
-                        targets: Vec::new(),
-                        needs_runtime: false,
-                    };
-                    for (index, source) in sources.iter().enumerate() {
-                        let inspect = source.contains("import");
-                        if !emit && !inspect {
-                            continue;
-                        }
-                        // prompts() has already expanded tabs, as DocTestParser does.
-                        let Ok(parsed) = ruff_python_parser::parse_module(source) else {
-                            continue;
-                        };
-                        if inspect {
-                            imports.visit_body(&parsed.syntax().body);
-                        }
-                        if emit {
-                            let path = format!("<doctest {name}[{index}]>").into();
-                            let module = crate::frontend::module_source::ParsedModule {
-                                text: Cow::Owned(source.clone()),
-                                parsed: Cow::Owned(parsed),
-                            };
-                            if let Some((prompt, unreachable)) =
-                                Prompt::from_parsed(path, module, optimization)
-                            {
-                                imports
-                                    .targets
-                                    .retain(|(site, _)| !unreachable.contains(site));
-                                prepared.push(prompt);
-                            }
-                        }
-                        dependencies
-                            .targets
-                            .extend(imports.targets.drain(..).map(|(_, name)| name));
-                    }
-                    // Runner selection also accounts for imports in the written fixed case.
-                    dependencies.needs_runtime = imports.needs_runtime;
-                    dependencies
-                };
+                if let Binding::Module(id) = target
+                    && self.modules[id].bindings.contains_key("__test__")
+                {
+                    return Err(format!(
+                        "doctest {owner}: dynamic __test__ discovery is unsupported"
+                    ));
+                }
                 for (name, doc, _) in docs.iter() {
                     let sources = prompts(doc);
                     if !sources.is_empty() {
-                        let emit = optimization < 2 && recorded.insert(name.clone());
-                        let imports = record(name, &sources, emit);
-                        cases.insert(name.clone(), (sources, target, imports));
+                        cases.insert(name.clone(), (sources, target));
                     }
                 }
-                // These strings survive -OO. Only the live discovery can select them.
-                if let Some(id) = module
-                    && let Some(Binding::Value(binding)) = self.modules[id].bindings.get("__test__")
-                    && binding.module == id
-                    && let Some(ast::Expr::Dict(dict)) =
-                        module_value(&self.modules[id].parsed.syntax().body[binding.statement])
-                {
-                    dictionary_strings(dict, true, &mut |key, value| {
-                        let name = format!("{owner}.__test__.{key}");
-                        if recorded.insert(name.clone())
-                            && let ast::Expr::StringLiteral(doc) = value
-                        {
-                            let sources = prompts(doc.value.to_str());
-                            dependencies.extend(record(&name, &sources, true));
-                        }
-                    });
-                }
-                if let Some(id) = module {
-                    self.modules[id].doctest_prompts.extend(prepared);
-                } else if !prepared.is_empty() {
-                    bundled
-                        .entry(owner.to_owned())
-                        .or_default()
-                        .extend(prepared);
-                }
             }
-        }
-        for (_, _, imports) in cases.values_mut() {
-            dependencies.extend(std::mem::take(imports));
-        }
-        if dependencies.needs_runtime {
-            // Run the original prompt with its globals, output capture and option flags.
-            let targets = dependencies.targets.into_iter().collect();
-            self.needs_object_imports = true;
-            return Ok(targets);
-        }
-        // Module startup executes the enrolled prompts in test.globs. Checked files
-        // still need the fixed calls to diagnose typed arguments in a prompt.
-        if self
-            .options
-            .is_some_and(crate::CompileOptions::registered_initializer)
-        {
-            return Ok(Vec::new());
         }
         let mut source = String::from(
             "from doctest import DocTest, OutputChecker, SKIP, _optionflags\nfrom unittest import SkipTest\n",
@@ -786,7 +601,7 @@ impl Loader<'_> {
         let mut body = String::from(
             "\ndef _execute(test: DocTest, debug: bool, optionflags: int = 0, checker: OutputChecker | None = None) -> None:\n    if checker is None:\n        checker = OutputChecker()\n    if not test.examples:\n        attempted = 0\n",
         );
-        for (i, (name, (mut prompts, context, _))) in cases.into_iter().enumerate() {
+        for (i, (name, (mut prompts, context))) in cases.into_iter().enumerate() {
             let module = format!("{CASE_PREFIX}{i}");
             let program = case_program(&name, &mut prompts, context, &self.modules)?;
             self.add_doctest_module(module.clone(), &program)
@@ -802,115 +617,6 @@ impl Loader<'_> {
         body.push_str("    else:\n        for example in test.examples:\n            if not _optionflags(example, optionflags) & SKIP:\n                raise ValueError(\"no native doctest compiled for \" + test.name)\n        attempted = 0\n    if not attempted and not debug:\n        raise SkipTest(\"all examples were skipped\")\n");
         source.push_str(&body);
         self.add_doctest_module(RUNNER_MODULE.into(), &source)?;
-        Ok(Vec::new())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_winning_dictionary_prompts_enroll_imports() {
-        let dir = tempfile::tempdir().unwrap();
-        let entry = dir.path().join("app.py");
-        std::fs::write(
-            &entry,
-            "import doctest, subject\ndoctest.DocTestSuite(subject).debug()\n",
-        )
-        .unwrap();
-        std::fs::write(dir.path().join("discarded.py"), "broken = )\n").unwrap();
-        std::fs::write(dir.path().join("kept.py"), "value = 42\n").unwrap();
-        std::fs::write(
-            dir.path().join("subject.py"),
-            "__test__ = {'x': '>>> import discarded', 'y': '>>> import discarded', **{'x': '>>> import kept', 'y': 17}}\n",
-        )
-        .unwrap();
-        let graph = SourceGraph::load(&entry, Some(dir.path()), &[]).unwrap();
-        let subject = graph.modules.iter().find(|m| m.name == "subject").unwrap();
-        assert_eq!(subject.doctest_prompts.len(), 1);
-        assert_eq!(graph.doctest_imports, ["kept"]);
-    }
-
-    #[test]
-    fn explicit_none_prepares_the_calling_modules_prompts() {
-        let dir = tempfile::tempdir().unwrap();
-        let entry = dir.path().join("app.py");
-        std::fs::write(&entry, "import owner\nowner.run()\n").unwrap();
-        for module in ["None", "module=None"] {
-            let source = format!(
-                "'''>>> 1 + 1\n2\n'''\nimport doctest\ndef run():\n    doctest.DocTestSuite({module}, checker=None, optionflags=0).debug()\n"
-            );
-            std::fs::write(dir.path().join("owner.py"), source).unwrap();
-            let graph = SourceGraph::load(&entry, Some(dir.path()), &[]).unwrap();
-            let owner = graph.modules.iter().find(|m| m.name == "owner").unwrap();
-            assert_eq!(owner.doctest_prompts.len(), 1);
-        }
-    }
-
-    #[test]
-    fn a_prepared_prompt_enrolls_imports_on_its_returning_path() {
-        let dir = tempfile::tempdir().unwrap();
-        let entry = dir.path().join("app.py");
-        std::fs::write(
-            &entry,
-            "import doctest, subject\ndoctest.DocTestSuite(subject).debug()\n",
-        )
-        .unwrap();
-        std::fs::write(
-            dir.path().join("subject.py"),
-            r#"'''>>> def f(stop):
-...     if stop: return 42
-...     import live
-...     return live.VALUE
-...     from discarded import VALUE
->>> f(False)
-37
-'''
-"#,
-        )
-        .unwrap();
-        std::fs::write(dir.path().join("live.py"), "VALUE = 37\n").unwrap();
-        let graph = SourceGraph::load(&entry, Some(dir.path()), &[]).unwrap();
-        assert_eq!(graph.doctest_imports, ["live"]);
-    }
-
-    #[test]
-    fn physical_doctest_declarations_survive_syntax_withdrawal() {
-        let source = "'module doc'\nclass C:\n    'class doc'\n    def method(self):\n        'method doc'\n";
-        let mut graph = SourceGraph::single(source).unwrap();
-        let entry = graph.entry;
-        let target = Binding::Module(entry);
-        assert!(graph.modules[entry].doctest_documents.get().is_none());
-        let storage = documents(&graph.modules, target, &graph.session)
-            .unwrap()
-            .1
-            .as_ptr();
-
-        let erased = SourceGraph::single("pass\n").unwrap();
-        graph.modules[entry].parsed = erased.modules[erased.entry].parsed.clone();
-        let (owner, docs) = documents(&graph.modules, target, &graph.session).unwrap();
-        assert_eq!(owner, "__main__");
-        assert_eq!(docs.as_ptr(), storage);
-        let actual: Vec<_> = docs
-            .iter()
-            .map(|(name, doc, offset)| (name.as_str(), doc.as_str(), usize::from(offset.unwrap())))
-            .collect();
-        assert_eq!(
-            actual,
-            [
-                ("__main__", "module doc", 0),
-                (
-                    "__main__.C",
-                    "class doc",
-                    source.find("'class doc'").unwrap()
-                ),
-                (
-                    "__main__.C.method",
-                    "method doc",
-                    source.find("'method doc'").unwrap()
-                ),
-            ]
-        );
+        Ok(())
     }
 }

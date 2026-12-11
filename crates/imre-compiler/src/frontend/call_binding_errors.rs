@@ -87,7 +87,6 @@ pub(super) fn arity_error(
     }
 }
 
-/// Bind named operands to the selected source declaration using the Python frame binder.
 pub(crate) fn bind_source<'a>(
     function: &ast::StmtFunctionDef,
     name: &str,

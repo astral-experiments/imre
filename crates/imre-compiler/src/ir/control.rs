@@ -13,7 +13,6 @@ impl Context {
     fn operand(self, mut expr: &Expr) -> &Expr {
         while let ExprKind::Builtin(op, operands) = &expr.kind {
             match op {
-                Builtin::RegisteredLocation(..) => {}
                 Builtin::Bool if self == Self::Condition => {}
                 _ => break,
             }

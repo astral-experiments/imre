@@ -150,9 +150,7 @@ impl Checker<'_> {
                         kind: ExprKind::Builtin(Builtin::FileFileno, vec![value]),
                     },
                     _ => {
-                        return Err(
-                            checker.object_runtime_export("os.ptsname file descriptor", call)
-                        );
+                        return Err(checker.unsupported_builtin("os.ptsname file descriptor", call));
                     }
                 };
                 let mut args = vec![fd];

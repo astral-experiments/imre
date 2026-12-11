@@ -1,44 +1,34 @@
 use imre_compiler::{CompileOptions, check_file, compile_file};
 
 #[test]
-fn inferred_storage_follows_the_allocation() {
+fn inferred_containers_require_consistent_elements_through_aliases() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("main.py");
-    for imports in ["", "import unittest\n"] {
-        for body in [
-            "values = [1, 2]; values[:] = [3]; print(values)",
-            "a = []; a.append(1); a.append('str'); print(a)",
-            "x = y = [1]; x.extend(['text']); print(y)",
-            "def change(xs, flag):\n    if flag: xs.append(True)\na: list[int] = []\nchange(a, False)\nchange([1], True)",
-            "x = [1]; alias = x; alias += [True]; print(x is alias, x)",
-            "x: list[int] = [1]; alias = x; alias += x; print(x)",
-            "a = [1]; b: list[int] = [2]\nif False: b = a\na.append('text')",
-            "s = set([1]); s.add('x'); print(s)",
-            "a = [x for x in range(3)]; a[0] = 'x'; print(a)",
-            "d = {1: 2, 'key': 'val'}; print(d, {1, 'two'})",
-            "d = {}; d['a'] = 1; d.setdefault('b', 'other'); print(d)",
-            "def take(x: list[int]) -> None: pass\na = [1]\nif False: a.append('text')\ntake(a)",
-            "def take(x: list[str]) -> None: pass\na = []; other = a; other.append('ok'); take(a)",
-            "values = [False]; alias = values; alias[0] = b'x'; print(values)",
-            "d = {'a': 1}; ref = d; ref[2] = 'text'; print(d)",
-            "s = {1}; ref = s; ref.add('text'); print(s)",
-            "class Label:\n    def __repr__(self): return 'label'\nprint({Label(): 1})",
-            "def f() -> None:\n    fixed: list[int] = [1]\n    alias = fixed\n    alias = [2]\n    alias.append('text')\n    print(alias, fixed)\nf()",
-        ] {
-            std::fs::write(&file, format!("{imports}{body}\n")).unwrap();
-            check_file(&file, None).unwrap_or_else(|e| panic!("{body}\n{e}"));
-        }
+    for body in [
+        "a = [1]; b = a; b.append(VALUE)",
+        "a = {'one': 1}; b = a; b['two'] = VALUE",
+        "a = {1}; b = a; b.add(VALUE)",
+    ] {
+        std::fs::write(&file, body.replace("VALUE", "2")).unwrap();
+        check_file(&file, None).unwrap();
+        compile_file(&file, None, &CompileOptions::default()).unwrap();
+        std::fs::write(&file, body.replace("VALUE", "'two'")).unwrap();
+        let error = check_file(&file, None).expect_err(body);
+        assert!(error.contains("main.py:1:"), "{error}");
+        assert_eq!(
+            compile_file(&file, None, &CompileOptions::default())
+                .err()
+                .unwrap(),
+            error
+        );
     }
-    std::fs::write(&file, "a = []; a.append(1); a.append(2); print(a)\n").unwrap();
-    let program = compile_file(&file, None, &CompileOptions::default()).unwrap();
-    assert!(!program.source_inputs.boxed_imports);
 }
 
 #[test]
-fn mutable_contracts_survive_aliases_and_boxed_writes() {
+fn mutable_contracts_survive_aliases_and_writes() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("main.py");
-    for imports in ["", "import unittest\n"] {
+    for imports in ["", "import math\n"] {
         for body in [
             "values: list[int] = [1, 2]; values[:] = [True]",
             "a: list[int] = []; b = a; b.append('wrong')",
@@ -50,8 +40,8 @@ fn mutable_contracts_survive_aliases_and_boxed_writes() {
             "x: list[int] = [1]; x += (True for _ in range(2))",
             "x: list[int] = [1]; rhs = [1, True]; x += rhs",
             "x = [1]; alias: list[int] = x; x += (True,)",
-            "x: list[int] = [1]; alias = x; alias += [2]; alias.append(True)",
-            "def take(x: list[int]) -> None: pass\nx = [1]; alias = x; alias += ['s']; take(x)",
+            "x: list[int] = [1]; alias = x; alias.extend([2]); alias.append(True)",
+            "def take(x: list[int]) -> None: pass\nx: list[int] = [1]; alias = x; alias += ['s']; take(x)",
             "def take(x: list[int]) -> None: pass\ng = take; a = [1]; a.append('other'); g([True])",
             "a = [1]; b: list[int] = a; a.append('wrong')",
             "d: dict[str, int] = {}; other = d; other['a'] = False",
@@ -67,10 +57,21 @@ fn mutable_contracts_survive_aliases_and_boxed_writes() {
                 e.contains("expected")
                     || e.contains("invalid-argument-type")
                     || e.contains("invalid-assignment"),
-                "{e}"
+                "{body}: {e}"
             );
         }
     }
+}
+
+#[test]
+fn an_aliased_augmented_assignment_suggests_a_native_operation() {
+    let source = "values: list[int] = [1]\nalias = values\nalias += [2]\nprint(values)\n";
+    let error = imre_compiler::check(source).unwrap_err();
+    assert!(
+        error.contains(":3:1:") && error.contains("list.extend"),
+        "{error}"
+    );
+    imre_compiler::check(&source.replace("alias += [2]", "alias.extend([2])")).unwrap();
 }
 
 #[test]

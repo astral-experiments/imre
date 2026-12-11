@@ -5,45 +5,7 @@ use crate::llvm::{
     structs::PackedRow,
 };
 
-pub(in crate::llvm) const STACK_USE_GUIDELINE: usize = 30;
-
-pub(crate) fn build<C, T, V, R>(
-    context: &mut C,
-    items: &[T],
-    max_buffered: usize,
-    spread: impl Fn(&T) -> Option<&T>,
-    mut evaluate: impl FnMut(&mut C, &T) -> V,
-    start: impl FnOnce(&mut C, Vec<V>, bool) -> R,
-    mut push: impl FnMut(&mut C, &R, usize, V, bool),
-) -> (R, bool) {
-    // CPython's starunpack_helper bounds the evaluation stack for large displays.
-    let prefix = if items.len() > max_buffered {
-        0
-    } else {
-        items
-            .iter()
-            .position(|item| spread(item).is_some())
-            .unwrap_or(items.len())
-    };
-    let initial = items[..prefix]
-        .iter()
-        .map(|item| evaluate(context, item))
-        .collect();
-    let complete = prefix == items.len();
-    let container = start(context, initial, complete);
-    for (offset, item) in items[prefix..].iter().enumerate() {
-        let iterable = spread(item);
-        let value = evaluate(context, iterable.unwrap_or(item));
-        push(
-            context,
-            &container,
-            prefix + offset,
-            value,
-            iterable.is_some(),
-        );
-    }
-    (container, complete)
-}
+const STACK_USE_GUIDELINE: usize = 30;
 
 enum Element {
     Value(Operand),
@@ -63,62 +25,59 @@ impl Emitter<'_, '_> {
                 .types
                 .element(ty)
                 .is_some_and(|element| self.module.types.is_value_struct(element));
-        build(
-            self,
-            items,
-            STACK_USE_GUIDELINE,
-            Expr::spread_operand,
-            |emitter, expr| {
-                if packed && let Some(row) = emitter.packed_constructor(expr) {
-                    return Element::Packed(row);
-                }
-                Element::Value(emitter.operand(expr))
-            },
-            |emitter, values, _| {
-                let container = if tuple {
-                    emitter.record(ty)
-                } else {
-                    emitter.display_mutable(ty)
+        // Bound the buffered prefix the same way CPython bounds its evaluation stack.
+        let prefix = if items.len() > STACK_USE_GUIDELINE {
+            0
+        } else {
+            items
+                .iter()
+                .position(|item| item.spread_operand().is_some())
+                .unwrap_or(items.len())
+        };
+        let values: Vec<_> = items[..prefix]
+            .iter()
+            .map(|expr| self.display_element(expr, packed))
+            .collect();
+        let container = if tuple {
+            self.record(ty)
+        } else {
+            self.display_mutable(ty)
+        };
+        let mut elements = values.into_iter().enumerate();
+        while let Some((index, value)) = elements.next() {
+            if ty == Type::ListInt
+                && let Some((_, second)) = elements.next()
+            {
+                let (Element::Value(first), Element::Value(second)) = (value, second) else {
+                    unreachable!("integer list operands")
                 };
-                let mut elements = values.into_iter().enumerate();
-                while let Some((index, value)) = elements.next() {
-                    if ty == Type::ListInt
-                        && let Some((_, second)) = elements.next()
-                    {
-                        let (Element::Value(first), Element::Value(second)) = (value, second)
-                        else {
-                            unreachable!("integer list operands")
-                        };
-                        emitter.runtime_call(
-                            &LIST_APPEND_PAIR,
-                            [&container, &first.value, &second.value],
-                        );
-                        emitter.release_operand(&second);
-                        emitter.release_operand(&first);
-                    } else {
-                        emitter.store_display_element(&container, tuple, index, value);
-                    }
-                }
-                container
-            },
-            |emitter, container, index, value, spread| {
-                if spread {
-                    let Element::Value(source) = value else {
-                        unreachable!("spread list")
-                    };
-                    let element = emitter
-                        .module
-                        .types
-                        .element(container.ty)
-                        .expect("list display");
-                    emitter.extend_display(container, &[&source.value], element);
-                    emitter.release_operand(&source);
-                } else {
-                    emitter.store_display_element(container, tuple, index, value);
-                }
-            },
-        )
-        .0
+                self.runtime_call(&LIST_APPEND_PAIR, [&container, &first.value, &second.value]);
+                self.release_operand(&second);
+                self.release_operand(&first);
+            } else {
+                self.store_display_element(&container, tuple, index, value);
+            }
+        }
+        for (index, item) in items.iter().enumerate().skip(prefix) {
+            if let Some(input) = item.spread_operand() {
+                let source = self.operand(input);
+                let element = self.module.types.element(ty).expect("list display");
+                self.extend_display(&container, &[&source.value], element);
+                self.release_operand(&source);
+            } else {
+                let value = self.display_element(item, packed);
+                self.store_display_element(&container, tuple, index, value);
+            }
+        }
+        container
+    }
+
+    fn display_element(&mut self, expr: &Expr, packed: bool) -> Element {
+        if packed && let Some(row) = self.packed_constructor(expr) {
+            Element::Packed(row)
+        } else {
+            Element::Value(self.operand(expr))
+        }
     }
 
     fn store_display_element(
@@ -163,10 +122,7 @@ impl Emitter<'_, '_> {
         for &source in sources {
             // Zero and each following index use the small tagged integer representation.
             self.line(format!("store i64 1, ptr {cursor}"));
-            super::iteration::loop_region(
-                self,
-                |e| &mut e.body,
-                Self::label,
+            self.loop_region(
                 |e, edges| e.jump(&edges.step),
                 |e, yes, no| {
                     e.check_interrupt();

@@ -35,48 +35,6 @@ fn llvm(result: UnitCompilation) -> Vec<(String, String)> {
 }
 
 #[test]
-fn only_the_placed_method_owns_its_local_diagnostic() {
-    use super::RegisteredSourceError;
-    use ruff_db::diagnostic::{Annotation, Diagnostic, DiagnosticId, LintName, Severity, Span};
-    use ruff_text_size::{TextRange, TextSize};
-
-    let graph = crate::modules::SourceGraph::single("x.group()").unwrap();
-    let file = graph.session.files[graph.entry];
-    let member = TextRange::up_to(TextSize::of("x.group"));
-    let definition = TextRange::up_to(TextSize::of("x.group()"));
-    let rule = DiagnosticId::Lint(LintName::of("unresolved-attribute"));
-    let error = |id, span: Option<Span>| {
-        let mut error = Diagnostic::new(id, Severity::Error, "test");
-        if let Some(span) = span {
-            error.annotate(Annotation::primary(span));
-        }
-        error
-    };
-    let local = || Some(Span::from(file).with_range(member));
-    let covered = |errors: Vec<Diagnostic>| {
-        let errors = errors
-            .iter()
-            .map(|error| RegisteredSourceError::new(file, error))
-            .collect::<Vec<_>>();
-        RegisteredSourceError::only_attributes(&errors, definition, |range| range == member)
-    };
-    assert!(covered(vec![error(rule, local())]));
-    assert!(!covered(Vec::new()));
-    for other in [
-        error(rule, None),
-        error(rule, Some(Span::from(file))),
-        error(
-            rule,
-            Some(Span::from(graph.session.execution_names).with_range(member)),
-        ),
-        error(rule, Some(Span::from(file).with_range(definition))),
-        error(DiagnosticId::InvalidSyntax, local()),
-    ] {
-        assert!(!covered(vec![error(rule, local()), other]));
-    }
-}
-
-#[test]
 fn body_and_unrelated_export_reuse_importer_diagnostics() {
     let project = tempdir().unwrap();
     let dep = project.path().join("dep.py");
@@ -327,42 +285,28 @@ print(take(saved(), 'wrong'))\n";
 }
 
 #[test]
-fn file_and_saved_module_check_defaults_on_every_selected_revision() {
+fn edited_parameter_defaults_are_rechecked() {
     let project = tempdir().unwrap();
     let entry = project.path().join("app.py");
-    let named = CompileOptions {
-        module_entry: Some("app".into()),
-        require_checked_module_entry: true,
-        script_startup: Some((Default::default(), "imre".into())),
-        extension_paths: vec![project.path().to_owned()],
-        pythonpath: 0..1,
-        ..CompileOptions::default()
-    };
-    for options in [&CompileOptions::default(), &named] {
-        let mut cache = IncrementalCompiler::default();
-        for (prefix, value) in [
-            ("", "1"),
-            ("", "True"),
-            ("import unittest\n", "True"),
-            ("import unittest\n", "1"),
-        ] {
-            fs::write(
-                &entry,
-                format!("{prefix}def f(i: int = {value}): return i\nprint(f())\n"),
-            )
-            .unwrap();
-            let result =
-                crate::check_file_with(&entry, None, options, Some(&mut cache), Default::default());
-            assert_eq!(
-                result,
-                crate::check_file_with_options(&entry, None, options)
-            );
-            if value == "True" {
-                let error = result.unwrap_err();
-                assert!(error.contains("int, got bool"), "{error}");
-            } else {
-                result.unwrap();
-            }
+    let mut cache = IncrementalCompiler::default();
+    for (prefix, value) in [
+        ("", "1"),
+        ("", "True"),
+        ("import math\n", "True"),
+        ("import math\n", "1"),
+    ] {
+        fs::write(
+            &entry,
+            format!("{prefix}def f(i: int = {value}): return i\nprint(f())\n"),
+        )
+        .unwrap();
+        let result = cache.check_file(&entry, None);
+        assert_eq!(result, crate::check_file(&entry, None));
+        if value == "True" {
+            let error = result.unwrap_err();
+            assert!(error.contains("int, got bool"), "{error}");
+        } else {
+            result.unwrap();
         }
     }
 }
@@ -374,13 +318,9 @@ fn unread_import_effects_cannot_admit_an_uninitialized_local() {
     let provider = project.path().join("peripheral.py");
     let package = project.path().join("package");
     fs::create_dir(&package).unwrap();
-    fs::write(package.join("__init__.py"), "print(bytearray())\n").unwrap();
-    fs::write(package.join("leaf.py"), "print(bytearray())\n").unwrap();
-    fs::write(
-        &provider,
-        "value = bytearray(b'initialized')\nprint(value)\n",
-    )
-    .unwrap();
+    fs::write(package.join("__init__.py"), "print(1)\n").unwrap();
+    fs::write(package.join("leaf.py"), "print(1)\n").unwrap();
+    fs::write(&provider, "value = b'initialized'\nprint(value)\n").unwrap();
     let body = concat!(
         "from typing import Final\n",
         "COUNT: Final = 1\n",
@@ -397,21 +337,20 @@ fn unread_import_effects_cannot_admit_an_uninitialized_local() {
     };
     for prefix in [
         "",
-        "import unittest as extra\n",
+        "import math as extra\n",
         "import json\n",
         "import peripheral as extra\n",
-        "from unittest import TestCase as extra\n",
+        "from math import sqrt as extra\n",
         "from peripheral import value as extra\n",
         "import package as extra\n",
         "import package.leaf as extra\n",
-        "import unittest.mock as extra\n",
     ] {
         let error = run(&format!("{prefix}{body}")).unwrap_err();
         assert!(error.contains("local may be uninitialized"), "{error}");
     }
     fs::write(
         &provider,
-        "def make(): return bytearray(b'initialized')\nvalue = make()\n",
+        "def make(): return b'initialized'\nvalue = make()\n",
     )
     .unwrap();
     let error = run(&format!("from peripheral import value as unused\n{body}")).unwrap_err();
@@ -423,7 +362,7 @@ fn unread_import_effects_cannot_admit_an_uninitialized_local() {
     );
     fs::write(
         &provider,
-        "import unittest\ndef side(): print(bytearray(b'initialized'))\nside()\n",
+        "import math\ndef side(): print(b'initialized')\nside()\n",
     )
     .unwrap();
     let error = run(&format!("import peripheral as extra\n{body}")).unwrap_err();
@@ -435,7 +374,7 @@ fn unread_import_effects_cannot_admit_an_uninitialized_local() {
     run(&repaired).unwrap();
     fs::write(
         &provider,
-        "print(bytearray())\ndef bad(i: int = True): return i\nbad()\n",
+        "print(1)\ndef bad(i: int = True): return i\nbad()\n",
     )
     .unwrap();
     let error = run(&repaired).unwrap_err();
@@ -446,7 +385,7 @@ fn unread_import_effects_cannot_admit_an_uninitialized_local() {
     // Another import that reads the same module still sees its original declarations.
     fs::write(
         &provider,
-        "def take(value: int) -> int: return value\nprint(bytearray())\n",
+        "def take(value: int) -> int: return value\nprint(1)\n",
     )
     .unwrap();
     let reads = "import peripheral as extra\nfrom peripheral import take as unused\nfrom peripheral import take\nprint(take(3))\n";
@@ -468,7 +407,7 @@ fn a_named_import_does_not_consume_its_providers_other_imports() {
     );
     fs::write(&entry, body).unwrap();
     let mut compiler = IncrementalCompiler::default();
-    for imports in ["", "import unittest\n"] {
+    for imports in ["", "import math\n"] {
         fs::write(
             &provider,
             format!("{imports}def twice(n: int): return n + n\n"),
@@ -494,7 +433,7 @@ fn a_named_import_does_not_consume_its_providers_other_imports() {
     // A later caller may read the re-export from this same provider.
     fs::write(
         &entry,
-        "from provider import twice, unittest\nprint(twice(1), unittest.TestCase)\n",
+        "from provider import twice, math\nprint(twice(1), math.sqrt(4))\n",
     )
     .unwrap();
     compiler.check_file(&entry, None).unwrap();

@@ -16,7 +16,7 @@ struct Arguments {
 thread_local! {
     static ARGUMENTS: Cell<Option<Arguments>> = const { Cell::new(None) };
     static ORIGINAL: RefCell<Option<crate::ObjectOwner>> = const { RefCell::new(None) };
-    static LAUNCHER: RefCell<std::io::Result<Option<Vec<u8>>>> = const { RefCell::new(Ok(None)) };
+    static LAUNCHER: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
     static ARGV: RefCell<Option<crate::ObjectOwner>> = const { RefCell::new(None) };
 }
 
@@ -153,7 +153,7 @@ fn c_arguments() -> Arguments {
         .unwrap_or_else(|| fail("SystemError", "arguments were not initialized"))
 }
 
-pub(super) fn save_launcher_arguments(args: std::io::Result<Option<Vec<u8>>>) {
+pub(super) fn save_launcher_arguments(args: Option<Vec<u8>>) {
     LAUNCHER.with(|raw| *raw.borrow_mut() = args);
 }
 
@@ -163,17 +163,16 @@ pub(super) fn save_launcher_arguments(args: std::io::Result<Option<Vec<u8>>>) {
 pub extern "C" fn imre_sys_orig_argv() -> *const Object {
     argument_list(&ORIGINAL, || {
         let list = LAUNCHER.with(|raw| match &*raw.borrow() {
-            Ok(Some(bytes)) => {
+            Some(bytes) => {
                 let count = bytes.iter().filter(|&&b| b == 0).count();
                 let bytes = bytes.strip_suffix(&[0]).ok_or_else(|| {
                     Error::new(Kind::OSError, "incomplete launcher argument vector")
                 })?;
                 decode_bytes(count, bytes.split(|&b| b == 0))
             }
-            Ok(None) => decode(c_arguments()),
-            Err(error) => Err(Error::new(Kind::OSError, error.to_string())),
+            None => decode(c_arguments()),
         })?;
-        save_launcher_arguments(Ok(None));
+        save_launcher_arguments(None);
         Ok(list)
     })
 }
@@ -199,7 +198,7 @@ fn argument_list(
 #[unsafe(no_mangle)]
 pub extern "C" fn imre_args_clear() {
     ORIGINAL.with(RefCell::take);
-    save_launcher_arguments(Ok(None));
+    save_launcher_arguments(None);
     let previous = ARGV.with(RefCell::take);
     ARGUMENTS.set(None);
     super::hashlib::clear_algorithms();

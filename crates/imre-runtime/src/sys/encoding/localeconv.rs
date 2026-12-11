@@ -9,12 +9,6 @@ pub(crate) struct NumericLocale {
     pub(crate) grouping: Vec<u8>,
 }
 
-pub(crate) enum Convention {
-    Text(String),
-    Grouping(Vec<u8>),
-    Number(i64),
-}
-
 /// Copy through the first zero (repeat) or CHAR_MAX (stop), except for an empty pattern.
 unsafe fn copy_grouping(mut ptr: *const libc::c_char) -> Vec<u8> {
     let mut result = Vec::new();
@@ -107,63 +101,5 @@ pub(crate) fn numeric_locale() -> crate::Result<NumericLocale> {
         // SAFETY: ISO C supplies a valid lconv. Copy before querying any category.
         let numeric = unsafe { RawNumeric::copy(&*libc::localeconv()) };
         numeric.decode()
-    })
-}
-
-pub(crate) fn locale_conventions() -> crate::Result<Vec<(&'static str, Convention)>> {
-    use Convention::{Grouping, Number, Text};
-    with_process_locale(|| {
-        // SAFETY: the process-locale lock protects these libc-owned strings and
-        // scalars. All fields are copied before querying or switching a locale.
-        let (numeric, monetary, mon_grouping, signs, numbers) = unsafe {
-            let lc = &*libc::localeconv();
-            let monetary = [
-                lc.int_curr_symbol,
-                lc.currency_symbol,
-                lc.mon_decimal_point,
-                lc.mon_thousands_sep,
-            ]
-            .map(|ptr| CStr::from_ptr(ptr).to_owned());
-            let signs =
-                [lc.positive_sign, lc.negative_sign].map(|ptr| CStr::from_ptr(ptr).to_owned());
-            let numbers = [
-                ("int_frac_digits", lc.int_frac_digits),
-                ("frac_digits", lc.frac_digits),
-                ("p_cs_precedes", lc.p_cs_precedes),
-                ("p_sep_by_space", lc.p_sep_by_space),
-                ("n_cs_precedes", lc.n_cs_precedes),
-                ("n_sep_by_space", lc.n_sep_by_space),
-                ("p_sign_posn", lc.p_sign_posn),
-                ("n_sign_posn", lc.n_sign_posn),
-            ];
-            (
-                RawNumeric::copy(lc),
-                monetary,
-                copy_grouping(lc.mon_grouping),
-                signs,
-                numbers,
-            )
-        };
-        let [international, currency, decimal, thousands] =
-            category_text(libc::LC_MONETARY, monetary)?;
-        // CPython decodes these signs after restoring the caller's character locale.
-        let [positive, negative] = signs;
-        let mut fields = vec![
-            ("int_curr_symbol", Text(international)),
-            ("currency_symbol", Text(currency)),
-            ("mon_decimal_point", Text(decimal)),
-            ("mon_thousands_sep", Text(thousands)),
-            ("mon_grouping", Grouping(mon_grouping)),
-            ("positive_sign", Text(decode_locale(&positive)?)),
-            ("negative_sign", Text(decode_locale(&negative)?)),
-        ];
-        fields.extend(numbers.map(|(name, value)| (name, Number(value.into()))));
-        let numeric = numeric.decode()?;
-        fields.extend([
-            ("decimal_point", Text(numeric.decimal_point)),
-            ("thousands_sep", Text(numeric.thousands_sep)),
-            ("grouping", Grouping(numeric.grouping)),
-        ]);
-        Ok(fields)
     })
 }

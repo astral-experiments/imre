@@ -6,7 +6,6 @@ mod delivery;
 mod handler;
 mod hierarchy;
 mod levels;
-pub(crate) use locks::HandlerLock;
 pub(super) mod locks;
 pub(super) mod manager;
 pub(super) mod timed;

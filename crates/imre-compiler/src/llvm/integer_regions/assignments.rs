@@ -1,7 +1,6 @@
 //! Lower a run of pure integer assignments under one range and ownership guard.
 
 use super::*;
-use crate::llvm::operations::CheckedBody;
 use ruff_python_ast::UnaryOp;
 
 struct Input {
@@ -185,7 +184,7 @@ impl Emitter<'_, '_> {
 
         self.start(&slow);
         for stmt in &statements[..group.writes.len()] {
-            CheckedBody::native(self).emit_statement(stmt);
+            self.emit_statement(stmt);
         }
         self.jump(&end);
         self.start(&end);

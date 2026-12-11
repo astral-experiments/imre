@@ -87,7 +87,7 @@ except FileNotFoundError as failure:
     print(same_filename(failure, missing))
 with open("redirect-output", "wb") as higher:
     try:
-        subprocess.Popen([missing], stdout=higher)
+        subprocess.Popen([missing], stdout=higher, close_fds=False)
     except FileNotFoundError as failure:
         print(same_filename(failure, missing))
 
@@ -112,9 +112,11 @@ try:
     subprocess.Popen(exit_zero, stdin=36893488147419103232, stdout=destination)
 except ValueError as closed:
     print(str(closed))
+# Exercise posix_spawn even when the oracle lacks POSIX_SPAWN_CLOSEFROM.
+# The corresponding calls with cwd set exercise fork/exec.
 for executable in ("/bin/sh", "/bin/bad\x00command"):
     try:
-        subprocess.Popen([executable], stdin=36893488147419103232)
+        subprocess.Popen([executable], stdin=36893488147419103232, close_fds=False)
     except OverflowError:
         print("oversized descriptor")
     except ValueError:
@@ -126,7 +128,7 @@ for executable in ("/bin/sh", "/bin/bad\x00command"):
 
 empty: list[str] = []
 try:
-    print(subprocess.Popen(empty, executable="/bin/sh", stdin=subprocess.DEVNULL).wait())
+    print(subprocess.Popen(empty, executable="/bin/sh", stdin=subprocess.DEVNULL, close_fds=False).wait())
 except ValueError as invalid:
     print(str(invalid))
 print(subprocess.Popen(empty, executable="/bin/sh", stdin=subprocess.DEVNULL, cwd=".").wait())

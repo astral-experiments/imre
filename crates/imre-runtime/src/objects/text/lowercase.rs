@@ -151,34 +151,6 @@ pub(crate) fn case_map(source: &str, case: Case) -> super::Result<Str> {
     .map_err(|_| Error::allocation())
 }
 
-/// Preserve surrogates as uncased boundaries when mapping Python code points.
-pub(crate) fn case_map_points(points: &[u32], case: Case) -> super::Result<Vec<u32>> {
-    let mut result = Vec::new();
-    result
-        .try_reserve_exact(points.len())
-        .map_err(|_| Error::allocation())?;
-    let mut previous_cased = false;
-    for (i, &point) in points.iter().enumerate() {
-        if let Some(ch) = char::from_u32(point) {
-            let chars = mapped_char(ch, case, i == 0, &mut previous_cased, || {
-                is_final_sigma(
-                    points[..i].iter().rev().copied(),
-                    points[i + 1..].iter().copied(),
-                )
-            });
-            for mapped in chars.into_iter().flatten() {
-                result.try_reserve(1).map_err(|_| Error::allocation())?;
-                result.push(u32::from(mapped));
-            }
-        } else {
-            previous_cased = false;
-            result.try_reserve(1).map_err(|_| Error::allocation())?;
-            result.push(point);
-        }
-    }
-    Ok(result)
-}
-
 /// Return an exact str. CPython reuses the empty string and makes a new owner for any nonempty result.
 ///
 /// # Safety

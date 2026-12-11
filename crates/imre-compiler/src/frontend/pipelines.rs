@@ -112,40 +112,6 @@ impl IndexedPull {
     }
 }
 
-impl ir::ContainerFor {
-    pub(crate) fn fixed(self) -> Statement {
-        let Self {
-            slots: [source, index],
-            iterable,
-            target,
-            body,
-            item,
-            ..
-        } = self;
-        let mut acquire = Vec::new();
-        let step = IndexedPull::over(iterable, [source, index], &mut acquire);
-        let mut next = vec![Statement::Assign(target, *item), step.advance];
-        next.extend(body);
-        acquire.push(Statement::While(step.available, next, Vec::new()));
-        Statement::Scope {
-            body: acquire,
-            clear: vec![source, index],
-        }
-    }
-}
-
-impl Statement {
-    /// Native range and fusion analysis consumes the selected indexed cursor.
-    pub(crate) fn select_native_loop(&mut self) {
-        if matches!(self, Statement::ContainerFor(_)) {
-            let Statement::ContainerFor(input) = std::mem::replace(self, Statement::Exhaust) else {
-                unreachable!()
-            };
-            *self = input.fixed();
-        }
-    }
-}
-
 /// Read the current length of a concrete collection.
 pub(super) fn collection_length(source: Expr) -> Expr {
     Expr {
@@ -313,7 +279,7 @@ impl Prepared {
         target: &ast::Expr,
     ) -> StdResult<&[Statement], B::Error> {
         let row = binder.pattern_local(self.value);
-        if row.ty != Type::PythonObject || target.is_name_expr() {
+        if row.ty != Type::Unrepresented || target.is_name_expr() {
             self.next
                 .push(Self::exhaust_if_empty(Expr::local(self.ready, Type::Bool)));
             let start = self.bind_ready_row(binder, target, row)?;
@@ -338,22 +304,6 @@ impl Prepared {
             reads |= matches!(expr.kind, ExprKind::Local(read) if read == slot);
         });
         reads
-    }
-
-    /// Execute one pull per iteration and release the cursor before running the exhaustion suite.
-    pub(super) fn for_suite(
-        mut self,
-        body: Vec<Statement>,
-        otherwise: Vec<Statement>,
-        before_iteration: Vec<Statement>,
-    ) -> Vec<Statement> {
-        self.next.extend(body);
-        self.loop_suite(otherwise, before_iteration)
-    }
-
-    /// The suspension owns this pull, including the exhaustion edge and the yielded item.
-    pub(super) fn pull_expression(&mut self, ty: Type) -> Expr {
-        self.pull_scope().finish(Expr::local(self.value, ty))
     }
 
     /// Keep the actual pull and its consumer in the same temporary scope.
@@ -417,7 +367,6 @@ pub(super) enum CallbackPipeline<'e> {
     Filter,
     Map,
     MapBuiltin {
-        callee: &'e ast::ExprName,
         converter: &'e ast::ExprName,
         source: &'e ast::Expr,
     },
@@ -762,9 +711,7 @@ impl<'s> Checker<'s> {
     pub(super) fn is_accumulate(&self, call: &ast::ExprCall, binding: Option<Binding>) -> bool {
         matches!(
             binding,
-            Some(Binding::Intrinsic(Intrinsic::ObjectRuntimeExport(
-                "itertools.accumulate"
-            )))
+            Some(Binding::Intrinsic(Intrinsic::Named("itertools.accumulate")))
         ) && self
             .graph
             .session
@@ -789,9 +736,7 @@ impl<'s> Checker<'s> {
                 if index == 1
                     && matches!(
                         checker.resolve(node),
-                        Some(Binding::Intrinsic(Intrinsic::ObjectRuntimeExport(
-                            "operator.add"
-                        )))
+                        Some(Binding::Intrinsic(Intrinsic::Named("operator.add")))
                     )
                     && checker.graph.session.is_stdlib_function(
                         checker.module,
@@ -804,14 +749,14 @@ impl<'s> Checker<'s> {
                 }
                 checker.evaluated_argument(node)
             })
-            .map_err(|_| self.scoped_builtin_error("itertools.accumulate", call))?;
+            .map_err(|_| self.unsupported_builtin("itertools.accumulate", call))?;
         let [source, func, start] = args.order[..] else {
             unreachable!()
         };
         let Some(element @ (Type::Int | Type::Float)) =
             self.cursor_source_element(args.values[source].ty)
         else {
-            return Err(self.scoped_builtin_error("itertools.accumulate", call));
+            return Err(self.unsupported_builtin("itertools.accumulate", call));
         };
         let operation = args.values[func].ty;
         if (operation != Type::None
@@ -821,7 +766,7 @@ impl<'s> Checker<'s> {
                 .is_some_and(|(params, result)| params == [element, element] && result == element))
             || (args.values[start].ty != Type::None && args.values[start].ty != element)
         {
-            return Err(self.scoped_builtin_error("itertools.accumulate", call));
+            return Err(self.unsupported_builtin("itertools.accumulate", call));
         }
         let mut scope = calls::ArgumentScope::default();
         let values: Vec<_> = args
@@ -945,10 +890,7 @@ impl<'s> Checker<'s> {
     ) -> Option<CallbackPipeline<'e>> {
         let callee = call.func.as_name_expr()?;
         let name = callee.id.as_str();
-        if !matches!(name, "map" | "filter")
-            || !self.unshadowed_builtin(&call.func, name)
-            || self.live_module_name(name)
-        {
+        if !matches!(name, "map" | "filter") || !self.unshadowed_builtin(&call.func, name) {
             return None;
         }
         if name == "filter" {
@@ -956,18 +898,11 @@ impl<'s> Checker<'s> {
         }
         if let [first @ ast::Expr::Name(converter), rest @ ..] = call.arguments.args.as_ref() {
             let spelling = converter.id.as_str();
-            if self.live_module_name(spelling) {
-                return None;
-            }
             if let [source] = rest
                 && matches!(spelling, "tuple" | "int" | "str" | "ord")
                 && self.unshadowed_builtin(first, spelling)
             {
-                return Some(CallbackPipeline::MapBuiltin {
-                    callee,
-                    converter,
-                    source,
-                });
+                return Some(CallbackPipeline::MapBuiltin { converter, source });
             }
         }
         Some(CallbackPipeline::Map)
@@ -1386,7 +1321,7 @@ impl<'s> Checker<'s> {
         let mut advance = vec![Statement::Assign(done, Expr::boolean(true))];
         advance.append(&mut outer.next);
         let mut exhausted: Vec<_> = outer.clear.iter().copied().map(Statement::Clear).collect();
-        exhausted.push(Statement::Break(None));
+        exhausted.push(Statement::Break);
         advance.push(Statement::If(
             not(self.local(outer.ready)),
             exhausted,
@@ -1403,7 +1338,7 @@ impl<'s> Checker<'s> {
         pull.append(&mut inner.next);
         pull.push(Statement::If(
             self.local(inner.ready),
-            vec![Statement::Break(None)],
+            vec![Statement::Break],
             Vec::new(),
         ));
         pull.extend(inner.clear.iter().copied().map(Statement::Clear));
@@ -1506,9 +1441,10 @@ impl<'s> Checker<'s> {
         attribute: &ast::ExprAttribute,
         raw: Expr,
     ) -> Result<Iteration, String> {
-        if raw.ty == Type::PythonObject || (raw.ty == Type::JsonObject && call.arguments.is_empty())
+        if raw.ty == Type::Unrepresented
+            || (raw.ty == Type::JsonObject && call.arguments.is_empty())
         {
-            return self.object_method_iteration(call, attribute, raw);
+            return Err(self.unsupported_call(call));
         }
         if let Type::Class(class) = raw.ty {
             let iterable = self.iteration_method_call(call, attribute, class, raw)?;
@@ -2062,8 +1998,8 @@ impl<'s> Checker<'s> {
             .and_then(|fields| self.types.tuple_iteration_element(fields));
         if !reverse && fields.is_some() && tuple_element.is_none() {
             // A tuple can be iterable without a common native layout for its items.
-            self.require_registered_operation(node)?;
-            return Ok(self.python_cursor(iterable, node.range()));
+            self.defer_layout_error(node);
+            return Err(self.unsupported_builtin("iteration over an unknown type", node));
         }
         let sequence_item = self.types.sequence_union_element(iterable.ty);
         let element = self.types.iteration_element(iterable.ty, items)
@@ -2527,9 +2463,6 @@ impl<'s> Checker<'s> {
         // those mutable slots must be proved again inside the lazy body.
         self.narrowed = assignments::Narrowed::new();
         first.evaluate.append(&mut first.acquire);
-        // Only the outer iterable runs in the defining frame. The generator owns
-        // the source sites for its filters, inner iterables and yielded value.
-        let enclosing_sites = self.fixed_sites.take();
         let mut clauses = GeneratorClauses {
             checker: self,
             pulls: Vec::with_capacity(plan.clauses.len()),
@@ -2541,7 +2474,6 @@ impl<'s> Checker<'s> {
                 None => scope.checker.expr(item),
             }
         });
-        clauses.checker.fixed_sites = enclosing_sites;
         let yielded = yielded?;
         let mut pulls = clauses.pulls;
         // The nested scopes finish inside out. Resume PCs are numbered in source order.
@@ -2804,7 +2736,7 @@ impl<'s> Checker<'s> {
                             && matches!(&failure, Failure::Diagnostic(d)
                             if d.kind == Kind::ExactType && d.operand_declaration().is_none())
                         {
-                            failure.classify(Kind::ScopedObject)
+                            failure.classify(Kind::UnsupportedRepresentation)
                         } else {
                             failure
                         }
@@ -2840,7 +2772,7 @@ impl<'s> Checker<'s> {
                             | Type::Bytes
                     ) =>
                     {
-                        self.checked_string(item, call, false)?
+                        self.checked_string(item, call)?
                     }
                     _ => {
                         return Err(error(
@@ -2877,12 +2809,12 @@ impl<'s> Checker<'s> {
                     vec![Statement::Assign(ready, Expr::boolean(true))],
                     vec![Statement::Clear(input.value)],
                 )],
-                vec![Statement::Clear(input.value), Statement::Break(None)],
+                vec![Statement::Clear(input.value), Statement::Break],
             );
             step.push(Statement::If(
                 self.local(input.ready),
                 predicate,
-                vec![Statement::Break(None)],
+                vec![Statement::Break],
             ));
             input.next = vec![
                 Statement::Clear(input.value),
@@ -2973,8 +2905,8 @@ impl<'s> Checker<'s> {
         } else {
             self.expr(expression)?
         };
-        if matches!(value.ty, Type::PythonObject | Type::ObjectValue) {
-            return Err(self.scoped_builtin_error("a live iterator callback", expression));
+        if matches!(value.ty, Type::Unrepresented | Type::ObjectValue) {
+            return Err(self.unsupported_builtin("a live iterator callback", expression));
         }
         Ok(ItemCallback::Value(value))
     }
@@ -2996,7 +2928,7 @@ impl<'s> Checker<'s> {
                 || (!matches!(item.ty, Type::Str | Type::StrLiteral(_))
                     && self.exact_argument_type_name(item.ty).is_none())
             {
-                return Err(self.object_builtin_error("str descriptor callback", call));
+                return Err(self.unsupported_builtin("str descriptor callback", call));
             }
             let slot = self.hidden(callback.ty);
             input
@@ -3287,7 +3219,7 @@ impl<'s> Checker<'s> {
                     deciding,
                     vec![
                         Statement::Assign(result, Expr::boolean(!all)),
-                        Statement::Break(None),
+                        Statement::Break,
                     ],
                     Vec::new(),
                 )])
@@ -3307,7 +3239,7 @@ impl<'s> Checker<'s> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn python_pulls_and_unpacking_preserve_the_following_contracts() {
+    fn native_iteration_and_unpacking_check_the_following_contracts() {
         use crate::frontend::{Kind, lower_with_caller_cache};
         use crate::modules::SourceGraph;
 
@@ -3333,9 +3265,12 @@ mod tests {
                 "4:19",
             ),
         ] {
-            let source = format!(
-                "def check(manager):\n{body}\ndef get_context():\n    return set()\ncheck(get_context())\n"
-            );
+            let input = if body.contains("*tail") {
+                "(1, (2, 3))"
+            } else {
+                "[1]"
+            };
+            let source = format!("def check(manager):\n{body}\ncheck({input})\n");
             let mut graph = SourceGraph::single(&source).unwrap();
             let Err(error) = lower_with_caller_cache(&mut graph, None) else {
                 panic!("expected a checked list operand");

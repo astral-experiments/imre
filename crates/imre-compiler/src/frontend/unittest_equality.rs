@@ -49,11 +49,11 @@ impl Checker<'_> {
                     _ => true,
                 };
                 if !supported {
-                    return Err(checker.object_runtime_export("assertIsInstance", call));
+                    return Err(checker.unsupported_builtin("assertIsInstance", call));
                 }
                 checker.coerce(value, params[index].ty, arg)
             })
-            .map_err(|_| self.object_runtime_export("assertIsInstance", call))?;
+            .map_err(|_| self.unsupported_builtin("assertIsInstance", call))?;
         self.calls.insert(signature.id);
         Ok(Some(Expr {
             ty: Type::None,
@@ -180,7 +180,7 @@ impl Checker<'_> {
                 .iter()
                 .any(|member| shadowed(member) || self.classes.methods[class].contains_key(*member))
         {
-            return Err(self.object_runtime_export("custom unittest equality dispatch", call));
+            return Err(self.unsupported_builtin("custom unittest equality dispatch", call));
         }
         let (a, b) = if name == "assertListEqual" {
             ("list1", "list2")
@@ -246,7 +246,7 @@ impl Checker<'_> {
         }
         if name == "assertEqual" && text && !bytes_pair {
             if shadowed("assertMultiLineEqual") {
-                return Err(self.object_runtime_export("custom unittest text comparator", call));
+                return Err(self.unsupported_builtin("custom unittest text comparator", call));
             }
             if self
                 .bundled_case_method_owner(class, "assertMultiLineEqual")
@@ -255,12 +255,12 @@ impl Checker<'_> {
                 // Bind assertEqual's arguments before looking up the user's comparator.
                 // A mixed-type pair can select a different equality function altogether.
                 if !matches!(right_type, Some(Type::Str | Type::StrLiteral(_))) {
-                    return Err(self.object_runtime_export("custom unittest text comparator", call));
+                    return Err(self.unsupported_builtin("custom unittest text comparator", call));
                 }
                 let base = self
                     .bundled_case_method_owner(class, "_assertOptionalTextEqual")
                     .ok_or_else(|| {
-                        self.object_runtime_export("custom unittest text comparator", call)
+                        self.unsupported_builtin("custom unittest text comparator", call)
                     })?;
                 let method = self.classes.methods[base]["_assertOptionalTextEqual"].clone();
                 let receiver = self.coerce(receiver.clone(), Type::Class(base), call)?;

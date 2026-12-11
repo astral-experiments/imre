@@ -4,7 +4,6 @@
 use super::super::records::{RecordDescriptor, allocate_record};
 use super::*;
 use crate::StrOwner;
-use crate::objects::MemoryText;
 use crate::objects::{bytes::native_size, c_int, exceptions::string_repr};
 use num_traits::ToPrimitive;
 
@@ -96,9 +95,7 @@ impl TextMemory {
         Ok(())
     }
 
-    /// Keep the single, fallible UTF-8 allocation for ordinary strings, and preserve
-    /// every code point when an unpaired surrogate precludes UTF-8.
-    fn snapshot(data: &[u32]) -> Result<MemoryText> {
+    fn text(data: &[u32]) -> Result<Str> {
         let scalars = || data.iter().copied().map(char::from_u32);
         let bytes = scalars().try_fold(0, |length, ch| Some(length + ch?.len_utf8()));
         if let Some(bytes) = bytes {
@@ -106,24 +103,12 @@ impl TextMemory {
             text.try_reserve_exact(bytes)
                 .map_err(|_| Error::allocation())?;
             text.extend(scalars().flatten());
-            Ok(MemoryText::Utf8(Str::from(text)))
+            Ok(Str::from(text))
         } else {
-            let mut points = Vec::new();
-            points
-                .try_reserve_exact(data.len())
-                .map_err(|_| Error::allocation())?;
-            points.extend_from_slice(data);
-            Ok(MemoryText::Surrogates(points))
-        }
-    }
-
-    fn text(data: &[u32]) -> Result<Str> {
-        match Self::snapshot(data)? {
-            MemoryText::Utf8(text) => Ok(text),
-            MemoryText::Surrogates(_) => Err(Error::new(
+            Err(Error::new(
                 Kind::UnicodeError,
                 "surrogate in a scalar-only text result",
-            )),
+            ))
         }
     }
 
@@ -204,36 +189,6 @@ impl FileState {
         .into_object())
     }
 
-    pub(in crate::objects) fn write_string_io_points(&mut self, points: &[u32]) -> Result<()> {
-        self.text_memory()?.write_points(points.iter().copied())
-    }
-
-    /// Restore already-translated code points without changing decoder history or position.
-    pub(in crate::objects) fn replace_string_io_points(
-        &mut self,
-        points: impl Iterator<Item = u32> + Clone,
-    ) -> Result<()> {
-        let data = &mut self.text_memory()?.data;
-        data.try_reserve(points.clone().count().saturating_sub(data.len()))
-            .map_err(|_| Error::allocation())?;
-        data.clear();
-        data.extend(points);
-        Ok(())
-    }
-
-    pub(in crate::objects) fn string_io_points(&mut self) -> Result<MemoryText> {
-        TextMemory::snapshot(&self.text_memory()?.data)
-    }
-
-    pub(in crate::objects) fn read_string_io_points(
-        &mut self,
-        size: Option<usize>,
-        line: bool,
-    ) -> Result<MemoryText> {
-        self.text_memory()?
-            .read_with(size, line, TextMemory::snapshot)
-    }
-
     pub(in crate::objects) fn read_string_io(
         &mut self,
         size: Option<usize>,
@@ -283,16 +238,6 @@ impl FileState {
         };
         m.data.truncate(n);
         Ok(n)
-    }
-
-    pub(in crate::objects) fn string_io_newline(&mut self) -> Result<Option<&'static str>> {
-        Ok(match self.text_memory()?.newline {
-            Newline::Universal => None,
-            Newline::Preserve => Some(""),
-            Newline::Lf => Some("\n"),
-            Newline::Cr => Some("\r"),
-            Newline::CrLf => Some("\r\n"),
-        })
     }
 
     pub(in crate::objects) fn string_io_newlines(&mut self) -> Result<u8> {

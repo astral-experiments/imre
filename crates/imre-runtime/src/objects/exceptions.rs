@@ -8,7 +8,8 @@
 use crate::StrOwner;
 mod arguments;
 mod imports;
-pub(crate) use imports::{import_suggestion, keyword_suggestion};
+mod traceback;
+pub(crate) use imports::keyword_suggestion;
 pub(super) use imports::{imre_exception_field_repr, type_name as word_type_name};
 mod tree;
 pub(super) use tree::append_tree_entries;
@@ -28,21 +29,13 @@ use super::{Object, Storage, StorageCell, Str, fail, object};
 mod os;
 pub(super) use os::Filename;
 
-#[derive(Clone, Debug)]
-pub(crate) struct OsErrorArgs {
-    pub(crate) errno: i64,
-    pub(crate) description: String,
-    /// Both path fields are available when the native exception contains text paths or no paths.
-    pub(crate) text_paths: Option<[Option<String>; 2]>,
-}
-
 /// Borrow the codec name, input and half-open range retained by a native Unicode error.
+#[cfg(test)]
 pub(crate) struct CodecErrorArgs<'a, T> {
     pub(crate) encoding: &'a str,
     pub(crate) object: T,
     pub(crate) start: i64,
     pub(crate) end: i64,
-    pub(crate) reason: &'a str,
 }
 
 #[repr(C)]
@@ -593,8 +586,8 @@ impl Error {
         self.kind == kind
     }
 
-    /// Preserve the native parser's description, complete document, and character offset
-    /// when constructing a fresh boxed decoder's Python exception.
+    /// Read the parser's description, document, and character offset.
+    #[cfg(test)]
     pub(crate) fn json_decode_fields(&self) -> Option<(&str, &str, usize)> {
         match &self.payload {
             Some(Payload::Json(error)) => Some((&error.msg, &error.doc, error.pos)),
@@ -687,6 +680,7 @@ impl Error {
         Self::new(Kind::IndexError, "list index out of range")
     }
 
+    #[cfg(test)]
     pub(crate) fn decode_args(&self) -> Option<CodecErrorArgs<'_, &[u8]>> {
         self.codec_args(Kind::UnicodeDecodeError, 8, |word| {
             // SAFETY: codec_args checked the bytes tag and self retains the object.
@@ -694,11 +688,7 @@ impl Error {
         })
     }
 
-    // The boxed encoder already has the original Python string, including its subclass.
-    pub(crate) fn encode_args(&self) -> Option<CodecErrorArgs<'_, ()>> {
-        self.codec_args(Kind::UnicodeEncodeError, 3, |_| ())
-    }
-
+    #[cfg(test)]
     fn codec_args<T>(
         &self,
         kind: Kind,
@@ -723,13 +713,11 @@ impl Error {
                 object: input(object.word),
                 start: crate::Int::borrow(start.word).to_i64()?,
                 end: crate::Int::borrow(end.word).to_i64()?,
-                reason: (&*(reason.word as *const Str)).as_str(),
             })
         }
     }
 
-    /// Copy the two original OS arguments when transferring a kernel error to boxed Python.
-    pub(crate) fn os_args(&self) -> Option<OsErrorArgs> {
+    pub(crate) fn os_errno(&self) -> Option<i64> {
         if !self.kind.matches(Kind::OSError) {
             return None;
         }
@@ -742,36 +730,8 @@ impl Error {
         if code.kind.raw() != 2 || description.kind.raw() != 3 {
             return None;
         }
-        let text_path = |path: Option<&Filename>| match path {
-            Some(Filename::Str(path)) => Some(Some(path.to_string())),
-            None => Some(None),
-            Some(_) => None,
-        };
-        let paths = arguments.os_paths.as_deref();
-        let first = text_path(paths.map(|paths| &paths.first));
-        let second = text_path(paths.and_then(|paths| paths.second.as_ref()));
-        // SAFETY: both owned argument words have the verified integer and string kinds.
-        unsafe {
-            Some(OsErrorArgs {
-                errno: crate::Int::borrow(code.word).to_i64()?,
-                description: (&*(description.word as *const Str)).to_string(),
-                text_paths: first.zip(second).map(|(first, second)| [first, second]),
-            })
-        }
-    }
-
-    /// Preserve the native exception class and its formatted Python message.
-    pub(crate) fn into_parts(self) -> (&'static str, Rendered) {
-        let kind = match self.kind {
-            Kind::BadGzipFile => "gzip.BadGzipFile",
-            Kind::ZstdError => "compression.zstd.ZstdError",
-            Kind::ZlibError => "zlib.error",
-            kind => kind.name(),
-        };
-        let error = self.into_object();
-        // SAFETY: the local owner keeps the exception payload alive throughout the read.
-        let message = unsafe { error.0.with(Storage::exception_message) };
-        (kind, message)
+        // SAFETY: the checked code argument is an owned integer.
+        unsafe { crate::Int::borrow(code.word).to_i64() }
     }
 
     /// Copytree aggregates only OS failures; language errors still escape intact.
@@ -2798,7 +2758,7 @@ fn write_exception_chain(exception: crate::ObjectOwner) {
             let _ = writeln!(diagnostic, "\n{separator}\n");
         }
         if let Some(origins) = origins {
-            crate::dynamic::write_raise_origins(&origins, &mut *diagnostic);
+            traceback::write_raise_origins(&origins, &mut *diagnostic);
         }
         if let Some(hint) = suggestion {
             let _ = writeln!(diagnostic, "{name}: {message}. Did you mean: '{hint}'?");

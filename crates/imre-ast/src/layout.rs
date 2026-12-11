@@ -23,7 +23,6 @@ pub struct InterpreterLayout {
     pub prefix: PathBuf,
     pub base_executable: PathBuf,
     pub base_prefix: PathBuf,
-    pub stdlib_archive: PathBuf,
     pub venv_system_site: Option<bool>,
     pub version: String,
 }
@@ -55,7 +54,6 @@ impl InterpreterLayout {
         let mut prefix = installation_prefix(directory);
         let mut base_prefix = prefix.clone();
         let mut base_executable = executable.to_owned();
-        let mut stdlib_archive = executable.with_file_name("imre-stdlib.zip");
         let mut venv_system_site = None;
         if let Some(cfg) = Self::venv_config(executable) {
             prefix = cfg.parent().expect("configuration directory").to_owned();
@@ -93,7 +91,6 @@ impl InterpreterLayout {
             } else {
                 physical
             };
-            stdlib_archive = base_binary.with_file_name("imre-stdlib.zip");
             if home.is_some() {
                 base_executable = base_binary;
             }
@@ -116,7 +113,6 @@ impl InterpreterLayout {
             prefix,
             base_prefix,
             base_executable,
-            stdlib_archive,
             venv_system_site,
             version: format!("{}.{}", python_version.0, python_version.1),
         })

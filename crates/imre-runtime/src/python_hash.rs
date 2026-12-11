@@ -9,13 +9,8 @@ use siphasher::sip::SipHasher13;
 
 use crate::Int;
 
-pub(crate) const ALGORITHM: &str = "siphash13";
-pub(crate) const HASH_BITS: u32 = u64::BITS;
-pub(crate) const SEED_BITS: u32 = 128;
-pub(crate) const CUTOFF: u32 = 0;
 pub(crate) const MODULUS: i64 = (1_i64 << 61) - 1;
 pub(crate) const INF: i64 = 314_159;
-pub(crate) const IMAG: i64 = 1_000_003;
 
 static HASHER: OnceLock<(SipHasher13, bool)> = OnceLock::new();
 
@@ -53,11 +48,6 @@ pub(crate) fn initialize(isolated: bool) -> &'static SipHasher13 {
         }
         (SipHasher13::new_with_key(&key), randomized)
     }).0
-}
-
-/// Report whether the seed used to initialize the process hash function was nonzero or random.
-pub(crate) fn randomized() -> bool {
-    HASHER.get().is_none_or(|(_, randomized)| *randomized)
 }
 
 fn normalized(hash: u64) -> i64 {

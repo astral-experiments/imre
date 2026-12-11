@@ -4,12 +4,6 @@
 #[cfg(target_os = "linux")]
 mod copy_range;
 mod credentials;
-pub(crate) use credentials::{
-    credential_id, getegid, geteuid, getgid, getgroups, getuid, max_groups, setgroups, setregid,
-    setreuid,
-};
-#[cfg(target_os = "linux")]
-pub(crate) use credentials::{getresgid, getresuid, setresgid, setresuid};
 
 use super::exceptions::{Error, Filename, Kind, Result, finish};
 use super::files::{errno_error, errno_with_filenames};
@@ -21,61 +15,14 @@ use std::io;
 use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
 
 pub(super) mod links;
-pub(crate) mod scandir;
 pub(super) mod stat_result;
-pub(crate) use links::{link_at, readlink_at, symlink_at};
-pub(crate) use stat_result::float_seconds;
-
-/// Sample the POSIX process and waited-for child CPU clocks, in seconds.
-#[cfg(unix)]
-pub(crate) fn times() -> Result<[f64; 5]> {
-    // SAFETY: _SC_CLK_TCK is a parameterless sysconf query.
-    let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-    if ticks < 1 {
-        return Err(Error::new(
-            Kind::RuntimeError,
-            "cannot read ticks_per_second",
-        ));
-    }
-    let mut process = std::mem::MaybeUninit::<libc::tms>::uninit();
-    // SAFETY: times writes a tms on success. Clear this thread's errno before
-    // sampling because an elapsed clock_t can wrap to the error sentinel.
-    let elapsed = unsafe {
-        #[cfg(target_os = "linux")]
-        {
-            *libc::__errno_location() = 0;
-        }
-        #[cfg(target_vendor = "apple")]
-        {
-            *libc::__error() = 0;
-        }
-        #[cfg(target_os = "android")]
-        {
-            *libc::__errno() = 0;
-        }
-        libc::times(process.as_mut_ptr())
-    };
-    if elapsed == !0 {
-        return Err(errno_error(io::Error::last_os_error()));
-    }
-    // SAFETY: times initialized the four counters.
-    let process = unsafe { process.assume_init() };
-    Ok([
-        process.tms_utime,
-        process.tms_stime,
-        process.tms_cutime,
-        process.tms_cstime,
-        elapsed,
-    ]
-    .map(|count| count as f64 / ticks as f64))
-}
 
 #[unsafe(no_mangle)]
 pub extern "C" fn imre_os_getpid() -> usize {
     Int::from_usize(std::process::id() as usize).into_raw()
 }
 
-/// The target's primary or alternate separator, shared by typed and boxed imports.
+/// The target's primary or alternate separator.
 pub(crate) fn os_separator(alternate: bool) -> Option<&'static str> {
     match (cfg!(windows), alternate) {
         (false, true) => None,
@@ -157,38 +104,21 @@ macro_rules! descriptor_constants {
         $(#[unsafe(no_mangle)]
         pub static $name: usize = ((libc::$flag as usize) << 1) | 1;)*
     };
-    ($names:ident: $ty:ty; $($name:ident = $flag:ident),* $(,)?) => {
-        descriptor_constants! { $($name = $flag),* }
-        pub(crate) const $names: &[(&str, $ty)] = &[$((stringify!($flag), libc::$flag)),*];
-    };
-    ($lookup:ident -> $ty:ty; $($name:ident = $flag:ident),* $(,)?) => {
-        descriptor_constants! { $($name = $flag),* }
-        pub(crate) fn $lookup(name: &str) -> Option<$ty> {
-            match name {
-                $(stringify!($flag) => Some(libc::$flag),)*
-                _ => None,
-            }
-        }
-    };
 }
-descriptor_constants! { DESCRIPTOR_CONSTANTS: i32;
-    imre_os_f_ok = F_OK, imre_os_r_ok = R_OK, imre_os_w_ok = W_OK, imre_os_x_ok = X_OK,
+
+descriptor_constants! {
     imre_os_wnohang = WNOHANG,
     imre_os_o_rdonly = O_RDONLY, imre_os_o_wronly = O_WRONLY, imre_os_o_rdwr = O_RDWR,
     imre_os_o_append = O_APPEND, imre_os_o_creat = O_CREAT, imre_os_o_excl = O_EXCL,
     imre_os_o_trunc = O_TRUNC, imre_os_o_cloexec = O_CLOEXEC, imre_os_o_directory = O_DIRECTORY,
     imre_os_o_nofollow = O_NOFOLLOW, imre_os_o_nonblock = O_NONBLOCK,
     imre_os_seek_data = SEEK_DATA, imre_os_seek_hole = SEEK_HOLE,
-}
-// os defines the standard seek origins itself; POSIX only publishes the other flags.
-descriptor_constants! { SEEK_ORIGINS: i32;
     imre_os_seek_set = SEEK_SET, imre_os_seek_cur = SEEK_CUR, imre_os_seek_end = SEEK_END,
 }
-// The Linux posix initializer installs these flags in the live module dictionary.
 #[cfg(target_os = "linux")]
 descriptor_constants! { imre_os_o_path = O_PATH, imre_os_o_tmpfile = O_TMPFILE, imre_os_o_noctty = O_NOCTTY }
 
-descriptor_constants! { poll_constant -> i16;
+descriptor_constants! {
     imre_os_pollin = POLLIN, imre_os_pollpri = POLLPRI, imre_os_pollout = POLLOUT,
     imre_os_pollerr = POLLERR, imre_os_pollhup = POLLHUP, imre_os_pollnval = POLLNVAL,
 }
@@ -388,16 +318,6 @@ pub unsafe extern "C" fn imre_os_lseek(fd: usize, position: usize, whence: usize
     )
 }
 
-/// Set an open file's length without changing its offset or taking ownership.
-pub(crate) fn truncate(fd: i32, length: i64) -> io::Result<()> {
-    // SAFETY: ftruncate takes two integers and retains no pointers or descriptor ownership.
-    if unsafe { libc::ftruncate(fd, length) } < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
-
 /// Seek on the open file description shared by the descriptor and its duplicates.
 pub(crate) fn seek(fd: i32, position: i64, whence: i32) -> Result<i64> {
     // SAFETY: lseek takes integer values and retains no pointers.
@@ -415,39 +335,6 @@ pub extern "C" fn imre_os_close(fd: usize) {
     finish(c_int(fd).and_then(close), ());
 }
 
-/// Open a caller-owned process descriptor with the kernel's close-on-exec guarantee.
-#[cfg(target_os = "linux")]
-pub(crate) fn pidfd_open(pid: libc::pid_t, flags: u32) -> Result<libc::c_int> {
-    // SAFETY: pidfd_open takes only integer arguments and returns an fd or -1.
-    checked(unsafe { libc::syscall(libc::SYS_pidfd_open, pid, flags) } as libc::c_int)
-}
-
-/// Return the process group selected by the kernel for this PID.
-#[cfg(unix)]
-pub(crate) fn getpgid(pid: libc::pid_t) -> Result<libc::pid_t> {
-    // SAFETY: getpgid takes a process ID and retains no pointers.
-    checked(unsafe { libc::getpgid(pid) })
-}
-
-/// Set a process group, preserving the kernel's membership and permission checks.
-#[cfg(unix)]
-pub(crate) fn setpgid(pid: libc::pid_t, group: libc::pid_t) -> Result<()> {
-    // SAFETY: setpgid accepts two integers and reports failures through errno.
-    checked(unsafe { libc::setpgid(pid, group) }).map(|_| ())
-}
-
-/// Read the kernel session ID without changing the caller's process state.
-pub(crate) fn getsid(pid: libc::pid_t) -> Result<libc::pid_t> {
-    // SAFETY: getsid accepts any pid_t and retains no pointers.
-    checked(unsafe { libc::getsid(pid) })
-}
-
-/// Send a signal to a POSIX process or process group, including signal zero's existence check.
-pub(crate) fn kill(pid: libc::pid_t, signal: libc::c_int) -> Result<()> {
-    // SAFETY: kill takes only integers and reports failure through errno.
-    checked(unsafe { libc::kill(pid, signal) }).map(|_| ())
-}
-
 /// Wait once, leaving a zero PID when WNOHANG finds no reportable state.
 pub(crate) fn waitid(
     idtype: libc::idtype_t,
@@ -463,58 +350,10 @@ pub(crate) fn waitid(
     Ok(unsafe { info.assume_init() })
 }
 
-/// Wait for a child independently of Popen and return its unmodified POSIX status.
-pub(crate) fn waitpid<E: From<Error>>(
-    pid: libc::pid_t,
-    options: libc::c_int,
-    mut dispatch: impl FnMut() -> std::result::Result<(), E>,
-) -> std::result::Result<[i32; 2], E> {
-    let mut status = 0;
-    loop {
-        // SAFETY: waitpid writes to the given status slot and retains no pointer.
-        let child = unsafe { libc::waitpid(pid, &mut status, options) };
-        if child >= 0 {
-            return Ok([child, status]);
-        }
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted {
-            return Err(errno_error(error).into());
-        }
-        dispatch()?;
-    }
-}
-
-/// Apply a POSIX lock relative to the borrowed descriptor's current position.
-#[cfg(target_os = "linux")]
-pub(crate) fn lockf(fd: i32, command: i32, length: libc::off_t) -> io::Result<()> {
-    // SAFETY: lockf takes only integers and retains no pointers or descriptor ownership.
-    if unsafe { libc::lockf(fd, command, length) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
 /// Close the descriptor once, including when the kernel reports an interrupt.
 pub(crate) fn close(fd: i32) -> Result<()> {
     // SAFETY: close accepts any descriptor number, including an invalid one.
     checked(unsafe { libc::close(fd) }).map(|_| ())
-}
-
-/// Close the descriptors in `[low, high)`, ignoring individual close errors.
-pub(crate) fn close_range(low: i32, high: i32) {
-    let low = low.max(0);
-    if low >= high {
-        return;
-    }
-    #[cfg(target_os = "linux")]
-    // SAFETY: the syscall accepts descriptor numbers with an inclusive upper bound.
-    if unsafe { libc::syscall(libc::SYS_close_range, low as u32, (high - 1) as u32, 0) } == 0 {
-        return;
-    }
-    for fd in low..high {
-        // SAFETY: close accepts any descriptor number. Retrying could close a reused fd.
-        unsafe { libc::close(fd) };
-    }
 }
 
 /// Duplicate the open file description with close-on-exec already set.
@@ -605,102 +444,38 @@ fn transfer<E: From<Error>>(
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) enum RangeTransfer {
-    CopyFileRange,
-    Splice(u32),
-}
-
-#[cfg(target_os = "linux")]
-impl RangeTransfer {
-    /// Transfer between borrowed descriptors, dispatching signals before retrying an interrupted syscall.
-    pub(crate) fn run<E: From<Error>>(
-        self,
-        src: i32,
-        dst: i32,
-        count: usize,
-        mut offset_src: Option<i64>,
-        mut offset_dst: Option<i64>,
-        dispatch: impl FnMut() -> std::result::Result<(), E>,
-    ) -> std::result::Result<usize, E> {
-        let (syscall, flags) = match self {
-            Self::CopyFileRange => (libc::SYS_copy_file_range, 0),
-            Self::Splice(flags) => (libc::SYS_splice, flags),
-        };
-        let offset_src = offset_src
-            .as_mut()
-            .map_or(std::ptr::null_mut(), std::ptr::from_mut);
-        let offset_dst = offset_dst
-            .as_mut()
-            .map_or(std::ptr::null_mut(), std::ptr::from_mut);
-        transfer(
-            || {
-                // SAFETY: each non-null pointer refers to a distinct, live, writable Linux loff_t.
-                let copied = unsafe {
-                    libc::syscall(syscall, src, offset_src, dst, offset_dst, count, flags)
-                };
-                transferred(copied as isize)
-            },
-            dispatch,
-        )
-    }
-}
-
-/// Copy through the kernel, borrowing both descriptors and any explicit input offset.
-#[cfg(target_os = "linux")]
-pub(crate) fn sendfile<E: From<Error>, F: std::os::fd::AsRawFd>(
-    mut out_fd: impl FnMut() -> Result<F>,
-    in_fd: i32,
-    mut offset: Option<libc::off_t>,
-    count: isize,
+pub(super) fn copy_file_range<E: From<Error>>(
+    src: i32,
+    dst: i32,
+    count: usize,
+    mut offset_src: Option<i64>,
+    mut offset_dst: Option<i64>,
     dispatch: impl FnMut() -> std::result::Result<(), E>,
 ) -> std::result::Result<usize, E> {
-    crate::initialize_io();
-    let offset = offset
+    let offset_src = offset_src
         .as_mut()
         .map_or(std::ptr::null_mut(), std::ptr::from_mut);
-    // SAFETY: a non-null offset points to our live, writable off_t throughout the call.
-    // The kernel validates the raw descriptors and receives the count as size_t.
+    let offset_dst = offset_dst
+        .as_mut()
+        .map_or(std::ptr::null_mut(), std::ptr::from_mut);
     transfer(
         || {
-            let output = out_fd()?;
-            // SAFETY: output stays live for the syscall; offset is null or points to our off_t.
-            transferred(unsafe {
-                libc::sendfile(output.as_raw_fd(), in_fd, offset, count as usize)
-            })
+            // SAFETY: each non-null pointer refers to a distinct, live, writable Linux loff_t.
+            let copied = unsafe {
+                libc::syscall(
+                    libc::SYS_copy_file_range,
+                    src,
+                    offset_src,
+                    dst,
+                    offset_dst,
+                    count,
+                    0u32,
+                )
+            };
+            transferred(copied as isize)
         },
         dispatch,
     )
-}
-
-/// Issue getrandom even for an empty request, returning any successful short read.
-#[cfg(target_os = "linux")]
-pub(crate) fn getrandom<E: From<Error>>(
-    size: isize,
-    flags: i32,
-    dispatch: impl FnMut() -> std::result::Result<(), E>,
-) -> std::result::Result<Vec<u8>, E> {
-    let length = usize::try_from(size)
-        .map_err(|_| errno_error(io::Error::from_raw_os_error(libc::EINVAL)))?;
-    if length > crate::MAX_BYTES_LEN {
-        return Err(Error::memory_error().into());
-    }
-    let mut bytes = Vec::<u8>::new();
-    bytes
-        .try_reserve_exact(length)
-        .map_err(|_| Error::memory_error())?;
-    let count = transfer(
-        || {
-            // SAFETY: the kernel writes at most length bytes into the reserved buffer.
-            let count =
-                unsafe { libc::syscall(libc::SYS_getrandom, bytes.as_mut_ptr(), length, flags) };
-            transferred(count as isize)
-        },
-        dispatch,
-    )?;
-    // SAFETY: a successful return reports exactly the number of bytes the kernel initialized.
-    unsafe { bytes.set_len(count) };
-    crate::compact_bytes(&mut bytes);
-    Ok(bytes)
 }
 
 /// Read from the shared file position, or leave it untouched when given an offset.
@@ -744,27 +519,6 @@ pub(crate) fn read<E: From<Error>>(
     unsafe { bytes.set_len(count) };
     crate::compact_bytes(&mut bytes);
     Ok(bytes)
-}
-
-/// Read directly into an exported buffer. An interrupted call needs signal dispatch before retry.
-pub(crate) fn try_readinto(fd: i32, dst: &mut [u8]) -> Result<Option<usize>> {
-    let length = dst.len();
-    #[cfg(target_os = "macos")]
-    let length = length.min(i32::MAX as usize);
-    // SAFETY: read writes at most length bytes into the borrowed slice and retains no pointer.
-    transferred(unsafe { libc::read(fd, dst.as_mut_ptr().cast(), length) })
-}
-
-/// Read directly into a byte vector's uninitialized spare capacity.
-pub(crate) fn try_read_spare(
-    fd: i32,
-    dst: &mut [std::mem::MaybeUninit<u8>],
-) -> Result<Option<usize>> {
-    let length = dst.len();
-    #[cfg(target_os = "macos")]
-    let length = length.min(i32::MAX as usize);
-    // SAFETY: read initializes at most length bytes and does not retain the spare-capacity pointer.
-    transferred(unsafe { libc::read(fd, dst.as_mut_ptr().cast(), length) })
 }
 
 /// Attempt one write, returning None if a pending signal must be dispatched.
@@ -914,18 +668,6 @@ pub(crate) fn openpty() -> Result<[i32; 2]> {
     Ok(pair.map(OwnedFd::into_raw_fd))
 }
 
-/// Open a non-inheritable PTY master.
-#[cfg(target_os = "linux")]
-pub(crate) fn posix_openpt(flags: i32) -> Result<i32> {
-    use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
-    // SAFETY: posix_openpt takes integer flags and transfers a new descriptor on success.
-    let fd = checked(unsafe { libc::posix_openpt(flags | libc::O_CLOEXEC) })?;
-    // SAFETY: checked success gives us sole ownership of the open master.
-    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    INHERITABLE.update(fd.as_raw_fd(), false)?;
-    Ok(fd.into_raw_fd())
-}
-
 /// Return both descriptors after establishing the requested flags on each end.
 pub(crate) fn pipe(flags: libc::c_int) -> Result<[i32; 2]> {
     let mut fds = [-1; 2];
@@ -972,30 +714,6 @@ pub(crate) fn tcgetpgrp(fd: i32) -> Result<libc::pid_t> {
 pub(crate) fn tcsetpgrp(fd: i32, pgid: libc::pid_t) -> Result<()> {
     // SAFETY: tcsetpgrp takes two integers and reports failures through errno.
     checked(unsafe { libc::tcsetpgrp(fd, pgid) }).map(|_| ())
-}
-
-/// Resolve a terminal descriptor with Linux's reentrant, caller-buffer interface.
-#[cfg(target_os = "linux")]
-pub(crate) fn ttyname(fd: i32) -> Result<Vec<u8>> {
-    // SAFETY: this sysconf selector takes no pointers.
-    let size = unsafe { libc::sysconf(libc::_SC_TTY_NAME_MAX) };
-    if size == -1 {
-        return Err(errno_error(io::Error::last_os_error()));
-    }
-    let mut bytes = Vec::<u8>::new();
-    bytes
-        .try_reserve_exact(size as usize)
-        .map_err(|_| Error::memory_error())?;
-    bytes.resize(size as usize, 0);
-    // SAFETY: libc checks the borrowed fd and writes at most the supplied buffer length.
-    let status = unsafe { libc::ttyname_r(fd, bytes.as_mut_ptr().cast(), bytes.len()) };
-    if status != 0 {
-        return Err(errno_error(io::Error::from_raw_os_error(status)));
-    }
-    // SAFETY: ttyname_r NUL-terminates the returned device name on success.
-    let name = unsafe { CStr::from_ptr(bytes.as_ptr().cast()) };
-    bytes.truncate(name.to_bytes().len());
-    Ok(bytes)
 }
 
 /// Return the raw slave pathname supplied by the Linux PTY interface.
@@ -1165,39 +883,4 @@ pub extern "C" fn imre_os_set_inheritable(fd: usize, value: usize) {
         c_int(fd).and_then(|fd| INHERITABLE.update(fd, c_int(value)? != 0)),
         (),
     );
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::process::{Command, Stdio};
-
-    #[test]
-    fn waitpid_observes_a_live_child_and_reaps_its_raw_exit_status() {
-        let mut child = Command::new("/bin/sh")
-            .args(["-c", "read release; exit 37"])
-            .stdin(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let pid = child.id() as libc::pid_t;
-        let dispatch = || Ok::<(), Error>(());
-        let early = waitpid(pid, libc::WNOHANG, dispatch);
-        // Closing the only writer guarantees the shell can finish even if an assertion fails.
-        drop(child.stdin.take());
-        let exited = waitpid(pid, 0, dispatch);
-        let already_reaped = waitpid(pid, libc::WNOHANG, dispatch);
-        // Reap through the owning handle if the runtime failed to do so.
-        let cleanup = child.wait();
-
-        assert_eq!(early.map_err(|error| error.into_parts().0).unwrap(), [0, 0]);
-        assert_eq!(
-            exited.map_err(|error| error.into_parts().0).unwrap(),
-            [pid, 37 << 8]
-        );
-        assert_eq!(
-            already_reaped.unwrap_err().into_parts().0,
-            "ChildProcessError"
-        );
-        assert_eq!(cleanup.unwrap_err().raw_os_error(), Some(libc::ECHILD));
-    }
 }

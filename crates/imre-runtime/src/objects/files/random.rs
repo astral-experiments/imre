@@ -22,30 +22,6 @@ pub(crate) struct Random<F = File> {
 }
 
 impl FileState {
-    pub(crate) fn random_peek(&mut self) -> Result<Bytes> {
-        self.check_random_reentry()?;
-        let Some(Stream::Random(file)) = &mut self.stream else {
-            return Err(Error::new(Kind::ValueError, "peek of closed file"));
-        };
-        file.peek()
-    }
-
-    /// Return buffered bytes or make one read through the retained anonymous file.
-    pub(crate) fn random_read_once(&mut self, size: Option<usize>) -> Result<Bytes> {
-        self.check_random_reentry()?;
-        let Some(Stream::Random(file)) = &mut self.stream else {
-            return Err(Error::new(Kind::ValueError, "read of closed file"));
-        };
-        let size = file.read_once_size(size);
-        let mut data = Vec::new();
-        data.try_reserve_exact(size)
-            .map_err(|_| Error::allocation())?;
-        data.resize(size, 0);
-        let count = file.read_once(&mut data).map_err(errno_error)?;
-        data.truncate(count);
-        Ok(data)
-    }
-
     /// A size object's index method can call back into the same buffered stream.
     pub(crate) fn check_random_reentry(&self) -> Result<()> {
         if let Some(Stream::Random(file)) = &self.stream
@@ -58,41 +34,9 @@ impl FileState {
         }
         Ok(())
     }
-
-    /// Flush and rewind to the logical cursor before converting the optional Python size.
-    pub(crate) fn begin_random_truncate(&mut self, name: Option<String>) -> Result<()> {
-        let Some(Stream::Random(file)) = &mut self.stream else {
-            return Err(Error::new(Kind::ValueError, "truncate of closed file"));
-        };
-        file.flush().map_err(errno_error)?;
-        file.truncating_name = name;
-        Ok(())
-    }
-
-    /// Release the reentrancy guard even if size conversion failed. A resize preserves the cursor.
-    pub(crate) fn finish_random_truncate(&mut self, size: Option<i64>) -> Result<()> {
-        let Some(Stream::Random(file)) = &mut self.stream else {
-            return Err(Error::new(Kind::ValueError, "truncate of closed file"));
-        };
-        file.truncating_name = None;
-        if let Some(size) = size {
-            let size = u64::try_from(size)
-                .map_err(|_| errno_error(io::Error::from_raw_os_error(libc::EINVAL)))?;
-            file.file.set_len(size).map_err(errno_error)?;
-        }
-        Ok(())
-    }
 }
 
-impl<F> Random<F> {
-    pub(crate) fn last_raw_pos(&self) -> usize {
-        if self.dirty.is_some() || self.read_end != 0 {
-            self.raw_pos
-        } else {
-            self.flushed_raw_pos
-        }
-    }
-}
+impl<F> Random<F> {}
 
 impl<F: Read + Write + Seek> Random<F> {
     pub(crate) fn new(file: F, capacity: usize) -> Result<Self> {
@@ -266,38 +210,6 @@ impl<F: Read + Write + Seek> Random<F> {
             offset += n;
         }
         Ok(offset)
-    }
-
-    /// BufferedRandom synchronizes pending writes and refills from its logical cursor.
-    pub(crate) fn peek(&mut self) -> Result<Bytes> {
-        self.flush().map_err(errno_error)?;
-        super::peek_bytes(self)
-    }
-
-    /// A read1 with read-ahead returns only the buffered prefix, regardless of the limit.
-    pub(crate) fn read_once_size(&self, limit: Option<usize>) -> usize {
-        let size = limit.unwrap_or(self.buffer.len());
-        if self.pos < self.read_end {
-            size.min(self.read_end - self.pos)
-        } else {
-            size
-        }
-    }
-
-    /// Read buffered data or issue a single raw read without reading ahead.
-    pub(crate) fn read_once(&mut self, dest: &mut [u8]) -> io::Result<usize> {
-        if dest.is_empty() {
-            return Ok(0);
-        }
-        if self.pos < self.read_end {
-            let count = dest.len().min(self.read_end - self.pos);
-            dest[..count].copy_from_slice(&self.buffer[self.pos..self.pos + count]);
-            self.pos += count;
-            Ok(count)
-        } else {
-            self.flush()?;
-            self.file.read(dest)
-        }
     }
 
     pub(super) fn readline(&mut self) -> Result<Bytes> {

@@ -227,16 +227,6 @@ fn inspect(
             Statement::Expr(value) | Statement::Return(value) => {
                 inspect_expression(value, candidates, producers);
             }
-            Statement::Match(_, cases) => {
-                statement.operands(|value| inspect_expression(value, candidates, producers));
-                for case in cases {
-                    for &slot in &case.captures {
-                        candidates[slot].eligible = false;
-                    }
-                    inspect(&case.body, candidates, producers, &mut HashSet::new());
-                }
-                fresh.clear();
-            }
             Statement::If(condition, yes, no) => {
                 inspect_expression(condition, candidates, producers);
                 inspect(yes, candidates, producers, fresh);
@@ -246,19 +236,6 @@ fn inspect(
                 inspect_expression(condition, candidates, producers);
                 inspect(body, candidates, producers, &mut HashSet::new());
                 inspect(orelse, candidates, producers, fresh);
-            }
-            Statement::With {
-                manager,
-                binding,
-                body,
-                ..
-            } => {
-                inspect_expression(manager, candidates, producers);
-                if let Some(binding) = binding {
-                    candidates[binding.entered].eligible = false;
-                    inspect(&binding.body, candidates, producers, fresh);
-                }
-                inspect(body, candidates, producers, fresh);
             }
             Statement::Scope { body, .. } => inspect(body, candidates, producers, fresh),
             Statement::Try {
@@ -282,11 +259,6 @@ fn inspect(
                     }
                 }
             }
-            Statement::ContainerFor(input) => {
-                candidates[input.target].eligible = false;
-                inspect_expression(&input.iterable, candidates, producers);
-                inspect(&input.body, candidates, producers, &mut HashSet::new());
-            }
             Statement::For {
                 target,
                 args,
@@ -301,10 +273,7 @@ fn inspect(
                 inspect(body, candidates, producers, &mut HashSet::new());
                 inspect(orelse, candidates, producers, fresh);
             }
-            Statement::Position(..)
-            | Statement::Break(_)
-            | Statement::Continue(_)
-            | Statement::Exhaust => {}
+            Statement::Break | Statement::Continue | Statement::Exhaust => {}
         }
     }
     for slot in introduced {

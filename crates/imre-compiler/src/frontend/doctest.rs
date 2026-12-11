@@ -132,9 +132,9 @@ impl Checker<'_> {
             ([], [kw]) if kw.arg.as_ref().is_some_and(|arg| arg == "module") => return Ok(None),
             _ => {
                 return Err(self.classified_error(
-                    Kind::ScopedObject,
+                    Kind::UnsupportedRepresentation,
                     call,
-                    "DocTestSuite options require the live Python suite",
+                    "unsupported DocTestSuite options. Pass only the module",
                 ));
             }
         }

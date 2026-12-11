@@ -44,13 +44,6 @@ impl ReturnCode {
         }
     }
 
-    pub(super) fn observed(self) -> Option<i32> {
-        match self {
-            Self::NoChild | Self::DeadState => None,
-            code => Some(code.kernel()),
-        }
-    }
-
     /// Synchronous run/call own a fresh Popen that never escapes to user code.
     pub(super) fn kernel(self) -> i32 {
         match self {
@@ -136,14 +129,6 @@ impl ChildControl {
         let mut state = self.state.lock().unwrap();
         state.refresh()?;
         Ok(state.status.clone())
-    }
-
-    /// Transfer an observation to a boxed Python owner's own returncode cache.
-    /// Another owner can still wait after a stop or an inconclusive error.
-    pub(super) fn take_observation(&self) -> Result<Option<ReturnCode>> {
-        let mut state = self.state.lock().unwrap();
-        state.refresh()?;
-        Ok(state.status.take())
     }
 
     /// Cleanup uses a distinct fallback only when it first observes a lost
@@ -259,28 +244,6 @@ mod tests {
         let observed = reaped_child();
         assert!(matches!(observed.poll(), Ok(Some(ReturnCode::NoChild))));
         assert_eq!(observed.poll_for_cleanup(), Some(ReturnCode::NoChild));
-    }
-
-    #[test]
-    fn transferring_a_child_exit_releases_the_pid_once() {
-        let child = Command::new("/bin/sh")
-            .args(["-c", "exit 37"])
-            .spawn()
-            .unwrap();
-        let control = ChildControl::new(LaunchedChild::Process(child));
-        let status =
-            control.wait_polling(None, || Ok::<_, Error>(()), ChildControl::take_observation);
-        assert_eq!(status.ok().flatten(), Some(ReturnCode::Small(37)));
-        assert_eq!(control.status(), None);
-        assert!(
-            control
-                .signal_after_poll(|| panic!("the PID was released"))
-                .is_ok()
-        );
-        assert_eq!(
-            control.take_observation().ok().flatten(),
-            Some(ReturnCode::NoChild)
-        );
     }
 
     #[test]

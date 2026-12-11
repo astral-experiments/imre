@@ -53,7 +53,7 @@ impl Checker<'_> {
                 .iter()
                 .any(|kw| matches!(kw.arg.as_deref(), None | Some("fileno")))
         {
-            return Err(self.object_builtin_error("socket.socket(fileno)", call));
+            return Err(self.unsupported_builtin("socket.socket(fileno)", call));
         }
         let params = [
             ("family", constant("af_inet")),
@@ -131,27 +131,11 @@ impl Checker<'_> {
                     ("value", int, None),
                 ],
             ),
-            "connect_ex" => return Err(self.scoped_builtin_error("socket.connect_ex", call)),
+            "connect_ex" => return Err(self.unsupported_builtin("socket.connect_ex", call)),
             "sendfile" => {
-                let mut args = vec![receiver];
-                for supplied in call.arguments.iter_source_order() {
-                    let value = supplied.value();
-                    let value = value.as_starred_expr().map_or(value, |star| &star.value);
-                    args.push(self.evaluated_argument(value)?);
-                }
-                return Ok(Expr {
-                    ty: Type::Int,
-                    kind: ExprKind::Builtin(
-                        Builtin::ObjectCall(
-                            ir::ObjectCall::SocketSendfile,
-                            self.module,
-                            call.range(),
-                        ),
-                        args,
-                    ),
-                });
+                return Err(self.unsupported_builtin("socket.sendfile", call));
             }
-            "detach" => return Err(self.object_builtin_error("socket.detach", call)),
+            "detach" => return Err(self.unsupported_builtin("socket.detach", call)),
             _ => return Err(error(self.source, call, "unsupported socket method")),
         };
         let params: Vec<_> = params

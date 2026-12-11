@@ -29,6 +29,9 @@ print(1000000000000000000000000000000000000000000000000000000000001)
     # Exceed the 128 KiB binary buffer CPython 3.14 uses for a pipe.
     "large": "print(" + repr("prefix\0" + "éλ🙂" * 32768 + "\0suffix") + ")\n"
     'for index in range(160):\n    print(index)\nprint("large output finished")\n',
+    "log_records": (Path(__file__).parent / "fixtures/logging/basic.py").read_text(encoding="utf-8"),
+    "timestamps": (Path(__file__).parent / "fixtures/logging/timestamps.py").read_text(encoding="utf-8"),
+    "streams_exit": (Path(__file__).parent / "fixtures/sys/streams_exit.py").read_text(encoding="utf-8"),
     "blocked_write": (Path(__file__).parent / "fixtures/sys/blocked_write.py").read_text(encoding="utf-8"),
     "print_errno": """import os
 import sys
@@ -421,6 +424,31 @@ def main() -> None:
                 command += build_flags
                 require_success(run(command), f"build {name} O{level}")
                 binaries[name] = str(binary)
+
+            expected = run([args.python, "-I", str(sources["log_records"])])
+            actual = run([binaries["log_records"]])
+            assert expected.returncode == actual.returncode == 0
+            same_output(actual.stdout, expected.stdout, "logging stdout")
+            same_output(actual.stderr, expected.stderr, "logging stderr")
+            for command in ([args.python, "-I", str(sources["timestamps"])], [binaries["timestamps"]]):
+                result = run(command)
+                assert result.returncode == 0 and not result.stdout
+                rows = result.stderr.splitlines()
+                assert len(rows) == 24
+                for row in rows:
+                    timestamps = row.split(b"|")
+                    assert len(timestamps) == 769 and not timestamps[-1]
+                    assert timestamps[0] and len(set(timestamps[:-1])) == 1
+            passed += 2
+
+            for mode in ("stdio", "catch", "none", "explicit", "number", "huge", "text",
+                         "empty", "bool", "raised", "class", "unicode", "negative"):
+                expected = run([args.python, "-I", str(sources["streams_exit"]), mode])
+                actual = run([binaries["streams_exit"], mode])
+                assert (actual.returncode, actual.stdout, actual.stderr) == (
+                    expected.returncode, expected.stdout, expected.stderr
+                ), (mode, expected, actual)
+                passed += 1
 
             for name in ["small", "large"]:
                 result = run([binaries[name]], input=b"")

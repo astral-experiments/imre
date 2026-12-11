@@ -91,7 +91,7 @@ fn fixed_zone_method(name: &str) -> bool {
     matches!(name, "utcoffset" | "tzname" | "dst")
 }
 
-pub(super) fn boxed_comparison(receiver: Type, name: &str) -> bool {
+pub(super) fn unsupported_comparison(receiver: Type, name: &str) -> bool {
     matches!(receiver, Type::Calendar(C::Date | C::DateTime))
         && matches!(
             name,
@@ -99,7 +99,7 @@ pub(super) fn boxed_comparison(receiver: Type, name: &str) -> bool {
         )
 }
 
-pub(super) fn boxed_date_arithmetic(receiver: Type, name: &str) -> bool {
+pub(super) fn unsupported_date_arithmetic(receiver: Type, name: &str) -> bool {
     receiver == Type::Calendar(C::Date)
         && matches!(name, "__add__" | "__radd__" | "__sub__" | "__rsub__")
 }
@@ -108,7 +108,7 @@ pub(super) fn date_isoformat(receiver: Type, name: &str) -> bool {
     receiver == Type::Calendar(C::Date) && name == "isoformat"
 }
 
-pub(super) fn boxed_member(receiver: Type, name: &str) -> bool {
+pub(super) fn unsupported_member(receiver: Type, name: &str) -> bool {
     match name {
         "replace" | "__replace__" | "strptime" if receiver == Type::Calendar(C::Date) => true,
         "utctimetuple" => receiver == Type::Calendar(C::DateTime),
@@ -136,7 +136,7 @@ pub(super) fn boxed_member(receiver: Type, name: &str) -> bool {
         "ctime" | "fromisocalendar" | "fromordinal" | "isocalendar" | "isoweekday" | "today" => {
             matches!(receiver, Type::Calendar(C::Date | C::DateTime))
         }
-        _ => boxed_comparison(receiver, name) || boxed_date_arithmetic(receiver, name),
+        _ => unsupported_comparison(receiver, name) || unsupported_date_arithmetic(receiver, name),
     }
 }
 
@@ -168,11 +168,11 @@ impl Checker<'_> {
             .arguments_with(call, &params, None, |checker, _, source| {
                 let value = checker.expr(source)?;
                 if value.ty != Type::Int {
-                    return Err(checker.object_runtime_export(name, source));
+                    return Err(checker.unsupported_builtin(name, source));
                 }
                 Ok(value)
             })
-            .map_err(|_| self.object_runtime_export(name, call))?;
+            .map_err(|_| self.unsupported_builtin(name, call))?;
         Ok(self.ordered_builtin(Builtin::Calendar(op), returns, args))
     }
 
@@ -190,9 +190,9 @@ impl Checker<'_> {
             || (kind == Type::Calendar(C::Zone) && fixed_zone_method(a.attr.as_str()))
             || (kind == Type::Calendar(C::DateTime) && a.attr.as_str() == "astimezone")
             || date_isoformat(kind, a.attr.as_str())
-            || boxed_member(kind, a.attr.as_str())
+            || unsupported_member(kind, a.attr.as_str())
         {
-            return Err(self.object_runtime_export("datetime class member", a));
+            return Err(self.unsupported_builtin("datetime class member", a));
         }
         if base != Some(Binding::Intrinsic(Intrinsic::Calendar(C::Zone))) {
             return Ok(None);
@@ -220,7 +220,7 @@ impl Checker<'_> {
                 matches!(value.ty, Type::Bytes | Type::Str | Type::StrLiteral(_))
             })
         {
-            self.object_builtin_error("packed datetime constructor", call)
+            self.unsupported_builtin("packed datetime constructor", call)
         } else {
             error
         }
@@ -414,7 +414,7 @@ impl Checker<'_> {
         if observed {
             return None;
         }
-        self.graph.needs_object_runtime.set(true);
+
         let parser = self.builtin_callable(
             None,
             Builtin::Calendar(Op::FromIsoFormat),
@@ -425,7 +425,7 @@ impl Checker<'_> {
     }
     pub(super) fn datetime_fromisoformat(&mut self, call: &ast::ExprCall) -> Result<Expr, String> {
         // A later operation on the result may need the full datetime protocol.
-        self.graph.needs_object_runtime.set(true);
+
         if let [arg] = call.arguments.args.as_slice()
             && !arg.is_starred_expr()
             && call.arguments.keywords.is_empty()
@@ -439,7 +439,7 @@ impl Checker<'_> {
                 ));
             }
         }
-        Err(self.object_runtime_export("datetime.fromisoformat", call))
+        Err(self.unsupported_builtin("datetime.fromisoformat", call))
     }
 
     pub(super) fn calendar_now(&mut self, call: &ast::ExprCall) -> Result<Expr, String> {
@@ -480,7 +480,7 @@ impl Checker<'_> {
         if (kind == C::Zone && (fixed_zone_method(name) || matches!(name, "min" | "max" | "utc")))
             || (kind == C::DateTime && name == "astimezone")
         {
-            return Err(self.object_runtime_export("timezone member", a));
+            return Err(self.unsupported_builtin("timezone member", a));
         }
         if kind == C::DateTime && name == "tzinfo" {
             let ty = self.types.optional(Type::Calendar(C::Zone));
@@ -550,7 +550,7 @@ impl Checker<'_> {
         }
         if kind == C::DateTime && name == "astimezone" {
             if call.arguments.is_empty() {
-                return Err(self.object_runtime_export("system local timezone", call));
+                return Err(self.unsupported_builtin("system local timezone", call));
             }
             let zone = Type::Calendar(C::Zone);
             let args = self.arguments_with(
@@ -562,7 +562,7 @@ impl Checker<'_> {
                     if value.ty == zone {
                         Ok(value)
                     } else {
-                        Err(c.object_runtime_export("datetime.astimezone timezone argument", e))
+                        Err(c.unsupported_builtin("datetime.astimezone timezone argument", e))
                     }
                 },
             )?;
@@ -587,11 +587,11 @@ impl Checker<'_> {
                     return Ok(op(operation, ty, vec![recv, arg]));
                 }
             }
-            return Err(self.object_runtime_export("timezone method call", call));
+            return Err(self.unsupported_builtin("timezone method call", call));
         }
         if !call.arguments.is_empty() {
             if date_isoformat(Type::Calendar(kind), name) {
-                return Err(self.object_runtime_export("date.isoformat call", call));
+                return Err(self.unsupported_builtin("date.isoformat call", call));
             }
             return Err(error(
                 self.source,

@@ -3,48 +3,29 @@ pub(crate) const MAXSIZE: usize = isize::MAX as usize;
 pub(crate) const STDLIB_MODULE_NAMES: &str = include_str!("../native/stdlib-module-names.txt");
 
 pub(crate) mod context_warnings;
-#[cfg(target_os = "linux")]
-pub(crate) mod cpu_count;
 mod recursion;
 
 use super::{Int, LazyLock, Mutex, OUTPUT, Output, Str, flush_stdout, initialize_io};
-pub(crate) use recursion::{
-    on_call_stack, recursion_limit, set_recursion_limit, with_recursion_frame,
-};
+pub(crate) use recursion::with_recursion_frame;
 mod intern;
 use crate::StrOwner;
 use crate::objects::{Codec, errno_error};
-pub(crate) use intern::{canonical, intern_owner, try_intern_owner};
+pub(crate) use intern::{canonical, try_intern_owner};
 use std::io::{self, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
 mod encoding;
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
-pub(crate) use encoding::langinfo;
-pub(crate) use encoding::localeconv::{Convention, locale_conventions, numeric_locale};
+pub(crate) use encoding::localeconv::numeric_locale;
 mod warnoptions;
-pub(crate) use encoding::{
-    file_encoding, imre_sys_utf8_mode, set_locale, strerror, with_errno_message,
-    with_process_locale,
-};
-pub(crate) use warnoptions::startup_warning_options;
+pub(crate) use encoding::{file_encoding, with_errno_message, with_process_locale};
 mod input;
 pub(super) use input::read_input_line;
 mod encoding_names;
-pub(crate) use encoding_names::{DEFAULT_ENCODING, FILESYSTEM_ERRORS, filesystem_codec};
+pub(crate) use encoding_names::{FILESYSTEM_ERRORS, filesystem_codec};
 
 /// Apply startup settings in CPython's validation order before any user code can run.
 #[unsafe(no_mangle)]
-pub extern "C" fn imre_process_config_init(
-    ignore_environment: u32,
-    cpus: i32,
-    context_warnings: i32,
-) {
+pub extern "C" fn imre_native_config_init(ignore_environment: u32, context_warnings: i32) {
     crate::python_hash::initialize(ignore_environment != 0);
     crate::integer_text::imre_integer_digits_init(ignore_environment);
-    #[cfg(target_os = "linux")]
-    cpu_count::initialize(cpus);
-    #[cfg(not(target_os = "linux"))]
-    let _ = cpus;
     self::context_warnings::imre_context_warnings_init(context_warnings);
 }
 
@@ -220,94 +201,6 @@ fn with_standard_output<T>(stderr: bool, operation: impl FnOnce(&mut Output) -> 
     }
 }
 
-/// A binary view keeps its own closed state and uses the process output's byte buffer.
-pub(crate) struct StandardBuffer {
-    stderr: bool,
-    closed: AtomicBool,
-}
-
-impl StandardBuffer {
-    pub(crate) fn new(stderr: bool) -> Self {
-        Self {
-            stderr,
-            closed: AtomicBool::new(false),
-        }
-    }
-
-    pub(crate) fn is_stderr(&self) -> bool {
-        self.stderr
-    }
-
-    pub(crate) fn closed(&self) -> bool {
-        self.closed.load(Ordering::Relaxed)
-    }
-
-    pub(crate) fn check_open(&self, message: &'static str) -> crate::Result<()> {
-        if self.closed() {
-            return Err(crate::Error::new(crate::Kind::ValueError, message));
-        }
-        Ok(())
-    }
-
-    fn with_open<T>(
-        &self,
-        message: &'static str,
-        op: impl FnOnce(&mut Output, i32) -> crate::Result<T>,
-    ) -> crate::Result<T> {
-        with_standard_output(self.stderr, |out| {
-            self.check_open(message)?;
-            op(out, if self.stderr { 2 } else { 1 })
-        })
-    }
-
-    pub(crate) fn write(&self, bytes: &[u8]) -> crate::Result<()> {
-        self.with_open("write to closed file", |out, _| {
-            out.raw.write_all(bytes).map_err(errno_error)
-        })
-    }
-
-    pub(crate) fn flush(&self) -> crate::Result<()> {
-        self.with_open("flush of closed file", |out, _| {
-            out.raw.flush().map_err(errno_error)
-        })
-    }
-
-    pub(crate) fn position(&self, seek: Option<(i64, i32)>) -> crate::Result<i64> {
-        self.with_open("I/O operation on closed file.", |out, fd| {
-            buffer_position(out, fd, seek)
-        })
-    }
-
-    pub(crate) fn seekable(&self, message: &'static str) -> crate::Result<bool> {
-        self.with_open(
-            message,
-            |out, fd| Ok(buffer_position(out, fd, None).is_ok()),
-        )
-    }
-
-    pub(crate) fn fileno(&self, message: &'static str) -> crate::Result<i32> {
-        self.check_open(message)?;
-        Ok(if self.stderr { 2 } else { 1 })
-    }
-
-    pub(crate) fn close(&self) -> crate::Result<()> {
-        with_standard_output(self.stderr, |out| {
-            if self.closed.swap(true, Ordering::Relaxed) {
-                return Ok(());
-            }
-            close_output(out, false).map_err(errno_error)
-        })
-    }
-}
-
-impl Drop for StandardBuffer {
-    fn drop(&mut self) {
-        if !*self.closed.get_mut() {
-            let _ = close_standard_output(self.stderr, true);
-        }
-    }
-}
-
 pub(crate) fn close_standard_output(stderr: bool, flush_text: bool) -> io::Result<()> {
     with_standard_output(stderr, |out| close_output(out, flush_text))
 }
@@ -320,20 +213,6 @@ fn close_output(out: &mut Output, flush_text: bool) -> io::Result<()> {
     out.raw.buffer.clear();
     out.raw.written = 0;
     binary.and(text)
-}
-
-/// Seek after draining binary writes, or report their logical position without flushing.
-fn buffer_position(out: &mut Output, fd: i32, seek: Option<(i64, i32)>) -> crate::Result<i64> {
-    if let Some((offset, whence)) = seek {
-        out.raw.flush().map_err(errno_error)?;
-        crate::objects::os::seek(fd, offset, whence)
-    } else {
-        let offset = crate::objects::os::seek(fd, 0, libc::SEEK_CUR)?;
-        let buffered = out.raw.buffer.len() - out.raw.written;
-        offset
-            .checked_add(buffered as i64)
-            .ok_or_else(|| errno_error(io::Error::from_raw_os_error(libc::EOVERFLOW)))
-    }
 }
 
 /// Escaped displayhook bytes go to stdout.buffer ahead of any previously buffered text.

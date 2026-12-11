@@ -193,7 +193,7 @@ def main() -> None:
             path = temporary / f"reject-{name}.py"
             path.write_text(IMPORT + source + "\n", encoding="utf-8")
             result = files.run([compiler, "check", str(path)], temporary)
-            assert result.returncode > 0 and result.stderr, (name, result)
+            assert result.returncode == 1 and result.stderr, (name, result)
             assert b"panicked" not in result.stderr and b"Sanitizer" not in result.stderr, (name, result.stderr)
             checks += 1
         shadow = temporary / "shadow"
@@ -201,7 +201,7 @@ def main() -> None:
         (shadow / "pathlib.py").write_text("def value() -> int:\n    return 1\n")
         (shadow / "main.py").write_text(IMPORT + "print(Path('a'))\n")
         result = files.run([compiler, "check", str(shadow / "main.py")], temporary)
-        assert result.returncode > 0 and b"standard-library" in result.stderr, result.stderr
+        assert result.returncode == 1 and b"standard-library" in result.stderr, result.stderr
         checks += 1
         for name, source in sources:
             if args.fixture and name not in args.fixture:

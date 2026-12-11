@@ -1,4 +1,4 @@
-//! Shared cursor transitions for checked and boxed itertools.tee owners.
+//! Cursor transitions for itertools.tee.
 
 use crate::{Error, Kind};
 

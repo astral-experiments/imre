@@ -14,8 +14,10 @@ use sha3::{Sha3_224, Sha3_256, Sha3_384, Sha3_512, Shake128, Shake256};
 
 use super::exceptions::{Error, Kind, Result, finish};
 use super::{Bytes, Object, Storage, StorageCell, Str, object};
-use crate::dynamic::DigestState;
+mod digest;
+pub(super) mod openssl;
 use crate::{BytesOwner, Int, ObjectOwner};
+pub(crate) use digest::State as DigestState;
 
 #[derive(Clone)]
 pub(crate) struct State {
@@ -149,14 +151,6 @@ impl State {
         Self { algorithm, class }
     }
 
-    pub(crate) fn blake2b(state: blake2b_simd::State, size: usize) -> Self {
-        Self::new(Algorithm::Blake2b(state, size), Some("_blake2.blake2b"))
-    }
-
-    pub(crate) fn blake2s(state: blake2s_simd::State, size: usize) -> Self {
-        Self::new(Algorithm::Blake2s(state, size), Some("_blake2.blake2s"))
-    }
-
     pub(crate) fn is_xof(&self) -> bool {
         matches!(
             self.algorithm,
@@ -214,28 +208,6 @@ impl State {
 
     pub(crate) fn is_provider_class(class: &str) -> bool {
         Self::provider_class(class).is_some()
-    }
-
-    pub(crate) fn descriptor_name(class: &str, name: &str) -> Option<&'static str> {
-        match name {
-            "name" => Some("name"),
-            "block_size" => Some("block_size"),
-            "digest_size" => Some("digest_size"),
-            "_rate_bits" if class.starts_with("_sha3.") => Some("_rate_bits"),
-            "_capacity_bits" if class.starts_with("_sha3.") => Some("_capacity_bits"),
-            "_suffix" if class.starts_with("_sha3.") => Some("_suffix"),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn class_constant(class: &str, attr: &str) -> Option<usize> {
-        match (class, attr) {
-            ("_blake2.blake2b", "SALT_SIZE" | "PERSON_SIZE") => Some(16),
-            ("_blake2.blake2s", "SALT_SIZE" | "PERSON_SIZE") => Some(8),
-            ("_blake2.blake2b", "MAX_DIGEST_SIZE" | "MAX_KEY_SIZE") => Some(64),
-            ("_blake2.blake2s", "MAX_DIGEST_SIZE" | "MAX_KEY_SIZE") => Some(32),
-            _ => None,
-        }
     }
 
     pub(crate) fn class_name(&self) -> &'static str {
@@ -442,8 +414,6 @@ pub(super) fn clear_algorithms() {
     GUARANTEED.with(RefCell::take);
 }
 
-const HEX: &[u8; 16] = b"0123456789abcdef";
-
 /// Encode each input byte directly into two digits of the final ASCII string.
 pub(crate) fn hex_text(bytes: &[u8]) -> Result<Str> {
     let length = bytes.len().checked_mul(2).ok_or_else(Error::allocation)?;
@@ -454,27 +424,6 @@ pub(crate) fn hex_text(bytes: &[u8]) -> Result<Str> {
     // SAFETY: the loop initialized exactly two valid UTF-8 bytes per input byte.
     unsafe { text.set_len(length) };
     Ok(text)
-}
-
-/// Encode contiguous input directly into the returned uppercase byte buffer.
-pub(crate) fn uppercase_hex_bytes(input: &[u8]) -> Result<Vec<u8>> {
-    hex_bytes(input, b'A' - 10)
-}
-
-fn hex_bytes(input: &[u8], letter_offset: u8) -> Result<Vec<u8>> {
-    let length = input.len().checked_mul(2).ok_or_else(Error::allocation)?;
-    let mut output = Vec::new();
-    output
-        .try_reserve_exact(length)
-        .map_err(|_| Error::allocation())?;
-    write_hex_digits(
-        input,
-        letter_offset,
-        &mut output.spare_capacity_mut()[..length],
-    );
-    // SAFETY: each input byte initialized exactly two output bytes.
-    unsafe { output.set_len(length) };
-    Ok(output)
 }
 
 /// Write into the final buffer for either text or bytes, using one vectorizable loop.
@@ -492,54 +441,6 @@ fn write_hex_digits(input: &[u8], letter_offset: u8, output: &mut [std::mem::May
         pair[0].write(digit(byte >> 4));
         pair[1].write(digit(byte & 15));
     }
-}
-
-pub(crate) fn hex_with_separator(
-    bytes: &[u8],
-    separator: Option<u8>,
-    group: i32,
-) -> Result<Vec<u8>> {
-    let step = group.unsigned_abs() as usize;
-    let Some(separator) = separator.filter(|_| step > 0 && step < bytes.len()) else {
-        return hex_bytes(bytes, b'a' - 10);
-    };
-    let separators = (bytes.len() - 1) / step;
-    let capacity = bytes
-        .len()
-        .checked_mul(2)
-        .and_then(|n| n.checked_add(separators))
-        .ok_or_else(Error::allocation)?;
-    let mut result = Vec::new();
-    result
-        .try_reserve_exact(capacity)
-        .map_err(|_| Error::allocation())?;
-    let first = if group > 0 {
-        (bytes.len() - 1) % step + 1
-    } else {
-        step
-    };
-    let output = &mut result.spare_capacity_mut()[..capacity];
-    let (first_output, rest) = output.split_at_mut(2 * first);
-    write_hex_digits(&bytes[..first], b'a' - 10, first_output);
-    let remaining = &bytes[first..];
-    if step == 1 {
-        // One separator and two digits have a fixed stride for every input byte.
-        let (triples, _) = rest.as_chunks_mut::<3>();
-        for (triple, &byte) in triples.iter_mut().zip(remaining) {
-            triple[0].write(separator);
-            triple[1].write(HEX[usize::from(byte >> 4)]);
-            triple[2].write(HEX[usize::from(byte & 15)]);
-        }
-    } else {
-        for (destination, source) in rest.chunks_mut(2 * step + 1).zip(remaining.chunks(step)) {
-            destination[0].write(separator);
-            write_hex_digits(source, b'a' - 10, &mut destination[1..]);
-        }
-    }
-    // SAFETY: the first group writes two digits per byte. Each remaining group
-    // also writes its leading separator, including a shorter last group.
-    unsafe { result.set_len(capacity) };
-    Ok(result)
 }
 
 fn hex(digest: &[u8]) -> Result<*const Str> {
@@ -650,7 +551,7 @@ fn update_buffered_file(
         match file.read_into(&mut buffer) {
             Ok(0) => return Ok(()),
             Ok(count) => state.update_native(&buffer[..count])?,
-            Err(error) => match error.os_args().map(|args| args.errno) {
+            Err(error) => match error.os_errno() {
                 Some(code) if code == i64::from(libc::EINTR) => continue,
                 Some(code)
                     if code == i64::from(libc::EAGAIN) || code == i64::from(libc::EWOULDBLOCK) =>

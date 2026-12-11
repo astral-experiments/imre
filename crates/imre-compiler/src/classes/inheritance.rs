@@ -6,25 +6,19 @@ use ruff_text_size::Ranged;
 pub(super) fn resolve<'syntax>(
     graph: &SourceGraph,
     nodes: &[(DefinitionId, Cow<'syntax, ast::StmtClassDef>)],
-    ids: &mut HashMap<DefinitionId, usize>,
+    ids: &HashMap<DefinitionId, usize>,
     exceptions: &exceptions::Declarations,
-    registered: HashSet<DefinitionId>,
-    first_layout: Option<&mut Option<Diagnostic>>,
-) -> Result<(Vec<Class<'syntax>>, HashSet<DefinitionId>), Diagnostic> {
-    struct Layouts<'syntax> {
-        fixed: Vec<Option<Class<'syntax>>>,
-        registered: HashSet<DefinitionId>,
-    }
+) -> Result<Vec<Class<'syntax>>, Diagnostic> {
     fn build<'syntax>(
         id: usize,
         graph: &SourceGraph,
         nodes: &[(DefinitionId, Cow<'syntax, ast::StmtClassDef>)],
         ids: &HashMap<DefinitionId, usize>,
         exceptions: &exceptions::Declarations,
-        layouts: &mut Layouts<'syntax>,
+        layouts: &mut [Option<Class<'syntax>>],
         path: &mut Vec<usize>,
     ) -> Result<(), Diagnostic> {
-        if layouts.fixed[id].is_some() || layouts.registered.contains(&nodes[id].0) {
+        if layouts[id].is_some() {
             return Ok(());
         }
         let (definition, ref source) = nodes[id];
@@ -40,10 +34,10 @@ pub(super) fn resolve<'syntax>(
         if let Some(args) = &node.arguments {
             for argument in &args.args {
                 if graph.is_protocol_base(definition.module, argument) {
-                    graph.needs_object_runtime.set(true);
-                    return Err(
-                        module.diagnostic(argument, "Protocol bases require object lowering")
-                    );
+                    return Err(module.diagnostic(
+                        argument,
+                        "Protocol inheritance is unsupported. Use a concrete base class",
+                    ));
                 }
                 if mapping_base(graph, definition.module, argument)
                     || (args.args.len() == 1
@@ -53,69 +47,7 @@ pub(super) fn resolve<'syntax>(
                 {
                     continue;
                 }
-                let origin = match argument {
-                    ast::Expr::Subscript(subscript)
-                        if matches!(
-                            graph.resolve(definition.module, &subscript.value),
-                            Some(Binding::RegisteredClass(_))
-                        ) =>
-                    {
-                        &*subscript.value
-                    }
-                    other => other,
-                };
-                match graph.resolve(definition.module, origin) {
-                    Some(Binding::Intrinsic(Intrinsic::PICKLER)) => {
-                        graph.needs_object_runtime.set(true);
-                        return Err(
-                            module.diagnostic(argument, "pickle.Pickler requires object lowering")
-                        );
-                    }
-                    Some(Binding::Intrinsic(Intrinsic::ObjectRuntimeExport(
-                        "contextlib.ContextDecorator",
-                    ))) => {
-                        graph.needs_object_runtime.set(true);
-                        return Err(module.diagnostic(
-                            argument,
-                            "ContextDecorator subclasses require object lowering",
-                        ));
-                    }
-                    Some(Binding::Intrinsic(Intrinsic::ObjectRuntimeExport(
-                        "codecs.IncrementalDecoder" | "codecs.CodecInfo",
-                    ))) => {
-                        graph.needs_object_runtime.set(true);
-                        return Err(module
-                            .diagnostic(argument, "codec base class requires object lowering"));
-                    }
-                    Some(Binding::Intrinsic(
-                        Intrinsic::IO_BASE
-                        | Intrinsic::RAW_IO_BASE
-                        | Intrinsic::BUFFERED_IO_BASE
-                        | Intrinsic::TEXT_IO_BASE
-                        | Intrinsic::ObjectRuntimeExport(
-                            "io.BufferedReader"
-                            | "_io.BufferedReader"
-                            | "io.BufferedRandom"
-                            | "_io.BufferedRandom"
-                            | "io.BufferedWriter"
-                            | "_io.BufferedWriter"
-                            | "io.BufferedRWPair"
-                            | "_io.BufferedRWPair"
-                            | "_io._IOBase"
-                            | "_io._RawIOBase"
-                            | "_io._BufferedIOBase"
-                            | "_io._TextIOBase",
-                        ),
-                    )) => {
-                        graph.needs_object_runtime.set(true);
-                        return Err(module
-                            .diagnostic(argument, "I/O base subclasses require object lowering"));
-                    }
-                    Some(Binding::Intrinsic(base)) if base.is_subclassable_calendar() => {
-                        graph.needs_object_runtime.set(true);
-                        return Err(module
-                            .diagnostic(argument, "calendar subclasses require object lowering"));
-                    }
+                match graph.resolve(definition.module, argument) {
                     Some(Binding::Intrinsic(Intrinsic::StrEnum | Intrinsic::StandardEnum))
                         if args.args.len() == 1 && args.keywords.is_empty() => {}
                     Some(Binding::Intrinsic(Intrinsic::Abc)) => {}
@@ -123,9 +55,10 @@ pub(super) fn resolve<'syntax>(
                         if source.module != definition.module
                             && let Some(name) = graph.modules[source.module].python_subclasses()
                         {
-                            graph.needs_object_runtime.set(true);
-                            return Err(module
-                                .diagnostic(argument, &format!("{name} require object lowering")));
+                            return Err(module.diagnostic(
+                                argument,
+                                &format!("unsupported native base ({name})"),
+                            ));
                         }
                         if source.module == definition.module
                             && source.statement >= definition.statement
@@ -136,18 +69,13 @@ pub(super) fn resolve<'syntax>(
                         }
                         let next = ids[&source];
                         build(next, graph, nodes, ids, exceptions, layouts, path)?;
-                        if layouts.registered.contains(&source) {
-                            layouts.registered.insert(definition);
-                            path.pop();
-                            return Ok(());
-                        }
                         if let Some(first) = base {
-                            let parent: &Class = layouts.fixed[first].as_ref().unwrap();
+                            let parent: &Class = layouts[first].as_ref().unwrap();
                             if parent.bases.contains(&next) {
                                 continue;
                             }
                             if args.args.len() == 2 && first != next {
-                                let second = layouts.fixed[next].as_ref().unwrap();
+                                let second = layouts[next].as_ref().unwrap();
                                 if method_only_mixin(graph, second) {
                                     mixin = Some(next);
                                     continue;
@@ -169,20 +97,8 @@ pub(super) fn resolve<'syntax>(
                             base = Some(next);
                         }
                     }
-                    binding
-                        if matches!(binding, Some(Binding::RegisteredClass(_)))
-                            || argument.is_call_expr()
-                            || (!graph.entry_profile.requires_fixed_entry()
-                                && graph.session.is_special_form(
-                                    definition.module,
-                                    argument,
-                                    ty_python_semantic::types::SpecialFormType::NamedTuple,
-                                )) =>
-                    {
-                        // The Python class statement consumes the evaluated base object.
-                        layouts.registered.insert(definition);
-                        path.pop();
-                        return Ok(());
+                    _ if argument.is_call_expr() => {
+                        return Err(module.diagnostic(argument, "computed base classes are unsupported. Name a fixed-layout class directly"));
                     }
                     _ => {
                         let origin = match argument {
@@ -202,8 +118,8 @@ pub(super) fn resolve<'syntax>(
                             )
                         {
                             let error = module
-                                .diagnostic(argument, "native base class requires object lowering");
-                            return Err(error.classified(Kind::ScopedObject));
+                                .diagnostic(argument, "subclassing this built-in type is unsupported. Store it as a field instead");
+                            return Err(error);
                         }
                         return Err(module
                             .diagnostic(argument, "the base must be a known fixed-layout class"));
@@ -211,26 +127,14 @@ pub(super) fn resolve<'syntax>(
                 }
             }
         }
-        let mut decorators = DeferredMethodDecorators::default();
-        let class = collect_class(
+        let mut class = collect_class(
             graph,
             module,
             definition,
             source,
-            [base, mixin].map(|parent| parent.map(|id| (id, layouts.fixed[id].as_ref().unwrap()))),
+            [base, mixin].map(|parent| parent.map(|id| (id, layouts[id].as_ref().unwrap()))),
             exceptions,
-            &mut decorators,
-        );
-        if !decorators.has_runtime_method
-            && let Some(error) = decorators.unsupported
-        {
-            return Err(error);
-        }
-        let Some(mut class) = class? else {
-            layouts.registered.insert(definition);
-            path.pop();
-            return Ok(());
-        };
+        )?;
         if leading_mixin {
             // The independent root has no ancestors. It precedes the entire storage lineage.
             class.bases.rotate_right(1);
@@ -255,50 +159,16 @@ pub(super) fn resolve<'syntax>(
                 exceptions::install_argument_slot(&mut class, module);
             }
         }
-        layouts.fixed[id] = Some(class);
+        layouts[id] = Some(class);
         path.pop();
         Ok(())
     }
-    let mut layouts = Layouts {
-        fixed: (0..nodes.len()).map(|_| None).collect(),
-        registered,
-    };
+    let mut layouts: Vec<_> = (0..nodes.len()).map(|_| None).collect();
     let mut path = Vec::new();
     for id in 0..nodes.len() {
-        if let Err(error) = build(id, graph, nodes, ids, exceptions, &mut layouts, &mut path) {
-            if error.kind == Kind::ClassLayout
-                && graph.class_layout_error.borrow().is_none()
-                && let Some(first_layout) = first_layout
-                // Exception identities and their descendants share the complete payload layouts.
-                && exceptions.layouts.iter().all(|owner| {
-                    layouts.registered.contains(owner)
-                        || ids.get(owner).is_some_and(|&id| layouts.fixed[id].is_some())
-                })
-            {
-                *first_layout = Some(error);
-                break;
-            }
-            return Err(error);
-        }
+        build(id, graph, nodes, ids, exceptions, &mut layouts, &mut path)?;
     }
-    let mut fixed = layouts.fixed.into_iter().flatten().collect::<Vec<_>>();
-    if fixed.len() != nodes.len() {
-        ids.clear();
-        ids.extend(
-            fixed
-                .iter()
-                .enumerate()
-                .map(|(id, class)| (class.definition, id)),
-        );
-        let native = |id: usize| ids[&nodes[id].0];
-        for class in &mut fixed {
-            class.storage_base = class.storage_base.map(native);
-            for base in &mut class.bases {
-                *base = native(*base);
-            }
-        }
-    }
-    Ok((fixed, layouts.registered))
+    Ok(layouts.into_iter().map(Option::unwrap).collect())
 }
 
 /// A root mixin supplies ordinary methods without declaring receiver storage.
@@ -627,77 +497,40 @@ print(Coordinate(2).total())
     }
 
     #[test]
-    fn plain_enum_layout_depends_on_its_member_values() {
-        let graph = SourceGraph::single(
-            r#"from enum import Enum
-class Text(Enum):
-    word = "word"
-class Mixed(Enum):
-    word = "word"
-    count = 0
-    empty = None
-"#,
-        )
-        .unwrap();
-        let classes = Classes::collect(&graph).unwrap();
-        let id = |statement| DefinitionId {
-            module: graph.entry,
-            statement,
-        };
-        assert!(classes.ids.contains_key(&id(1)));
-        assert!(classes.registered_classes.contains(&id(2)));
+    fn unsupported_layouts_fail_at_the_declaration() {
+        for (source, expected) in [
+            (
+                "from enum import Enum\nclass Mixed(Enum):\n    count = 0\n",
+                "literal string",
+            ),
+            (
+                "class Open:\n    def __init__(self, value): self.value = value\n",
+                "Annotate",
+            ),
+            (
+                "class Stream:\n    async def __aiter__(self): yield 1\n",
+                "__aiter__",
+            ),
+            ("class Outer:\n    class Inner: pass\n", "module scope"),
+            (
+                "class Bad:\n    def set(self, v: int): pass\n    item = property(None, set)\n",
+                "getter",
+            ),
+            (
+                "class BadError(Exception):\n    def arbitrary(self): pass\n",
+                "fixed initializer",
+            ),
+        ] {
+            let graph = SourceGraph::single(source).unwrap();
+            let message = Classes::collect(&graph).err().unwrap().to_string();
+            assert!(message.contains(expected), "{message}");
+        }
     }
 
     #[test]
-    fn object_fields_keep_native_and_python_bases_distinct() {
-        let source = r#"class Open:
-    def __init__(self, value):
-        self.value = value
-
-class Fixed:
-    value: int
-    def __init__(self, value: int):
-        self.value = value
-
-class OpenChild(Open):
-    pass
-
-class FixedChild(Fixed):
-    pass
-
-assert issubclass(OpenChild, Open)
-assert not issubclass(Open, OpenChild)
-"#;
-        crate::compile(source, &crate::CompileOptions::default()).unwrap();
-        let graph = SourceGraph::single(source).unwrap();
-        let classes = Classes::collect(&graph).unwrap();
-        let id = |statement| DefinitionId {
-            module: 0,
-            statement,
-        };
-        assert_eq!(classes.registered_classes, HashSet::from([id(0), id(2)]));
-        assert_eq!(classes.ids[&id(1)], 0);
-        let child = &classes.definitions[classes.ids[&id(3)]];
-        assert_eq!(child.storage_base, Some(0));
-        assert_eq!(child.bases, [0]);
-    }
-
-    #[test]
-    fn property_uses_its_module_functions_or_its_instance_methods() {
+    fn property_uses_its_original_instance_method() {
         let graph = SourceGraph::single(
-            r#"def read(owner): return owner.stored
-def write(owner, value): owner.stored = value
-
-class Captured:
-    def __init__(self, value: int): self.stored = value
-    item = property(read, write)
-
-class WriteOnly:
-    def __init__(self, value: int): self.stored = value
-    def set(self, value: int): self.stored = value
-    item = property(None, set)
-
-class Fixed:
+            r#"class Fixed:
     def __init__(self, value: int): self.stored = value
     def get(self) -> int: return self.stored
     item = property(get)
@@ -712,9 +545,8 @@ class Child(Fixed):
             module: graph.entry,
             statement,
         };
-        assert_eq!(classes.registered_classes, HashSet::from([id(2), id(3)]));
-        let fixed = &classes.definitions[classes.ids[&id(4)]];
-        let child = &classes.definitions[classes.ids[&id(5)]];
+        let fixed = &classes.definitions[classes.ids[&id(0)]];
+        let child = &classes.definitions[classes.ids[&id(1)]];
         let method = |class: &super::Class, name: &str| {
             class
                 .methods
@@ -735,57 +567,5 @@ class Child(Fixed):
         assert!(std::ptr::eq(&**inherited, original));
         let overriding = &child.methods[method(child, "get")].function;
         assert!(!std::ptr::eq(&**overriding, original));
-    }
-
-    #[test]
-    fn async_iterator_registers_only_its_class_and_subclasses() {
-        let source = r#"from typing import AsyncIterator
-
-class Stream:
-    async def __aiter__(self) -> AsyncIterator[bytes]:
-        raise NotImplementedError
-        yield b""
-    async def aclose(self) -> None:
-        pass
-
-class Scalar:
-    def add(self, value: int) -> int:
-        return value + 1
-
-class Derived(Stream):
-    async def __aiter__(self) -> AsyncIterator[bytes]:
-        yield b"child"
-"#;
-        let graph = SourceGraph::single(source).unwrap();
-        let classes = Classes::collect(&graph).unwrap();
-        let id = |statement| DefinitionId {
-            module: graph.entry,
-            statement,
-        };
-        assert_eq!(classes.registered_classes, HashSet::from([id(1), id(3)]));
-        let scalar = &classes.definitions[classes.ids[&id(2)]];
-        assert!(
-            scalar
-                .methods
-                .iter()
-                .any(|method| method.name.as_str() == "add")
-        );
-    }
-
-    #[test]
-    fn async_iterator_keeps_sibling_diagnostics_in_source() {
-        let iterator = "    async def __aiter__(self): yield 1\n";
-        let invalid = "    def __unknown__(self): pass\n";
-        for (methods, position) in [([iterator, invalid], 1), ([invalid, iterator], 0)] {
-            let source = format!("class Stream:\n{}", methods.concat());
-            let graph = SourceGraph::single(&source).unwrap();
-            let module = &graph.modules[graph.entry];
-            let class = module.parsed.suite()[0].as_class_def_stmt().unwrap();
-            let expected = module.diagnostic(
-                &class.body[position],
-                "unsupported special method on a fixed-layout class",
-            );
-            assert_eq!(Classes::collect(&graph).err(), Some(expected));
-        }
     }
 }

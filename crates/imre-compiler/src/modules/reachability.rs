@@ -21,7 +21,6 @@ pub(super) struct Reachable {
     properties: HashSet<String>,
     class_attributes: HashSet<(DefinitionId, String)>,
     instance_attributes: HashSet<String>,
-    pub(super) traceback_objects: bool,
     http_commands: bool,
     uses_logger: bool,
 }
@@ -157,13 +156,6 @@ impl<'a> Visitor<'a> for References<'_> {
     }
 
     fn visit_expr(&mut self, expr: &'a ast::Expr) {
-        if let ast::Expr::Call(call) = expr
-            && (!call.arguments.args.is_empty() || !call.arguments.keywords.is_empty())
-            && self.graph.resolve(self.module, &call.func)
-                == Some(Binding::Intrinsic(Intrinsic::TracebackPrintExc))
-        {
-            self.found.traceback_objects = true;
-        }
         if let ast::Expr::Call(call) = expr
             && self.graph.resolve(self.module, &call.func).is_none()
             && call.func.as_name_expr().is_some_and(|n| n.id == "getattr")
@@ -405,14 +397,6 @@ impl<'a> Visitor<'a> for References<'_> {
             }
         }
         match self.graph.resolve(self.module, expr) {
-            Some(Binding::Intrinsic(Intrinsic::TracebackFormatter(_))) => {
-                self.found.traceback_objects = true;
-            }
-            Some(Binding::Intrinsic(Intrinsic::TracebackPrintExc))
-                if matches!(expr, ast::Expr::Attribute(_)) =>
-            {
-                self.found.traceback_objects = true;
-            }
             Some(Binding::Intrinsic(Intrinsic::BasicConfig)) => {
                 self.found
                     .definitions
@@ -1223,7 +1207,7 @@ records[Key(Part(2))]
     }
 
     #[test]
-    fn unused_platform_methods_have_no_definition_time_effects() {
+    fn only_platform_methods_without_definition_time_effects_can_be_skipped() {
         let source = r#"import sys
 class Unused:
     if sys.platform == "win32":
@@ -1250,7 +1234,12 @@ print(42)
                 statement: 1,
             };
             assert_eq!(graph.includes(class), retained, "{source}");
-            reachable(&source).unwrap();
+            if retained {
+                let error = reachable(&source).unwrap_err();
+                assert!(error.contains("conditional method definitions"), "{error}");
+            } else {
+                reachable(&source).unwrap();
+            }
         }
     }
 
@@ -1501,19 +1490,40 @@ print(Token().clean())
     }
 
     #[test]
-    fn reachable_only_defers_sealed_imports_until_their_use() {
-        let source = "from configparser import ConfigParser as parser\ndef cold():\n    return parser()\nprint(42)\n";
+    fn reachable_only_checks_import_bindings_but_can_skip_cold_calls() {
+        let source = "from math import sqrt as root\ndef cold():\n    return root(9)\nprint(42)\n";
         reachable(source).unwrap();
         crate::check(source).unwrap();
         reachable(&source.replace("print(42)", "print(cold())")).unwrap();
-        assert!(reachable(&source.replace("ConfigParser", "Missing")).is_err());
+        let invalid = source.replace("sqrt", "Missing");
+        assert!(reachable(&invalid).unwrap_err().contains("Missing"));
 
-        let missing =
-            "import configparser\n\ndef cold():\n    return configparser.Missing()\n\nprint(42)\n";
+        let missing = "import math\n\ndef cold() -> int:\n    return math.Missing()\n\nprint(42)\n";
         reachable(missing).unwrap();
-        let error = reachable(&missing.replace("print(42)", "print(cold())"));
-        assert!(matches!(error, Err(message) if message.contains("4:12:")));
+        for error in [
+            crate::check(missing).unwrap_err(),
+            reachable(&missing.replace("print(42)", "print(cold())")).unwrap_err(),
+        ] {
+            assert!(error.contains("4:12:"), "{error}");
+        }
         assert!(reachable("import this\nprint(42)\n").is_err());
+    }
+
+    #[test]
+    fn a_declaration_in_an_unused_function_cannot_supply_a_runtime_value() {
+        // PyPA installer imports ConfigParser, but wheel RECORD validation never calls it.
+        let source = "from configparser import ConfigParser as parser\ndef cold():\n    return parser()\nprint(42)\n";
+        reachable(source).unwrap();
+        let error = reachable(&source.replace("print(42)", "cold()")).unwrap_err();
+        assert!(
+            error.contains("3:12:") && error.contains("configparser.ConfigParser"),
+            "{error}"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("main.py");
+        std::fs::write(&file, source).unwrap();
+        let diagnostic = crate::check_file(&file, None).unwrap_err();
+        assert!(diagnostic.contains("configparser"), "{diagnostic}");
     }
 
     #[test]

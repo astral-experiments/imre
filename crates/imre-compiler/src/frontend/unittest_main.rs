@@ -9,7 +9,7 @@ impl Checker<'_> {
         module: ModuleId,
     ) -> Result<Expr, String> {
         if !call.arguments.is_empty() {
-            return Err(self.object_runtime_export("configured unittest.main", call));
+            return Err(self.unsupported_builtin("configured unittest.main", call));
         }
         let unit = &self.graph.modules[module];
         let class_id = |name: &str| match unit.bindings.get(name) {
@@ -22,7 +22,7 @@ impl Checker<'_> {
             .iter()
             .any(|name| entry.bindings.contains_key(*name))
         {
-            return Err(self.object_runtime_export("unittest module fixtures", call));
+            return Err(self.unsupported_builtin("unittest module fixtures", call));
         }
         let mut clear = Vec::new();
         let runner = self.hidden(Type::Class(runner_class));
@@ -106,11 +106,11 @@ impl Checker<'_> {
             let class = &self.classes.declarations.definitions[id];
             let bindings = &self.graph.modules[class.definition.module].bindings;
             if bindings.contains_key("setUpModule") || bindings.contains_key("tearDownModule") {
-                return Err(self.object_runtime_export("unittest module fixtures", call));
+                return Err(self.unsupported_builtin("unittest module fixtures", call));
             }
             let attributes = self.fixed_class_attributes(id);
             if attributes.contains_key("setUpClass") || attributes.contains_key("tearDownClass") {
-                return Err(self.object_runtime_export("unittest class fixtures", call));
+                return Err(self.unsupported_builtin("unittest class fixtures", call));
             }
         }
         Ok(())

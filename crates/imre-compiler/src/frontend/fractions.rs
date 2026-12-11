@@ -28,7 +28,7 @@ impl Checker<'_> {
             {
                 (Some(&n.value), Some(&d.value))
             }
-            _ => return Err(self.object_builtin_error("Fraction constructor", call)),
+            _ => return Err(self.unsupported_builtin("Fraction constructor", call)),
         };
         let int = |n: i64| Expr {
             ty: Type::Int,
@@ -71,7 +71,7 @@ impl Checker<'_> {
             }
             (Type::Str, None) => ("_from_text", vec![n]),
             (Type::Class(id), None) if id == class => ("_copy", vec![n]),
-            _ => return Err(self.object_builtin_error("Fraction numeric protocol", call)),
+            _ => return Err(self.unsupported_builtin("Fraction numeric protocol", call)),
         };
         let module = self.classes.declarations.definitions[class]
             .definition
@@ -80,7 +80,7 @@ impl Checker<'_> {
             unreachable!()
         };
         let Some(signature) = self.functions.get(&def) else {
-            return Err(self.object_builtin_error("Fraction conversion", call));
+            return Err(self.unsupported_builtin("Fraction conversion", call));
         };
         let id = signature.id;
         self.calls.insert(id);

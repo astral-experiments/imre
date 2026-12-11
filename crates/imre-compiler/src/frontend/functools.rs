@@ -38,9 +38,8 @@ fn type_error(message: &str) -> Statement {
 
 impl Checker<'_> {
     pub(super) fn runtime_attrgetter(&self, node: &impl Ranged) -> Failure {
-        self.graph.needs_object_runtime.set(true);
         self.classified_error(
-            Kind::Object,
+            Kind::UnsupportedRepresentation,
             node,
             "operator.attrgetter requires native runtime attribute lookup",
         )
@@ -83,9 +82,7 @@ impl Checker<'_> {
                 ctx: ast::ExprContext::Load,
             });
         }
-        self.expr(&lookup)
-            .map(Some)
-            .inspect_err(|_| self.graph.needs_object_runtime.set(true))
+        self.expr(&lookup).map(Some)
     }
 
     /// Check each argument in source order and hold it across the later calls.
@@ -125,7 +122,7 @@ impl Checker<'_> {
             .iter()
             .any(|field| field.as_ref().is_none_or(|value| value.ty != empty))
         {
-            return Err(self.scoped_builtin_error("copying wrapper metadata", call));
+            return Err(self.unsupported_builtin("copying wrapper metadata", call));
         }
         Ok((scope, fields.map(Option::unwrap)))
     }
@@ -141,7 +138,7 @@ impl Checker<'_> {
             .source_method_site(wrapper.ty)
             .is_some_and(|(_, _, receiver)| receiver == Some(Type::BuiltinClass))
         {
-            return Err(self.scoped_builtin_error("updating a bound classmethod", node));
+            return Err(self.unsupported_builtin("updating a bound classmethod", node));
         }
         if !matches!(wrapper.ty, Type::Callable(_))
             || self.types.wrapped_link_type(wrapper.ty) != self.types.wrapped_link_type(wrapped.ty)

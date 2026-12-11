@@ -189,9 +189,7 @@ impl Checker<'_> {
             checker.document_coerce(value, documents::MAP, argument)
         })?;
         if needs_objects {
-            let error = self.scoped_builtin_error("logging.config.dictConfig", call);
-            self.defer_object_error(&error);
-            return Ok(Expr::none());
+            return Err(self.unsupported_builtin("logging.config.dictConfig", call));
         }
         let op = if let Some(kind) = scalar {
             args.order.push(args.values.len());
@@ -203,7 +201,6 @@ impl Checker<'_> {
         Ok(self.ordered_builtin(Builtin::Logging(op), Type::None, args))
     }
 
-    /// Use the public weak registry, which keeps live handlers available to later shutdown calls.
     pub(super) fn logging_shutdown(&self, call: &ast::ExprCall) -> Result<Expr, String> {
         if !call.arguments.is_empty() {
             return Err(error(
@@ -212,9 +209,7 @@ impl Checker<'_> {
                 "native lowering of logging.shutdown supports only the no-argument form",
             ));
         }
-        let error = self.scoped_builtin_error("logging.shutdown", call);
-        self.defer_object_error(&error);
-        Ok(Expr::none())
+        Err(self.unsupported_builtin("logging.shutdown", call))
     }
 
     /// Read the configuration path only after evaluating all call arguments.
@@ -257,10 +252,7 @@ impl Checker<'_> {
                 ));
             }
         }
-        // The Python configurator also returns None. Keep checking the caller before fallback.
-        let error = self.scoped_builtin_error("logging.config.fileConfig", call);
-        self.defer_object_error(&error);
-        Ok(Expr::none())
+        Err(self.unsupported_builtin("logging.config.fileConfig", call))
     }
 
     pub(super) fn logging_level_map(&self, names: bool) -> Expr {
@@ -930,8 +922,6 @@ impl Checker<'_> {
     }
 }
 
-/// Return the name of the Python frame that executes this call. Defaults and
-/// decorators execute in the enclosing frame; only the definition body changes it.
 fn caller_name(body: &[ast::Stmt], call: TextRange) -> &str {
     use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 

@@ -1,32 +1,26 @@
 //! Hosts ty's real semantic analysis and Ruff's cached parser over one source snapshot.
 
-mod class_cell;
+mod bindings;
 #[cfg(test)]
 mod closed_program_tests;
 mod correlated_calls;
 mod exact_calls;
-mod execution;
 #[cfg(test)]
 mod incremental_tests;
 mod inferred_shapes;
-mod initializer_calls;
-pub(crate) use initializer_calls::{
-    InitializerCheck, inert_declaration, passive_function, unambiguous_file_module,
-};
-mod run_path;
-mod shipped_exports;
+mod scalar_contracts;
 mod stores;
 mod tuple_displays;
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use ruff_db::diagnostic::{Diagnostic, DiagnosticId, DisplayDiagnosticConfig, Severity};
 use ruff_db::files::{File, Files, system_path_to_file};
 use ruff_db::parsed::ParsedModuleRef;
-use ruff_db::system::{InMemorySystem, MemoryFileSystem, System, SystemPath, SystemPathBuf};
+use ruff_db::system::{InMemorySystem, MemoryFileSystem, System, SystemPathBuf};
 use ruff_db::vendored::VendoredFileSystem;
 use ruff_python_ast::token::{TokenKind, Tokens};
 use ruff_python_ast::visitor::{Visitor, walk_stmt};
@@ -44,9 +38,6 @@ use ty_python_semantic::{
     AnalysisSettings, Db, HasType, SemanticModel, check_file_unwrap, default_lint_registry,
 };
 use ty_site_packages::PythonVersionWithSource;
-
-static REGISTERED_BODY_RULES: LazyLock<Arc<RuleSelection>> =
-    LazyLock::new(|| Arc::new(RuleSelection::from_registry(default_lint_registry())));
 
 #[salsa::input(singleton)]
 struct DiagnosticRules {
@@ -81,94 +72,10 @@ pub(crate) enum EagerDisplays {
     Required,
 }
 
-/// The eager body check reads the lowering filesystem with independent diagnostic rules.
-pub(crate) struct RegisteredBodyChecks(Database);
-
-impl RegisteredBodyChecks {
-    pub(crate) fn source_errors(
-        &self,
-        source: &Session,
-        module: usize,
-    ) -> Option<Vec<RegisteredSourceError>> {
-        let path = source.files[module].path(&source.db);
-        let file = system_path_to_file(&self.0, path.as_str()).ok()?;
-        Some(self.0.registered_source_errors(file))
-    }
-}
-
-/// One error from the registered body check, projected onto its physical module.
-#[derive(Clone, Copy)]
-pub(crate) enum RegisteredSourceError {
-    Local { range: TextRange, attribute: bool },
-    Unlocated(Option<TextRange>),
-}
-
-impl RegisteredSourceError {
-    fn new(file: File, diagnostic: &Diagnostic) -> Self {
-        match primary_range(diagnostic, file) {
-            Some(range) => Self::Local {
-                range,
-                attribute: CheckedDiagnostic::BuiltinAttribute(range)
-                    .covers(diagnostic.id().as_str(), range),
-            },
-            None => Self::Unlocated(diagnostic.primary_span().and_then(|span| span.range())),
-        }
-    }
-
-    pub(crate) fn range(self) -> Option<TextRange> {
-        match self {
-            Self::Local { range, .. } => Some(range),
-            Self::Unlocated(range) => range,
-        }
-    }
-
-    pub(crate) fn only_attributes(
-        errors: &[Self],
-        definition: TextRange,
-        owns: impl Fn(TextRange) -> bool,
-    ) -> bool {
-        let mut found = false;
-        for &error in errors {
-            let Self::Local { range, attribute } = error else {
-                return false;
-            };
-            if definition.intersect(range).is_some() {
-                if !attribute || !owns(range) {
-                    return false;
-                }
-                found = true;
-            }
-        }
-        found
-    }
-}
-
-impl Database {
-    fn registered_source_errors(&self, file: File) -> Vec<RegisteredSourceError> {
-        source_diagnostics(self, file)
-            .iter()
-            .filter(|diagnostic| diagnostic.severity() >= Severity::Error)
-            .filter(|diagnostic| !correlated_calls::explains(self, file, diagnostic))
-            .map(|diagnostic| RegisteredSourceError::new(file, diagnostic))
-            .collect()
-    }
-}
-
 pub(crate) enum AnnotationClass {
     Builtin(Option<crate::ir::Type>),
     Linked(usize, TextRange),
-    Declaration {
-        location: String,
-        source: Option<ruff_db::files::FileRange>,
-    },
-}
-
-/// Genuine importer and source executor identities resolved at a selected provider use.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RegisteredImportFunction {
-    ImportModule,
-    BuiltinImport,
-    BuiltinExec,
+    Declaration { location: String },
 }
 
 /// A project database shared by ty's checks and Ruff's cached parser.
@@ -178,18 +85,11 @@ pub(crate) struct Session {
     files: Vec<File>,
     /// Physical annotation providers with no runtime module or executable body.
     declarations: Vec<File>,
-    /// Stub placements are part of the selected import environment, even when
-    /// the physical paths of all Python winners stay the same.
-    sdk_interfaces: Vec<&'static str>,
-    external_loader_declarations: File,
-    execution_names: File,
     tuple_spreads: Vec<HashMap<TextSize, usize>>,
     rules: Arc<RuleSelection>,
     pub(crate) root: PathBuf,
     extension_roots: Vec<PathBuf>,
     hint_reads: Cell<usize>,
-    /// Explicit checks can report conversions that executables perform at runtime.
-    pub(crate) explicit_check: bool,
 }
 
 /// Diagnostic inputs from lowering. Only a selected graph can consume these
@@ -219,7 +119,7 @@ impl SourceContract {
         } else {
             if fixed {
                 session.set_fixed_rules();
-            } else if !session.uses_registered_body_rules() {
+            } else {
                 session.set_closed_program_rules();
             }
             None
@@ -232,85 +132,26 @@ impl SourceContract {
     }
 
     pub(crate) fn fixed_errors(&self, graph: &crate::modules::SourceGraph) -> Result<(), String> {
-        let registered = graph.registered_source_errors.borrow();
-        let remaining = (0..graph.modules.len()).filter(|id| {
-            !graph.modules[*id].registered_namespace
-                && (!graph.modules[*id].checks_source_contracts()
-                    || !registered.get(id).is_some_and(Vec::is_empty))
-        });
-        self.owner(graph)
-            .fixed_errors(remaining, self.skipped.as_deref(), &self.overloads)
+        self.owner(graph).fixed_errors(
+            0..graph.modules.len(),
+            self.skipped.as_deref(),
+            &self.overloads,
+        )
     }
 
-    fn owner<'a>(&'a self, graph: &'a crate::modules::SourceGraph) -> &'a Session {
+    pub(crate) fn owner<'a>(&'a self, graph: &'a crate::modules::SourceGraph) -> &'a Session {
         self.owner.as_deref().unwrap_or(&graph.session)
     }
 
-    pub(crate) fn original(
+    pub(crate) fn check_source(
         &self,
         graph: &crate::modules::SourceGraph,
         native: Option<&crate::frontend::phase::Diagnostic>,
-        extra: Option<FallbackChecks>,
     ) -> Result<(), String> {
         let owner = self.owner(graph);
-        let roots = owner.closed_file_roots(
-            &graph.modules,
-            self.skipped.as_deref(),
-            &self.overloads,
-            Some(&graph.registered_source_errors.borrow()),
-        );
-        owner.closed_program_errors(&roots, native)?;
-        if let Some(extra) = extra {
-            owner.check_fallback_contracts(
-                self.skipped.as_deref(),
-                &self.overloads,
-                extra.calls,
-                roots
-                    .iter()
-                    .enumerate()
-                    .filter(|(id, root)| {
-                        !root.body_checked && !graph.modules[*id].registered_namespace
-                    })
-                    .map(|(id, _)| (id, id)),
-                Some(OriginalFiles::new(
-                    &owner.db,
-                    owner.files.iter().copied().enumerate().collect::<Vec<_>>(),
-                )),
-                extra.checked_file.then_some(&graph.modules),
-            )?;
-        }
-        Ok(())
-    }
-}
-
-/// Source ownership used by the same diagnostics for checked graphs and object registrations.
-pub(crate) trait ClosedSource {
-    fn project_path(&self) -> Option<&Path>;
-    /// The project source and module ID used by the original fixed checker.
-    fn checked_source(&self, module: usize) -> Option<(usize, &Path)> {
-        Some((module, self.project_path()?))
-    }
-    fn supplies_declarations(&self) -> bool {
-        true
-    }
-}
-
-impl ClosedSource for crate::modules::SourceModule {
-    fn project_path(&self) -> Option<&Path> {
-        self.checks_source_contracts().then_some(&self.path)
-    }
-    fn supplies_declarations(&self) -> bool {
-        !self.bundled && !self.is_namespace()
-    }
-}
-
-impl ClosedSource for (PathBuf, bool, Option<(usize, &Path)>) {
-    fn project_path(&self) -> Option<&Path> {
-        self.1.then_some(&self.0)
-    }
-
-    fn checked_source(&self, _: usize) -> Option<(usize, &Path)> {
-        self.2
+        let roots =
+            owner.closed_file_roots(&graph.modules, self.skipped.as_deref(), &self.overloads);
+        owner.closed_program_errors(&roots, native)
     }
 }
 
@@ -334,70 +175,12 @@ pub(crate) struct ClosedFileRoot<'a> {
     original: Option<(usize, &'a Path)>,
     skipped: &'a [TextRange],
     overloads: &'a [CheckedDiagnostic],
-    body_checked: bool,
-}
-
-/// The selected source checker and its physical registration-to-file mapping.
-pub(crate) struct RegisteredLayouts {
-    session: Session,
-    modules: HashMap<usize, usize>,
-}
-
-impl std::fmt::Debug for RegisteredLayouts {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("RegisteredLayouts")
-            .field("modules", &self.modules)
-            .finish_non_exhaustive()
-    }
-}
-
-impl RegisteredLayouts {
-    fn from_winners<'a>(
-        session: impl FnOnce() -> Session,
-        winners: impl Iterator<Item = (usize, crate::dynamic::RegisteredSource<'a>)>,
-    ) -> Option<Self> {
-        let modules: HashMap<_, _> = winners
-            .filter(|(_, winner)| winner.declares_signatures)
-            .filter_map(|(module, winner)| Some((winner.unit?, module)))
-            .collect();
-        (!modules.is_empty()).then(|| Self {
-            session: session(),
-            modules,
-        })
-    }
-
-    /// Reuse the registered checker's syntax only for a file it parsed with this input.
-    fn syntax_file(&self, path: &Path, input: &str) -> Option<(&Session, File)> {
-        let session = &self.session;
-        let file = session
-            .db
-            .files
-            .try_system(&session.db, path.to_str()?.as_ref())?;
-        (session.files.contains(&file) && session.file_matches_parser_input(file, input))
-            .then_some((session, file))
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.modules.is_empty()
-    }
-
-    pub(crate) fn take(&mut self, unit: usize) -> Option<OperandTypes<'_>> {
-        Some(self.session.operand_types(self.modules.remove(&unit)?))
-    }
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct OperandTypes<'a> {
-    /// The selected registration owns application variable contracts.
-    program_stores: bool,
     session: &'a Session,
     module: usize,
-}
-
-pub(crate) enum ArgumentContract {
-    Checked,
-    Dynamic,
 }
 
 #[derive(Clone, Copy)]
@@ -406,46 +189,7 @@ enum ScalarMatch {
     Exact,
 }
 
-/// Ruff numbers nodes in source order for each indexed parse of a file.
-#[derive(PartialEq)]
-pub(crate) struct IndexedFileInput {
-    path: ruff_db::files::FilePath,
-    version: ruff_python_ast::PythonVersion,
-    source: ruff_db::source::SourceText,
-}
-
 impl<'session> OperandTypes<'session> {
-    /// Type parameter scopes need binding checks even when no private name can be mangled.
-    pub(crate) fn needs_name_lowering(self, source: &str) -> bool {
-        use ty_python_core::scope::ScopeKind;
-        let db = &self.session.db;
-        let index =
-            ty_python_core::semantic_index(db, db.program_file(self.session.files[self.module]));
-        // Non-ASCII identifiers can normalize to a name starting with two underscores.
-        let may_mangle = std::cell::LazyCell::new(|| source.contains("__") || !source.is_ascii());
-        index
-            .scope_ids()
-            .any(|id| match index.scope(id.file_scope_id(db)).kind() {
-                ScopeKind::TypeParams => true,
-                ScopeKind::Class => *may_mangle,
-                _ => false,
-            })
-    }
-
-    pub(crate) fn indexed_input(self, parsed: &ParsedModuleRef) -> IndexedFileInput {
-        let db = &self.session.db;
-        let file = parsed.module().file();
-        IndexedFileInput {
-            path: file.path(db).clone(),
-            version: parsed.module().python_version(),
-            source: ruff_db::source::source_text(db, file),
-        }
-    }
-
-    pub(crate) fn matches_source(self, text: &str) -> bool {
-        self.session.matches_parser_input(self.module, text)
-    }
-
     pub(crate) fn parsed(self) -> ParsedModuleRef {
         self.session.parsed(self.session.files[self.module])
     }
@@ -454,13 +198,6 @@ impl<'session> OperandTypes<'session> {
     pub(crate) fn is_original_operand(self, operand: &Expr) -> bool {
         self.original_operand(&self.parsed(), operand.into())
             .is_some()
-    }
-
-    /// A physical call index can supply its callable and keyword layout at placement.
-    pub(crate) fn original_call_index(self, call: &ExprCall) -> Option<ruff_python_ast::NodeIndex> {
-        let parsed = self.parsed();
-        self.original_operand(&parsed, call.into())?;
-        Some(call.node_index.load())
     }
 
     pub(crate) fn scalar_type(self, operand: &Expr) -> Option<crate::ir::Type> {
@@ -506,16 +243,6 @@ impl<'session> OperandTypes<'session> {
         })
     }
 
-    /// The linked class that owns a nominal receiver at this physical operand.
-    pub(crate) fn instance_declaration(
-        self,
-        operand: &Expr,
-    ) -> Option<crate::modules::DefinitionId> {
-        self.linked_declaration(operand, |ty| {
-            matches!(ty, ty_python_semantic::types::Type::NominalInstance(_))
-        })
-    }
-
     fn linked_declaration(
         self,
         operand: &Expr,
@@ -547,206 +274,6 @@ impl<'session> OperandTypes<'session> {
             .then_some(crate::modules::DefinitionId { module, statement })
     }
 
-    /// Check a boxed source operand against the defining class of a fixed instance.
-    pub(crate) fn matches_instance(
-        self,
-        operand: &Expr,
-        value: &crate::ir::Expr,
-        class: crate::modules::DefinitionId,
-    ) -> bool {
-        use ty_python_semantic::types::Type;
-        if !matches!(value.source_position(), Some((range, _, None)) if range == operand.range()) {
-            return false;
-        }
-        let session = self.session;
-        let parsed = self.parsed();
-        let Some((original, _, owner)) = self.original_operand(&parsed, operand.into()) else {
-            return false;
-        };
-        let Some(ty @ Type::NominalInstance(_)) = session.inferred_operand_type(owner, original)
-        else {
-            return false;
-        };
-        session.is_class_declaration(&SemanticModel::new(&session.db, owner), ty, class)
-    }
-
-    /// Resolve a local annotation once, without evaluating its Python spelling.
-    pub(crate) fn local_scalar_annotation(self, annotation: &Expr) -> Option<crate::ir::Type> {
-        let parsed = self.parsed();
-        let (original, _, file) = self.original_operand(&parsed, annotation.into())?;
-        let db = &self.session.db;
-        let model = SemanticModel::new(db, file);
-        let declared = annotation_type(db, &model, original)?;
-        Session::scalar_layout(
-            db,
-            &model.program_environment(),
-            declared,
-            ScalarMatch::Exact,
-        )
-    }
-
-    pub(crate) fn with_program_stores(mut self, enabled: bool) -> Self {
-        self.program_stores = enabled;
-        self
-    }
-
-    /// Only the unique variable annotation reaching the indexed destination
-    /// constrains a later store. Parameters have their own call boundary.
-    pub(crate) fn declared_store(self, target: &Expr) -> Option<crate::ir::Type> {
-        use ty_python_core::definition::DefinitionKind;
-        if !self.program_stores {
-            return None;
-        }
-        let db = &self.session.db;
-        let file = self.session.files[self.module];
-        let index = ty_python_core::semantic_index(db, db.program_file(file));
-        let [binding] = index.try_definitions(target.into())? else {
-            return None;
-        };
-        let parsed = self.parsed();
-        let original = match binding.kind(db) {
-            DefinitionKind::Assignment(a) => a.target(&parsed),
-            DefinitionKind::For(a) => a.target(&parsed),
-            _ => return None,
-        };
-        if original != target {
-            return None;
-        }
-        let declaration = stores::reaching_declaration(db, *binding)?;
-        let DefinitionKind::AnnotatedAssignment(ann) = declaration.kind(db) else {
-            return None;
-        };
-        let annotation = ann.annotation(&parsed);
-        if index.is_in_type_checking_block(declaration.file_scope(db), annotation.range()) {
-            return None;
-        }
-        self.scalar_initializer(annotation, false)
-    }
-
-    /// Outside the program keep the existing function-local initializer policy.
-    pub(crate) fn scalar_initializer(
-        self,
-        annotation: &Expr,
-        local: bool,
-    ) -> Option<crate::ir::Type> {
-        use ty_python_semantic::types::KnownClass;
-        if !self.program_stores && !local {
-            return None;
-        }
-        let scalar = self.local_scalar_annotation(annotation)?;
-        // ty can simplify an explicitly written numeric union to one scalar.
-        // A single exact guard must not discard its other accepted arms.
-        let alternatives: &[_] = match scalar {
-            crate::ir::Type::Int if self.program_stores => &[KnownClass::Bool],
-            crate::ir::Type::Float if self.program_stores => &[KnownClass::Int, KnownClass::Bool],
-            _ => return Some(scalar),
-        };
-        let db = &self.session.db;
-        let file = self.session.files[self.module];
-        let model = SemanticModel::new(db, db.program_file(file));
-        let wider = |model: &SemanticModel<'_>, annotation: &Expr| {
-            alternatives.iter().any(|class| {
-                let actual = class.to_instance(model.db(), &model.program_environment());
-                Session::written_scalar_union_accepts(model, annotation, actual)
-            })
-        };
-        let union = if let Expr::StringLiteral(text) = annotation
-            && let Some((parsed, inner)) = model.enter_string_annotation(text)
-        {
-            wider(&inner, &parsed.syntax().body)
-        } else {
-            wider(&model, annotation)
-        };
-        (!union).then_some(scalar)
-    }
-
-    /// A dynamically typed item can keep its original handle in a Python container.
-    pub(crate) fn dynamic_operand(self, operand: &Expr) -> bool {
-        let parsed = self.parsed();
-        let Some((original, _, file)) = self.original_operand(&parsed, operand.into()) else {
-            return false;
-        };
-        self.session
-            .inferred_operand_type(file, original)
-            .is_some_and(Self::is_dynamic_operand)
-    }
-
-    fn is_dynamic_operand(value: ty_python_semantic::types::Type<'_>) -> bool {
-        use ty_python_semantic::types::{DynamicType, Type};
-        value.is_unknown() || matches!(value, Type::Dynamic(DynamicType::Any))
-    }
-
-    /// Check the source contract of an argument that stays boxed for a live call.
-    pub(crate) fn argument_contract(
-        self,
-        operand: &Expr,
-        callee: crate::modules::DefinitionId,
-        index: usize,
-        annotation: TextRange,
-    ) -> Option<ArgumentContract> {
-        let session = self.session;
-        let parsed = self.parsed();
-        let (original, _, owner) = self.original_operand(&parsed, operand.into())?;
-        let file = owner
-            .program(&session.db)
-            .program_file(&session.db, session.files[callee.module]);
-        let target = session.parsed_program_file(file);
-        let parameter = target
-            .suite()
-            .get(callee.statement)
-            .and_then(|stmt| stmt.as_function_def_stmt())
-            .and_then(|def| def.parameters.iter_non_variadic_params().nth(index))
-            .filter(|p| {
-                p.annotation()
-                    .is_some_and(|node| node.range() == annotation)
-            })?;
-        let model = SemanticModel::new(&session.db, file);
-        let value = session.inferred_operand_type(owner, original)?;
-        let expected = parameter.inferred_type(&model)?;
-        if Self::accepts_type(&model, value, expected) {
-            Some(ArgumentContract::Checked)
-        } else if Self::is_dynamic_operand(value) {
-            // A live Python call can consume the original value without a fixed result layout.
-            Some(ArgumentContract::Dynamic)
-        } else {
-            None
-        }
-    }
-
-    /// Can this physical return keep its Python handle under the declared result type?
-    pub(crate) fn accepts_return_operand(self, operand: &Expr, declaration: TextRange) -> bool {
-        use ty_python_core::scope::NodeWithScopeKind;
-        use ty_python_semantic::types::Type;
-
-        let parsed = self.parsed();
-        let Some((operand, scope, file)) = self.original_operand(&parsed, operand.into()) else {
-            return false;
-        };
-        let db = &self.session.db;
-        let index = ty_python_core::semantic_index(db, file);
-        let NodeWithScopeKind::Function(node) = index.scope(scope).node() else {
-            return false;
-        };
-        let Some(annotation) = node
-            .node(&parsed)
-            .returns
-            .as_deref()
-            .filter(|e| e.range() == declaration)
-        else {
-            return false;
-        };
-        let model = SemanticModel::new(db, file);
-        let Some(expected) = annotation_type(db, &model, annotation) else {
-            return false;
-        };
-        self.session.inferred_operand_type(file, operand).is_some_and(|value| {
-            let dynamic = |value| matches!(value, Type::Dynamic(_));
-            !dynamic(value)
-                && !matches!(value, Type::Union(union) if union.elements(db).iter().copied().any(dynamic))
-                && Self::accepts_type(&model, value, expected)
-        })
-    }
-
     fn accepts_type<'db>(
         model: &SemanticModel<'db>,
         value: ty_python_semantic::types::Type<'db>,
@@ -760,70 +287,6 @@ impl<'session> OperandTypes<'session> {
             && layout(expected).is_none_or(|expected| layout(value) == Some(expected))
     }
 
-    /// A dictionary lookup selects one function. Its complete binding must be
-    /// possible for the written operands, even if another member rejects them.
-    pub(crate) fn accepts_selected_call(self, call: &ExprCall) -> bool {
-        use ty_python_core::scope::NodeWithScopeKind;
-        use ty_python_semantic::types::Type;
-        use ty_python_semantic::types::ide_support::{
-            ResolvedDefinition, definitions_for_keyword_argument,
-        };
-
-        let parsed = self.parsed();
-        let Some((Expr::Call(call), _, file)) = self.original_operand(&parsed, call.into()) else {
-            return false;
-        };
-        let db = &self.session.db;
-        let model = SemanticModel::new(db, file);
-        let Some(Type::Union(union)) = call.func.inferred_type(&model) else {
-            return false;
-        };
-        if !union
-            .elements(db)
-            .iter()
-            .all(|ty| matches!(ty, Type::Callable(_) | Type::FunctionLiteral(_)))
-        {
-            return false;
-        }
-        let Some(keyword) = call.arguments.keywords.first() else {
-            return false;
-        };
-        // A matching fixed declaration must bind this keyword. Its parameter
-        // retains the defining scope even when the dictionary widens a function literal to Callable.
-        definitions_for_keyword_argument(&model, keyword, call)
-            .into_iter()
-            .any(|binding| {
-                let ResolvedDefinition::Definition(parameter) = binding else {
-                    return false;
-                };
-                let owner = parameter.file(db);
-                let NodeWithScopeKind::Function(function) = parameter.scope(db).node(db) else {
-                    return false;
-                };
-                if !self.session.files.contains(&owner) {
-                    return false;
-                }
-                let ast = self.session.parsed(owner);
-                let function = function.node(&ast);
-                if !function.decorator_list.is_empty() || function.type_params.is_some() {
-                    return false;
-                }
-                let owner = SemanticModel::new(db, db.program_file(owner));
-                crate::frontend::fixed_call_arguments(call, &function.parameters).is_some_and(
-                    |bound| {
-                        bound.into_iter().all(|(param, arg)| {
-                            arg.inferred_type(&model)
-                                .zip(param.inferred_type(&owner))
-                                .is_some_and(|(value, expected)| {
-                                    Self::accepts_type(&owner, value, expected)
-                                })
-                        })
-                    },
-                )
-            })
-    }
-
-    /// The registered binder can place an unambiguous saved source call.
     /// The shared operand check validates its types at the original locations.
     pub(crate) fn binds_saved_spread(self, call: &ExprCall) -> bool {
         use ty_python_semantic::types::{Type, TypeDefinition};
@@ -913,22 +376,6 @@ impl<'session> OperandTypes<'session> {
         })
     }
 
-    pub(crate) fn is_bound_method(self, method: &Expr) -> bool {
-        let parsed = self.parsed();
-        let Some((original, _, file)) = self.original_operand(&parsed, method.into()) else {
-            return false;
-        };
-        let session = self.session;
-        let model = SemanticModel::new(&session.db, file);
-        use ty_python_semantic::types::Type;
-        let bound = |ty| matches!(ty, Type::BoundMethod(_));
-        match original.inferred_type(&model) {
-            Some(Type::Union(union)) => union.elements(&session.db).iter().copied().all(bound),
-            Some(ty) => bound(ty),
-            None => false,
-        }
-    }
-
     fn original_operand<'p>(
         self,
         parsed: &'p ParsedModuleRef,
@@ -954,317 +401,6 @@ impl<'session> OperandTypes<'session> {
         }
         Some((original, scope, file))
     }
-}
-
-/// Check the winning runtime registrations together so that imports see the same definitions.
-pub(crate) fn check_registered_project<'a>(
-    root: &Path,
-    extension_roots: &[PathBuf],
-    sources: impl IntoIterator<
-        Item = crate::dynamic::RegisteredSource<'a>,
-        IntoIter: ExactSizeIterator + Clone,
-    >,
-    has_file_body: Option<&dyn Fn(&str) -> bool>,
-    checked: Option<(
-        &crate::modules::SourceGraph,
-        &crate::dynamic::ProviderSources<'_>,
-        Option<FallbackChecks>,
-    )>,
-    refusal: Option<&crate::frontend::phase::Diagnostic>,
-    cache: Option<(&mut AnalysisCache, bool)>,
-) -> Result<Option<RegisteredLayouts>, String> {
-    let sources = sources.into_iter();
-    let extra = checked.and_then(|(_, _, extra)| extra);
-    let (checked, providers) = checked.map(|(g, p, _)| (g, p)).unzip();
-    let requested_class = checked
-        .zip(refusal)
-        .and_then(|(graph, report)| match report.kind {
-            crate::frontend::phase::Kind::SourceClassReturn { owner, class } => {
-                Some((graph, report, owner, class))
-            }
-            _ => None,
-        });
-    let capacity = sources.len();
-    let saved_graph =
-        checked.is_some_and(|graph| graph.modules[graph.entry].saved_source_contract());
-    let selected = sources.filter(|source| !source.uses_typeshed_interface());
-    let sources = selected
-        .clone()
-        .filter(|source| !(saved_graph && source.is_original_bundled_provider()));
-    if sources.clone().next().is_none() {
-        return requested_class.map_or(Ok(None), |(_, report, ..)| Err(report.to_string()));
-    }
-    let declarations = providers
-        .into_iter()
-        .flat_map(|p| p.values().copied())
-        .filter(|(path, _)| path.extension().is_some_and(|ext| ext == "pyi"));
-    let mut admitted_saved = false;
-    if requested_class.is_none()
-        && let Some(graph) = checked
-        && !graph.has_checked_only_import
-        && declarations.clone().next().is_none()
-        && let Some(contract) = &graph.source_contract
-    {
-        let session = &graph.session;
-        let entry_name = &graph.modules[graph.entry].name;
-        // runpy can select a physical entry whose spelling cannot appear in an import.
-        let file_entry = graph.registered_startup
-            // Type-only imports in this session are not all installed for the selected sources.
-            && session.declarations.is_empty()
-            && ty_module_resolver::ModuleName::new(entry_name).is_none()
-            && sources.clone().any(|s| {
-                s.main_body
-                    && s.is_program
-                    && s.checked_module == Some(graph.entry)
-                    && s.name == entry_name
-            });
-        let mut matched = std::collections::HashSet::new();
-        let admitted = sources.clone().all(|winner| {
-            let Some(id) = winner.checked_module else {
-                return false;
-            };
-            if winner.is_program != graph.modules[id].checks_source_contracts()
-                || !matched.insert(id)
-            {
-                return false;
-            }
-            let module = &graph.modules[id];
-            let file = session.files[id];
-            // A slot can survive while its semantic path, source or parser input changes.
-            if !crate::modules::same_source_path(
-                winner.semantic_path.unwrap_or(winner.path),
-                &module.path,
-            ) || winner.source != module.original_source()
-                || !(session.file_matches_parser_input(file, &module.source)
-                    || session.file_matches_parser_input(
-                        file,
-                        &imre_ast::indentation::prepare(&module.source).text,
-                    ))
-            {
-                return false;
-            }
-            if (file_entry && id == graph.entry) || winner.name == "__main__" {
-                return true;
-            }
-            // A checked bundled declaration can mask a different runtime definition.
-            let model = SemanticModel::new(&session.db, session.db.program_file(file));
-            model
-                .resolve_module(Some(winner.name), 0)
-                .and_then(|m| m.file(&session.db))
-                == Some(file)
-        });
-        let admitted = admitted
-            && graph.modules.iter().enumerate().all(|(id, module)| {
-                module.bundled
-                    || module.is_namespace()
-                    || module.path.extension().is_some_and(|ext| ext == "pyi")
-                    || matched.contains(&id)
-            });
-        admitted_saved = saved_graph && admitted;
-        // An exact saved application can still import a different SDK adapter.
-        // Admission covers the files, but the selected bindings need their own check.
-        if admitted && providers.is_none_or(HashMap::is_empty) {
-            let winners = sources.map(|winner| (winner.checked_module.unwrap(), winner));
-            let owner = contract.owner(graph);
-            graph.session.check_registered_execution(
-                || contract.original(graph, refusal, extra),
-                winners.clone(),
-                has_file_body,
-                checked.zip(refusal),
-                Some((graph, owner)),
-            )?;
-            return Ok(RegisteredLayouts::from_winners(
-                || graph.session.clone(),
-                winners.filter(|(id, winner)| {
-                    crate::modules::same_source_path(&graph.modules[*id].path, winner.path)
-                }),
-            ));
-        }
-    }
-
-    if let Some(graph) = checked.filter(|_| saved_graph && !admitted_saved) {
-        return Err(format!(
-            "cannot save module {:?}: selected registrations do not match its original checked source graph",
-            graph.modules[graph.entry].name
-        ));
-    }
-
-    let sources = selected;
-    let mut session = Session::with_storage(
-        root,
-        extension_roots,
-        salsa::Storage::default(),
-        Some(&|path| {
-            sources
-                .clone()
-                .any(|winner| winner.matches_bundled_source(path))
-        }),
-    )?;
-    let mut paths = Vec::with_capacity(capacity);
-    for (path, source) in declarations {
-        session.register_file(path, source, crate::SourceKind::File)?;
-        paths.push((path.to_owned(), false, None));
-    }
-    // Static SDK declarations can type an import even though there is no Python
-    // body to register. An actual same-name registration supplies its own types.
-    if let Some(graph) = checked {
-        for winner in sources.clone().filter(|s| s.declares_signatures) {
-            if let Some(stub) = winner.guarded_stub {
-                let path = winner
-                    .semantic_path
-                    .unwrap_or(winner.path)
-                    .with_extension("pyi");
-                if !paths.iter().any(|(registered, _, _)| *registered == path) {
-                    let source = ruff_db::source::source_text(&graph.session.db, stub);
-                    let spelling = path.to_str().ok_or("module paths must be valid UTF-8")?;
-                    let file = session.write_file(spelling, source.as_str())?;
-                    session.files.push(file);
-                    paths.push((path, false, None));
-                }
-            }
-        }
-        let replaced: std::collections::HashSet<_> =
-            sources.clone().map(|winner| winner.name).collect();
-        for module in &graph.modules {
-            if !module.bundled
-                && module.path.extension().is_some_and(|ext| ext == "pyi")
-                && !replaced.contains(module.name.as_str())
-            {
-                session.register_file(&module.path, &module.source, crate::SourceKind::File)?;
-                paths.push((module.path.clone(), false, None));
-            }
-        }
-    }
-    let first_winner = paths.len();
-    let mut profile_exclusions = Vec::new();
-    for winner in sources.clone() {
-        let crate::dynamic::RegisteredSource {
-            path,
-            source,
-            is_program,
-            kind,
-            ..
-        } = winner;
-        let path = match (winner.semantic_path, kind) {
-            (Some(path), _) => path.to_owned(),
-            (None, crate::SourceKind::Command) => root.join("<string>.py"),
-            _ => path.to_owned(),
-        };
-        let source = crate::normalize_source(source, kind)
-            .map_err(|error| format!("{}: {error}", path.display()))?;
-        let checked_source = winner.checked_module.and_then(|id| {
-            let module = &checked?.modules[id];
-            (module.checks_source_contracts() && module.original_source() == winner.source)
-                .then_some((id, module.path.as_path()))
-        });
-        if let Some((graph, (id, _))) = checked.zip(checked_source)
-            && (kind == crate::SourceKind::Command) == (graph.virtual_command && id == graph.entry)
-        {
-            // The loader checked these original bytes under the same form-feed rules.
-            // The selected declarations need their own file even if inference rewrote the graph.
-            let input = imre_ast::indentation::prepare(&source);
-            let file = session.write_file(
-                path.to_str().ok_or("module paths must be valid UTF-8")?,
-                &input.text,
-            )?;
-            session.files.push(file);
-        } else {
-            session.register_file(&path, &source, kind)?;
-        }
-        if let Some((graph, (id, _))) = checked.zip(checked_source) {
-            let ranges = graph.entry_profile.ranges(id).collect::<Vec<_>>();
-            if !ranges.is_empty() {
-                profile_exclusions.push((session.files.len() - 1, ranges));
-            }
-        }
-        let original = checked_source.filter(|_| winner.declares_signatures && is_program);
-        paths.push((path, is_program, original));
-    }
-    session.set_profile_exclusions(profile_exclusions);
-    if let Some((cache, true)) = cache {
-        cache.restore_selected_diagnostics(&mut session)?;
-    } else {
-        session.set_closed_program_rules();
-    }
-    session.explicit_check = checked.is_some_and(|g| g.session.explicit_check);
-    let winners = (first_winner..).zip(sources);
-    session.check_registered_execution(
-        || {
-            let mut roots = session.closed_file_roots(&paths, None, &[], None);
-            // Provider edits can invalidate narrowing in an unchanged caller.
-            let mut same_bindings = false;
-            if let Some(graph) = checked
-                && let Some(contract) = &graph.source_contract
-            {
-                let mut unchanged = vec![false; graph.modules.len()];
-                for (selected, winner) in winners.clone() {
-                    if let Some((id, original)) = paths[selected].2 {
-                        unchanged[id] = crate::modules::same_source_path(
-                            original,
-                            winner.semantic_path.unwrap_or(winner.path),
-                        );
-                    }
-                }
-                same_bindings = graph
-                    .modules
-                    .iter()
-                    .enumerate()
-                    .all(|(id, module)| !module.checks_source_contracts() || unchanged[id]);
-                for root in &mut roots {
-                    if let Some((id, _)) = root.original {
-                        if let Some(skipped) = &contract.skipped {
-                            root.skipped = &skipped[id];
-                        }
-                        if same_bindings {
-                            root.overloads = &contract.overloads[id];
-                        }
-                    }
-                }
-            }
-            session.closed_program_errors(&roots, refusal)?;
-            if let Some((graph, extra)) = checked.zip(extra)
-                && let Some(contract) = &graph.source_contract
-            {
-                // Keep the loader's extra call checks only for surviving source slots.
-                // Their imports and declarations belong to this selection.
-                let surviving = winners.clone().filter_map(|(selected, winner)| {
-                    let id = winner.checked_module?;
-                    let module = &graph.modules[id];
-                    (!module.registered_namespace
-                        && module.original_source() == winner.source
-                        && !providers.is_some_and(|p| p.contains_key(&id)))
-                    .then_some((selected, id))
-                });
-                session.check_fallback_contracts(
-                    contract.skipped.as_deref(),
-                    &contract.overloads,
-                    extra.calls,
-                    surviving,
-                    same_bindings.then(|| {
-                        OriginalFiles::new(
-                            &session.db,
-                            roots
-                                .iter()
-                                .filter_map(|root| Some((root.original?.0, root.file)))
-                                .collect::<Vec<_>>(),
-                        )
-                    }),
-                    extra.checked_file.then_some(&graph.modules),
-                )?;
-            }
-            if let Some((graph, report, owner, class)) = requested_class {
-                session
-                    .check_selected_class_return(graph, owner, class, winners.clone())
-                    .ok_or_else(|| report.to_string())??;
-            }
-            Ok(())
-        },
-        winners.clone(),
-        has_file_body,
-        checked.zip(refusal),
-        None,
-    )?;
-    Ok(RegisteredLayouts::from_winners(|| session, winners))
 }
 
 #[salsa::tracked]
@@ -1473,20 +609,6 @@ impl Session {
             })
     }
 
-    /// A deferred read of this global can refer to the earlier physical definition.
-    pub(crate) fn function_reads_global(
-        &self,
-        module: usize,
-        function: &ruff_python_ast::StmtFunctionDef,
-        name: &ruff_python_ast::name::Name,
-    ) -> bool {
-        let file = self.files[module];
-        let index = ty_python_core::semantic_index(&self.db, self.db.program_file(file));
-        index
-            .try_node_scope(ty_python_core::scope::NodeWithScopeRef::Function(function))
-            .is_some_and(|scope| *deferred_global(&self.db, file, scope, name.clone()))
-    }
-
     /// Visit the ordinary source functions that read one of these module bindings.
     pub(crate) fn module_function_readers(
         &self,
@@ -1639,20 +761,6 @@ impl Session {
             })
     }
 
-    /// Whether the indexed module scope binds a name at or after this statement.
-    pub(crate) fn binds_module_name_from(&self, module: usize, start: TextSize) -> bool {
-        let file = self.files[module];
-        let index = ty_python_core::semantic_index(&self.db, self.db.program_file(file));
-        let parsed = self.parsed(file);
-        index
-            .use_def_map(FileScopeId::global())
-            .definitions_with_usage()
-            .any(|(_, definition, _)| {
-                definition.place(&self.db).as_symbol().is_some()
-                    && definition.focus_range(&self.db, &parsed).start() >= start
-            })
-    }
-
     pub(crate) fn unreachable_range(
         &self,
         module: usize,
@@ -1663,22 +771,6 @@ impl Session {
             .iter()
             .find(|dead| dead.range.contains_range(range))
             .map(|dead| dead.kind)
-    }
-
-    /// A module operand follows the statement's normal continuation if they have
-    /// the same use-def condition. Calls before the statement may themselves raise.
-    pub(crate) fn unconditional_module_operand(
-        &self,
-        module: usize,
-        statement: ruff_text_size::TextSize,
-        operand: TextRange,
-    ) -> bool {
-        self.unconditional_operand(
-            module,
-            ty_python_core::FileScopeId::global(),
-            Some(statement),
-            operand,
-        )
     }
 
     /// Whether the callable body selected by the frontend can complete without a return.
@@ -1769,424 +861,6 @@ impl Session {
         );
         condition(operand) == required && self.unreachable_range(module, operand).is_none()
     }
-
-    /// Check both execution boundaries against the winners of the same registered program.
-    fn check_registered_execution<'a>(
-        &self,
-        contracts: impl FnOnce() -> Result<(), String>,
-        sources: impl Iterator<Item = (usize, crate::dynamic::RegisteredSource<'a>)> + Clone,
-        has_file_body: Option<&dyn Fn(&str) -> bool>,
-        native: Option<(
-            &crate::modules::SourceGraph,
-            &crate::frontend::phase::Diagnostic,
-        )>,
-        original: Option<(&crate::modules::SourceGraph, &Session)>,
-    ) -> Result<(), String> {
-        let mut captures = execution::CapturedImports::default();
-        let checked;
-        let report = if let Some((entry, start)) = sources.clone().find(|(_, source)| {
-            source.declares_signatures
-                && match source.initial {
-                    None => false,
-                    Some(crate::dynamic::EntryStart::Immediate) => true,
-                    Some(crate::dynamic::EntryStart::After(path)) => sources
-                        .clone()
-                        .find(|(_, candidate)| candidate.path == path)
-                        .is_some_and(|(id, _)| self.empty_initializer(id)),
-                }
-        }) {
-            // runpy imports the parent package before executing the selected body
-            // as __main__. Only an inert parent can be passed without running code.
-            let (entry, start) = if !start.main_body && self.empty_initializer(entry) {
-                sources
-                    .clone()
-                    .find(|(_, s)| s.main_body && s.declares_signatures)
-                    .unwrap_or((entry, start))
-            } else {
-                (entry, start)
-            };
-            let closed = original.and_then(|(graph, _)| {
-                let closed = graph.closed_initializer.as_ref()?;
-                let module = &graph.modules[graph.entry];
-                (entry == graph.entry
-                    && start.checked_module == Some(entry)
-                    && crate::modules::same_source_path(start.path, &module.path)
-                    && start.source == module.source
-                    && start.source == module.original_source())
-                .then_some(closed)
-            });
-            let initializer = if let Some(closed) = closed {
-                // No import was queried on this prefix, so no imported function was captured.
-                closed
-            } else {
-                let selected: HashMap<_, _> = sources
-                    .clone()
-                    .map(|(id, source)| {
-                        (
-                            source.name,
-                            initializer_calls::InitializerSource {
-                                module: id,
-                                path: source.path,
-                                declares_signatures: source.declares_signatures,
-                                native: native.and_then(|(graph, report)| {
-                                    let id = source.checked_module?;
-                                    let module = &graph.modules[id];
-                                    (crate::modules::same_source_path(source.path, &module.path)
-                                        && source.source == module.original_source())
-                                    .then_some((id, report))
-                                }),
-                            },
-                        )
-                    })
-                    .collect();
-                let owner = original.map_or(self, |(_, owner)| owner);
-                checked = owner.checked_initializer_calls(
-                    (entry, start.path),
-                    start.main_body,
-                    |name| selected.get(name).copied(),
-                    Some(&mut captures),
-                );
-                &checked
-            };
-            if let Some(error) = &initializer.error {
-                if matches!(
-                    error.kind,
-                    crate::frontend::phase::Kind::ExecutionOperand(_)
-                ) {
-                    return Err(error.to_string());
-                }
-                Some(error)
-            } else if let Some((graph, native)) = native
-                && let Some(report) = {
-                    let matching = |(id, function)| {
-                        let (_, winner) = sources.clone().find(|(owner, _)| *owner == id)?;
-                        winner.declares_signatures.then_some(())?;
-                        native
-                            .function_reports()
-                            .find_map(|((module, range), report)| {
-                                let source = &graph.modules[module];
-                                (function == range
-                                    && crate::modules::same_source_path(winner.path, &source.path)
-                                    && winner.source == source.original_source())
-                                .then_some(report)
-                            })
-                    };
-                    initializer.entered_function.and_then(matching).or_else(|| {
-                        native.function_reports().next()?;
-                        // A module found in a separate search root retains its runtime
-                        // execution boundary after an effect in the importing launcher.
-                        if self
-                            .extension_roots
-                            .iter()
-                            .any(|root| root != &self.root && start.path.starts_with(root))
-                        {
-                            return None;
-                        }
-                        let owner = original.map_or(self, |(_, owner)| owner);
-                        let after_output = owner.initializer_contract_after_output(
-                            (entry, start.path),
-                            start.main_body,
-                            |name| {
-                                sources.clone().find_map(|(id, source)| {
-                                    (source.name == name).then(|| {
-                                        initializer_calls::InitializerSource {
-                                            module: id,
-                                            path: source.path,
-                                            declares_signatures: source.declares_signatures,
-                                            native: source.checked_module.and_then(|module| {
-                                                let original = &graph.modules[module];
-                                                (crate::modules::same_source_path(
-                                                    source.path,
-                                                    &original.path,
-                                                ) && source.source == original.original_source())
-                                                .then_some((module, native))
-                                            }),
-                                        }
-                                    })
-                                })
-                            },
-                        );
-                        after_output.error.is_none().then_some(())?;
-                        after_output.entered_function.and_then(matching)
-                    })
-                }
-            {
-                Some(report)
-            } else if let Some((graph, report)) = native
-                && start.main_body
-                && start.checked_module == Some(graph.entry)
-                && start.source == graph.modules[graph.entry].original_source()
-            {
-                // Inference can report an unplaceable dependency before the entry.
-                // Its position in the report list cannot invalidate a proved operand.
-                report.reports().find(|report| {
-                    report.entry_operand().is_some_and(|site| {
-                        site.module == graph.entry
-                            && graph.session.unconditional_module_operand(
-                                site.module,
-                                site.statement,
-                                site.operand,
-                            )
-                    })
-                })
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        contracts()?;
-        if let Some(report) = report {
-            return Err(report.to_string());
-        }
-        let mut selected_providers = HashMap::new();
-        for (id, source) in sources.clone() {
-            if source.has_open_execution && source.is_original_sdk_source() {
-                selected_providers
-                    .entry(source.name)
-                    .or_insert(self.files[id]);
-            }
-        }
-        let selected_provider = |owner: &str| selected_providers.get(owner).copied();
-        let ordinary = self.check_execution_with_imports(
-            sources
-                .clone()
-                .filter(|(_, source)| source.check_execution)
-                .map(|(id, source)| {
-                    (
-                        id,
-                        source.path,
-                        source.has_open_execution,
-                        source.linked_exec,
-                        source.literal_unit,
-                    )
-                }),
-            captures,
-            &selected_provider,
-        );
-        let files = self.check_run_path_callers(sources, has_file_body);
-        match (ordinary, files) {
-            (Err(ordinary), Err(files)) => Err(format!("{ordinary}\n{files}")),
-            (result, Ok(())) | (Ok(()), result) => result,
-        }
-    }
-}
-
-impl Session {
-    pub(crate) fn registered_syntax<'a>(
-        slot: &'a mut Option<Self>,
-        root: &Path,
-        roots: &[PathBuf],
-    ) -> Result<&'a mut Self, String> {
-        Ok(match slot {
-            Some(session) => session,
-            slot @ None => slot.insert(Self::with_storage(
-                root,
-                roots,
-                salsa::Storage::default(),
-                Some(&|_| false),
-            )?),
-        })
-    }
-
-    /// Refresh the scratch checker's search paths only after the resolver selects a provider.
-    /// The same session and seeded files remain in use; roots retain the collector's order.
-    pub(crate) fn registered_provider_roots(&mut self, roots: &[PathBuf]) -> Result<(), String> {
-        if self.extension_roots.as_slice() == roots {
-            return Ok(());
-        }
-        let project = SystemPathBuf::from(
-            self.root
-                .to_str()
-                .ok_or("module paths must be valid UTF-8")?,
-        );
-        let mut paths = vec![project.clone()];
-        for root in roots {
-            let root = root.to_str().ok_or("extension paths must be valid UTF-8")?;
-            self.db
-                .system
-                .fs()
-                .create_directory_all(root)
-                .map_err(|e| e.to_string())?;
-            paths.push(SystemPathBuf::from(root));
-        }
-        paths.push(project.join("imre/.stdlib-stubs"));
-        self.db.settings.search_paths = ty_module_resolver::SearchPathSettings::new(paths)
-            .to_search_paths(
-                &self.db.system,
-                &self.db.vendored,
-                &ty_module_resolver::FallibleStrategy,
-            )
-            .map_err(|e| e.to_string())?;
-        self.db
-            .settings
-            .search_paths
-            .try_register_static_roots(&self.db);
-        self.extension_roots = roots.to_vec();
-        Ok(())
-    }
-
-    /// Make the actual selected provider visible before resolving candidate callees.
-    /// Sync parent directories too: an earlier level may have looked up a missing package.
-    pub(crate) fn seed(&mut self, path: &Path, source: &str) -> Result<(), String> {
-        let source = crate::normalize_source(source, crate::SourceKind::DecodedFile)?;
-        let text = imre_ast::indentation::prepare(&source);
-        self.seed_parser_input(path, &text.text)
-    }
-
-    fn seed_parser_input(&mut self, path: &Path, text: &str) -> Result<(), String> {
-        let origin = SystemPath::new(path.to_str().ok_or("module paths must be valid UTF-8")?);
-        let fs = self.db.system.fs();
-        let missing: Vec<_> = origin
-            .parent()
-            .into_iter()
-            .flat_map(SystemPath::ancestors)
-            .take_while(|dir| !fs.is_directory(dir))
-            .collect();
-        fs.write_file_all(origin, text.as_bytes())
-            .map_err(|error| error.to_string())?;
-        for directory in missing.into_iter().rev() {
-            File::sync_path(&mut self.db, directory);
-        }
-        File::sync_path(&mut self.db, origin);
-        Ok(())
-    }
-
-    /// Exclude imports that the existing type checker proves unreachable in a selected provider.
-    pub(crate) fn registered_unreachable(&self, file: File, range: TextRange) -> bool {
-        ty_python_semantic::types::ide_support::unreachable_ranges(
-            &self.db,
-            self.db.program_file(file),
-        )
-        .iter()
-        .any(|dead| dead.range.contains_range(range))
-    }
-
-    pub(crate) fn selected_file(
-        &self,
-        path: &Path,
-    ) -> Result<(File, ParsedModuleRef, ruff_db::source::SourceText), String> {
-        let origin = path.to_str().ok_or("module paths must be valid UTF-8")?;
-        let file = system_path_to_file(&self.db, origin).map_err(|e| e.to_string())?;
-        Ok((
-            file,
-            self.parsed(file),
-            ruff_db::source::source_text(&self.db, file),
-        ))
-    }
-}
-
-/// Validate an initializer at its registration origin. Its checked file can also supply
-/// the parser while the caller prepares a runtime-provided initializer.
-pub(crate) fn check_native_syntax(
-    root: &Path,
-    scratch: &mut Option<Session>,
-    (checked, layouts): (Option<&crate::modules::SourceGraph>, &[RegisteredLayouts]),
-    (name, path, source): &crate::dynamic::ModuleSource<'_>,
-    keep_parser: bool,
-    is_alternative: impl Fn(&Path) -> bool,
-    module_errors: &mut HashMap<PathBuf, Box<crate::dynamic::ModuleSyntaxError>>,
-) -> Result<Option<ParsedModuleRef>, String> {
-    let input = imre_ast::indentation::prepare(source);
-    let cached = checked.and_then(|graph| {
-        let session = &graph.session;
-        let module = if name == "__main__" {
-            Some(graph.entry)
-        } else {
-            graph.python_file(name)
-        };
-        let file = if let Some(id) = module {
-            (graph.modules[id].path == *path).then_some(session.files[id])?
-        } else {
-            session.file_at_path(path, &session.declarations)?
-        };
-        session
-            .file_matches_parser_input(file, &input.text)
-            .then_some((session, file))
-    });
-    let cached = cached.or_else(|| {
-        let selected = layouts
-            .iter()
-            .find_map(|layout| layout.syntax_file(path, &input.text))?;
-        // Native syntax diagnostics use only the current file. Once a registered
-        // file supplies it, the previous scratch session has no remaining reader.
-        *scratch = None;
-        Some(selected)
-    });
-    let (session, file) = if let Some(cached) = cached {
-        cached
-    } else {
-        let session = Session::registered_syntax(scratch, root, &[])?;
-        let origin = path.to_str().ok_or("module paths must be valid UTF-8")?;
-        let file = session.write_file(origin, &input.text)?;
-        (&*session, file)
-    };
-    let parsed = keep_parser.then(|| session.parsed(file));
-    if let Some(prior) = module_errors.get_mut(path) {
-        if prior.validate_at_origin && !is_alternative(path) {
-            if let Some(error) = session.semantic_syntax_error(file) {
-                return Err(Diagnostic::invalid_syntax(file, &error, &error)
-                    .display(
-                        &(&session.db as &dyn ruff_db::Db),
-                        &DisplayDiagnosticConfig::new("imre"),
-                    )
-                    .to_string());
-            }
-            return Err(crate::frontend::phase::Diagnostic::at(
-                &input.text,
-                &prior.range,
-                format!("SyntaxError: {}", prior.message),
-            )
-            .with_path(path)
-            .to_string());
-        }
-        if !prior.parse_error
-            && let Some((range, message)) = session.module_binding_error(file, prior.range.start())
-        {
-            **prior = crate::dynamic::ModuleSyntaxError::new(&input.text, range, message, false);
-        }
-        return Ok(None);
-    }
-    if let Some(error) = session.semantic_syntax_error(file) {
-        if is_alternative(path) {
-            use ruff_python_parser::semantic_errors::SemanticSyntaxErrorKind;
-            let (range, message) = session
-                .module_binding_error(file, TextSize::new(u32::MAX))
-                .filter(|(range, _)| range.start() <= error.range.end())
-                .unwrap_or_else(|| {
-                    (
-                        error.range,
-                        match &error.kind {
-                            SemanticSyntaxErrorKind::GlobalParameter(name) => {
-                                format!("name '{name}' is parameter and global")
-                            }
-                            SemanticSyntaxErrorKind::NonlocalParameter(name) => {
-                                format!("name '{name}' is parameter and nonlocal")
-                            }
-                            _ => error.to_string(),
-                        },
-                    )
-                });
-            module_errors.insert(
-                path.clone(),
-                Box::new(crate::dynamic::ModuleSyntaxError::new(
-                    &input.text,
-                    range,
-                    message,
-                    false,
-                )),
-            );
-        } else {
-            return Err(Diagnostic::invalid_syntax(file, &error, &error)
-                .display(
-                    &(&session.db as &dyn ruff_db::Db),
-                    &DisplayDiagnosticConfig::new("imre"),
-                )
-                .to_string());
-        }
-        return Ok(None);
-    }
-    Ok(parsed.filter(|parsed| parsed.has_no_syntax_errors() && input.first_issue(None).is_none()))
 }
 
 impl Session {
@@ -2207,7 +881,7 @@ impl Session {
                 std::panic::resume_unwind(Box::new(LayoutHintLimit));
             }
         })));
-        Self::with_storage(root, extension_roots, storage, None)
+        Self::with_storage(root, extension_roots, storage)
     }
 
     /// Initialize the project inputs and rule set over independent Salsa storage.
@@ -2215,7 +889,6 @@ impl Session {
         root: &Path,
         extension_roots: &[PathBuf],
         storage: salsa::Storage<Database>,
-        registered: Option<&dyn Fn(&Path) -> bool>,
     ) -> Result<Self, String> {
         let root = root.to_str().ok_or("module paths must be valid UTF-8")?;
         let system = std::env::current_dir()
@@ -2236,17 +909,7 @@ impl Session {
         let project = SystemPathBuf::from(root);
         let intrinsic = project.join("imre");
         let stdlib_stubs = intrinsic.join(".stdlib-stubs");
-        // Keep each paired declaration beside the SDK body that actually won. Other
-        // registered sources retain their own interface and normal search precedence.
-        let mut sdk_interfaces = Vec::new();
-        let mut provider_stub = |name: &'static str| match registered {
-            None => project.join(name),
-            Some(selected) if selected(&Path::new(name).with_extension("py")) => {
-                sdk_interfaces.push(name);
-                SystemPath::new(crate::dynamic::BUNDLED_SOURCE_ROOT).join(name)
-            }
-            Some(_) => stdlib_stubs.join(name),
-        };
+        let provider_stub = |name: &'static str| project.join(name);
         for (path, stub) in [
             (
                 project.join("imre/_zipimport.pyi"),
@@ -2321,23 +984,6 @@ impl Session {
             )
             .map_err(|error| error.to_string())?;
         let vendored = ty_vendored::file_system().clone();
-        // Ask the same type checker whether each execution builtin's literal name can
-        // reach a namespace lookup, including names narrowed by the caller's guards.
-        let execution_names = intrinsic.join(".execution-names.pyi");
-        system
-            .fs()
-            .write_file_all(&execution_names, "(\"exec\", \"eval\")\n")
-            .map_err(|error| error.to_string())?;
-        let external_loader_declarations = stdlib_stubs.join("_frozen_importlib_external.pyi");
-        // Based on ty_vendored 0.0.15 (licenses/typeshed.txt). Retain the cache
-        // helpers' object parameters when importing updated typeshed declarations.
-        system
-            .fs()
-            .write_file_all(
-                &external_loader_declarations,
-                include_str!("stubs/_frozen_importlib_external.pyi"),
-            )
-            .map_err(|e| e.to_string())?;
         // CPython's _simple_enum builds the public enum classes from private member
         // factories. Check callers against typeshed's IntEnum/StrEnum declarations.
         let http = vendored
@@ -2408,23 +1054,15 @@ impl Session {
         // Lowering queries types with lints disabled. Tracking the rules invalidates
         // these cached queries when the full check enables diagnostics.
         DiagnosticRules::new(&db, Arc::default(), Arc::default());
-        let execution_names =
-            system_path_to_file(&db, &execution_names).map_err(|error| error.to_string())?;
-        let external_loader_declarations = system_path_to_file(&db, &external_loader_declarations)
-            .map_err(|error| error.to_string())?;
         Ok(Self {
             db,
             files: Vec::new(),
             declarations: Vec::new(),
-            sdk_interfaces,
-            external_loader_declarations,
-            execution_names,
             tuple_spreads: Vec::new(),
             rules: Arc::new(rules),
             root: PathBuf::from(root),
             extension_roots: extension_roots.to_vec(),
             hint_reads: Cell::new(0),
-            explicit_check: false,
         })
     }
 
@@ -2527,132 +1165,6 @@ impl Session {
         Ok((parsed, spreads))
     }
 
-    fn semantic_syntax_error(
-        &self,
-        file: File,
-    ) -> Option<ruff_python_parser::semantic_errors::SemanticSyntaxError> {
-        ty_python_core::semantic_index(&self.db, self.db.program_file(file))
-            .semantic_syntax_errors()
-            .iter()
-            .find(|error| !class_cell::binds_nonlocal(&self.db, file, error))
-            .cloned()
-    }
-
-    pub(crate) fn has_valid_semantic_syntax(&self, module: usize) -> bool {
-        self.semantic_syntax_error(self.files[module]).is_none()
-    }
-
-    /// Binding errors can precede a misplaced future import or an unreachable pattern.
-    /// Ask the symbol table which declaration conflicts with an earlier use.
-    fn module_binding_error(&self, file: File, before: TextSize) -> Option<(TextRange, String)> {
-        use ruff_python_ast::find_node::covering_node;
-        use ruff_python_parser::semantic_errors::SemanticSyntaxErrorKind;
-
-        let parsed = self.parsed(file);
-        let root = parsed.syntax().into();
-        let index = ty_python_core::semantic_index(&self.db, self.db.program_file(file));
-        index
-            .semantic_syntax_errors()
-            .iter()
-            .filter_map(|error| {
-                let (name, start, directive) = match &error.kind {
-                    SemanticSyntaxErrorKind::LoadBeforeGlobalDeclaration { name, start } => {
-                        (name, *start, "global")
-                    }
-                    SemanticSyntaxErrorKind::LoadBeforeNonlocalDeclaration { name, start } => {
-                        (name, *start, "nonlocal")
-                    }
-                    SemanticSyntaxErrorKind::AwaitOutsideAsyncFunction(
-                        ruff_python_parser::semantic_errors::AwaitOutsideAsyncFunctionKind::Await,
-                    ) if error.range.start() < before => {
-                        let enclosed = covering_node(root, error.range)
-                            .find_first(|node| {
-                                matches!(node, ruff_python_ast::AnyNodeRef::StmtFunctionDef(_))
-                            })
-                            .is_ok();
-                        return Some((
-                            error.range,
-                            if enclosed {
-                                "'await' outside async function"
-                            } else {
-                                "'await' outside function"
-                            }
-                            .to_owned(),
-                        ));
-                    }
-                    SemanticSyntaxErrorKind::GlobalParameter(name)
-                    | SemanticSyntaxErrorKind::NonlocalParameter(name)
-                        if error.range.start() < before =>
-                    {
-                        let statement = covering_node(root, error.range)
-                            .find_first(|node| {
-                                matches!(
-                                    node,
-                                    ruff_python_ast::AnyNodeRef::StmtGlobal(_)
-                                        | ruff_python_ast::AnyNodeRef::StmtNonlocal(_)
-                                )
-                            })
-                            .ok()?
-                            .node();
-                        let directive =
-                            if matches!(statement, ruff_python_ast::AnyNodeRef::StmtGlobal(_)) {
-                                "global"
-                            } else {
-                                "nonlocal"
-                            };
-                        return Some((
-                            statement.range(),
-                            format!("name '{name}' is parameter and {directive}"),
-                        ));
-                    }
-                    SemanticSyntaxErrorKind::YieldOutsideFunction(kind)
-                        if error.range.start() < before =>
-                    {
-                        return Some((error.range, format!("'{kind}' outside function")));
-                    }
-                    _ => return None,
-                };
-                if start >= before {
-                    return None;
-                }
-                let declaration = covering_node(root, TextRange::empty(start))
-                    .find_first(|node| {
-                        matches!(
-                            node,
-                            ruff_python_ast::AnyNodeRef::StmtGlobal(_)
-                                | ruff_python_ast::AnyNodeRef::StmtNonlocal(_)
-                        )
-                    })
-                    .ok()?
-                    .node();
-                let names = match declaration {
-                    ruff_python_ast::AnyNodeRef::StmtGlobal(stmt) => &stmt.names,
-                    ruff_python_ast::AnyNodeRef::StmtNonlocal(stmt) => &stmt.names,
-                    _ => return None,
-                };
-                let identifier = names.iter().find(|n| n.start() == start)?;
-                let scope = index.expression_scope_id(identifier);
-                let place = index.place_table(scope).symbol_id(name)?.into();
-                let bound = index
-                    .use_def_map(scope)
-                    .definitions_with_usage()
-                    .any(|(_, def, _)| {
-                        def.place(&self.db) == place
-                            && def.focus_range(&self.db, &parsed).start() < start
-                    });
-                let use_kind = if bound {
-                    "assigned to before"
-                } else {
-                    "used prior to"
-                };
-                Some((
-                    declaration.range(),
-                    format!("name '{name}' is {use_kind} {directive} declaration"),
-                ))
-            })
-            .min_by_key(|(range, _)| range.start())
-    }
-
     /// Width proved before ty expands the display's field types.
     pub(crate) fn tuple_spread_width(&self, module: usize, start: TextSize) -> Option<usize> {
         self.tuple_spreads.get(module)?.get(&start).copied()
@@ -2664,64 +1176,28 @@ impl Session {
         !self.tuple_spreads[module].is_empty()
     }
 
+    fn seed_parser_input(&mut self, path: &Path, text: &str) -> Result<(), String> {
+        use ruff_db::system::SystemPath;
+        let origin = SystemPath::new(path.to_str().ok_or("module paths must be valid UTF-8")?);
+        let fs = self.db.system.fs();
+        let missing: Vec<_> = origin
+            .parent()
+            .into_iter()
+            .flat_map(SystemPath::ancestors)
+            .take_while(|dir| !fs.is_directory(dir))
+            .collect();
+        fs.write_file_all(origin, text.as_bytes())
+            .map_err(|error| error.to_string())?;
+        for directory in missing.into_iter().rev() {
+            File::sync_path(&mut self.db, directory);
+        }
+        File::sync_path(&mut self.db, origin);
+        Ok(())
+    }
+
     fn write_file(&mut self, path: &str, source: &str) -> Result<File, String> {
         self.seed_parser_input(Path::new(path), source)?;
         system_path_to_file(&self.db, path).map_err(|error| error.to_string())
-    }
-
-    pub(crate) fn matches_parser_input(&self, module: usize, text: &str) -> bool {
-        self.file_matches_parser_input(self.files[module], text)
-    }
-
-    /// Find a physical path among the files registered for this check.
-    fn file_at_path(&self, path: &Path, files: &[File]) -> Option<File> {
-        files.iter().copied().find(|file| {
-            file.path(&self.db)
-                .as_system_path()
-                .is_some_and(|origin| origin.as_std_path() == path)
-        })
-    }
-
-    /// Pair a guarded declaration with the selected implementation's adjacent stub.
-    pub(crate) fn guarded_stub(
-        &self,
-        implementation: &Path,
-        declarations: &[(PathBuf, PathBuf, String)],
-        inputs: &mut crate::SourceInputs,
-        fs: &mut crate::watch::FileSystem<'_>,
-    ) -> Option<File> {
-        let stub = implementation.with_extension("pyi");
-        if let Some(file) = self.file_at_path(&stub, &self.declarations) {
-            return Some(file);
-        }
-        let mut stubs = declarations
-            .iter()
-            .filter(|(path, _, _)| path.extension().is_some_and(|ext| ext == "pyi"))
-            .peekable();
-        stubs.peek()?;
-        let resolved = fs.canonicalize(&stub).ok();
-        let matched = resolved.as_ref().and_then(|identity| {
-            let (path, _, _) = stubs.find(|(_, seen, _)| seen == identity)?;
-            self.file_at_path(path, &self.declarations)
-        });
-        inputs.declared_file_resolutions.push((stub, resolved));
-        matched
-    }
-
-    /// Borrow the declaration's indexed syntax while its physical parser input still matches.
-    pub(crate) fn declaration_parser(
-        &self,
-        path: &Path,
-        parser_input: &str,
-    ) -> Option<ParsedModuleRef> {
-        let file = self.file_at_path(path, &self.declarations)?;
-        self.file_matches_parser_input(file, parser_input)
-            .then(|| self.parsed(file))
-            .filter(|parsed| parsed.has_no_syntax_errors())
-    }
-
-    fn file_matches_parser_input(&self, file: File, text: &str) -> bool {
-        ruff_db::source::source_text(&self.db, file).as_str() == text
     }
 
     fn parsed(&self, file: File) -> ParsedModuleRef {
@@ -2806,62 +1282,9 @@ impl Session {
             .to(exclusions);
     }
 
-    /// Check a prospective function against the source typing rules before an
-    /// unresolved signature can acquire a new registered entry.
-    pub(crate) fn registered_body_checks(&self) -> Result<RegisteredBodyChecks, String> {
-        let mut db = Database {
-            storage: salsa::Storage::default(),
-            files: Files::default(),
-            ..self.db.clone()
-        };
-        db.settings.search_paths.try_register_static_roots(&db);
-        DiagnosticRules::new(
-            &db,
-            Arc::clone(&REGISTERED_BODY_RULES),
-            Arc::clone(DiagnosticRules::get(&self.db).profile_exclusions(&self.db)),
-        );
-        // Source rewrites belong to the owning Salsa database. Imports without
-        // an override already read their selected bytes from the shared filesystem.
-        for &original in self.files.iter().chain(&self.declarations) {
-            if let Some(text) = original.source_text_override(&self.db) {
-                let file = system_path_to_file(&db, original.path(&self.db).as_str())
-                    .map_err(|error| error.to_string())?;
-                file.set_source_text_override(&mut db)
-                    .to(Some(text.clone()));
-            }
-        }
-        Ok(RegisteredBodyChecks(db))
-    }
-
-    pub(crate) fn use_registered_body_rules(&mut self) {
-        DiagnosticRules::get(&self.db)
-            .set_rules(&mut self.db)
-            .to(Arc::clone(&REGISTERED_BODY_RULES));
-    }
-
-    pub(crate) fn uses_registered_body_rules(&self) -> bool {
-        Arc::ptr_eq(
-            DiagnosticRules::get(&self.db).rules(&self.db),
-            &REGISTERED_BODY_RULES,
-        )
-    }
-
-    pub(crate) fn current_registered_source_errors(
-        &self,
-        module: usize,
-    ) -> Option<Vec<RegisteredSourceError>> {
-        self.uses_registered_body_rules()
-            .then(|| self.db.registered_source_errors(self.files[module]))
-    }
-
     fn copy_for_diagnostics(&self, script_entry: Option<File>) -> Result<Self, String> {
-        let mut copy = Self::with_storage(
-            &self.root,
-            &self.extension_roots,
-            salsa::Storage::default(),
-            script_entry.map(|_| &(|_: &Path| false) as &dyn Fn(&Path) -> bool),
-        )?;
-        copy.explicit_check = self.explicit_check;
+        let mut copy =
+            Self::with_storage(&self.root, &self.extension_roots, salsa::Storage::default())?;
         for &file in &self.files {
             let path = file
                 .path(&self.db)
@@ -2944,48 +1367,6 @@ impl Session {
         self.indexed_generator(self.files[module], function) == Some(true)
     }
 
-    /// Suspension in an eager child belongs to its physical coroutine. The semantic
-    /// index already distinguishes that child from a separately resumed generator.
-    pub(crate) fn coroutine_uses_async_iteration(
-        &self,
-        module: usize,
-        function: &ruff_python_ast::StmtFunctionDef,
-    ) -> bool {
-        use ty_python_core::definition::DefinitionKind;
-        use ty_python_core::scope::{NodeWithScopeKind, NodeWithScopeRef};
-
-        fn has_pull(
-            db: &Database,
-            index: &ty_python_core::SemanticIndex,
-            scope: FileScopeId,
-        ) -> bool {
-            index
-                .use_def_map(scope)
-                .definitions_with_usage()
-                .any(|(_, definition, _)| match definition.kind(db) {
-                    DefinitionKind::For(binding) => binding.is_async(),
-                    DefinitionKind::Comprehension(binding) => binding.is_async(),
-                    _ => false,
-                })
-                || index.child_scopes(scope).any(|(child, declaration)| {
-                    child.is_async_comprehension(index)
-                        && !matches!(
-                            declaration.node(),
-                            NodeWithScopeKind::GeneratorExpression(_)
-                        )
-                        && has_pull(db, index, child)
-                })
-        }
-
-        let index =
-            ty_python_core::semantic_index(&self.db, self.db.program_file(self.files[module]));
-        index
-            .try_node_scope(NodeWithScopeRef::Function(function))
-            .is_some_and(|scope| {
-                !scope.is_generator_function(index) && has_pull(&self.db, index, scope)
-            })
-    }
-
     fn indexed_generator(
         &self,
         file: File,
@@ -2995,17 +1376,6 @@ impl Session {
         index
             .try_node_scope(ty_python_core::scope::NodeWithScopeRef::Function(function))
             .map(|scope| scope.is_generator_function(index))
-    }
-
-    pub(crate) fn bound_module_names(&self, module: usize) -> Vec<String> {
-        let index =
-            ty_python_core::semantic_index(&self.db, self.db.program_file(self.files[module]));
-        index
-            .place_table(ty_python_core::scope::FileScopeId::global())
-            .symbols()
-            .filter(|symbol| symbol.is_bound())
-            .map(|symbol| symbol.name().to_string())
-            .collect()
     }
 
     /// Every write reaching this symbol must be a plain top-level function declaration.
@@ -3232,7 +1602,7 @@ impl Session {
         file: File,
         expression: &Expr,
     ) -> Option<ty_python_core::definition::Definition<'_>> {
-        shipped_exports::binding_at_use(&self.db, file, expression)
+        bindings::binding_at_use(&self.db, file, expression)
     }
 
     pub(crate) fn reads_parameter(&self, module: usize, expr: &Expr) -> bool {
@@ -3320,35 +1690,6 @@ impl Session {
             .all(|binding| binding.binding.definition().is_none())
     }
 
-    /// A sole local import writes a Python binding without invalidating another checked layout.
-    pub(crate) fn sole_local_import(
-        &self,
-        module: usize,
-        statement: &ruff_python_ast::Stmt,
-    ) -> bool {
-        let aliases = match statement {
-            ruff_python_ast::Stmt::Import(import) => &import.names,
-            ruff_python_ast::Stmt::ImportFrom(import) => &import.names,
-            _ => return false,
-        };
-        let file = self.db.program_file(self.files[module]);
-        let index = ty_python_core::semantic_index(&self.db, file);
-        aliases.iter().all(|alias| {
-            let Some(binding) = index.try_definition(alias) else {
-                return false;
-            };
-            let scope = binding.file_scope(&self.db);
-            let place = binding.place(&self.db);
-            place
-                .as_symbol()
-                .is_some_and(|id| index.place_table(scope).symbol(id).is_local())
-                && index
-                    .use_def_map(scope)
-                    .definitions_with_usage()
-                    .all(|(_, other, _)| other == binding || other.place(&self.db) != place)
-        })
-    }
-
     /// Resolve a module alias at the expression that reads it.
     pub(crate) fn module_name_at(&self, module: usize, expression: &Expr) -> Option<&str> {
         self.module_name_in_file(self.files[module], expression)
@@ -3368,56 +1709,6 @@ impl Session {
     pub(crate) fn is_stdlib_module(&self, module: usize, expression: &Expr, name: &str) -> bool {
         self.hint_reads.set(self.hint_reads.get() + 1);
         self.module_name_at(module, expression) == Some(name)
-    }
-
-    /// Resolve a module expression in a selected provider's indexed file.
-    pub(crate) fn registered_module_is(&self, file: File, expression: &Expr, name: &str) -> bool {
-        self.module_name_in_file(file, expression) == Some(name)
-    }
-
-    /// Collect cheap importer/executor alias spellings from this selected file's indexed bindings.
-    /// A spelling is only a site prefilter; it confers no semantic identity.
-    pub(crate) fn registered_import_aliases(&self, file: File) -> HashSet<String> {
-        use ty_python_core::definition::DefinitionKind;
-        let index = ty_python_core::semantic_index(&self.db, self.db.program_file(file));
-        let parsed = self.parsed(file);
-        let mut aliases = HashSet::new();
-        for scope in index.scope_ids() {
-            for (_, definition, _) in index
-                .use_def_map(scope.file_scope_id(&self.db))
-                .definitions_with_usage()
-            {
-                let DefinitionKind::ImportFrom(import) = definition.kind(&self.db) else {
-                    continue;
-                };
-                let alias = import.alias(&parsed);
-                if matches!(alias.name.as_str(), "import_module" | "__import__" | "exec") {
-                    aliases.insert(alias.asname.as_ref().unwrap_or(&alias.name).to_string());
-                }
-            }
-        }
-        aliases
-    }
-
-    /// Select an importer or executor by its exact resolved vendored definition at this use.
-    pub(crate) fn registered_import_function(
-        &self,
-        file: File,
-        expression: &Expr,
-    ) -> Option<RegisteredImportFunction> {
-        let model = SemanticModel::new(&self.db, self.db.program_file(file));
-        let ty = expression.inferred_type(&model)?;
-        if is_stdlib_function_type(&model, ty, "importlib", "import_module") {
-            Some(RegisteredImportFunction::ImportModule)
-        } else if is_stdlib_function_type(&model, ty, "builtins", "__import__") {
-            Some(RegisteredImportFunction::BuiltinImport)
-        } else if execution::ExecutionIntrinsic::resolve(&model, expression)
-            == Some(execution::ExecutionIntrinsic::Exec)
-        {
-            Some(RegisteredImportFunction::BuiltinExec)
-        } else {
-            None
-        }
     }
 
     /// Only the stdlib function can add a literal dependency, even if a local shares its spelling.
@@ -3595,56 +1886,7 @@ impl Session {
             .line_column(location.range().start(), source.as_str());
         Some(AnnotationClass::Declaration {
             location: format!("{path}:{}:{}", position.line, position.column),
-            source: (path.extension() == Some("py")
-                && self.class_methods_have_linked_execution(definition, path.as_std_path()))
-            .then_some(location),
         })
-    }
-
-    /// Match the guarded return to its executable providers before checking the selected body.
-    fn check_selected_class_return<'a>(
-        &self,
-        graph: &crate::modules::SourceGraph,
-        owner: crate::modules::DefinitionId,
-        class: ruff_db::files::FileRange,
-        winners: impl Iterator<Item = (usize, crate::dynamic::RegisteredSource<'a>)> + Clone,
-    ) -> Option<Result<(), String>> {
-        let physical = |path: &Path, source: &str| {
-            winners.clone().find_map(|(id, winner)| {
-                (crate::modules::same_source_path(winner.path, path) && winner.source == source)
-                    .then_some(id)
-            })
-        };
-        let module = &graph.modules[owner.module];
-        let function_module = physical(&module.path, module.original_source())?;
-        let db = &graph.session.db;
-        let class_module = physical(
-            class.file().path(db).as_system_path()?.as_std_path(),
-            ruff_db::source::source_text(db, class.file()).as_str(),
-        )?;
-        let file = self.files[function_module];
-        let parsed = self.parsed(file);
-        let function = parsed
-            .suite()
-            .get(owner.statement)?
-            .as_function_def_stmt()?;
-        if !matches!(
-            self.annotation_class(function_module, function.returns.as_deref()?),
-            Some(AnnotationClass::Linked(module, range)) if module == class_module && range == class.range()
-        ) {
-            return None;
-        }
-        let diagnostics = self.db.check_file(file);
-        let error = diagnostics.iter().find(|diagnostic| {
-            diagnostic.severity() >= Severity::Error
-                && primary_range(diagnostic, file)
-                    .is_some_and(|range| function.range().contains_range(range))
-        });
-        Some(error.map_or(Ok(()), |error| {
-            Err(error
-                .display(&self.db, &DisplayDiagnosticConfig::new("imre"))
-                .to_string())
-        }))
     }
 
     /// Resolve a bare `object` base at the point where the class is defined.
@@ -3836,46 +2078,6 @@ impl Session {
         )
     }
 
-    /// An unknown inferred type can also come from an invalid operation. Only a dynamic
-    /// parameter that still supplies this name proves the checked frame's late-bound operand.
-    pub(crate) fn is_dynamic_receiver(&self, module: usize, expression: &Expr) -> bool {
-        use ty_python_core::definition::DefinitionKind;
-        use ty_python_semantic::types::ide_support::{
-            ImportAliasResolution, ResolvedDefinition, definitions_for_name,
-        };
-        use ty_python_semantic::types::{DynamicType, Type as Ty};
-
-        let Some(name) = expression.as_name_expr() else {
-            return false;
-        };
-        self.hint_reads.set(self.hint_reads.get() + 1);
-        let file = self.db.program_file(self.files[module]);
-        if ty_python_core::semantic_index(&self.db, file)
-            .try_expression_scope_id(expression)
-            .is_none()
-        {
-            return false;
-        }
-        let model = SemanticModel::new(&self.db, file);
-        if !matches!(
-            expression.inferred_type(&model),
-            Some(Ty::Dynamic(DynamicType::Any | DynamicType::Unknown))
-        ) {
-            return false;
-        }
-        let definitions = definitions_for_name(
-            &model,
-            name.id.as_str(),
-            name.into(),
-            ImportAliasResolution::PreserveAliases,
-        );
-        matches!(
-            definitions.as_slice(),
-            [ResolvedDefinition::Definition(definition)]
-                if matches!(definition.kind(&self.db), DefinitionKind::Parameter(_))
-        )
-    }
-
     /// A nominal instance here, instead of its declared optional union, records
     /// a source-level narrowing. The backend must still guard mutable rereads.
     pub(crate) fn narrowed_instance(&self, module: usize, expression: &Expr) -> bool {
@@ -3925,7 +2127,6 @@ impl Session {
 
     pub(crate) fn operand_types(&self, module: usize) -> OperandTypes<'_> {
         OperandTypes {
-            program_stores: false,
             session: self,
             module,
         }
@@ -4041,23 +2242,6 @@ impl Session {
         })
     }
 
-    /// A checked union can bind a single Python argument even when its members have
-    /// no shared fixed layout.
-    pub(crate) fn has_union_parameter(
-        &self,
-        module: usize,
-        parameter: &ruff_python_ast::ParameterWithDefault,
-    ) -> bool {
-        use ruff_python_ast::HasNodeIndex;
-        use ty_python_semantic::types::Type;
-
-        if parameter.parameter.node_index().load().as_u32().is_none() {
-            return false;
-        }
-        let model = SemanticModel::new(&self.db, self.db.program_file(self.files[module]));
-        matches!(parameter.inferred_type(&model), Some(Type::Union(_)))
-    }
-
     pub(crate) fn bottom_return_annotation(&self, module: usize, value: &Expr) -> bool {
         use ruff_python_ast::HasNodeIndex;
 
@@ -4078,71 +2262,6 @@ impl Session {
             value.inferred_type(&model),
             Some(ty_python_semantic::types::Type::Never)
         )
-    }
-
-    /// Extra object-call diagnostics use selected semantic files and the
-    /// surviving source slots' diagnostic masks.
-    fn check_fallback_contracts(
-        &self,
-        skipped: Option<&[Vec<TextRange>]>,
-        overloads: &[Vec<CheckedDiagnostic>],
-        calls: FallbackCalls,
-        roots: impl Iterator<Item = (usize, usize)>,
-        originals: Option<OriginalFiles<'_>>,
-        checked_modules: Option<&[crate::modules::SourceModule]>,
-    ) -> Result<(), String> {
-        let mut errors = Vec::new();
-        for (selected, id) in roots {
-            let checks = match calls {
-                FallbackCalls::All => FileChecks::FallbackCalls,
-                FallbackCalls::DecoratorFactories => FileChecks::DecoratorFactories,
-                FallbackCalls::FunctionBodies => FileChecks::FunctionBodyCalls,
-                FallbackCalls::Entry(entry) if id == entry => FileChecks::FallbackCalls,
-                _ => FileChecks::NamedFunctionCalls,
-            };
-            let module = checked_modules.map(|modules| &modules[id]);
-            let check = |checks| {
-                file_errors(
-                    &self.db,
-                    CheckedFile::new(
-                        &self.db,
-                        self.files[selected],
-                        skipped.map_or(&[][..], |ranges| ranges[id].as_slice()),
-                        overloads.get(id).map_or(&[][..], Vec::as_slice),
-                        checks,
-                        module.is_some_and(|m| !m.bundled),
-                        self.explicit_check,
-                        None,
-                        originals,
-                        &[][..],
-                    ),
-                )
-            };
-            errors.extend(check(checks).iter().map(|error| error.rendered.as_str()));
-            // A deferred import owns calls inside its try statement.
-            if checks == FileChecks::NamedFunctionCalls
-                && let Some(module) = module.filter(|m| !m.optional_imports.is_empty())
-                && errors.is_empty()
-            {
-                for error in check(FileChecks::FallbackCalls) {
-                    if CALL_ARGUMENT_RULES.contains(&error.rule.as_str())
-                        && error.range.is_some_and(|range| {
-                            module
-                                .optional_imports
-                                .keys()
-                                .any(|guard| guard.contains_range(range))
-                        })
-                    {
-                        errors.push(error.rendered.as_str());
-                    }
-                }
-            }
-        }
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(errors.join("\n"))
-        }
     }
 
     #[cfg(test)]
@@ -4204,7 +2323,7 @@ impl Session {
     }
 
     pub(crate) fn set_closed_program_rules(&mut self) {
-        // The source checker and supplemental fallback diagnostics filter the
+        // Source and layout diagnostics filter the
         // same ty results without changing rules or invalidating inference.
         let mut rules = RuleSelection::default();
         for name in [
@@ -4311,10 +2430,9 @@ impl Session {
     /// Keep slot order and duplicates: original diagnostic matching uses the first owner.
     pub(crate) fn closed_file_roots<'a>(
         &self,
-        modules: &'a [impl ClosedSource],
+        modules: &'a [crate::modules::SourceModule],
         skipped: Option<&'a [Vec<TextRange>]>,
         overloads: &'a [Vec<CheckedDiagnostic>],
-        checked_bodies: Option<&crate::modules::RegisteredSourceErrors>,
     ) -> Vec<ClosedFileRoot<'a>> {
         assert_eq!(modules.len(), self.files.len());
         modules
@@ -4322,23 +2440,22 @@ impl Session {
             .zip(&self.files)
             .enumerate()
             .map(|(id, (module, &file))| {
-                let project = module.project_path();
+                let project = module
+                    .checks_source_contracts()
+                    .then_some(module.path.as_path());
                 let diagnostic_path =
                     project.filter(|path| path.extension().is_none_or(|ext| ext != "pyi"));
                 ClosedFileRoot {
                     file,
                     role: ClosedFileRole {
-                        supplies_declarations: module.supplies_declarations(),
+                        supplies_declarations: !module.bundled && !module.is_namespace(),
                         first_party: project.is_some(),
                         program: diagnostic_path.is_some(),
                     },
                     diagnostic_path,
-                    original: module.checked_source(id),
+                    original: project.map(|path| (id, path)),
                     skipped: skipped.map_or(&[], |ranges| ranges[id].as_slice()),
                     overloads: overloads.get(id).map_or(&[], Vec::as_slice),
-                    body_checked: checked_bodies
-                        .and_then(|bodies| bodies.get(&id))
-                        .is_some_and(Vec::is_empty),
                 }
             })
             .collect()
@@ -4521,16 +2638,11 @@ impl Session {
                 root.overloads,
                 FileChecks::DeclaredSignatures,
                 true,
-                self.explicit_check,
                 Some(declarations),
                 Some(originals),
                 result_scopes.get(&file).map_or(&[][..], Vec::as_slice),
             );
-            let ty_errors = if root.body_checked {
-                &[][..]
-            } else {
-                file_errors(&self.db, checked).as_slice()
-            };
+            let ty_errors = file_errors(&self.db, checked).as_slice();
             let mut exact = Vec::new();
             let returns = result_scopes.get(&file).map_or(&[][..], Vec::as_slice);
             self.exact_operands(
@@ -4624,7 +2736,6 @@ impl Session {
                     overloads.get(index).map_or(&[][..], Vec::as_slice),
                     FileChecks::Full,
                     false,
-                    self.explicit_check,
                     None,
                     None,
                     &[][..],
@@ -4653,8 +2764,6 @@ struct CheckedFile<'db> {
     checks: FileChecks,
     #[returns(copy)]
     first_party: bool,
-    #[returns(copy)]
-    explicit_check: bool,
     #[returns(copy)]
     declarations: Option<DeclaredSignatures<'db>>,
     #[returns(copy)]
@@ -4686,37 +2795,12 @@ struct OriginalFiles<'db> {
 enum FileChecks {
     Full,
     DeclaredSignatures,
-    FunctionBodyCalls,
-    NamedFunctionCalls,
-    FallbackCalls,
-    DecoratorFactories,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct FallbackChecks {
-    pub(crate) calls: FallbackCalls,
-    pub(crate) checked_file: bool,
-}
-
-/// Files in which a checked object fallback also enforces call arguments.
-#[derive(Clone, Copy, Default)]
-pub(crate) enum FallbackCalls {
-    #[default]
-    None,
-    /// Local annotated calls in function bodies when a Python script needs a boxed operation.
-    FunctionBodies,
-    /// Direct calls to annotated source functions while an import uses runtime classes.
-    NamedFunctions,
-    Entry(usize),
-    All,
-    /// A factory must return a callable to decorate the method.
-    DecoratorFactories,
 }
 
 /// The earliest write to a module name through its namespace or a checked literal.
 #[salsa::tracked]
 fn first_global_item_write(
-    db: &dyn LiteralSourceDb,
+    db: &dyn Db,
     file: File,
     key: String,
     bound: TextSize,
@@ -4724,7 +2808,6 @@ fn first_global_item_write(
     let source = db.program_file(file);
     let parsed = ruff_db::parsed::parsed_module(db, source.python_file(db)).load(db);
     let model = SemanticModel::new(db, source);
-    let mut exec_write = None;
     for stmt in parsed.suite() {
         if let Some(assignment) = stmt.as_assign_stmt() {
             for item in assignment
@@ -4736,11 +2819,11 @@ fn first_global_item_write(
                     continue;
                 };
                 let name = literal.value.to_str();
-                if name != "exec" && (item.start() < bound || name != key) {
+                if item.start() < bound || name != key {
                     continue;
                 }
                 let Some(call) =
-                    execution::assigned_value(db, file, &parsed, &item.value, Expr::is_name_expr)
+                    bindings::assigned_value(db, file, &parsed, &item.value, Expr::is_name_expr)
                         .and_then(Expr::as_call_expr)
                 else {
                     continue;
@@ -4748,81 +2831,9 @@ fn first_global_item_write(
                 if call.arguments.is_empty()
                     && resolves_to_stdlib_function(&model, &call.func, "builtins", "globals")
                 {
-                    if name == key && item.start() >= bound {
-                        return Some(item.start());
-                    }
-                    if name == "exec" {
-                        exec_write = Some(item.start())
-                    }
+                    return Some(item.start());
                 }
             }
-            continue;
-        }
-        let Some(call) = stmt
-            .as_expr_stmt()
-            .and_then(|stmt| stmt.value.as_call_expr())
-        else {
-            continue;
-        };
-        if !call
-            .func
-            .as_name_expr()
-            .is_some_and(|name| name.id == "exec")
-            || call.arguments.len() != 1
-        {
-            continue;
-        }
-        if exec_write.is_some_and(|at| {
-            shipped_exports::binding_at_use(db, file, &call.func)
-                .is_none_or(|binding| at >= binding.focus_range(db, &parsed).end())
-        }) {
-            continue;
-        }
-        let Some(literal) = execution::selected_module_exec_literal(&model, file, &parsed, call)
-        else {
-            continue;
-        };
-        let source = ruff_db::source::source_text(db, file);
-        let Ok(text) = crate::frontend::exec_literal_text(literal, source.as_str()) else {
-            continue;
-        };
-        let Some(site) = call.arguments.args.first().map(Ranged::start) else {
-            continue;
-        };
-        let Ok((child, _, child_parsed)) = execution::checked_literal_source(db, file, site, text)
-        else {
-            continue;
-        };
-        let index = ty_python_core::semantic_index(db, db.program_file(child));
-        let scope = FileScopeId::global();
-        let binds = |name: &str| {
-            let Some(symbol) = index.place_table(scope).symbol_id(name) else {
-                return false;
-            };
-            index
-                .use_def_map(scope)
-                .end_of_scope_symbol_bindings(symbol)
-                .any(|binding| {
-                    let Some(definition) = binding.binding.definition() else {
-                        return false;
-                    };
-                    let range = definition.kind(db).target_range(&child_parsed);
-                    let body = child_parsed.suite();
-                    body.get(body.partition_point(|stmt| stmt.end() <= range.start()))
-                        .and_then(Stmt::as_assign_stmt)
-                        .is_some_and(|assignment| {
-                            assignment
-                                .targets
-                                .iter()
-                                .any(|target| target.range() == range)
-                        })
-                })
-        };
-        if call.start() >= bound && binds(&key) {
-            return Some(call.start());
-        }
-        if binds("exec") {
-            exec_write = Some(call.start())
         }
     }
     None
@@ -4845,7 +2856,7 @@ fn sole_global_name<'db>(
 
 /// A namespace store changes the call shape only while its binding is current.
 fn changed_module_binding<'db>(
-    db: &'db dyn LiteralSourceDb,
+    db: &'db dyn Db,
     model: &SemanticModel<'db>,
     value: &Expr,
     definition: ty_python_core::definition::Definition<'db>,
@@ -4877,7 +2888,7 @@ fn changed_module_binding<'db>(
         return false;
     };
     index.symbol_resolves_to_global_scope(symbol, scope)
-        && shipped_exports::binding_at_use(db, caller, value)
+        && bindings::binding_at_use(db, caller, value)
             .or_else(|| sole_global_name(model, name))
             .is_some_and(|binding| written(binding, name.id.to_string()))
 }
@@ -4955,7 +2966,6 @@ const CALL_ARGUMENT_RULES: &[&str] = &[
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum CheckedDiagnostic {
     AbstractClassCall(TextRange),
-    FrameScalarStore(TextRange),
     UnboundLocalRead(TextRange),
     Decorator(TextRange),
     RuntimeOverload(TextRange),
@@ -4972,6 +2982,7 @@ pub(crate) enum CheckedDiagnostic {
     },
     NativeReturn(TextRange),
     DictDeletion(TextRange),
+
     DeferredNames(TextRange),
     Keyword(TextRange),
     CheckedIndexRead(TextRange),
@@ -4990,7 +3001,6 @@ impl CheckedDiagnostic {
     pub(crate) fn sort_key(self) -> (TextSize, TextSize, u8) {
         let (range, kind) = match self {
             Self::AbstractClassCall(range) => (range, 9),
-            Self::FrameScalarStore(range) => (range, 17),
             Self::UnboundLocalRead(range) => (range, 10),
             Self::Decorator(range) => (range, 0),
             Self::OptionalLockContext(range) => (range, 7),
@@ -4999,7 +3009,6 @@ impl CheckedDiagnostic {
             Self::Keyword(range) => (range, 2),
             Self::CheckedIndexRead(range) => (range, 3),
             Self::RepeatedKeyword(range) => (range, 11),
-            Self::DictDeletion(range) => (range, 8),
             Self::MissingArgument(range) => (range, 4),
             Self::BuiltinImport(range) => (range, 5),
             Self::BuiltinAttribute(range) => (range, 14),
@@ -5007,6 +3016,7 @@ impl CheckedDiagnostic {
             Self::InertReturn(range) => (range, 13),
             Self::PartialSignature(range) => (range, 18),
             Self::PositionalKeyword(range) => (range, 7),
+            Self::DictDeletion(range) => (range, 8),
             Self::DeferredNames(range) => (range, 9),
             Self::NonIterableSpread(range) => (range, 10),
             Self::RuntimeOverload(range) => (range, 12),
@@ -5023,7 +3033,6 @@ impl CheckedDiagnostic {
             Self::AbstractClassCall(call) | Self::CallableKey(call) => {
                 diagnostic == "call-non-callable" && call == range
             }
-            Self::FrameScalarStore(value) => diagnostic == "invalid-assignment" && value == range,
             Self::UnboundLocalRead(read) => diagnostic == "unresolved-reference" && read == range,
             Self::Decorator(decorator) => {
                 diagnostic == "no-matching-overload" && decorator.contains_range(range)
@@ -5037,8 +3046,8 @@ impl CheckedDiagnostic {
                 operand == range
                     && matches!(diagnostic, "invalid-argument-type" | "invalid-return-type")
             }
-            Self::DictDeletion(target) => diagnostic == "not-subscriptable" && target == range,
             Self::RuntimeOverload(name) => diagnostic == "invalid-overload" && name == range,
+            Self::DictDeletion(target) => diagnostic == "not-subscriptable" && target == range,
             Self::DeferredNames(operand) => {
                 diagnostic == "unresolved-reference" && operand.contains_range(range)
             }
@@ -5063,64 +3072,6 @@ impl CheckedDiagnostic {
             }
         }
     }
-}
-
-/// Files made only of imports and scalar bindings have no call or return sites.
-/// Other files can still resolve the names these modules export.
-fn fallback_data_module(parsed: &ParsedModuleRef) -> bool {
-    fn binding(stmt: &Stmt) -> bool {
-        let valid_alias = |alias: &ruff_python_ast::Alias| {
-            let bound = alias.asname.as_ref().unwrap_or(&alias.name);
-            alias.name.as_str() != "*" && bound.split('.').next() != Some("__debug__")
-        };
-        match stmt {
-            Stmt::Import(import) => !import.is_lazy && import.names.iter().all(valid_alias),
-            Stmt::ImportFrom(import) => {
-                !import.is_lazy
-                    && import
-                        .module
-                        .as_ref()
-                        .is_none_or(|module| module.as_str() != "__future__")
-                    && import.names.iter().all(valid_alias)
-            }
-            Stmt::Assign(assign) => {
-                (assign.value.is_literal_expr() || assign.value.is_name_expr())
-                    && assign.targets.iter().all(|target| {
-                        target
-                            .as_name_expr()
-                            .is_some_and(|name| name.id.as_str() != "__debug__")
-                    })
-            }
-            Stmt::Pass(_) => true,
-            Stmt::Expr(expr) => expr.value.is_string_literal_expr(),
-            _ => false,
-        }
-    }
-
-    parsed.has_no_syntax_errors()
-        && parsed.syntax().body.iter().all(|stmt| {
-            if let Stmt::Try(guard) = stmt {
-                let [ruff_python_ast::ExceptHandler::ExceptHandler(handler)] =
-                    guard.handlers.as_slice()
-                else {
-                    return false;
-                };
-                !guard.is_star
-                    && guard.orelse.is_empty()
-                    && guard.finalbody.is_empty()
-                    && handler.name.is_none()
-                    && handler.type_.as_deref().is_some_and(Expr::is_name_expr)
-                    && guard.body.iter().all(binding)
-                    && handler.body.iter().all(binding)
-            } else {
-                binding(stmt)
-            }
-        })
-        // Suppression comments can have diagnostics of their own.
-        && !parsed
-            .tokens()
-            .iter()
-            .any(|token| token.kind() == TokenKind::Comment)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -5222,7 +3173,7 @@ fn dormant_returns(
 /// independently filter its results. Signature edits need not rerun ty on
 /// importers that did not read the changed declaration.
 #[salsa::tracked(returns(ref))]
-fn source_diagnostics(db: &dyn LiteralSourceDb, file: File) -> Vec<Diagnostic> {
+fn source_diagnostics(db: &dyn Db, file: File) -> Vec<Diagnostic> {
     #[cfg(test)]
     FILE_CHECKS.with_borrow_mut(|checks| {
         if let Some(checks) = checks {
@@ -5235,16 +3186,11 @@ fn source_diagnostics(db: &dyn LiteralSourceDb, file: File) -> Vec<Diagnostic> {
 /// A per-file result depends on the ty queries it actually read, including any other source
 /// consulted to render a diagnostic. Every revision still requests the result for every file.
 #[salsa::tracked(returns(ref))]
-fn file_errors<'db>(db: &'db dyn LiteralSourceDb, checked: CheckedFile<'db>) -> Vec<CheckedError> {
+fn file_errors<'db>(db: &'db dyn Db, checked: CheckedFile<'db>) -> Vec<CheckedError> {
     let file = checked.file(db);
     let checks = checked.checks(db);
-    let full = matches!(checks, FileChecks::Full | FileChecks::DeclaredSignatures);
     let parse =
         || ruff_db::parsed::parsed_module(db, db.program_file(file).python_file(db)).load(db);
-    let fallback = (!full).then(parse);
-    if fallback.as_ref().is_some_and(fallback_data_module) {
-        return Vec::new();
-    }
     let skipped = checked.skipped(db);
     let overloads = checked.overloads(db);
     source_diagnostics(db, file)
@@ -5259,31 +3205,14 @@ fn file_errors<'db>(db: &'db dyn LiteralSourceDb, checked: CheckedFile<'db>) -> 
             {
                 return false;
             }
-            if !full
-                && !matches!(rule, "invalid-assignment" | "invalid-return-type")
-                && !CALL_ARGUMENT_RULES.contains(&rule)
-                && !(checks == FileChecks::DecoratorFactories && rule == "call-non-callable")
-            {
-                return false;
-            }
             let check_argument = match checks {
                 FileChecks::Full => {
                     matches!(rule, "too-many-positional-arguments" | "missing-argument")
                 }
                 FileChecks::DeclaredSignatures => is_call_shape_rule(rule),
-                _ => CALL_ARGUMENT_RULES.contains(&rule),
             };
             diagnostic.severity() >= Severity::Error
                 && !correlated_calls::explains(db, file, diagnostic)
-                && fallback.as_ref().is_none_or(|parsed| {
-                    diagnostic.id().as_str() != "invalid-assignment"
-                        || checked.first_party(db)
-                            && diagnostic
-                                .primary_span()
-                                .and_then(|span| span.range())
-                                .and_then(|range| contract_initializer(db, file, parsed, range))
-                                .is_some()
-                })
                 && !diagnostic
                     .primary_span()
                     .and_then(|span| span.range())
@@ -5452,7 +3381,7 @@ fn signature_uses_guarded_import(
             let Some(name) = operand.as_name_expr().filter(|n| n.id == local.id) else {
                 return false;
             };
-            if let Some(def) = shipped_exports::binding_at_use(db, file, operand) {
+            if let Some(def) = bindings::binding_at_use(db, file, operand) {
                 return def == import;
             }
             // Postponed names may have no use ID. Navigation includes earlier
@@ -6074,24 +4003,13 @@ fn parameter_labels(diagnostic: &Diagnostic) -> impl Iterator<Item = (File, Text
 }
 
 /// Leave argument conversion on vendored callables to Python.
-fn runtime_argument(
-    db: &dyn LiteralSourceDb,
-    checked: CheckedFile<'_>,
-    range: TextRange,
-    rule: &str,
-) -> bool {
+fn runtime_argument(db: &dyn Db, checked: CheckedFile<'_>, range: TextRange, rule: &str) -> bool {
     use ruff_python_ast::{AnyNodeRef, find_node::covering_node};
-    use ty_python_semantic::types::Type;
     let checks = checked.checks(db);
     let file = db.program_file(checked.file(db));
     let parsed = ruff_db::parsed::parsed_module(db, file.python_file(db)).load(db);
     let root = AnyNodeRef::from(parsed.syntax());
-    let local_calls = matches!(
-        checks,
-        FileChecks::FunctionBodyCalls
-            | FileChecks::NamedFunctionCalls
-            | FileChecks::DeclaredSignatures
-    );
+    let local_calls = checks == FileChecks::DeclaredSignatures;
     if !root.range().contains_range(range) {
         return local_calls;
     }
@@ -6113,7 +4031,6 @@ fn runtime_argument(
         return local_calls;
     };
     if rule == "no-matching-overload"
-        && checked.explicit_check(db)
         && checked.first_party(db)
         && crate::frontend::literal_replace_mismatch(call)
     {
@@ -6169,68 +4086,7 @@ fn runtime_argument(
                     .any(|&file| function_layout_writes(db, file).contains(&definition))
         });
     }
-    let Some(callee) = *callee else {
-        return local_calls;
-    };
-    if matches!(callee, Type::FunctionLiteral(_))
-        && let Some(ty_python_semantic::types::TypeDefinition::Function(definition)) =
-            callee.definition(db, &model.program_environment())
-        && (definition.file(db) == file.file(db) || checks == FileChecks::NamedFunctionCalls)
-        && let ty_python_core::definition::DefinitionKind::Function(function) = definition.kind(db)
-    {
-        if checks == FileChecks::NamedFunctionCalls {
-            // Dynamic methods retain their Python call semantics. A direct name still
-            // resolves to its annotated source declaration, including across an import.
-            let owner = definition.file(db);
-            if !call.func.is_name_expr() || owner.path(db).is_vendored_path() {
-                return true;
-            }
-            let source =
-                ruff_db::parsed::parsed_module(db, db.program_file(owner).python_file(db)).load(db);
-            return !function
-                .node(&source)
-                .parameters
-                .iter()
-                .any(|p| p.annotation().is_some());
-        }
-        let function = function.node(&parsed);
-        if checks == FileChecks::FunctionBodyCalls {
-            // A Python entry binds dynamic calls at runtime. Preserve the contracts
-            // typed lowering checks in first-party function bodies before a fallback.
-            let in_body = nodes.ancestors().any(|node| {
-                matches!(node,
-                AnyNodeRef::StmtFunctionDef(caller)
-                    if caller.body.iter().any(|stmt| stmt.range().contains_range(call.range())))
-            });
-            return !(in_body && function.parameters.iter().any(|p| p.annotation().is_some()));
-        }
-        if rule == "too-many-positional-arguments"
-            && call.arguments.args.iter().any(|arg| arg.range() == range)
-        {
-            let index = ty_python_core::semantic_index(db, file);
-            if let Some(scope) = untyped_generator_local(index, function)
-                && index.try_expression_scope_id(call.func.as_ref()) == Some(scope)
-            {
-                return true;
-            }
-        }
-    }
-    if local_calls {
-        return true;
-    }
-    let uses_runtime_provider = |ty: Type<'_>| {
-        ty.definition(db, &model.program_environment())
-            .and_then(|definition| definition.definition())
-            .is_some_and(|definition| definition.file(db).path(db).is_vendored_path())
-    };
-    match callee {
-        Type::Union(union) => union
-            .elements(db)
-            .iter()
-            .copied()
-            .all(uses_runtime_provider),
-        ty => uses_runtime_provider(ty),
-    }
+    true
 }
 
 fn resolves_to_stdlib_function(
@@ -6281,26 +4137,6 @@ fn select_stdlib_function<'db, T>(
     let parsed = ruff_db::parsed::parsed_module(db, def.python_file(db)).load(db);
     (model.resolve_module(Some(owner), 0)?.file(db) == Some(file))
         .then(|| select(function.node(&parsed)))?
-}
-
-/// An unannotated local function in a generator binds its arguments when iteration reaches the call.
-fn untyped_generator_local(
-    index: &ty_python_core::SemanticIndex,
-    function: &ruff_python_ast::StmtFunctionDef,
-) -> Option<ty_python_core::FileScopeId> {
-    if !function.decorator_list.is_empty()
-        || function.type_params.is_some()
-        || function.returns.is_some()
-        || function.parameters.iter().any(|p| p.annotation().is_some())
-    {
-        return None;
-    }
-    let local =
-        index.try_node_scope(ty_python_core::scope::NodeWithScopeRef::Function(function))?;
-    index
-        .scope(local)
-        .parent()
-        .filter(|scope| scope.is_generator_function(index))
 }
 
 /// A context manager wraps a suspended generator. Its preserved annotation
@@ -6418,11 +4254,6 @@ impl Session {
     }
 }
 
-enum DiagnosticSession {
-    Native(CachedSession),
-    Registered(Session),
-}
-
 struct CachedSession {
     session: Session,
     inputs: crate::SourceInputs,
@@ -6452,7 +4283,6 @@ impl CachedSession {
     }
 
     fn update(&mut self, fresh: &Session, inputs: &crate::SourceInputs) -> Result<(), String> {
-        self.session.explicit_check = fresh.explicit_check;
         self.session.tuple_spreads.clone_from(&fresh.tuple_spreads);
         self.session.copy_profile_exclusions_from(fresh);
         for (index, (old, new)) in self.inputs.files.iter_mut().zip(&inputs.files).enumerate() {
@@ -6470,7 +4300,7 @@ impl CachedSession {
 #[derive(Default)]
 pub(crate) struct AnalysisCache {
     closed_diagnostics: Option<CachedSession>,
-    diagnostics: Option<DiagnosticSession>,
+    diagnostics: Option<CachedSession>,
     hints: Option<CachedSession>,
 }
 
@@ -6508,43 +4338,12 @@ impl AnalysisCache {
         }
     }
 
-    /// A registered program can select different imports from the fixed checker's graph.
-    /// Reuse the ordinary diagnostic slot only for a previously registered selection.
-    fn restore_selected_diagnostics(&mut self, fresh: &mut Session) -> Result<(), String> {
-        if let Some(DiagnosticSession::Registered(mut prior)) = self.diagnostics.take()
-            && prior.root == fresh.root
-            && prior.extension_roots == fresh.extension_roots
-            && prior.sdk_interfaces == fresh.sdk_interfaces
-            && prior.files.len() == fresh.files.len()
-            && prior
-                .files
-                .iter()
-                .zip(&fresh.files)
-                .all(|(a, b)| a.path(&prior.db) == b.path(&fresh.db))
-        {
-            for index in 0..fresh.files.len() {
-                if ruff_db::source::source_text(&prior.db, prior.files[index]).as_str()
-                    != ruff_db::source::source_text(&fresh.db, fresh.files[index]).as_str()
-                {
-                    let path = fresh.files[index].path(&fresh.db).as_str();
-                    prior.update_source(fresh, index, path)?;
-                }
-            }
-            prior.copy_profile_exclusions_from(fresh);
-            *fresh = prior;
-        } else {
-            fresh.set_closed_program_rules();
-        }
-        self.diagnostics = Some(DiagnosticSession::Registered(fresh.clone()));
-        Ok(())
-    }
-
     fn fixed_session(
         &mut self,
         fresh: &mut Session,
         inputs: &crate::SourceInputs,
     ) -> Result<&Session, String> {
-        if let Some(DiagnosticSession::Native(cached)) = &mut self.diagnostics
+        if let Some(cached) = &mut self.diagnostics
             && cached.same_files(fresh, inputs)
         {
             cached.update(fresh, inputs)?;
@@ -6558,11 +4357,9 @@ impl AnalysisCache {
                 fresh.set_fixed_rules();
                 fresh.clone()
             };
-            self.diagnostics = Some(DiagnosticSession::Native(CachedSession::new(
-                session, inputs,
-            )));
+            self.diagnostics = Some(CachedSession::new(session, inputs));
         }
-        let Some(DiagnosticSession::Native(cached)) = &self.diagnostics else {
+        let Some(cached) = &self.diagnostics else {
             unreachable!()
         };
         Ok(&cached.session)
@@ -6898,26 +4695,6 @@ pub(crate) fn check_form_feeds(source: &str, tokens: &Tokens) -> Result<(), Stri
 impl salsa::Database for Database {}
 
 #[salsa::db]
-trait LiteralSourceDb: Db {
-    /// Virtual files keep immutable parser inputs outside the module search path.
-    fn virtual_source(&self, key: &str, text: &str) -> File;
-}
-
-#[salsa::db]
-impl LiteralSourceDb for Database {
-    fn virtual_source(&self, key: &str, text: &str) -> File {
-        let key = ruff_db::system::SystemVirtualPath::new(key);
-        self.files
-            .try_virtual_file(key)
-            .unwrap_or_else(|| {
-                self.system.fs().write_virtual_file(key, text.as_bytes());
-                self.files.virtual_file(self, key)
-            })
-            .file()
-    }
-}
-
-#[salsa::db]
 impl ruff_db::Db for Database {
     fn vendored(&self) -> &VendoredFileSystem {
         &self.vendored
@@ -7036,80 +4813,6 @@ mod diagnostic_mode_tests {
             )
             .unwrap();
         session.check_scopes(None, &[]).unwrap();
-    }
-
-    #[test]
-    fn named_calls_check_imported_functions_and_leave_method_dispatch_to_the_provider() {
-        let root = Path::new("/project");
-        let mut session = Session::new(root, &[]).unwrap();
-        session
-            .add(
-                &root.join("scores.py"),
-                "def take(n: int) -> int: return n\n",
-                crate::SourceKind::File,
-            )
-            .unwrap();
-        session
-            .add(
-                &root.join("main.py"),
-                concat!(
-                    "from scores import take\n",
-                    "class Receiver:\n    def method(self, n: int) -> int: return n\n",
-                    "Receiver().method('object')\ntake('x')\n",
-                ),
-                crate::SourceKind::File,
-            )
-            .unwrap();
-        session.set_closed_program_rules();
-        let errors = session
-            .check_fallback_contracts(
-                None,
-                &[],
-                FallbackCalls::NamedFunctions,
-                (0..session.files.len()).map(|id| (id, id)),
-                None,
-                None,
-            )
-            .unwrap_err();
-        assert_eq!(
-            errors.matches("error[invalid-argument-type]").count(),
-            1,
-            "{errors}"
-        );
-        assert!(errors.contains("function `take`"), "{errors}");
-    }
-
-    #[test]
-    fn data_module_skips_only_fallback_contracts() {
-        let root = Path::new("/project");
-        let mut session = Session::new(root, &[]).unwrap();
-        session
-            .add(
-                &root.join("main.py"),
-                "from missing_dependency import value\n",
-                crate::SourceKind::File,
-            )
-            .unwrap();
-        FILE_CHECKS.with_borrow_mut(|checks| *checks = Some(Vec::new()));
-        session.set_closed_program_rules();
-        session
-            .check_fallback_contracts(
-                None,
-                &[vec![]],
-                FallbackCalls::All,
-                (0..session.files.len()).map(|id| (id, id)),
-                None,
-                None,
-            )
-            .unwrap();
-        let visits = FILE_CHECKS.with_borrow_mut(Option::take).unwrap();
-        assert!(visits.is_empty());
-        assert!(
-            session
-                .check_scopes(None, &[])
-                .unwrap_err()
-                .contains("missing_dependency")
-        );
     }
 
     #[test]

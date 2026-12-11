@@ -12,13 +12,12 @@ mod cli;
 #[cfg(all(target_os = "linux", not(test)))]
 mod closed_stdio;
 mod python_command;
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod run_program;
 mod wheel;
 
 use build_output::BuildOutput;
 use cli::{BuildOptions, Relro};
-use imre_compiler::packaged_stdlib_zip;
 
 #[derive(Clone, Copy, Default)]
 enum Allocator {
@@ -30,21 +29,19 @@ enum Allocator {
 const JEMALLOC_RUNTIME: &str = "libimre_runtime_jemalloc.a";
 const PYTHON_HEADER: &str = include_str!("../../imre-runtime/include/Python.h");
 
-const USAGE: &str = "Usage: imre check SOURCE.py [--module-root DIRECTORY] [--extension-path DIRECTORY] [--site-packages DIRECTORY] [--include-module MODULE] [--reachable-only] [--entry-profile FILE] [--watch | -w]
-       imre [--include-module MODULE] [-I] [-E] [-P] [-s] [-S] [-B] [-O] [-u] [-W OPTION] [-X frozen_modules[=on|off]] [-X faulthandler] [-X tracemalloc[=NFRAME]] [-X utf8[=0|1]] [-X warn_default_encoding] [-X context_aware_warnings=0|1] (-c CODE | -m MODULE | SCRIPT) [PROGRAM_ARGUMENTS...]
-       On Linux, -X cpu_count=N|default sets the number of logical CPUs.
+const USAGE: &str = "Usage: imre check SOURCE.py [--module-root DIRECTORY] [--extension-path DIRECTORY] [--site-packages DIRECTORY] [--reachable-only] [--entry-profile FILE] [--watch | -w]
+       imre [-I] [-E] [-P] [-s] [-S] [-B] [-O] [-u] [-W OPTION] [-X frozen_modules[=on|off]] [-X utf8[=0|1]] [-X warn_default_encoding] [-X context_aware_warnings=0|1] (-c CODE | SCRIPT) [PROGRAM_ARGUMENTS...]
        imre extension-header
        imre build-target [--output-dir DIRECTORY]
        imre wheel PROJECT [--out-dir DIR] [--overlay DIR] [--python PYTHON]
-       imre build (SOURCE.py | -m MODULE) [-o OUTPUT] [BUILD OPTIONS]
+       imre build SOURCE.py [-o OUTPUT] [BUILD OPTIONS]
        imre run SOURCE.py [BUILD OPTIONS] [-- PROGRAM_ARGUMENTS...]
 
 Build options:
   --module-root DIRECTORY  --runtime LIBRARY.a  --emit-llvm FILE.ll
   --reachable-only         Compile definitions reachable from program entry and module initialization
-  --extension-path PATH       Search a directory or ZIP for Python modules, or a directory for Imre extensions (repeatable)
-  --site-packages DIRECTORY   Search an installed site and its declarative .pth paths; reject executable .pth code (repeatable)
-  --include-module MODULE    Link a source module for runtime import (repeatable)
+  --extension-path DIRECTORY  Search for Python modules or native extensions (repeatable)
+  --site-packages DIRECTORY   Search an installed site and its declarative .pth paths (repeatable)
   --clang CLANG  --opt-level 0|1|2|3  --sanitize  --no-cache  --whole-program
   -q, --quiet              Suppress build status
   -v, --verbose            Show individual module decisions
@@ -90,24 +87,6 @@ fn run() -> Result<ExitCode, String> {
         println!("imre {}", env!("CARGO_PKG_VERSION"));
         return Ok(ExitCode::SUCCESS);
     }
-    if command == "--emit-bundled-stdlib" {
-        if args.next().is_some() {
-            return Err("--emit-bundled-stdlib takes no arguments".into());
-        }
-        std::io::stdout()
-            .lock()
-            .write_all(packaged_stdlib_zip())
-            .map_err(|e| e.to_string())?;
-        return Ok(ExitCode::SUCCESS);
-    }
-    if command == "--emit-bundled-provider-ir" {
-        let dir = args.next().ok_or("expected a provider output directory")?;
-        if args.next().is_some() {
-            return Err("expected a single provider output directory".into());
-        }
-        imre_compiler::write_bundled_provider_ir(Path::new(&dir))?;
-        return Ok(ExitCode::SUCCESS);
-    }
     if command == "build-target" {
         return wheel::report(args);
     }
@@ -133,88 +112,25 @@ fn run() -> Result<ExitCode, String> {
     } else if command.as_encoded_bytes().starts_with(b"-")
         || Path::new(&command).is_file()
         || Path::new(&command).is_dir()
-        || imre_compiler::is_zip_path(Path::new(&command))
         || Path::new(&command)
             .extension()
             .is_some_and(|ext| ext == "py")
         || command.as_encoded_bytes().ends_with(b".pyc")
     {
-        let (invocation, include_modules) = match python_command::parse(command.clone(), &mut args)
-        {
+        let invocation = match python_command::parse(command.clone(), &mut args) {
             Ok(value) => value,
-            Err(python_command::ParseError::Usage(message)) => {
+            Err(message) => {
                 eprintln!("{message}");
                 return Ok(ExitCode::from(2));
-            }
-            Err(python_command::ParseError::FatalStartup(message)) => {
-                eprintln!("{message}");
-                return Ok(ExitCode::FAILURE);
-            }
-            Err(python_command::ParseError::FatalCore(message)) => {
-                eprintln!("{message}");
-                #[cfg(unix)]
-                {
-                    // SAFETY: pthread_self returns the calling thread without transferring ownership.
-                    let tid = unsafe { libc::pthread_self() } as usize;
-                    let width = 2 * std::mem::size_of::<usize>();
-                    let mut thread_name = String::new();
-                    #[cfg(any(target_os = "linux", target_os = "macos"))]
-                    {
-                        let mut buf = [0 as libc::c_char; 64];
-                        // SAFETY: buf provides its entire capacity and pthread_getname_np NUL-terminates on success.
-                        if unsafe {
-                            libc::pthread_getname_np(tid as _, buf.as_mut_ptr(), buf.len())
-                        } == 0
-                            && buf[0] != 0
-                        {
-                            // SAFETY: the successful call wrote a NUL-terminated name.
-                            let name = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) };
-                            thread_name = format!(" [{}]", name.to_string_lossy());
-                        }
-                    }
-                    eprintln!(
-                        "Current thread 0x{tid:0width$x}{thread_name} (most recent call first):"
-                    );
-                }
-                eprintln!("  <no Python frame>");
-                return Ok(ExitCode::FAILURE);
-            }
-            Err(python_command::ParseError::ContextWarnings(message)) => {
-                eprintln!(
-                    "Fatal Python error: config_init_context_aware_warnings: {message}\nPython runtime state: preinitialized\n"
-                );
-                return Ok(ExitCode::FAILURE);
             }
         };
         if let python_command::Invocation::Script { path, .. } = &invocation
             && let Err(error) = std::fs::metadata(path)
-            && !imre_compiler::is_zip_path(path)
         {
             eprintln!("imre: can't open file '{}': {error}", path.display());
             return Ok(ExitCode::from(2));
         }
-        let uses_argument_source = |source: &str| {
-            ["exec", "import_module", "find_spec", "addsitedir"]
-                .iter()
-                .any(|name| source.contains(name))
-        };
-        let links_argument_source = args.peek().is_some()
-            && match &invocation {
-                python_command::Invocation::Command(command) => {
-                    uses_argument_source(&command.source)
-                }
-                python_command::Invocation::Script { path, .. } if path.is_file() => {
-                    std::fs::read_to_string(path).is_ok_and(|source| uses_argument_source(&source))
-                }
-                _ => false,
-            };
-        let mut options = BuildOptions::for_python(invocation)?;
-        options.compile.include_modules.extend(include_modules);
-        if links_argument_source {
-            options.compile.launcher_arguments =
-                args.clone().map(|arg| arg.into_string().ok()).collect();
-        }
-        (options, true)
+        (BuildOptions::for_python(invocation)?, true)
     } else {
         return Err(USAGE.to_owned());
     };
@@ -242,6 +158,19 @@ fn run() -> Result<ExitCode, String> {
         return Ok(ExitCode::SUCCESS);
     }
     let source_path = source_path.ok_or(USAGE)?;
+    if options.command.is_none() {
+        if source_path.is_dir()
+            || matches!(
+                source_path.extension().and_then(OsStr::to_str),
+                Some("zip" | "pyz")
+            )
+        {
+            return Err(cli::MODULE_LAUNCH.into());
+        }
+        if source_path.extension().is_some_and(|ext| ext == "pyc") {
+            return Err("Python bytecode is unsupported. Compile the .py source instead.".into());
+        }
+    }
     let target_os = target_os(target.as_deref());
     options.target_os = Some(target_os);
     if command == "check" {
@@ -273,20 +202,11 @@ fn run() -> Result<ExitCode, String> {
     let output = match &run_directory {
         Some(directory) => directory.path().join("program"),
         None => output
-            .or_else(|| match options.module_entry.as_deref() {
-                Some(name) => name
-                    .rsplit('.')
-                    .next()
-                    .filter(|leaf| !leaf.is_empty())
-                    .map(PathBuf::from),
-                None => source_path.file_stem().map(PathBuf::from),
-            })
+            .or_else(|| source_path.file_stem().map(PathBuf::from))
             .ok_or("Could not infer an executable name from the source path; pass -o OUTPUT.")?,
     };
-    #[cfg(unix)]
-    let child_disposition = options
-        .python_startup()
-        .is_some()
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let child_disposition = execute
         .then(run_program::CompileChildren::prepare)
         .transpose()
         .map_err(|error| format!("Could not prepare compiler child waits: {error}"))?;
@@ -344,29 +264,14 @@ fn run() -> Result<ExitCode, String> {
             || std::env::var_os("PATH").is_some_and(|path| {
                 std::env::split_paths(&path).any(|dir| dir.join("clang-18").is_file())
             }));
-    if split && linux {
-        options.bundled_provider_archive =
-            build_cache::provider_archive(&optimization, options.address_sanitizer);
-    }
-    let run_image = |directory, boxed_imports| {
-        #[cfg(unix)]
-        if boxed_imports && let Some(path) = &options.stdlib_fallback {
-            build_cache::prepare_stdlib_archive(path).map_err(|e| e.to_string())?;
-        }
-        #[cfg(unix)]
+    let run_image = |directory| {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some(disposition) = child_disposition {
             disposition
                 .restore()
                 .map_err(|error| format!("Could not restore SIGCHLD: {error}"))?;
         }
-        run_program(
-            &output,
-            directory,
-            boxed_imports,
-            &source_path,
-            args,
-            options.python_startup().map(|(flags, _)| flags),
-        )
+        run_program(&output, directory, &source_path, args)
     };
     let native_lld = if lto_linker.is_some()
         || link.args.iter().any(|arg| {
@@ -393,11 +298,9 @@ fn run() -> Result<ExitCode, String> {
                 &link,
             )
         });
-    // A saved named entry must establish checked admission on every build. Keep
-    // its object cache, but neither reuse nor publish an executable cache entry.
     let executable_cache = cache
         .as_ref()
-        .filter(|_| !options.require_checked_module_entry && options.extension_paths.is_empty());
+        .filter(|_| options.extension_paths.is_empty());
     if let Some(cache) = &cache {
         if identity(&output)?.starts_with(&cache.root) {
             return Err("output cannot overwrite the executable cache".into());
@@ -407,10 +310,7 @@ fn run() -> Result<ExitCode, String> {
             && let Some((file, sources)) = executable_cache.and_then(|cache| cache.lookup())
         {
             validate_paths(
-                sources
-                    .source_files()
-                    .map(|(path, _, _)| path.as_path())
-                    .chain(options.bundled_provider_archive.as_deref()),
+                sources.source_files().map(|(path, _, _)| path.as_path()),
                 sources,
                 &runtime,
                 &output,
@@ -423,7 +323,7 @@ fn run() -> Result<ExitCode, String> {
             progress.cached(label);
             if let Some(directory) = run_directory {
                 progress.running(&source_path);
-                return run_image(directory, sources.boxed_imports);
+                return run_image(directory);
             }
             return Ok(ExitCode::SUCCESS);
         }
@@ -476,12 +376,6 @@ fn run() -> Result<ExitCode, String> {
         input_paths
             .iter()
             .chain(&extension_archives)
-            .chain(
-                options
-                    .bundled_provider_archive
-                    .as_ref()
-                    .filter(|archive| !extension_archives.contains(archive)),
-            )
             .chain(&library_manifests)
             .map(PathBuf::as_path),
         &sources,
@@ -556,7 +450,6 @@ fn run() -> Result<ExitCode, String> {
                 dir.path(),
                 cache.as_ref().filter(|_| {
                     stage.is_some()
-                        || options.require_checked_module_entry
                         || sources.relink_site_wheel
                         || !options.extension_paths.is_empty()
                 }),
@@ -678,18 +571,10 @@ fn run() -> Result<ExitCode, String> {
     if !status.success() {
         return Err(format!("LLVM compilation/linking failed: {status}"));
     }
-    let boxed_imports = sources.boxed_imports;
     if let (Some(cache), Some(stage), Some(file)) = (&cache, &stage, &staged_output) {
         build_cache::materialize(file, &output).map_err(|e| e.to_string())?;
         if cache
-            .publish(
-                sources,
-                stage.path(),
-                file,
-                &output,
-                &extension_archives,
-                options.bundled_provider_archive.as_deref(),
-            )
+            .publish(sources, stage.path(), file, &output, &extension_archives)
             .is_some()
         {
             build_cache::trace("store");
@@ -701,7 +586,7 @@ fn run() -> Result<ExitCode, String> {
         drop(temporary);
         drop(scratch);
         drop(stage);
-        return run_image(directory, boxed_imports);
+        return run_image(directory);
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -798,28 +683,18 @@ fn validate_paths<'a>(
 fn run_program(
     output: &Path,
     directory: tempfile::TempDir,
-    boxed_imports: bool,
     source: &Path,
     args: impl Iterator<Item = OsString>,
-    python: Option<&imre_compiler::CommandFlags>,
 ) -> Result<ExitCode, String> {
-    #[cfg(unix)]
-    let status = run_program::launch(output, directory, source, args, python, boxed_imports);
-    #[cfg(not(unix))]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let status = run_program::launch(output, directory, source, args);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let status = {
         let _directory = directory;
         Command::new(output).args(args).status()
     };
     status
-        .map(|status| {
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            if python.is_some()
-                && let Some(sig) = status.signal()
-            {
-                run_program::fatal_signals::propagate(sig);
-            }
-            program_exit_code(status)
-        })
+        .map(program_exit_code)
         .map_err(|e| format!("Could not run compiled {}: {e}", source.display()))
 }
 

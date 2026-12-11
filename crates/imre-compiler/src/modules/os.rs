@@ -59,10 +59,10 @@ pub(super) fn symbol(name: &str) -> Option<Intrinsic> {
     }
     #[cfg(target_os = "linux")]
     match name {
-        "getxattr" => return Some(Intrinsic::ObjectRuntimeExport("posix.getxattr")),
-        "setxattr" => return Some(Intrinsic::ObjectRuntimeExport("posix.setxattr")),
-        "listxattr" => return Some(Intrinsic::ObjectRuntimeExport("posix.listxattr")),
-        "removexattr" => return Some(Intrinsic::ObjectRuntimeExport("posix.removexattr")),
+        "getxattr" => return Some(Intrinsic::Named("posix.getxattr")),
+        "setxattr" => return Some(Intrinsic::Named("posix.setxattr")),
+        "listxattr" => return Some(Intrinsic::Named("posix.listxattr")),
+        "removexattr" => return Some(Intrinsic::Named("posix.removexattr")),
         "XATTR_CREATE" => return Some(Intrinsic::IntConstant(i64::from(libc::XATTR_CREATE))),
         "XATTR_REPLACE" => return Some(Intrinsic::IntConstant(i64::from(libc::XATTR_REPLACE))),
         "XATTR_SIZE_MAX" => return Some(Intrinsic::IntConstant(65536)),
@@ -84,8 +84,8 @@ pub(super) fn symbol(name: &str) -> Option<Intrinsic> {
         return Some(Intrinsic::IntConstant(i64::from(flag)));
     }
     Some(match name {
-        "abort" if cfg!(unix) => Intrinsic::ObjectRuntimeExport("posix.abort"),
-        "access" if cfg!(unix) => Intrinsic::ObjectRuntimeExport("posix.access"),
+        "abort" if cfg!(unix) => Intrinsic::Named("posix.abort"),
+        "access" if cfg!(unix) => Intrinsic::Named("posix.access"),
         #[cfg(target_os = "linux")]
         "MFD_CLOEXEC" => Intrinsic::IntConstant(i64::from(libc::MFD_CLOEXEC)),
         #[cfg(target_os = "linux")]
@@ -94,128 +94,100 @@ pub(super) fn symbol(name: &str) -> Option<Intrinsic> {
         "SPLICE_F_NONBLOCK" => Intrinsic::IntConstant(i64::from(libc::SPLICE_F_NONBLOCK)),
         #[cfg(target_os = "linux")]
         "SPLICE_F_MORE" => Intrinsic::IntConstant(i64::from(libc::SPLICE_F_MORE)),
-        "splice" if cfg!(target_os = "linux") => Intrinsic::ObjectRuntimeExport("posix.splice"),
-        "memfd_create" if cfg!(target_os = "linux") => {
-            Intrinsic::ObjectRuntimeExport("posix.memfd_create")
-        }
-        "posix_spawn" if cfg!(target_os = "linux") => {
-            Intrinsic::ObjectRuntimeExport("posix.posix_spawn")
-        }
-        "posix_spawnp" if cfg!(target_os = "linux") => {
-            Intrinsic::ObjectRuntimeExport("posix.posix_spawnp")
-        }
+        "splice" if cfg!(target_os = "linux") => Intrinsic::Named("posix.splice"),
+        "memfd_create" if cfg!(target_os = "linux") => Intrinsic::Named("posix.memfd_create"),
+        "posix_spawn" if cfg!(target_os = "linux") => Intrinsic::Named("posix.posix_spawn"),
+        "posix_spawnp" if cfg!(target_os = "linux") => Intrinsic::Named("posix.posix_spawnp"),
         "POSIX_SPAWN_OPEN" if cfg!(target_os = "linux") => Intrinsic::IntConstant(0),
         "POSIX_SPAWN_CLOSE" if cfg!(target_os = "linux") => Intrinsic::IntConstant(1),
         "POSIX_SPAWN_DUP2" if cfg!(target_os = "linux") => Intrinsic::IntConstant(2),
         // Native module initialization probes the optional libc closefrom extension.
         "POSIX_SPAWN_CLOSEFROM" if cfg!(target_os = "linux") => {
-            Intrinsic::ObjectRuntimeExport("posix.POSIX_SPAWN_CLOSEFROM")
+            Intrinsic::Named("posix.POSIX_SPAWN_CLOSEFROM")
         }
         #[cfg(target_os = "linux")]
         "GRND_RANDOM" => Intrinsic::IntConstant(i64::from(libc::GRND_RANDOM)),
         #[cfg(target_os = "linux")]
         "GRND_NONBLOCK" => Intrinsic::IntConstant(i64::from(libc::GRND_NONBLOCK)),
-        "getrandom" if cfg!(target_os = "linux") => {
-            Intrinsic::ObjectRuntimeExport("posix.getrandom")
-        }
-        "urandom" if cfg!(unix) => Intrinsic::ObjectRuntimeExport("posix.urandom"),
-        "umask" if cfg!(unix) => Intrinsic::ObjectRuntimeExport("posix.umask"),
-        "utime" if cfg!(unix) => Intrinsic::ObjectRuntimeExport("posix.utime"),
+        "getrandom" if cfg!(target_os = "linux") => Intrinsic::Named("posix.getrandom"),
+        "urandom" if cfg!(unix) => Intrinsic::Named("posix.urandom"),
+        "umask" if cfg!(unix) => Intrinsic::Named("posix.umask"),
+        "utime" if cfg!(unix) => Intrinsic::Named("posix.utime"),
         "chdir" if cfg!(unix) => Intrinsic::Chdir,
-        "fchdir" if cfg!(unix) => Intrinsic::ObjectRuntimeExport("posix.fchdir"),
-        "fsync" if cfg!(unix) => Intrinsic::ObjectRuntimeExport("posix.fsync"),
-        "fdatasync" if cfg!(target_os = "linux") => {
-            Intrinsic::ObjectRuntimeExport("posix.fdatasync")
-        }
-        "chmod" if cfg!(unix) => Intrinsic::ObjectRuntimeExport("posix.chmod"),
-        "fchmod" if cfg!(unix) => Intrinsic::ObjectRuntimeExport("posix.fchmod"),
-        "chown" if cfg!(unix) => Intrinsic::ObjectRuntimeExport("posix.chown"),
-        "fchown" if cfg!(unix) => Intrinsic::ObjectRuntimeExport("posix.fchown"),
-        "lchown" if cfg!(unix) => Intrinsic::ObjectRuntimeExport("posix.lchown"),
-        "mkdir" if cfg!(unix) => Intrinsic::ObjectRuntimeExport("posix.mkdir"),
-        "mkfifo" if cfg!(unix) => Intrinsic::ObjectRuntimeExport("posix.mkfifo"),
-        "mknod" if cfg!(target_os = "linux") => Intrinsic::ObjectRuntimeExport("posix.mknod"),
-        "sched_param" if cfg!(target_os = "linux") => {
-            Intrinsic::ObjectRuntimeExport("posix.sched_param")
-        }
+        "fchdir" if cfg!(unix) => Intrinsic::Named("posix.fchdir"),
+        "fsync" if cfg!(unix) => Intrinsic::Named("posix.fsync"),
+        "fdatasync" if cfg!(target_os = "linux") => Intrinsic::Named("posix.fdatasync"),
+        "chmod" if cfg!(unix) => Intrinsic::Named("posix.chmod"),
+        "fchmod" if cfg!(unix) => Intrinsic::Named("posix.fchmod"),
+        "chown" if cfg!(unix) => Intrinsic::Named("posix.chown"),
+        "fchown" if cfg!(unix) => Intrinsic::Named("posix.fchown"),
+        "lchown" if cfg!(unix) => Intrinsic::Named("posix.lchown"),
+        "mkdir" if cfg!(unix) => Intrinsic::Named("posix.mkdir"),
+        "mkfifo" if cfg!(unix) => Intrinsic::Named("posix.mkfifo"),
+        "mknod" if cfg!(target_os = "linux") => Intrinsic::Named("posix.mknod"),
+        "sched_param" if cfg!(target_os = "linux") => Intrinsic::Named("posix.sched_param"),
         "sched_get_priority_min" if cfg!(target_os = "linux") => {
-            Intrinsic::ObjectRuntimeExport("posix.sched_get_priority_min")
+            Intrinsic::Named("posix.sched_get_priority_min")
         }
         "sched_get_priority_max" if cfg!(target_os = "linux") => {
-            Intrinsic::ObjectRuntimeExport("posix.sched_get_priority_max")
+            Intrinsic::Named("posix.sched_get_priority_max")
         }
-        "sched_yield" if cfg!(target_os = "linux") => {
-            Intrinsic::ObjectRuntimeExport("posix.sched_yield")
-        }
+        "sched_yield" if cfg!(target_os = "linux") => Intrinsic::Named("posix.sched_yield"),
         "sched_getaffinity" if cfg!(target_os = "linux") => {
-            Intrinsic::ObjectRuntimeExport("posix.sched_getaffinity")
+            Intrinsic::Named("posix.sched_getaffinity")
         }
         "sched_setaffinity" if cfg!(target_os = "linux") => {
-            Intrinsic::ObjectRuntimeExport("posix.sched_setaffinity")
+            Intrinsic::Named("posix.sched_setaffinity")
         }
         "sched_rr_get_interval" if cfg!(target_os = "linux") => {
-            Intrinsic::ObjectRuntimeExport("posix.sched_rr_get_interval")
+            Intrinsic::Named("posix.sched_rr_get_interval")
         }
-        "sched_getparam" if cfg!(target_os = "linux") => {
-            Intrinsic::ObjectRuntimeExport("posix.sched_getparam")
-        }
-        "sched_setparam" if cfg!(target_os = "linux") => {
-            Intrinsic::ObjectRuntimeExport("posix.sched_setparam")
-        }
+        "sched_getparam" if cfg!(target_os = "linux") => Intrinsic::Named("posix.sched_getparam"),
+        "sched_setparam" if cfg!(target_os = "linux") => Intrinsic::Named("posix.sched_setparam"),
         "sched_setscheduler" if cfg!(target_os = "linux") => {
-            Intrinsic::ObjectRuntimeExport("posix.sched_setscheduler")
+            Intrinsic::Named("posix.sched_setscheduler")
         }
         "sched_getscheduler" if cfg!(target_os = "linux") => {
-            Intrinsic::ObjectRuntimeExport("posix.sched_getscheduler")
+            Intrinsic::Named("posix.sched_getscheduler")
         }
-        "posix_fadvise" if cfg!(target_os = "linux") => {
-            Intrinsic::ObjectRuntimeExport("posix.posix_fadvise")
-        }
-        "posix_fallocate" if cfg!(target_os = "linux") => {
-            Intrinsic::ObjectRuntimeExport("posix.posix_fallocate")
-        }
+        "posix_fadvise" if cfg!(target_os = "linux") => Intrinsic::Named("posix.posix_fadvise"),
+        "posix_fallocate" if cfg!(target_os = "linux") => Intrinsic::Named("posix.posix_fallocate"),
         "copy_file_range" if cfg!(target_os = "linux") => Intrinsic::Fd(FdOperation::CopyFileRange),
-        "sendfile" if cfg!(target_os = "linux") => Intrinsic::ObjectRuntimeExport("posix.sendfile"),
-        "readlink" if cfg!(unix) => Intrinsic::ObjectRuntimeExport("posix.readlink"),
+        "sendfile" if cfg!(target_os = "linux") => Intrinsic::Named("posix.sendfile"),
+        "readlink" if cfg!(unix) => Intrinsic::Named("posix.readlink"),
         "fork" if cfg!(all(target_os = "linux", target_env = "gnu")) => {
-            Intrinsic::ObjectRuntimeExport("posix.fork")
+            Intrinsic::Named("posix.fork")
         }
         "register_at_fork" if cfg!(all(target_os = "linux", target_env = "gnu")) => {
-            Intrinsic::ObjectRuntimeExport("posix.register_at_fork")
+            Intrinsic::Named("posix.register_at_fork")
         }
-        "_exit" if cfg!(unix) => Intrinsic::ObjectRuntimeExport("posix._exit"),
-        "getppid" if cfg!(unix) => Intrinsic::ObjectRuntimeExport("posix.getppid"),
-        "WIFSTOPPED" if cfg!(unix) => Intrinsic::ObjectRuntimeExport("posix.WIFSTOPPED"),
-        "execv" if cfg!(unix) => Intrinsic::ObjectRuntimeExport("posix.execv"),
-        "execve" if cfg!(target_os = "linux") => Intrinsic::ObjectRuntimeExport("posix.execve"),
-        "kill" if cfg!(unix) => Intrinsic::ObjectRuntimeExport("posix.kill"),
-        "getpgrp" if cfg!(unix) => Intrinsic::ObjectRuntimeExport("posix.getpgrp"),
-        "getpgid" if cfg!(unix) => Intrinsic::ObjectRuntimeExport("posix.getpgid"),
-        "setpgid" if cfg!(unix) => Intrinsic::ObjectRuntimeExport("posix.setpgid"),
-        "getsid" if cfg!(unix) => Intrinsic::ObjectRuntimeExport("posix.getsid"),
-        "waitpid" if cfg!(unix) => Intrinsic::ObjectRuntimeExport("posix.waitpid"),
-        "waitstatus_to_exitcode" if cfg!(unix) => {
-            Intrinsic::ObjectRuntimeExport("posix.waitstatus_to_exitcode")
-        }
+        "_exit" if cfg!(unix) => Intrinsic::Named("posix._exit"),
+        "getppid" if cfg!(unix) => Intrinsic::Named("posix.getppid"),
+        "WIFSTOPPED" if cfg!(unix) => Intrinsic::Named("posix.WIFSTOPPED"),
+        "execv" if cfg!(unix) => Intrinsic::Named("posix.execv"),
+        "execve" if cfg!(target_os = "linux") => Intrinsic::Named("posix.execve"),
+        "kill" if cfg!(unix) => Intrinsic::Named("posix.kill"),
+        "getpgrp" if cfg!(unix) => Intrinsic::Named("posix.getpgrp"),
+        "getpgid" if cfg!(unix) => Intrinsic::Named("posix.getpgid"),
+        "setpgid" if cfg!(unix) => Intrinsic::Named("posix.setpgid"),
+        "getsid" if cfg!(unix) => Intrinsic::Named("posix.getsid"),
+        "waitpid" if cfg!(unix) => Intrinsic::Named("posix.waitpid"),
+        "waitstatus_to_exitcode" if cfg!(unix) => Intrinsic::Named("posix.waitstatus_to_exitcode"),
         "WNOHANG" if cfg!(unix) => Intrinsic::DescriptorConstant("wnohang"),
-        "getgrouplist" if cfg!(target_os = "linux") => {
-            Intrinsic::ObjectRuntimeExport("posix.getgrouplist")
-        }
-        "getgroups" if cfg!(unix) => Intrinsic::ObjectRuntimeExport("posix.getgroups"),
-        "setgroups" if cfg!(unix) => Intrinsic::ObjectRuntimeExport("posix.setgroups"),
-        "cpu_count" if cfg!(target_os = "linux") => {
-            Intrinsic::ObjectRuntimeExport("posix.cpu_count")
-        }
-        "getpid" if cfg!(unix) => Intrinsic::ObjectRuntimeExport("posix.getpid"),
+        "getgrouplist" if cfg!(target_os = "linux") => Intrinsic::Named("posix.getgrouplist"),
+        "getgroups" if cfg!(unix) => Intrinsic::Named("posix.getgroups"),
+        "setgroups" if cfg!(unix) => Intrinsic::Named("posix.setgroups"),
+        "cpu_count" if cfg!(target_os = "linux") => Intrinsic::Named("posix.cpu_count"),
+        "getpid" if cfg!(unix) => Intrinsic::Named("posix.getpid"),
         "scandir" if cfg!(any(target_os = "linux", target_os = "macos")) => {
-            Intrinsic::ObjectRuntimeExport("posix.scandir")
+            Intrinsic::Named("posix.scandir")
         }
         "DirEntry" if cfg!(any(target_os = "linux", target_os = "macos")) => {
-            Intrinsic::ObjectRuntimeExport("posix.DirEntry")
+            Intrinsic::Named("posix.DirEntry")
         }
-        "major" if cfg!(target_os = "linux") => Intrinsic::ObjectRuntimeExport("posix.major"),
-        "minor" if cfg!(target_os = "linux") => Intrinsic::ObjectRuntimeExport("posix.minor"),
-        "makedev" if cfg!(target_os = "linux") => Intrinsic::ObjectRuntimeExport("posix.makedev"),
+        "major" if cfg!(target_os = "linux") => Intrinsic::Named("posix.major"),
+        "minor" if cfg!(target_os = "linux") => Intrinsic::Named("posix.minor"),
+        "makedev" if cfg!(target_os = "linux") => Intrinsic::Named("posix.makedev"),
         #[cfg(target_os = "linux")]
         "TFD_CLOEXEC" => Intrinsic::IntConstant(i64::from(libc::TFD_CLOEXEC)),
         #[cfg(target_os = "linux")]
@@ -226,20 +198,14 @@ pub(super) fn symbol(name: &str) -> Option<Intrinsic> {
         "TFD_TIMER_CANCEL_ON_SET" => {
             Intrinsic::IntConstant(i64::from(libc::TFD_TIMER_CANCEL_ON_SET))
         }
-        "timerfd_create" if cfg!(target_os = "linux") => {
-            Intrinsic::ObjectRuntimeExport("posix.timerfd_create")
-        }
-        "timerfd_gettime" if cfg!(target_os = "linux") => {
-            Intrinsic::ObjectRuntimeExport("posix.timerfd_gettime")
-        }
+        "timerfd_create" if cfg!(target_os = "linux") => Intrinsic::Named("posix.timerfd_create"),
+        "timerfd_gettime" if cfg!(target_os = "linux") => Intrinsic::Named("posix.timerfd_gettime"),
         "timerfd_gettime_ns" if cfg!(target_os = "linux") => {
-            Intrinsic::ObjectRuntimeExport("posix.timerfd_gettime_ns")
+            Intrinsic::Named("posix.timerfd_gettime_ns")
         }
-        "timerfd_settime" if cfg!(target_os = "linux") => {
-            Intrinsic::ObjectRuntimeExport("posix.timerfd_settime")
-        }
+        "timerfd_settime" if cfg!(target_os = "linux") => Intrinsic::Named("posix.timerfd_settime"),
         "timerfd_settime_ns" if cfg!(target_os = "linux") => {
-            Intrinsic::ObjectRuntimeExport("posix.timerfd_settime_ns")
+            Intrinsic::Named("posix.timerfd_settime_ns")
         }
         #[cfg(target_os = "linux")]
         "EFD_CLOEXEC" => Intrinsic::IntConstant(i64::from(libc::EFD_CLOEXEC)),
@@ -247,64 +213,54 @@ pub(super) fn symbol(name: &str) -> Option<Intrinsic> {
         "EFD_NONBLOCK" => Intrinsic::IntConstant(i64::from(libc::EFD_NONBLOCK)),
         #[cfg(target_os = "linux")]
         "EFD_SEMAPHORE" => Intrinsic::IntConstant(i64::from(libc::EFD_SEMAPHORE)),
-        "eventfd" if cfg!(target_os = "linux") => Intrinsic::ObjectRuntimeExport("posix.eventfd"),
-        "eventfd_read" if cfg!(target_os = "linux") => {
-            Intrinsic::ObjectRuntimeExport("posix.eventfd_read")
-        }
-        "eventfd_write" if cfg!(target_os = "linux") => {
-            Intrinsic::ObjectRuntimeExport("posix.eventfd_write")
-        }
+        "eventfd" if cfg!(target_os = "linux") => Intrinsic::Named("posix.eventfd"),
+        "eventfd_read" if cfg!(target_os = "linux") => Intrinsic::Named("posix.eventfd_read"),
+        "eventfd_write" if cfg!(target_os = "linux") => Intrinsic::Named("posix.eventfd_write"),
         "strerror" => Intrinsic::Strerror,
         "stat_result" => Intrinsic::StatResult,
-        "fstat" if cfg!(unix) => Intrinsic::ObjectRuntimeExport("posix.fstat"),
-        "confstr" if cfg!(target_os = "linux") => Intrinsic::ObjectRuntimeExport("posix.confstr"),
-        "confstr_names" if cfg!(target_os = "linux") => {
-            Intrinsic::ObjectRuntimeExport("posix.confstr_names")
-        }
-        "sysconf" if cfg!(target_os = "linux") => Intrinsic::ObjectRuntimeExport("posix.sysconf"),
-        "sysconf_names" if cfg!(target_os = "linux") => {
-            Intrinsic::ObjectRuntimeExport("posix.sysconf_names")
-        }
-        "statvfs" if cfg!(target_os = "linux") => Intrinsic::ObjectRuntimeExport("posix.statvfs"),
-        "fstatvfs" if cfg!(target_os = "linux") => Intrinsic::ObjectRuntimeExport("posix.fstatvfs"),
-        "statvfs_result" if cfg!(target_os = "linux") => {
-            Intrinsic::ObjectRuntimeExport("os.statvfs_result")
-        }
-        "times" if cfg!(unix) => Intrinsic::ObjectRuntimeExport("posix.times"),
-        "times_result" if cfg!(unix) => Intrinsic::ObjectRuntimeExport("posix.times_result"),
-        "terminal_size" => Intrinsic::ObjectRuntimeExport("os.terminal_size"),
+        "fstat" if cfg!(unix) => Intrinsic::Named("posix.fstat"),
+        "confstr" if cfg!(target_os = "linux") => Intrinsic::Named("posix.confstr"),
+        "confstr_names" if cfg!(target_os = "linux") => Intrinsic::Named("posix.confstr_names"),
+        "sysconf" if cfg!(target_os = "linux") => Intrinsic::Named("posix.sysconf"),
+        "sysconf_names" if cfg!(target_os = "linux") => Intrinsic::Named("posix.sysconf_names"),
+        "statvfs" if cfg!(target_os = "linux") => Intrinsic::Named("posix.statvfs"),
+        "fstatvfs" if cfg!(target_os = "linux") => Intrinsic::Named("posix.fstatvfs"),
+        "statvfs_result" if cfg!(target_os = "linux") => Intrinsic::Named("os.statvfs_result"),
+        "times" if cfg!(unix) => Intrinsic::Named("posix.times"),
+        "times_result" if cfg!(unix) => Intrinsic::Named("posix.times_result"),
+        "terminal_size" => Intrinsic::Named("os.terminal_size"),
         "close" => Intrinsic::Fd(FdOperation::Close),
-        "closerange" if cfg!(unix) => Intrinsic::ObjectRuntimeExport("posix.closerange"),
+        "closerange" if cfg!(unix) => Intrinsic::Named("posix.closerange"),
         "read" => Intrinsic::Fd(FdOperation::Read),
-        "pwritev" if cfg!(target_os = "linux") => Intrinsic::ObjectRuntimeExport("posix.pwritev"),
+        "pwritev" if cfg!(target_os = "linux") => Intrinsic::Named("posix.pwritev"),
         #[cfg(target_os = "linux")]
         "RWF_DSYNC" => Intrinsic::IntConstant(i64::from(libc::RWF_DSYNC)),
         #[cfg(target_os = "linux")]
         "RWF_SYNC" => Intrinsic::IntConstant(i64::from(libc::RWF_SYNC)),
         #[cfg(target_os = "linux")]
         "RWF_APPEND" => Intrinsic::IntConstant(i64::from(libc::RWF_APPEND)),
-        "preadv" if cfg!(target_os = "linux") => Intrinsic::ObjectRuntimeExport("posix.preadv"),
+        "preadv" if cfg!(target_os = "linux") => Intrinsic::Named("posix.preadv"),
         #[cfg(target_os = "linux")]
         "RWF_HIPRI" => Intrinsic::IntConstant(i64::from(libc::RWF_HIPRI)),
         #[cfg(target_os = "linux")]
         "RWF_NOWAIT" => Intrinsic::IntConstant(i64::from(libc::RWF_NOWAIT)),
-        "writev" if cfg!(target_os = "linux") => Intrinsic::ObjectRuntimeExport("posix.writev"),
-        "readv" if cfg!(target_os = "linux") => Intrinsic::ObjectRuntimeExport("posix.readv"),
-        "readinto" if cfg!(unix) => Intrinsic::ObjectRuntimeExport("posix.readinto"),
-        "lockf" if cfg!(target_os = "linux") => Intrinsic::ObjectRuntimeExport("posix.lockf"),
-        "pread" if cfg!(unix) => Intrinsic::ObjectRuntimeExport("posix.pread"),
-        "pwrite" if cfg!(unix) => Intrinsic::ObjectRuntimeExport("posix.pwrite"),
+        "writev" if cfg!(target_os = "linux") => Intrinsic::Named("posix.writev"),
+        "readv" if cfg!(target_os = "linux") => Intrinsic::Named("posix.readv"),
+        "readinto" if cfg!(unix) => Intrinsic::Named("posix.readinto"),
+        "lockf" if cfg!(target_os = "linux") => Intrinsic::Named("posix.lockf"),
+        "pread" if cfg!(unix) => Intrinsic::Named("posix.pread"),
+        "pwrite" if cfg!(unix) => Intrinsic::Named("posix.pwrite"),
         "write" => Intrinsic::Fd(FdOperation::Write),
         "open" => Intrinsic::Fd(FdOperation::Open),
         "unlink" => Intrinsic::Fd(FdOperation::Unlink),
-        "rename" if cfg!(unix) => Intrinsic::ObjectRuntimeExport("posix.rename"),
-        "replace" if cfg!(unix) => Intrinsic::ObjectRuntimeExport("posix.replace"),
-        "link" if cfg!(unix) => Intrinsic::ObjectRuntimeExport("posix.link"),
-        "symlink" if cfg!(unix) => Intrinsic::ObjectRuntimeExport("posix.symlink"),
+        "rename" if cfg!(unix) => Intrinsic::Named("posix.rename"),
+        "replace" if cfg!(unix) => Intrinsic::Named("posix.replace"),
+        "link" if cfg!(unix) => Intrinsic::Named("posix.link"),
+        "symlink" if cfg!(unix) => Intrinsic::Named("posix.symlink"),
         "remove" => Intrinsic::Fd(FdOperation::Remove),
         "lseek" => Intrinsic::Fd(FdOperation::Seek),
-        "truncate" if cfg!(unix) => Intrinsic::ObjectRuntimeExport("posix.truncate"),
-        "ftruncate" if cfg!(unix) => Intrinsic::ObjectRuntimeExport("posix.ftruncate"),
+        "truncate" if cfg!(unix) => Intrinsic::Named("posix.truncate"),
+        "ftruncate" if cfg!(unix) => Intrinsic::Named("posix.ftruncate"),
         "O_RDONLY" => Intrinsic::DescriptorConstant("o_rdonly"),
         "O_WRONLY" => Intrinsic::DescriptorConstant("o_wronly"),
         "O_RDWR" => Intrinsic::DescriptorConstant("o_rdwr"),
@@ -325,18 +281,16 @@ pub(super) fn symbol(name: &str) -> Option<Intrinsic> {
         "SEEK_HOLE" => Intrinsic::DescriptorConstant("seek_hole"),
         "dup" => Intrinsic::Fd(FdOperation::Dup),
         "dup2" => Intrinsic::Fd(FdOperation::Dup2),
-        "posix_openpt" if cfg!(target_os = "linux") => {
-            Intrinsic::ObjectRuntimeExport("posix.posix_openpt")
-        }
-        "grantpt" if cfg!(target_os = "linux") => Intrinsic::ObjectRuntimeExport("posix.grantpt"),
-        "unlockpt" if cfg!(target_os = "linux") => Intrinsic::ObjectRuntimeExport("posix.unlockpt"),
+        "posix_openpt" if cfg!(target_os = "linux") => Intrinsic::Named("posix.posix_openpt"),
+        "grantpt" if cfg!(target_os = "linux") => Intrinsic::Named("posix.grantpt"),
+        "unlockpt" if cfg!(target_os = "linux") => Intrinsic::Named("posix.unlockpt"),
         "ptsname" if cfg!(target_os = "linux") => Intrinsic::Fd(FdOperation::PtsName),
         "tcgetpgrp" if cfg!(target_os = "linux") => Intrinsic::Fd(FdOperation::TcGetPgrp),
         "tcsetpgrp" if cfg!(target_os = "linux") => Intrinsic::Fd(FdOperation::TcSetPgrp),
-        "ttyname" if cfg!(target_os = "linux") => Intrinsic::ObjectRuntimeExport("posix.ttyname"),
+        "ttyname" if cfg!(target_os = "linux") => Intrinsic::Named("posix.ttyname"),
         "O_NOCTTY" if cfg!(target_os = "linux") => Intrinsic::DescriptorConstant("o_noctty"),
         "get_terminal_size" if cfg!(target_os = "linux") => {
-            Intrinsic::ObjectRuntimeExport("posix.get_terminal_size")
+            Intrinsic::Named("posix.get_terminal_size")
         }
         "openpty" => Intrinsic::Fd(FdOperation::OpenPty),
         "pipe" => Intrinsic::Fd(FdOperation::Pipe),

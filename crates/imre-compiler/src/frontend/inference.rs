@@ -1,4 +1,4 @@
-//! Resolve function signatures to native layouts or registered Python argument storage.
+//! Resolve function signatures to native layouts.
 
 use std::cell::{Cell, RefCell};
 use std::ops::ControlFlow;
@@ -144,7 +144,7 @@ impl Checker<'_> {
         if let Some(ty) = self.graph.session.scalar_type(self.module, insertion.value) {
             return Some(ty);
         }
-        if !set || self.returns == Type::PythonObject {
+        if !set || self.returns == Type::Unrepresented {
             return None;
         }
         let for_loop = insertion.for_loop?;
@@ -666,30 +666,30 @@ impl Pending {
             Diagnostic::at(
                 source,
                 function,
-                "using this function as a value requires Python argument binding".to_owned(),
+                "this callable needs a fixed signature. Annotate its parameters and return type or call it directly".to_owned(),
             )
-            .classified(Kind::ScopedObject)
+            .classified(Kind::UnsupportedRepresentation)
         } else if let Some(index) = parameter {
             let name = &signature.params[index].name;
             Diagnostic::at(
                 source,
                 function,
                 format!(
-                    "cannot infer parameter {name:?}; add an annotation or a concrete direct call"
+                    "cannot infer parameter {name:?}. Add an annotation or a concrete direct call"
                 ),
             )
             .classified(
                 if signature.inferred_formal(index) && graph.modules[module].is_program_source() {
-                    Kind::ScopedObject
+                    Kind::UnsupportedRepresentation
                 } else {
-                    Kind::UnresolvedLayout(module, function.start())
+                    Kind::Ordinary
                 },
             )
         } else {
             Diagnostic::at(
                 source,
                 function,
-                "cannot infer function return type; add an annotation".to_owned(),
+                "cannot infer function return type. Add a return annotation".to_owned(),
             )
         };
         Some(report.in_module(graph, module))
@@ -711,26 +711,10 @@ pub(super) struct Inference {
     callback_arguments: RefCell<HashMap<(ModuleId, TextRange), Option<usize>>>,
     /// An observed append that required wider storage for an incoming list.
     list_writes: RefCell<HashMap<(usize, usize), (Type, Type)>>,
-    /// Heterogeneous module cells must keep their layout across discovery rounds.
-    pub(super) object_cells: std::rc::Rc<RefCell<HashSet<DefinitionId>>>,
     sequence_parameters: RefCell<HashMap<(usize, usize), SequenceParameter>>,
     document_fields: RefCell<HashSet<(usize, usize)>>,
-    /// Source contract checks shared by discovery, recovery and final body lowering.
-    pub(super) source_checks: registered::SourceChecks,
-    /// An unavailable class return uses a Python handle while its source neighbors are checked.
-    pub(super) source_class_return: RefCell<Option<Diagnostic>>,
     revision: Cell<usize>,
     widened: Cell<bool>,
-}
-
-pub(super) struct Solution {
-    pub(super) method_returns: HashMap<usize, PreparedBody>,
-    pub(super) registered_parameters: HashMap<usize, Diagnostic>,
-    /// Definitions checked to completion with the final input and return types.
-    pub(super) checked_bodies: HashSet<usize>,
-    pub(super) suspended_bodies: HashSet<usize>,
-    pub(super) needs_registered_entry: bool,
-    pub(super) entry_needs_object: bool,
 }
 
 impl Inference {
@@ -1023,30 +1007,6 @@ impl Inference {
         self.pending.borrow().len()
     }
 
-    /// A caller-supplied sequence or callable keeps its live Python protocol in this frame.
-    pub(super) fn has_inferred_protocol_argument(
-        &self,
-        signature: &Signature,
-        types: &Types,
-    ) -> bool {
-        let slots = self.pending.borrow();
-        let pending = &slots[signature.id];
-        pending.is_resolved()
-            && pending
-                .inferred_params
-                .iter()
-                .zip(&signature.params)
-                .any(|(&inferred, param)| {
-                    inferred
-                        && (types.with_callback_signature(param.ty, |_, _| ()).is_some()
-                            || types.indexed_element(param.ty).is_some())
-                })
-    }
-
-    pub(super) fn used_as_value(&self, id: usize) -> bool {
-        self.pending.borrow()[id].used_as_value
-    }
-
     fn unresolved(&self) -> bool {
         self.pending
             .borrow()
@@ -1179,8 +1139,8 @@ impl Inference {
             return;
         }
         if producer.return_context_refused {
-            if consumer.is_none() && producer.returns != Some(Type::PythonObject) {
-                producer.returns = Some(Type::PythonObject);
+            if consumer.is_none() && producer.returns != Some(Type::Unrepresented) {
+                producer.returns = Some(Type::Unrepresented);
                 producer.discovery = ReturnDiscovery::Independent;
                 drop(pending);
                 self.layout_changed();
@@ -1211,11 +1171,11 @@ impl Inference {
         pending[id].return_context_refused = true;
         pending[id].return_context = None;
         if pending[id].return_context_consumers.is_empty() {
-            pending[id].returns = Some(Type::PythonObject);
+            pending[id].returns = Some(Type::Unrepresented);
             pending[id].discovery = ReturnDiscovery::Independent;
         }
         for (consumer, index) in std::mem::take(&mut pending[id].return_context_consumers) {
-            pending[consumer].params[index] = Some(Type::PythonObject);
+            pending[consumer].params[index] = Some(Type::Unrepresented);
         }
         drop(pending);
         self.layout_changed();
@@ -1415,38 +1375,6 @@ impl Inference {
         changed
     }
 
-    /// At the scalar fixed point, the registered binder can supply real Python objects
-    /// for the remaining arguments of first-party source functions. A missing return
-    /// alone may belong to an unresolved recursive call, which keeps its original diagnostic.
-    fn use_registered_arguments(
-        &self,
-        graph: &SourceGraph,
-        definitions: &[FunctionDefinition<'_>],
-        registered: &mut HashMap<usize, Diagnostic>,
-    ) -> bool {
-        let mut changed = false;
-        let mut pending = self.pending.borrow_mut();
-        for (module, function, signature) in definitions {
-            let state = &mut pending[signature.id];
-            if signature.method.is_some()
-                || !graph.modules[*module].is_program_source()
-                || state.params.iter().all(Option::is_some)
-            {
-                continue;
-            }
-            let reason = state
-                .unresolved(graph, *module, function, signature)
-                .expect("unresolved source parameter");
-            registered.insert(signature.id, reason);
-            for parameter in &mut state.params {
-                parameter.get_or_insert(Type::PythonObject);
-            }
-            state.returns.get_or_insert(Type::PythonObject);
-            changed = true;
-        }
-        changed
-    }
-
     /// Stops when every signature is concrete, or no new type evidence is available.
     /// A slot can widen from a command to its common namespace only once.
     #[expect(
@@ -1462,7 +1390,7 @@ impl Inference {
         signatures: &mut HashMap<DefinitionId, Signature>,
         classes: &mut ClassInfo,
         types: &Types,
-    ) -> std::result::Result<Solution, Diagnostic> {
+    ) -> std::result::Result<(), Diagnostic> {
         if classes
             .fields
             .iter()
@@ -1470,14 +1398,6 @@ impl Inference {
         {
             self.widened.set(true);
         }
-        let mut registered = HashMap::new();
-        let mut checked_bodies = HashSet::new();
-        let mut suspended_bodies = HashSet::new();
-        let mut method_returns = HashMap::new();
-        // Completed returns that use only bound locals survive unrelated revisions.
-        let mut local_returns = HashMap::new();
-        let mut discovered_set_bodies = Vec::new();
-        let mut checked_before_registration = HashSet::new();
         let sources = (|| {
             let pending = self.pending.borrow();
             let mut inputs = HashSet::new();
@@ -1490,7 +1410,8 @@ impl Inference {
                 let owner = owners[signature.id];
                 if *module != graph.entry
                     || signature.method.is_some()
-                    || !fixed_frame_provider(graph, owner, function)
+                    || graph.modules[*module].bindings.get(function.name.as_str())
+                        != Some(&Binding::Definition(owner))
                 {
                     return None;
                 }
@@ -1562,20 +1483,13 @@ impl Inference {
         })();
         let mut first_open_return = sources.as_ref().map(|_| 0);
         let argument_sources = sources.as_ref().filter(|callers| !callers.is_empty());
-        let mut before = self.revision.get();
-        let mut entry_object_revision = None;
-        let fixed_dependencies = loop {
+        loop {
             let widened = self.widened.replace(false);
             let signatures_settled = !self.unresolved();
             if !widened && signatures_settled {
-                break None;
+                break;
             }
-            method_returns.clear();
-            let previous_checks = std::mem::take(&mut checked_before_registration);
-            checked_bodies.clear();
             if widened {
-                local_returns.retain(|id, _| previous_checks.contains(id));
-                // Registration can request the initial pass before any layout changes.
                 if self.revision.get() != 0 {
                     first_open_return = None;
                 }
@@ -1593,23 +1507,14 @@ impl Inference {
                     self.update(signature);
                 }
             }
-            before = self.revision.get();
-            let registered_entry = signatures_settled
-                && (!suspended_bodies.is_empty()
-                    || signatures.values().any(Signature::registered_frame));
+            let before = self.revision.get();
             let class_globals = classes.declarations.has_class_values(graph.entry);
             let helpers = Helpers::new(self.len() + graph.initializers(class_globals).count());
-            let globals = ModuleValues::for_initializers(!registered.is_empty(), self);
+            let globals = ModuleValues::default();
             let mut available = HashSet::new();
             let mut errors = Vec::new();
-            let mut checked_callers = Vec::new();
             let mut completed_calls = classes.nonreturning_functions.clone();
-            let initial_nonreturning = completed_calls.len();
-            let mut checked_revision = before;
             let mut conflicting_returns = None;
-            let mut opaque_returns = Vec::new();
-            let mut staged_returns = Vec::new();
-            let mut fixed_dependencies = None;
             for (module, range) in graph.initializers(class_globals) {
                 let mut checker = Checker::new(
                     graph, module, signatures, classes, types, &helpers, &globals,
@@ -1617,13 +1522,7 @@ impl Inference {
                 checker.inference = Some(self);
                 if let Err(diagnostic) = Initialization::lower(checker, &mut available, range, None)
                 {
-                    if registered.is_empty()
-                        && graph.modules[module].is_program_source()
-                        && diagnostic.is_representation()
-                    {
-                        fixed_dependencies.get_or_insert_with(Vec::new);
-                    }
-                    errors.push((module, None, diagnostic));
+                    errors.push((module, diagnostic));
                 }
             }
             for (module, function, signature) in definitions.iter() {
@@ -1655,7 +1554,7 @@ impl Inference {
                                     && physical
                                     && !sources.contains(&function.start())
                             })
-                            && signature.physical_frame
+                            && signature.plain_source_signature
                             && !graph.session.is_generator_definition(*module, function)
                         {
                             skipped |= argument_sources.is_some() || *slot < signatures.len();
@@ -1685,13 +1584,6 @@ impl Inference {
                 if !ready {
                     continue;
                 }
-                if (before == self.revision.get() && previous_checks.contains(&signature.id))
-                    || (!self.widened.get() && local_returns.contains_key(&signature.id))
-                    || suspended_bodies.contains(&signature.id)
-                {
-                    checked_bodies.insert(signature.id);
-                    continue;
-                }
                 // The round already updated each signature. Earlier calls can refine its inputs.
                 let updated;
                 let signature = if self.revision.get() == before {
@@ -1701,262 +1593,24 @@ impl Inference {
                     updated.as_ref()
                 };
                 let discover_returns = infer_return || document_return.is_some();
-                // Local scalar and Python values cannot refine another declaration.
-                // Let the ordinary body checker retain their operations and positions.
-                if signatures_settled
-                    && !discover_returns
-                    && registered.contains_key(&signature.id)
-                    && signature.params.iter().all(|param| {
-                        param.ty == Type::PythonObject || param.ty.builtin_scalar_name().is_some()
-                    })
-                    && graph
-                        .session
-                        .function_uses_fixed_names(*module, function, false, |name| {
-                            function.returns.is_none()
-                                && module_builtin_name(&graph.modules[*module], name)
-                        })
-                {
-                    continue;
-                }
-                let mut callable_inputs = HashMap::new();
                 let mut checker = Checker::new(
                     graph, *module, signatures, classes, types, &helpers, &globals,
                 );
-                if graph.registered_startup
-                    && signature.method.is_none()
-                    && signature.params.is_empty()
-                    && function.returns.is_none()
-                    && signature.physical_frame
-                {
-                    checker.settled_attributes = Some(&mut callable_inputs);
-                }
                 checker.nonreturning_functions = &completed_calls;
-                if signature.registered_frame() {
-                    checker.bound_function_imports =
-                        self.source_checks.accepts(graph, *module, function.range());
-                    checker.registered = Some(graph.modules[*module].registered_values());
-                }
                 globals.provisional_return.set(false);
                 checker.inference = Some(self);
                 checker.discover_document_return = document_return;
                 checker.inferred_returns = discover_returns.then(Vec::new);
                 checker.inferred_return_context =
                     self.pending.borrow()[signature.id].return_context;
-                let body_revision = self.revision.get();
-                // With only scalar inputs and local bindings, a checked return can keep
-                // its settled scalar, list or tuple layout across unrelated revisions.
-                let keep_return = (body_revision != before
-                    || registered_entry && signature.method.is_some())
-                    && !self.widened.get()
-                    && !discover_returns
-                    && !signature.registered_frame()
-                    && !checker.fault_enabled()
-                    && (registered::physical_method(signature, function, classes).is_some()
-                        || signature.method.is_none()
-                            && physical
-                            && graph.modules[*module].is_program_source()
-                            && fixed_frame_entry(function)
-                            && (signature.returns.builtin_scalar_name().is_some()
-                                || types.is_plain_tuple(signature.returns)
-                                || types.element(signature.returns).is_some())
-                            && signature
-                                .params
-                                .iter()
-                                .all(|p| p.ty.builtin_scalar_name().is_some())
-                            && graph.session.function_uses_fixed_names(
-                                *module,
-                                function,
-                                false,
-                                |_| false,
-                            ));
-                // Preserve the actual operations when an open return may be settled by a
-                // fresh native set. This queries the existing semantic index, not the suite.
-                let reads_set = Cell::new(false);
-                let keep_set_body = infer_return
-                    && document_return.is_none()
-                    && physical
-                    && signature.method.is_none()
-                    && function.returns.is_none()
-                    && fixed_frame_entry(function)
-                    && !signature.registered_frame()
-                    && !checker.fault_enabled()
-                    && signature.params.iter().all(|param| {
-                        param.default.is_none() && param.ty.builtin_scalar_name().is_some()
-                    })
-                    && graph.session.function_reads_only(
-                        *module,
-                        function,
-                        crate::analysis::EagerDisplays::Excluded,
-                        |_| true,
-                        |name| {
-                            if name == "set" {
-                                reads_set.set(true);
-                            }
-                            module_builtin_name(&graph.modules[*module], name)
-                        },
-                        |_| true,
-                    )
-                    && reads_set.get();
-                // A settled native body needs its instructions even without Python operand sites.
-                checker.placement_only =
-                    !keep_set_body && (!keep_return || signature.physical_frame);
-                let mut method_storage =
-                    (keep_return || keep_set_body).then(|| (helpers.len(), globals.types().len()));
-                if keep_return || keep_set_body {
-                    checker.frame = LexicalFrame::Named(function.name.id.clone());
-                    checker.fixed_sites = (keep_return
-                        && (signature.physical_frame
-                            || signature.method.is_none()
-                                && fixed_frame_provider(graph, owners[signature.id], function)))
-                    .then(|| fixed_body_source::SourceSites::new(signature.physical_frame));
-                }
-                // Solving an open signature invalidates a method's layout. Check its operand
-                // sites as usual, but only keep the instructions when they can survive the round.
-                let mut return_body = ((keep_return || keep_set_body)
-                    && (signature.method.is_none() || signatures_settled || !self.unresolved()))
-                .then(|| (Vec::new(), Vec::new()));
                 let statements = checker.function_statements(function);
-                let mut checked_return = false;
-                let mut implicit_none = false;
                 let mut superseded_returns = false;
                 let mut checked_call_cannot_return = false;
-                let mut discovered_set_return = None;
-                // A reachable call to a definition that already declined fixed lowering
-                // can use its live Python binding. Keep the frame only in its settled round.
-                if physical
-                    && signatures_settled
-                    && self.revision.get() == before
-                    && fixed_dependencies.is_none()
-                    && signature.method.is_none()
-                    && !function.is_async
-                    && graph.needs_object_runtime.get()
-                    && graph.modules[*module].is_program_source()
-                    && errors.iter().any(|(id, owner, failure)| {
-                        *id == *module
-                            && failure.is_representation()
-                            && owner.is_some_and(|owner| {
-                                let slot = signatures[&owner].id;
-                                graph.session.function_reads_global(
-                                    *module,
-                                    function,
-                                    &definitions[slot].1.name.id,
-                                )
-                            })
-                    })
-                    && !graph.session.is_generator_definition(*module, function)
-                    && let Ok(Some((body, placement))) = registered::prepare_checked_definition(
-                        &checker,
-                        function,
-                        signature,
-                        self,
-                        None,
-                        registered::ReturnCheck::Declared,
-                    )
-                    && !body.cannot_return
-                    && self.revision.get() == before
-                    && errors.iter().any(|(id, owner, failure)| {
-                        *id == *module
-                            && failure.is_representation()
-                            && owner
-                                .is_some_and(|owner| body.calls.contains(&signatures[&owner].id))
-                    })
-                {
-                    checked_callers.push((signature.id, placement));
-                    continue;
-                }
-                // A binding in the semantic index already selects this coroutine's Python
-                // iterator protocol. Keep its checked placement across diagnostic discovery.
-                let place_suspended = |checker: &Checker<'_>| -> Result<bool, String> {
-                    let Some((_, placement)) = registered::prepare_checked_definition(
-                        checker,
-                        function,
-                        signature,
-                        self,
-                        None,
-                        registered::ReturnCheck::Declared,
-                    )?
-                    else {
-                        return Ok(false);
-                    };
-                    placement.place(graph);
-                    Ok(true)
-                };
-                let mut lexical = None;
-                let mut placement = (physical
-                    && function.is_async
-                    && signature.method.is_none()
-                    && graph.modules[*module].is_program_source()
-                    && graph
-                        .session
-                        .coroutine_uses_async_iteration(*module, function))
-                .then(|| place_suspended(&checker));
-                let infer_namespace = physical
-                    && infer_return
-                    && !function.is_async
-                    && signature.method.is_none()
-                    && graph.modules[*module].is_program_source()
-                    && function.returns.as_deref().is_some_and(|annotation| {
-                        graph.resolve(*module, annotation)
-                            == Some(Binding::Intrinsic(Intrinsic::ArgparseNamespace))
-                    })
-                    && self.source_checks.accepts(graph, *module, function.range());
-                if infer_namespace
-                    && graph
-                        .session
-                        .returns_fixed_operand(*module, function, |range| {
-                            classes.parsers.has_fixed_call(*module, range)
-                        })
-                {
-                    if !checker.fault_enabled() && signature.params.is_empty() {
-                        checker.placement_only = false;
-                        return_body = Some((Vec::new(), Vec::new()));
-                        method_storage = Some((helpers.len(), globals.types().len()));
-                    }
-                } else if infer_namespace {
-                    let mut candidate = signature.clone();
-                    candidate.returns = Type::PythonObject;
-                    placement = Some(
-                        registered::prepare_checked_definition(
-                            &checker,
-                            function,
-                            &candidate,
-                            self,
-                            None,
-                            registered::ReturnCheck::Infer,
-                        )
-                        .map(|placed| {
-                            placed
-                                .filter(|(body, _)| body.calls.is_empty() && !body.cannot_return)
-                                .is_some_and(|(body, placement)| {
-                                    if body.python_call_result {
-                                        placement.place(graph);
-                                        true
-                                    } else {
-                                        lexical = Some(placement);
-                                        false
-                                    }
-                                })
-                        }),
-                    );
-                }
-                let mut retained = matches!(placement, Some(Ok(true)));
                 let result = (|| {
-                    if retained {
-                        return Ok(());
-                    }
-                    checker.bind_function_signature(function, signature, |slot| {
-                        if let Some((params, _)) = &mut return_body {
-                            params.push(slot);
-                        }
-                    })?;
+                    checker.bind_function_signature(function, signature, |_| {})?;
                     checker.collect_local_definitions(statements)?;
-                    let falls_through = checker.lower_block_with_placement(
-                        statements,
-                        return_body.as_mut().map(|(_, body)| body),
-                        None,
-                        Some(function),
-                    )?;
-                    checker.finish_caller_frame_stores(signature, falls_through);
+                    let falls_through =
+                        checker.lower_function_block(statements, None, Some(function))?;
                     // An outstanding call cannot establish an implicit return, even
                     // when checking subsequent statements reached the end of the body.
                     if matches!(
@@ -1986,8 +1640,8 @@ impl Inference {
                             returns.push(Type::None);
                         }
                         // A Python result can also hold every concrete returning branch.
-                        let mut ty = if returns.contains(&Type::PythonObject) {
-                            Type::PythonObject
+                        let mut ty = if returns.contains(&Type::Unrepresented) {
+                            Type::Unrepresented
                         } else {
                             returns[0]
                         };
@@ -1996,79 +1650,20 @@ impl Inference {
                                 .join_results(ty, other)
                                 .or_else(|| classes.parsers.common_namespace(ty, other))
                             else {
-                                if function.returns.is_none()
-                                    && graph.modules[*module].is_program_source()
-                                {
-                                    // An inferred result has no single native slot. Publish
-                                    // the Python layout and check callers' declared slots.
-                                    ty = Type::PythonObject;
-                                    break;
-                                }
                                 conflicting_returns.get_or_insert((*module, function.range()));
                                 return Ok(());
                             };
                             ty = joined;
                         }
-                        implicit_none =
-                            ty == Type::None && falls_through && !checker.explicit_return;
-                        if keep_set_body
-                            && !falls_through
-                            && returns.iter().all(|&other| other == ty)
-                            && types
-                                .element(ty)
-                                .is_some_and(|element| element.builtin_scalar_name().is_some())
-                            && checker
-                                .inferred_containers
-                                .iter()
-                                .any(|&slot| types.set_element(checker.locals[slot]).is_some())
-                        {
-                            discovered_set_return = Some(ty);
-                        }
                         self.pending.borrow_mut()[signature.id].returns = Some(ty);
                         self.revision.set(self.revision.get() + 1);
                     }
-                    checked_return =
-                        !infer_return && (!falls_through || signature.returns == Type::None);
                     Ok::<_, Failure>(())
                 })();
-                let revision = self.revision.get();
-                if revision != checked_revision {
-                    method_returns.clear();
-                    checked_bodies.clear();
-                    checked_revision = revision;
-                }
                 // A later round can select a different operand if this body used a provisional return.
                 let settled_return_inputs = !globals.provisional_return.get();
                 let mut result = checker.finish_region(result);
                 if let Err(diagnostic) = &mut result {
-                    if let Failure::Diagnostic(report) = diagnostic
-                        && let Kind::InferredMethodReceiver(index) = report.kind
-                        && physical
-                        && let Some(parameter) = signature.params.get(index)
-                        && checker.names.get(&parameter.name) == Some(&index)
-                        && self.pending.borrow()[signature.id].inferred_params[index]
-                        && self.parameter(signature.id, index) != Some(Type::PythonObject)
-                    {
-                        // This incoming layout cannot supply the live method of the bound parameter.
-                        self.widen_parameter(signature.id, index, Type::PythonObject);
-                        continue;
-                    }
-                    // A completed return check can still require Python operations. Only the
-                    // registered frame may own that body, after its ordinary source check.
-                    if diagnostic.is_representation() && graph.modules[*module].is_program_source()
-                    {
-                        if checked_return {
-                            staged_returns.push(signature.id);
-                        } else if implicit_none
-                            && revision == body_revision + 1
-                            && settled_return_inputs
-                        {
-                            // The body reached its end and only its return changed. Widening
-                            // or a stalled diagnostic pass will revisit the original calls.
-                            self.pending.borrow_mut()[signature.id].discovery =
-                                ReturnDiscovery::Checked;
-                        }
-                    }
                     // An invalid operand does not give a procedure a different return type.
                     // Let the ordinary binder report the same body as an explicit -> None.
                     if infer_return
@@ -2086,61 +1681,8 @@ impl Inference {
                             self.revision.set(self.revision.get() + 1);
                         }
                     }
-                    retained = if matches!(diagnostic, Failure::Diagnostic(report)
-                        if report.kind == Kind::FrameSuspension && signature.method.is_none())
-                    {
-                        if let Some(retained) = registered::retain_generator(
-                            graph,
-                            owners[signature.id],
-                            &self.source_checks,
-                        ) {
-                            retained
-                        } else if physical
-                            && function.is_async
-                            && graph.modules[*module].is_program_source()
-                        {
-                            match placement
-                                .take()
-                                .unwrap_or_else(|| place_suspended(&checker))
-                            {
-                                Ok(retained) => retained,
-                                Err(reason) => {
-                                    *diagnostic = reason;
-                                    false
-                                }
-                            }
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    };
-                }
-                if result.is_ok()
-                    && let Some(frame) = lexical
-                    && revision == body_revision + 1
-                    && self.pending.borrow()[signature.id].returns.is_some()
-                {
-                    // Only publishing this definition's return advanced inference. A later
-                    // signature or nonreturning change discards it with the other prepared bodies.
-                    method_returns.insert(signature.id, PreparedBody::Python(frame));
-                }
-                if retained {
-                    suspended_bodies.insert(signature.id);
-                    checked_bodies.insert(signature.id);
-                    if infer_return {
-                        self.pending.borrow_mut()[signature.id].returns = Some(Type::PythonObject);
-                        self.revision.set(self.revision.get() + 1);
-                    }
-                    continue;
                 }
                 if let Err(diagnostic) = result {
-                    if self.pending.borrow()[signature.id].returns.is_none()
-                        && diagnostic.is_representation()
-                        && graph.modules[*module].is_program_source()
-                    {
-                        opaque_returns.push(signature.id);
-                    }
                     if let Failure::PendingSignature {
                         signature: callee, ..
                     } = &diagnostic
@@ -2157,41 +1699,11 @@ impl Inference {
                         self.pending.borrow_mut()[signature.id].discovery =
                             ReturnDiscovery::Waiting(callee);
                     }
-                    let owner = signature.method.is_none().then(|| owners[signature.id]);
-                    errors.push((*module, owner, diagnostic));
+                    errors.push((*module, diagnostic));
                 } else {
-                    if (checked_return || implicit_none)
-                        && revision == body_revision + usize::from(implicit_none)
-                        && (revision == before
-                            || signature.physical_frame
-                                && signature.method.is_none()
-                                && !checked_call_cannot_return
-                                && !checker.calls.contains(&signature.id))
-                    {
-                        checked_bodies.insert(signature.id);
-                        if implicit_none
-                            && let Some(sites) = checker.settled_attributes.take()
-                            && !sites.is_empty()
-                        {
-                            method_returns.insert(
-                                signature.id,
-                                PreparedBody::Attributes(std::mem::take(sites)),
-                            );
-                        }
-                        if let Some(dependencies) = &mut fixed_dependencies
-                            && (!signature.physical_frame
-                                || signature.method.is_some()
-                                || !checker.calls.is_empty()
-                                || checked_call_cannot_return
-                                || checker.wrapper_link.get())
-                        {
-                            dependencies.push(signature.id);
-                        }
-                    }
                     if infer_return
                         && settled_return_inputs
                         && signature.params.is_empty()
-                        && !signature.registered_frame()
                         && self.pending.borrow()[signature.id]
                             .returns
                             .is_some_and(|ty| {
@@ -2214,64 +1726,6 @@ impl Inference {
                     } else if retrying && settled_return_inputs {
                         self.pending.borrow_mut()[signature.id].discovery =
                             ReturnDiscovery::Checked;
-                    }
-                    if let Some(ty) = discovered_set_return
-                        && revision == body_revision + 1
-                        && settled_return_inputs
-                        && !checked_call_cannot_return
-                        && checker.calls.is_empty()
-                        && checker.class_reads.borrow().is_empty()
-                        && checker.unrepresented.borrow().is_none()
-                        && method_storage == Some((helpers.len(), globals.types().len()))
-                        && let Some((params, body)) = return_body.take()
-                    {
-                        checker.returns = ty;
-                        local_returns.insert(signature.id, PreparedBody::Fixed(checker.completed_body(params, body, None, false)));
-                        discovered_set_bodies.push(signature.id);
-                    } else if infer_return && revision == body_revision + 1 && !checked_call_cannot_return
-                        && let Some((params, body)) = &mut return_body
-                        && let [Statement::Return(value)] = body.as_slice()
-                        && let ExprKind::Builtin(Builtin::ParseArgs { process_argv: true, .. }, args) = &value.kind
-                        && matches!(args[1].kind, ExprKind::Str(_))
-                        && self.pending.borrow()[signature.id].returns == Some(value.ty)
-                        && checker.locals.is_empty() && checker.calls.is_empty() && checker.class_reads.borrow().is_empty()
-                        && method_storage == Some((helpers.len(), globals.types().len()))
-                    {
-                        // With a literal description, the schema and process argv need no other
-                        // signature or module storage. Keep the operation that settled the return.
-                        checker.returns = value.ty;
-                        // The Python launcher will bind and call the live parser. Its native
-                        // slot needs the checked return type, but has no instructions to emit.
-                        let body = if graph.registered_startup { Vec::new() } else { std::mem::take(body) };
-                        let result = checker.completed_body(std::mem::take(params), body, None, false);
-                        local_returns.insert(signature.id, PreparedBody::Fixed(result));
-                    } else if let Some((params, body)) = return_body
-                        && checked_return && !checked_call_cannot_return && body_revision == revision
-                        && checker.calls.is_empty() && checker.class_reads.borrow().is_empty()
-                        && checker.unrepresented.borrow().is_none()
-                        && method_storage == Some((helpers.len(), globals.types().len()))
-                        && let source = checker.fixed_body_source(function, signature, &params, statements.len(), &body)
-                        // Module storage and method targets belong to the graph that selected them.
-                        // A written global callee will be looked up again by the Python frame.
-                        && source.as_ref().map_or(!signature.physical_frame, |source| {
-                            source.attributes.values().all(|attribute| match attribute {
-                                FixedAttribute::Load(_) | FixedAttribute::UnhighlightedCall(_) => true,
-                                FixedAttribute::Call(Some(target), _) => matches!(&target.without_location().kind,
-                                    ExprKind::Builtin(Builtin::RegisteredName(_), args) if args.is_empty()),
-                                // SourceSites::method checked the receiver and every written operand.
-                                FixedAttribute::Call(None, call) => signature.method.is_some()
-                                    && matches!(call.target, ir::RegisteredCallTarget::Method { .. })
-                                    && matches!(call.arguments, ir::RegisteredArguments::Positional),
-                                FixedAttribute::OriginalCall(_) | FixedAttribute::CallValue { .. } | FixedAttribute::ModuleName(_) => false,
-                            })
-                        })
-                    {
-                        let returns = if signature.method.is_none() {
-                            &mut local_returns
-                        } else {
-                            &mut method_returns
-                        };
-                        returns.insert(signature.id, PreparedBody::Fixed(checker.completed_body(params, body, source, false)));
                     }
                     if superseded_returns
                         && !graph.session.call_may_return_implicitly(*module, function)
@@ -2304,13 +1758,8 @@ impl Inference {
                 checker.inference = Some(self);
                 checker.module_scope = true;
                 checker.nonreturning_functions = &completed_calls;
-                let entry_revision = self.revision.get();
                 let result = checker.lower_block(entry_statements, None);
                 let result = checker.finish_region(result);
-                entry_object_revision = result
-                    .as_ref()
-                    .is_err_and(Failure::is_object)
-                    .then_some(entry_revision);
                 match result {
                     Err(Failure::PendingSignature {
                         signature,
@@ -2318,7 +1767,7 @@ impl Inference {
                         ..
                     }) => Some(signature),
                     Err(diagnostic) => {
-                        errors.push((graph.entry, None, diagnostic));
+                        errors.push((graph.entry, diagnostic));
                         None
                     }
                     Ok(_) => None,
@@ -2326,8 +1775,6 @@ impl Inference {
             };
             self.apply_document_fields(classes);
             if self.revision.get() == before {
-                // Recovery can borrow the unchanged round's signatures for its resolved slots.
-                let resolved = |(slot, _): &(usize, _)| self.pending.borrow()[*slot].is_resolved();
                 // Reproduce the canonical diagnostic pass if discovery stalls.
                 if skipped && self.unresolved() {
                     first_open_return = None;
@@ -2335,29 +1782,12 @@ impl Inference {
                     continue;
                 }
                 if conflicting_returns.is_none() && !self.unresolved() {
-                    if completed_calls.len() == initial_nonreturning
-                        && classes.nonreturning_functions.len() == initial_nonreturning
-                    {
-                        for (id, placement) in checked_callers {
-                            checked_bodies.insert(id);
-                            placement.place(graph);
-                        }
-                    }
-                    break fixed_dependencies;
+                    break;
                 }
                 let mut reports = errors
                     .into_iter()
-                    .filter_map(|(module, owner, failure)| match failure {
-                        Failure::Diagnostic(mut report) => {
-                            if let Some(owner) = owner {
-                                report.in_function(
-                                    graph,
-                                    owner,
-                                    super::phase::BodyCheck::Inference,
-                                );
-                            }
-                            Some(report.in_module(graph, module))
-                        }
+                    .filter_map(|(module, failure)| match failure {
+                        Failure::Diagnostic(report) => Some(report.in_module(graph, module)),
                         Failure::PendingSignature { .. } => None,
                     })
                     .collect::<Vec<_>>();
@@ -2376,106 +1806,14 @@ impl Inference {
                     .iter()
                     .position(|report| !report.kind.is_representation())
                 {
-                    let unresolved = if graph.registered_startup {
-                        let pending = self.pending.borrow();
-                        signatures
-                            .iter()
-                            .filter_map(|(owner, signature)| {
-                                pending[signature.id]
-                                    .params
-                                    .iter()
-                                    .any(Option::is_none)
-                                    .then_some(*owner)
-                            })
-                            .collect::<Vec<_>>()
-                    } else {
-                        Vec::new()
-                    };
-                    if !checked_bodies.is_empty() || !staged_returns.is_empty() {
-                        registered::capture(
-                            graph,
-                            signatures,
-                            definitions,
-                            owners,
-                            classes,
-                            types,
-                            self,
-                            registered::Capture::Solved(Some(&checked_bodies)),
-                            checked_bodies
-                                .iter()
-                                .copied()
-                                .chain(
-                                    staged_returns
-                                        .into_iter()
-                                        .filter(|&slot| definitions[slot].2.method.is_none()),
-                                )
-                                .map(|slot| (slot, local_returns.remove(&slot)))
-                                .filter(resolved),
-                        );
-                    }
-                    // Retain unresolved generators after capturing the settled bodies.
-                    for owner in unresolved {
-                        let _ = registered::retain_generator(graph, owner, &self.source_checks);
-                    }
                     let primary = reports.remove(index);
                     return Err(primary.with_following(reports.into_iter()));
                 }
                 if self.infer_inherited_parameters(definitions, classes) {
                     continue;
                 }
-                // A failed representation leaves a Python value as the possible result.
-                // A wait for another signature supplies no such evidence (in particular
-                // a recursive call must still reach its ordinary recursion diagnostic).
-                if !opaque_returns.is_empty() {
-                    let mut pending = self.pending.borrow_mut();
-                    for id in opaque_returns {
-                        pending[id].returns = Some(Type::PythonObject);
-                    }
-                    // A caller may now continue past this result and discover exact
-                    // parameter types at other calls before we fill any remaining slots.
-                    continue;
-                }
-                if self.use_registered_arguments(graph, definitions, &mut registered) {
-                    // Giving other functions Python arguments does not change a checked scalar
-                    // contract that reads only its locals and the unshadowed builtins.
-                    checked_before_registration = std::mem::take(&mut checked_bodies);
-                    checked_before_registration.retain(|id| {
-                        let (module, function, signature) = &definitions[*id];
-                        !completed_calls.contains(id)
-                            && signature.method.is_none()
-                            && signature.returns.builtin_scalar_name().is_some()
-                            && signature.params.iter().all(|p| {
-                                p.ty.builtin_scalar_name().is_some() && p.default.is_none()
-                            })
-                            && graph.session.function_uses_fixed_names(
-                                *module,
-                                function,
-                                true,
-                                |name| module_builtin_name(&graph.modules[*module], name),
-                            )
-                    });
-                    // Revisit actual calls now that registered initializers can supply their operands.
-                    self.widened.set(true);
-                    continue;
-                }
                 let mut reports = reports.into_iter();
                 if let Some(primary) = reports.next() {
-                    if primary.kind.is_object() {
-                        registered::capture(
-                            graph,
-                            signatures,
-                            definitions,
-                            owners,
-                            classes,
-                            types,
-                            self,
-                            registered::Capture::Solved(None),
-                            signatures
-                                .values()
-                                .map(|signature| (signature.id, None))
-                                .filter(resolved),
-                        );
-                    }
                     return Err(primary.with_following(reports));
                 }
                 let pending = self.pending.borrow();
@@ -2489,35 +1827,11 @@ impl Inference {
                     else {
                         continue;
                     };
-                    if unresolved.kind.is_object()
-                        || matches!(unresolved.kind, Kind::UnresolvedLayout(..))
-                    {
-                        registered::capture(
-                            graph,
-                            signatures,
-                            definitions,
-                            owners,
-                            classes,
-                            types,
-                            self,
-                            registered::Capture::Solved(None),
-                            signatures
-                                .values()
-                                .map(|signature| (signature.id, None))
-                                .filter(resolved),
-                        );
-                    }
                     return Err(unresolved);
                 }
                 unreachable!("an unresolved signature has a missing parameter or return");
-            } else if checked_revision != self.revision.get()
-                || completed_calls.len() != initial_nonreturning
-                || classes.nonreturning_functions.len() != initial_nonreturning
-            {
-                method_returns.clear();
-                checked_bodies.clear();
             }
-        };
+        }
         for (_, _, signature) in definitions.iter_mut() {
             self.update(signature);
         }
@@ -2529,84 +1843,24 @@ impl Inference {
                 self.update(signature);
             }
         }
-        // A widened result or method parameter has no fixed calling convention.
-        // Methods live in the class tables, outside the top-level signature map.
-        let needs_registered_entry = !suspended_bodies.is_empty()
-            || signatures.values().any(Signature::registered_frame)
-            || definitions.iter().any(|(_, function, signature)| {
-                function.returns.is_none() && signature.returns == Type::PythonObject
-                    || signature.method.is_some()
-                        && signature.params.iter().enumerate().any(|(i, param)| {
-                            param.ty == Type::PythonObject && signature.inferred_formal(i)
-                        })
-            });
-        // A body checked before return publication has no Python operand sites. Its
-        // exact ABI must still match the solved signature, and a registered graph
-        // must take the ordinary placement path instead.
-        for id in discovered_set_bodies {
-            let signature = &definitions[id].2;
-            let keep = !needs_registered_entry
-                && !graph.registered_startup
-                && !graph.needs_object_runtime.get()
-                && local_returns.get(&id).is_some_and(|body| {
-                    let PreparedBody::Fixed((body, _)) = body else {
-                        return false;
-                    };
-                    body.function.returns == signature.returns
-                        && body.function.params.len() == signature.params.len()
-                        && body
-                            .function
-                            .params
-                            .iter()
-                            .zip(&signature.params)
-                            .all(|(&slot, param)| body.function.locals[slot] == param.ty)
-                });
-            if !keep {
-                local_returns.remove(&id);
-            }
-        }
-        // Registered captures use the complete unchanged round. A failed fixed
-        // initializer can keep independent checks. Its callee and wrapper facts
-        // must still be published by the ordinary fixed pass.
-        if needs_registered_entry != (before == self.revision.get()) {
-            if let Some(dependencies) = fixed_dependencies.filter(|_| !needs_registered_entry) {
-                for id in dependencies {
-                    checked_bodies.remove(&id);
-                }
-            } else {
-                checked_bodies.clear();
-            }
-        }
-        for (id, body) in method_returns {
-            if needs_registered_entry && matches!(&body, PreparedBody::Fixed(_)) {
-                checked_bodies.insert(id);
-            }
-            match body {
-                PreparedBody::Python(frame) if !graph.registered_startup => {
-                    frame.retain_for_launch(graph, false);
-                }
-                body => {
-                    local_returns.insert(id, body);
+        // The analysis marker has no native representation and must never escape to IR.
+        for (module, function, signature) in definitions.iter() {
+            for parameter in &signature.params {
+                if parameter.ty == Type::Unrepresented {
+                    return Err(graph.modules[*module].diagnostic(&function.name, &format!(
+                        "parameter '{}' of '{}' needs a single concrete type across calls. Use one type for all callers or split the function",
+                        parameter.name, function.name
+                    )).classified(Kind::UnsupportedRepresentation));
                 }
             }
+            if signature.returns == Type::Unrepresented {
+                return Err(graph.modules[*module].diagnostic(&function.name, &format!(
+                    "cannot infer a fixed return type for '{}'. Return one concrete type on all paths or use an optional T | None", function.name
+                )).classified(Kind::UnsupportedRepresentation));
+            }
         }
-        Ok(Solution {
-            method_returns: local_returns,
-            registered_parameters: registered,
-            checked_bodies,
-            suspended_bodies,
-            needs_registered_entry,
-            entry_needs_object: entry_object_revision == Some(self.revision.get()),
-        })
+        Ok(())
     }
-}
-
-/// Which implementation needs to know that this source function can be called.
-pub(super) enum CallEdge {
-    Fixed,
-    Boxed,
-    /// The Python frame resolves its callable at execution.
-    Live,
 }
 
 impl Checker<'_> {
@@ -2693,8 +1947,8 @@ impl Checker<'_> {
             && let Some(producer) = self.functions.get(&definition)
         {
             if inference.pending.borrow()[producer.id].return_context_refused {
-                inference.widen_parameter(consumer, index, Type::PythonObject);
-                return Type::PythonObject;
+                inference.widen_parameter(consumer, index, Type::Unrepresented);
+                return Type::Unrepresented;
             }
             inference.demand_list_return(producer.id, actual, expected, Some((consumer, index)));
         }
@@ -2702,7 +1956,7 @@ impl Checker<'_> {
     }
 
     /// One fixed producer ABI cannot satisfy a declared narrow consumer and a
-    /// separate consumer's wider mutable storage requirement. Retry placement.
+    /// separate consumer's wider mutable storage requirement.
     fn conflicting_list_argument(
         &self,
         inference: &Inference,
@@ -2765,7 +2019,7 @@ impl Checker<'_> {
             ));
         }
         let mut scope = calls::ArgumentScope::default();
-        let direct = self.registered.is_none() && receiver.is_none() && skip == 0;
+        let direct = receiver.is_none() && skip == 0;
         let args = self.source_arguments(
             call,
             signature,
@@ -2789,8 +2043,7 @@ impl Checker<'_> {
         {
             inference.observe_callbacks(self, call, signature, &args);
         }
-        let ty = self.enter_source_call(call, signature, CallEdge::Fixed)?;
-        // A successfully bound source call can enter the definition's registered body.
+        let ty = self.enter_source_call(call, signature)?;
         self.globals
             .missing_bindings
             .borrow_mut()
@@ -2810,10 +2063,7 @@ impl Checker<'_> {
             .source_arguments(call, signature, receiver, skip, scope, false)?
             .continue_value()
             .expect("this caller owns the loaded receiver");
-        Ok((
-            self.enter_source_call(call, signature, CallEdge::Fixed)?,
-            args,
-        ))
+        Ok((self.enter_source_call(call, signature)?, args))
     }
 
     /// The caller needs the return layout only after evaluating its arguments.
@@ -2821,7 +2071,6 @@ impl Checker<'_> {
         &mut self,
         call: &ast::ExprCall,
         signature: &Signature,
-        edge: CallEdge,
     ) -> Result<Type, String> {
         let returned = match self.inference {
             Some(inference) => {
@@ -2829,21 +2078,7 @@ impl Checker<'_> {
             }
             None => Ok(signature.returns),
         };
-        if returned.is_ok() {
-            self.apply_caller_frame_stores(signature, call);
-        }
-        match edge {
-            CallEdge::Live => {}
-            CallEdge::Boxed
-                if returned.is_ok()
-                    && let Some(calls) = &mut self.boxed_calls =>
-            {
-                calls.insert(signature.id);
-            }
-            _ => {
-                self.calls.insert(signature.id);
-            }
-        }
+        self.calls.insert(signature.id);
         returned
     }
 
@@ -2908,9 +2143,9 @@ impl Checker<'_> {
                                         && expected.builtin_scalar_name().is_some()
                                         && inference.parameter(signature.id, index) == Some(expected)
                                     {
-                                        inference.widen_parameter(signature.id, index, Type::PythonObject);
+                                        inference.widen_parameter(signature.id, index, Type::Unrepresented);
                                     }
-                                    Err(checker.scoped_builtin_error("inferred argument storage", site))
+                                    Err(checker.unsupported_builtin("inferred argument storage", site))
                                 }
                                 result => result,
                             }
@@ -2965,8 +2200,8 @@ impl Checker<'_> {
                     let nullable = |prior, actual| {
                         if inferred
                             && (prior == Type::None || actual == Type::None)
-                            && prior != Type::PythonObject
-                            && actual != Type::PythonObject
+                            && prior != Type::Unrepresented
+                            && actual != Type::Unrepresented
                         {
                             types.join(prior, actual).filter(|&layout| layout != prior)
                         } else {
@@ -2999,7 +2234,7 @@ impl Checker<'_> {
                         );
                         if checker.conflicting_list_argument(inference, node, supplied.ty, ty) {
                             return Err(checker.classified_error(
-                                Kind::ScopedObject, node, "the inferred list return requires distinct consumer storage",
+                                Kind::UnsupportedRepresentation, node, "the inferred list return requires distinct consumer storage",
                             ));
                         }
                         let optional = nullable(ty, supplied.ty).or_else(|| {
@@ -3127,7 +2362,7 @@ impl Checker<'_> {
                                 );
                                 if checker.conflicting_list_argument(inference, site, value.ty, expected) {
                                     return Err(checker.classified_error(
-                                        Kind::ScopedObject, site, "the inferred list return requires distinct consumer storage",
+                                        Kind::UnsupportedRepresentation, site, "the inferred list return requires distinct consumer storage",
                                     ));
                                 }
                                 if let Some(layout) = nullable(expected, value.ty) {
@@ -3135,15 +2370,15 @@ impl Checker<'_> {
                                     return direct_value(checker, value, layout, site);
                                 }
                                 // The bound operand supplies storage evidence for this parameter.
-                                if value.ty == Type::PythonObject
-                                    && expected != Type::PythonObject
+                                if value.ty == Type::Unrepresented
+                                    && expected != Type::Unrepresented
                                     && inference.pending.borrow()[signature.id].inferred_params
                                         [index]
                                 {
                                     inference.widen_parameter(
                                         signature.id,
                                         index,
-                                        Type::PythonObject,
+                                        Type::Unrepresented,
                                     );
                                     Ok(value)
                                 } else {
@@ -3209,9 +2444,8 @@ run(True, [1])
                 "{classes}def consume(groups: list[list[Left]]) -> None: pass\ndef run(flag: bool) -> None:\n    values = []\n    values.append(Left())\n{boundary}    values.append(Right())\nrun(True)\n"
             );
             let mut graph = SourceGraph::single(&source).unwrap();
-            assert!(matches!(crate::checked_lower(&mut graph).unwrap(),
-                crate::CheckedProgram::Runtime(reason) if reason.kind.is_object()));
-            crate::check(&source).unwrap();
+            assert!(crate::checked_lower(&mut graph).is_err());
+            assert!(crate::check(&source).is_err());
         }
         // Distinct allocations at the join have no single proven origin.
         let ambiguous = format!(
@@ -3229,17 +2463,22 @@ run(True, [1])
     }
 
     #[test]
-    fn only_inferred_class_lists_can_box_nonconstructor_insertions() {
+    fn nonconstructor_insertions_require_a_common_class_annotation() {
         let classes = "class Base: pass\nclass Left(Base): pass\nclass Right(Base): pass\nclass Other: pass\ndef make() -> Right: return Right()\n";
         for value in ["Right()", "make()", "Other()"] {
             let source = format!(
                 "{classes}def run() -> None:\n    values: list[Left] = []\n    values.append(Left())\n    values.append({value})\nrun()\n"
             );
             assert!(crate::check(&source).is_err());
-            crate::check(&source.replace(": list[Left]", "")).unwrap();
+            let inferred = crate::check(&source.replace(": list[Left]", ""));
+            if value == "Right()" {
+                inferred.unwrap();
+            } else {
+                assert!(inferred.unwrap_err().contains("fixed type"));
+            }
         }
         crate::check(&format!(
-            "{classes}def run() -> None:\n    values = []\n    values.append(Left())\n    values.append(Right())\n    values.append(make())\nrun()\n"
+            "{classes}def run() -> None:\n    values: list[Base] = []\n    values.append(Left())\n    values.append(Right())\n    values.append(make())\nrun()\n"
         )).unwrap();
         crate::check(
             "def run() -> None:\n    values = []\n    alias = values\n    values.append(1)\n    seen = set()\n    seen.add(1)\nrun()\n",
@@ -3312,7 +2551,7 @@ print(Reader().read())
     }
 
     #[test]
-    fn a_late_bound_method_keeps_the_other_parameter_contract() {
+    fn a_polymorphic_receiver_is_rejected_and_a_fixed_receiver_checks_its_argument() {
         let directory = tempfile::tempdir().unwrap();
         let file = directory.path().join("main.py");
         let source = concat!(
@@ -3322,6 +2561,13 @@ print(Reader().read())
             "print(invoke(Reader(), 2))\n",
         );
         std::fs::write(&file, source).unwrap();
+        let error = crate::check_file(&file, None).unwrap_err();
+        assert!(
+            error.contains("parameter 'receiver' of 'invoke'"),
+            "{error}"
+        );
+        let source = source.replace("try: invoke(0, 1)\nexcept AttributeError: pass\n", "");
+        std::fs::write(&file, &source).unwrap();
         crate::check_file(&file, None).unwrap();
         std::fs::write(&file, source.replace("Reader(), 2", "Reader(), 'bad'")).unwrap();
         let error = crate::check_file(&file, None).unwrap_err();
@@ -3337,14 +2583,11 @@ print(Reader().read())
             "scale = Scale()\nprint(scale.weight(), scale.weight(Parcel(7)), scale.weight(value=None))\n",
         ))
         .unwrap();
-        assert!(matches!(
-            crate::checked_lower(&mut graph).unwrap(),
-            crate::CheckedProgram::Native(_)
-        ));
+        crate::checked_lower(&mut graph).unwrap();
     }
 
     #[test]
-    fn an_inferred_set_body_is_not_lowered_again_after_return_publication() {
+    fn an_inferred_set_uses_string_storage_and_native_insertion() {
         let text = concat!(
             "def gather(text):\n",
             "    values = set()\n",
@@ -3354,12 +2597,7 @@ print(Reader().read())
             "print(gather('aba'))\n",
         );
         let mut graph = SourceGraph::single(text).unwrap();
-        let (checked, lowered) =
-            caller_cache::observe_lowerings(|| crate::checked_lower(&mut graph).unwrap());
-        assert!(!lowered.iter().any(|name| name == "gather"), "{lowered:?}");
-        let crate::CheckedProgram::Native(fixed) = checked else {
-            panic!("native gather");
-        };
+        let fixed = crate::checked_lower(&mut graph).unwrap();
         let mut constructor = false;
         let mut insertion = false;
         ir::walk_expressions(
@@ -3380,60 +2618,13 @@ print(Reader().read())
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/inference/imported");
         let mut graph = SourceGraph::load(&root.join("main.py"), Some(&root), &[]).unwrap();
-        let (program, lowered) =
-            caller_cache::observe_lowerings(|| crate::checked_lower(&mut graph).unwrap());
-        assert!(matches!(program, crate::CheckedProgram::Native(_)));
-        assert!(!lowered.iter().any(|name| name == "increment"));
-    }
-
-    #[test]
-    fn named_scalar_leaf_keeps_its_settled_return() {
-        let text = concat!(
-            "def scale(value):\n    return increment(value) * 2\n",
-            "def increment(value):\n    return value + 1\n",
-            "print(scale(4))\n",
-        );
-        let mut graph = SourceGraph::single(text).unwrap();
-        graph.registered_startup = true;
-        let (_, lowered) =
-            caller_cache::observe_lowerings(|| crate::checked_lower(&mut graph).unwrap());
-        assert_eq!(lowered, ["scale"]);
-        let start = TextSize::try_from(text.find("def increment").unwrap()).unwrap();
-        let bodies = graph.registered_functions();
-        let leaf = &bodies[&graph.entry][&start];
-        assert_eq!(leaf.function.returns, Type::Int);
-        assert_eq!(&text[leaf.fixed_sites[0]], "return value + 1");
-    }
-
-    #[test]
-    fn named_startup_keeps_each_refused_function_operand() {
-        let text = concat!(
-            "def unused() -> int:\n    values: list[int] = [1]\n    values.append(True)\n    return 1\n",
-            "def called() -> int:\n    values: list[int] = [2]\n    values.append('two')\n    return 2\n",
-            "print(called())\n",
-        );
-        let mut graph = SourceGraph::single(text).unwrap();
-        graph.registered_startup = true;
-        let report = super::super::lower_with_caller_cache(&mut graph, None)
-            .err()
-            .unwrap();
-        let suite = graph.modules[graph.entry].parsed.suite();
-        assert_eq!(
-            report
-                .function_reports()
-                .map(|(site, _)| site)
-                .collect::<Vec<_>>(),
-            [
-                (graph.entry, suite[0].range()),
-                (graph.entry, suite[1].range())
-            ],
-        );
+        crate::checked_lower(&mut graph).unwrap();
     }
 
     #[test]
     fn an_independent_opaque_result_does_not_hide_a_checked_operand() {
         let mut graph = SourceGraph::single(concat!(
-            "def rejected(arg):\n",
+            "def rejected(arg: int):\n",
             "    values: list[int] = [1]\n",
             "    values.append(True)\n",
             "    return arg\n",
@@ -3495,7 +2686,7 @@ print(Reader().read())
             "    try: return 'wrong'\n",
             "    finally: raise SystemExit(13)\n",
             "def take(value: int) -> int: return value\n",
-            "def relay(arg): return take(arg)\n",
+            "def relay(arg: int): return take(arg)\n",
             "print(relay(choose()))\n",
         );
         std::fs::write(&file, source).unwrap();
@@ -3507,17 +2698,16 @@ print(Reader().read())
         std::fs::write(&file, typed).unwrap();
         crate::check_file(&file, None).unwrap();
         let mixed = source.replace(
-            "def relay(arg): return take(arg)\nprint(relay(choose()))",
+            "def relay(arg: int): return take(arg)\nprint(relay(choose()))",
             "def select(flag: bool):\n    if flag: return choose()\n    return 7\nprint(select(False))",
         );
         std::fs::write(&file, &mixed).unwrap();
         crate::check_file(&file, None).unwrap();
-        // Without the raise, select has two possible results and no declared
-        // return type. A Python frame can return either value.
         std::fs::write(&file, mixed.replace("raise SystemExit(13)", "pass")).unwrap();
-        crate::check_file(&file, None).unwrap();
+        let error = crate::check_file(&file, None).unwrap_err();
+        assert!(error.contains("inferred returns"), "{error}");
         let stored = source.replace(
-            "def relay(arg): return take(arg)\nprint(relay(choose()))",
+            "def relay(arg: int): return take(arg)\nprint(relay(choose()))",
             "value: int = take(choose())\nprint(value)",
         );
         let reannotated = stored.replace(
@@ -3532,10 +2722,7 @@ print(Reader().read())
         for program in [&stored, &reannotated, &item, &fresh] {
             std::fs::write(&file, program).unwrap();
             let mut graph = crate::modules::SourceGraph::load(&file, None, &[]).unwrap();
-            assert!(matches!(
-                crate::checked_lower(&mut graph).unwrap(),
-                crate::CheckedProgram::Native(_)
-            ));
+            crate::checked_lower(&mut graph).unwrap();
         }
         std::fs::write(&file, item.replace("raise SystemExit(13)", "pass")).unwrap();
         let error = crate::check_file(&file, None).unwrap_err();
@@ -3583,7 +2770,7 @@ print(Reader().read())
     }
 
     #[test]
-    fn inferred_returns_keep_precise_values_and_can_select_an_object() {
+    fn inferred_returns_require_a_single_type() {
         let directory = tempfile::tempdir().unwrap();
         let file = directory.path().join("main.py");
         std::fs::write(
@@ -3597,13 +2784,14 @@ print(Reader().read())
             ),
         )
         .unwrap();
-        crate::check_file(&file, None).unwrap();
+        let error = crate::check_file(&file, None).unwrap_err();
+        assert!(error.contains("fixed return type for 'choose'"), "{error}");
 
         std::fs::write(
             &file,
             concat!(
                 "def label():\n",
-                "    set()\n",
+                "    pass\n",
                 "    return 'known'\n",
                 "def take(n: int): return n\n",
                 "print(take(label()))\n",
@@ -3641,7 +2829,7 @@ print(Reader().read())
     }
 
     #[test]
-    fn settling_a_return_preserves_the_following_generator_frame() {
+    fn unsupported_generator_reports_the_yield_site() {
         let directory = tempfile::tempdir().unwrap();
         let file = directory.path().join("main.py");
         let source = concat!(
@@ -3653,7 +2841,7 @@ print(Reader().read())
         std::fs::write(&file, source).unwrap();
         let error = crate::check_file(&file, None).unwrap_err();
         assert!(
-            error.contains("main.py:4:7: Imre: next requires a supported iterator"),
+            error.contains("main.py:3:5: Imre: this yield cannot be compiled natively"),
             "{error}"
         );
     }

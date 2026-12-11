@@ -98,12 +98,6 @@ impl FixedUnicode {
         }
     }
 
-    pub(super) fn decode_filesystem(self, data: &[u8]) -> Result<Vec<u32>> {
-        let mut points = Vec::new();
-        self.decode_surrogates(&mut points, data, "surrogateescape", true)?;
-        Ok(points)
-    }
-
     fn decode_surrogates(
         self,
         points: &mut Vec<u32>,

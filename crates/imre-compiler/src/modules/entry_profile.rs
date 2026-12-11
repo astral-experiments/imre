@@ -71,16 +71,6 @@ impl Profile {
         })
     }
 
-    pub(crate) fn requires_fixed_entry(&self) -> bool {
-        self.suites.is_some()
-    }
-
-    pub(crate) fn has_exclusions(&self) -> bool {
-        self.suites
-            .as_ref()
-            .is_some_and(|suites| !suites.is_empty())
-    }
-
     pub(crate) fn excluded(&self, module: ModuleId, start: TextSize) -> Option<&str> {
         self.suites
             .as_ref()?
@@ -154,20 +144,52 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn builtin_inventory_is_sorted_and_backed_by_fixed_operations() {
+        use crate::modules::IntrinsicModule;
+        use imre_ast::providers::{self, BUILTIN_MODULES};
+
+        assert!(BUILTIN_MODULES.windows(2).all(|pair| pair[0] < pair[1]));
+        for &name in BUILTIN_MODULES {
+            assert!(IntrinsicModule::named(name).is_some());
+            assert!(!providers::is_native_package(name));
+            assert!(!providers::is_native_fallback(name));
+            assert!(!providers::is_frozen(name, || true));
+            let operation = match name {
+                "_collections" => "_collections.deque([1, 2]).pop()",
+                "_contextvars" => "_contextvars.ContextVar('x', default=3).get()",
+                "_locale" => "_locale.getencoding()",
+                "builtins" => "builtins.len('abc')",
+                "errno" => "errno.ENOENT",
+                "itertools" => "list(itertools.repeat(1, 2))",
+                "math" => "math.sqrt(2.0)",
+                "posix" => "posix.getpid()",
+                "sys" => "sys.argv[0]",
+                "time" => "time.time()",
+                _ => panic!("add a native operation for {name}"),
+            };
+            crate::compile(
+                &format!("import {name}\nprint({operation})\n"),
+                &CompileOptions::default(),
+            )
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        }
+    }
+
+    #[test]
     fn empty_profile_still_requires_a_fixed_class_base() {
         let dir = tempfile::tempdir().unwrap();
         let entry = dir.path().join("main.py");
         let profile = dir.path().join("profile.json");
-        fs::write(&entry, "from typing import NamedTuple as Base\nclass Row(Base):\n    value: int\nprint(Row(1).value)\n").unwrap();
+        fs::write(&entry, "class Row(int):\n    value: int\nprint(Row(1))\n").unwrap();
         fs::write(&profile, "{}").unwrap();
-        check_file(&entry, None).unwrap();
+        assert!(check_file(&entry, None).is_err());
         let options = CompileOptions {
             entry_profile: Some(profile),
             ..Default::default()
         };
         let error = compile_file(&entry, None, &options).err().unwrap();
         assert!(
-            error.contains(":2:11: Imre: the base must be a known fixed-layout class"),
+            error.contains(":1:11: Imre: the base must be a known fixed-layout class"),
             "{error}"
         );
     }
@@ -201,7 +223,6 @@ def choose(debug: bool) -> str:
             None,
             &options,
             Default::default(),
-            &mut None,
             &mut Default::default(),
         )
         .unwrap();
@@ -274,17 +295,14 @@ def dispatch(command: Command, comparison: Comparison | None) -> int:
                 None,
                 options,
                 Default::default(),
-                &mut None,
                 &mut Default::default(),
             )?;
             let (skipped, overloads) = graph.diagnostic_scopes();
             graph.session.set_closed_program_rules();
-            let roots = graph.session.closed_file_roots(
-                &graph.modules,
-                skipped.as_deref(),
-                &overloads,
-                None,
-            );
+            let roots =
+                graph
+                    .session
+                    .closed_file_roots(&graph.modules, skipped.as_deref(), &overloads);
             graph.session.closed_program_errors(&roots, None)
         };
         let error = diagnostics(&CompileOptions::default()).unwrap_err();

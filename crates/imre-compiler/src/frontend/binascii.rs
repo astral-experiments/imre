@@ -11,7 +11,7 @@ fn bytes_op(op: Builtin, args: Vec<Expr>) -> Expr {
 }
 
 impl Checker<'_> {
-    /// Bind in source order and keep the checked object provider for unsupported callers and protocols.
+    /// Bind operands in source order.
     fn exact_base_codec_args(
         &mut self,
         call: &ast::ExprCall,
@@ -25,13 +25,13 @@ impl Checker<'_> {
             .session
             .is_stdlib_function(self.module, &call.func, "base64", short)
         {
-            return Err(self.scoped_builtin_error(name, call));
+            return Err(self.unsupported_builtin(name, call));
         }
         let args = self
             .arguments_with(call, params, None, |checker, _, node| {
                 checker.evaluated_argument(node)
             })
-            .map_err(|_| self.scoped_builtin_error(name, call))?;
+            .map_err(|_| self.unsupported_builtin(name, call))?;
         let input = args.values[args.order[0]].ty;
         let text = accepts_text && matches!(input, Type::Str | Type::StrLiteral(_));
         if (input != Type::Bytes && !text)
@@ -40,7 +40,7 @@ impl Checker<'_> {
                 .zip(&args.order[1..])
                 .any(|(param, &i)| args.values[i].ty != param.ty)
         {
-            return Err(self.scoped_builtin_error(name, call));
+            return Err(self.unsupported_builtin(name, call));
         }
         let mut scope = calls::ArgumentScope::default();
         let values: Vec<_> = args
@@ -48,8 +48,7 @@ impl Checker<'_> {
             .into_iter()
             .map(|v| scope.hold(self, v))
             .collect();
-        self.graph.needs_object_runtime.set(true);
-        self.graph.require_fallback_calls();
+
         Ok((
             scope,
             args.order.iter().map(|&i| values[i].clone()).collect(),

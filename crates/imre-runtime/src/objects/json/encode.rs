@@ -1066,31 +1066,6 @@ fn push_character(output: &mut String, character: char, ensure_ascii: bool) {
     }
 }
 
-/// Quote a Python string containing surrogate code points. UTF-8 cannot carry
-/// raw surrogates, so record their insertion positions until the boxed result
-/// or stream fragment is materialized.
-pub(crate) fn write_codepoints(
-    output: &mut String,
-    surrogates: &mut Vec<(usize, u32)>,
-    points: &[u32],
-    ensure_ascii: bool,
-) -> Result<(), Error> {
-    write_fragment(output, "\"")?;
-    for &point in points {
-        if let Some(character) = char::from_u32(point) {
-            reserve_output(output, escaped_len(character, ensure_ascii))?;
-            push_character(output, character, ensure_ascii);
-        } else if ensure_ascii {
-            reserve_output(output, 6)?;
-            push_escape(output, point as u16);
-        } else {
-            surrogates.try_reserve(1).map_err(|_| Error::allocation())?;
-            surrogates.push((output.len(), point));
-        }
-    }
-    write_fragment(output, "\"")
-}
-
 /// JSON's escapes differ from Python repr, including UTF-16 surrogate pairs
 /// for non-BMP characters when ensure_ascii is requested.
 pub(crate) fn write_string(

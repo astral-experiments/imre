@@ -32,9 +32,7 @@
 //! Cleanup/error-state entry points remain valid while pending. Invalid ABI
 //! inputs and allocator exhaustion remain fatal; neither uses Rust unwinding.
 
-mod dynamic;
 mod extensions;
-mod fault_handler;
 mod floats;
 mod format_grammar;
 mod input;
@@ -1128,17 +1126,6 @@ fn floor_divmod<T: num_integer::Integer>(a: &T, b: &T) -> Result<(T, T)> {
 fn floor_division_result<T: num_integer::Integer>(a: &T, b: &T, op: u32) -> Result<T> {
     let (quotient, remainder) = floor_divmod(a, b)?;
     Ok(if op == 3 { quotient } else { remainder })
-}
-
-impl Int {
-    fn divmod(&self, divisor: &Self) -> Result<(Self, Self)> {
-        if let (Some(a), Some(b)) = (self.as_small(), divisor.as_small()) {
-            let (q, r) = floor_divmod(&a, &b)?;
-            return Ok((Self::from(q), Self::from(r)));
-        }
-        let (q, r) = floor_divmod(self.big().as_ref(), divisor.big().as_ref())?;
-        Ok((Self::new(q), Self::new(r)))
-    }
 }
 
 /// Validate indexed selection arguments before narrowing the requested count.

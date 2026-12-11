@@ -21,7 +21,7 @@ impl Checker<'_> {
             && (matches!(
                 self.types.payload(val.ty).unwrap_or(val.ty),
                 Type::StrEnum(_)
-            ) || self.registered.is_some() && val.ty == Type::PythonObject);
+            ));
         if !call.arguments.keywords.is_empty() || !(enum_local || exhausted_pair) {
             return Err(error(
                 self.source,
@@ -45,14 +45,7 @@ impl Checker<'_> {
                 "assert_never requires an exhausted StrEnum domain",
             ));
         }
-        if self.registered.is_some() {
-            let function = self.expr(&call.func)?;
-            return Ok(Statement::Expr(self.call_with_values(
-                call,
-                function,
-                vec![val],
-            )));
-        }
+
         // Keep the defensive Python exception even when the checker proves the
         // argument uninhabited. typing truncates repr at 100 Unicode code points.
         let repr = Expr {
@@ -299,9 +292,7 @@ impl Checker<'_> {
                 Some((left, *op, right))
             }
             ast::Expr::Call(call) => {
-                let Binding::Intrinsic(Intrinsic::ScopedObjectExport(name)) =
-                    self.resolve(&call.func)?
-                else {
+                let Binding::Intrinsic(Intrinsic::Named(name)) = self.resolve(&call.func)? else {
                     return None;
                 };
                 self.operator_identity_call(call, name)
@@ -464,7 +455,7 @@ impl Checker<'_> {
             ));
         }
         if self.types.is_url_split_result(left.ty) || self.types.is_url_split_result(right.ty) {
-            return Err(self.scoped_builtin_error("urllib.parse.urlsplit result identity", node));
+            return Err(self.unsupported_builtin("urllib.parse.urlsplit result identity", node));
         }
         let (left, right) = if left.ty == Type::BuiltinClass || right.ty == Type::BuiltinClass {
             (self.class_object_view(left), self.class_object_view(right))
@@ -869,13 +860,13 @@ impl Checker<'_> {
             || types == [Type::Hash; 2])
         {
             if types.iter().all(|ty| matches!(ty, Type::Tuple(_))) {
-                return Err(self.scoped_builtin_error("tuple identity comparison", node));
+                return Err(self.unsupported_builtin("tuple identity comparison", node));
             }
-            if types.contains(&Type::PythonObject) {
-                return Err(self.scoped_builtin_error("Python object identity comparison", node));
+            if types.contains(&Type::Unrepresented) {
+                return Err(self.unsupported_builtin("Python object identity comparison", node));
             }
             if types.contains(&Type::Float) {
-                return Err(self.scoped_builtin_error("float identity comparison", node));
+                return Err(self.unsupported_builtin("float identity comparison", node));
             }
             return Err(error(
                 self.source,

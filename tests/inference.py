@@ -8,7 +8,7 @@ from assignments import main
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "inference"
 
-CHECKED = {
+REJECTED = {
     "conflicting_returns": 'def choose(flag: bool):\n    if flag:\n        return 1\n    return "one"\nchoose(True)\n',
     "mixed_appends": 'items = []\nitems.append("one")\nitems.append(2)\n',
     "dead_mixed_append": 'items = []\nitems.append(1)\nif False:\n    items.append("one")\n',
@@ -24,18 +24,6 @@ CHECKED = {
     "dead_conflicting_call": 'def identity(value):\n    return value\nidentity(1)\nif False:\n    identity("one")\n',
     "conflicting_method_calls": "class Cell:\n    value: int\n    def __init__(self, value):\n        self.value = value\n    def take(self, value):\n        pass\ncell = Cell(1)\ncell.take(1)\ncell.take(False)\n",
     "conflicting_items_consumer_calls": 'class Box:\n    marker: int\n    def __init__(self, marker: int) -> None:\n        self.marker = marker\n    def items(self, value):\n        return [value]\nbox = Box(1)\nfirst = [*box.items(2)]\nsecond = [*box.items("wrong")]\n',
-    "conflicting_reexports": {
-        "main.py": 'from helper import identity\nfrom facade import identity as alias\nidentity(1)\nalias("one")\n',
-        "helper.py": "def identity(value):\n    return value\n",
-        "facade.py": "from helper import identity\n",
-    },
-    "unused_imported_ambiguity": {
-        "main.py": "from helper import known\nprint(known())\n",
-        "helper.py": "def known():\n    return 1\ndef unused(value):\n    return 1\n",
-    },
-}
-
-REJECTED = {
     "conflicting_container_calls": 'def first(values):\n    return values[0]\nfirst([1])\nfirst(["one"])\n',
     "explicit_none_default": 'def take(value: None = None):\n    return value\ntake("word")\n',
     "explicit_parameter_contract": 'def identity(value: int):\n    return value\nidentity("one")\n',
@@ -55,6 +43,15 @@ REJECTED = {
 }
 
 IMPORTED_REJECTIONS = {
+    "conflicting_reexports": {
+        "main.py": 'from helper import identity\nfrom facade import identity as alias\nidentity(1)\nalias("one")\n',
+        "helper.py": "def identity(value):\n    return value\n",
+        "facade.py": "from helper import identity\n",
+    },
+    "unused_imported_ambiguity": {
+        "main.py": "from helper import known\nprint(known())\n",
+        "helper.py": "def known():\n    return 1\ndef unused(value):\n    return 1\n",
+    },
     "returned_keyword_contract": {
         "main.py": (
             "from supplier import project\n"
@@ -81,7 +78,6 @@ ERRORS = {
 if __name__ == "__main__":
     main(
         fixtures=FIXTURES,
-        checked=CHECKED,
         rejections=REJECTED,
         imported_rejections=IMPORTED_REJECTIONS,
         errors=ERRORS,

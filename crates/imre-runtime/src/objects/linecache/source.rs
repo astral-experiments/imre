@@ -6,16 +6,6 @@ fn utf8_error(bytes: &[u8], error: std::str::Utf8Error) -> String {
     super::super::bytes::utf8_error_details(bytes, error).2
 }
 
-pub(crate) fn decode_compile_source(bytes: &[u8]) -> Result<String, SourceDecodeError> {
-    imre_ast::source_encoding::decode_compile_source(bytes, utf8_error)
-}
-
-/// Decode boxed disk reads using the same cookie detection and physical lines as typed linecache.
-pub(crate) fn decode_source_lines(bytes: &[u8]) -> Result<Vec<String>, SourceDecodeError> {
-    let text = imre_ast::source_encoding::decode_source(bytes, utf8_error)?;
-    Ok(lines(&text).map(|line| format!("{line}\n")).collect())
-}
-
 pub(super) fn decode(bytes: &[u8]) -> Result<Option<Cow<'_, str>>, Error> {
     match imre_ast::source_encoding::decode_source(bytes, utf8_error) {
         Ok(text) => Ok(Some(text)),

@@ -13,55 +13,8 @@ const DEFAULT_NATIVE_OPT_LEVEL: &str = match option_env!("IMRE_DEFAULT_NATIVE_OP
     Some(_) => panic!("IMRE_DEFAULT_NATIVE_OPT_LEVEL expects 0, 1, 2, or 3"),
 };
 
-fn site_path_files(directory: &Path) -> impl Iterator<Item = PathBuf> {
-    std::fs::read_dir(directory)
-        .into_iter()
-        .flatten()
-        .filter_map(Result::ok)
-        .filter(|entry| {
-            entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| !name.starts_with('.') && name.ends_with(".pth"))
-        })
-        .map(|entry| entry.path())
-}
-
-fn declarative_site_path(line: &str) -> Option<&str> {
-    if line.starts_with('#') || line.starts_with("import ") || line.starts_with("import\t") {
-        return None;
-    }
-    let path = line.trim_end_matches(imre_ast::strings::python_whitespace);
-    (!path.is_empty()).then_some(path)
-}
-
-/// Collect possible compiler inputs. Only site.addpackage knows which lines will run.
-fn venv_path_inputs(directory: PathBuf) -> Option<(PathBuf, Vec<PathBuf>)> {
-    let mut files: Vec<_> = site_path_files(&directory).collect();
-    if files.is_empty() {
-        return None;
-    }
-    files.sort_unstable();
-    let mut roots = Vec::new();
-    for file in files {
-        let Ok(text) = std::fs::read_to_string(file) else {
-            continue;
-        };
-        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-        for line in text.split(|c: char| imre_ast::strings::is_line_boundary(u32::from(c))) {
-            let Some(path) = declarative_site_path(line) else {
-                continue;
-            };
-            let root = ruff_db::system::SystemPath::absolute(path, directory.to_str()?)
-                .as_std_path()
-                .to_owned();
-            if root.exists() && !roots.contains(&root) {
-                roots.push(root);
-            }
-        }
-    }
-    Some((directory, roots))
-}
+pub(super) const MODULE_LAUNCH: &str = "native-only Imre does not support -m or directory/ZIP launchers. Pass the entry .py file and use --module-root DIRECTORY with imre build or imre run.";
+pub(super) const DYNAMIC_IMPORT: &str = "native-only Imre does not support --include-module. Import the module explicitly in source and use --extension-path DIRECTORY if needed.";
 
 /// Resolve declarative site paths without running Python startup code.
 fn static_site_paths(directory: &Path) -> Result<Vec<PathBuf>, String> {
@@ -103,9 +56,10 @@ fn static_site_paths(directory: &Path) -> Result<Vec<PathBuf>, String> {
                     index + 1
                 ));
             }
-            let Some(line) = declarative_site_path(line) else {
+            let line = line.trim_end_matches(imre_ast::strings::python_whitespace);
+            if line.is_empty() || line.starts_with('#') {
                 continue;
-            };
+            }
             let directory_text = directory
                 .to_str()
                 .ok_or("site-packages paths must be valid UTF-8")?;
@@ -115,7 +69,7 @@ fn static_site_paths(directory: &Path) -> Result<Vec<PathBuf>, String> {
             if path.exists() && !paths.contains(&path) {
                 if !path.is_dir() {
                     return Err(format!(
-                        "{}:{}: declarative AOT site path is not a directory: {}\n  help: pass an archive separately with --extension-path PATH",
+                        "{}:{}: declarative AOT site path is not a directory: {}\n  help: extract the sources and use --extension-path DIRECTORY",
                         file.display(),
                         index + 1,
                         path.display()
@@ -182,31 +136,8 @@ impl BuildOptions {
         if command != "check" {
             options.read(command, &mut environment_flags()?.into_iter(), false)?;
         }
-        let python_flags = options.read(command, args, true)?;
-        if !python_flags.is_empty() && !options.help && options.compile.module_entry.is_none() {
-            return Err("Python startup flags require build -m MODULE".into());
-        }
-        options.add_pythonpath();
-        if command == "build"
-            && !options.help
-            && let Some(name) = options.compile.module_entry.take()
-        {
-            options.compile.require_checked_module_entry = true;
-            let mut python_args = python_flags
-                .into_iter()
-                .chain([OsString::from("-m"), OsString::from(name)]);
-            let first = python_args.next().expect("module invocation");
-            let (invocation, _) = crate::python_command::parse(first, &mut python_args)
-                .map_err(|error| match error {
-                    crate::python_command::ParseError::Usage(message) => message,
-                    crate::python_command::ParseError::FatalStartup(message)
-                    | crate::python_command::ParseError::FatalCore(message) => message.into(),
-                    crate::python_command::ParseError::ContextWarnings(message) => format!(
-                        "Fatal Python error: config_init_context_aware_warnings: {message}\nPython runtime state: preinitialized\n"
-                    ),
-                })?;
-            return Self::with_python_entry(options, invocation);
-        }
+        options.read(command, args, true)?;
+        options.add_pythonpath()?;
         Ok(options)
     }
 
@@ -217,7 +148,7 @@ impl BuildOptions {
         use crate::python_command::Invocation;
         let flags = match &invocation {
             Invocation::Command(command) => &command.flags,
-            Invocation::Module { flags, .. } | Invocation::Script { flags, .. } => flags,
+            Invocation::Script { flags, .. } => flags,
         };
         let mut options = Self::initial();
         if !flags.isolated {
@@ -228,21 +159,12 @@ impl BuildOptions {
             )?;
         }
         if !flags.ignore_environment {
-            options.add_pythonpath();
+            options.add_pythonpath()?;
         }
         options.verbosity = Verbosity::Quiet;
-        Self::with_python_entry(options, invocation)
-    }
-
-    /// Configure the same checked named/script entry for a saved image or an immediate run.
-    fn with_python_entry(
-        mut options: Self,
-        invocation: crate::python_command::Invocation,
-    ) -> Result<Self, String> {
-        use crate::python_command::Invocation;
         if options.module_root.is_some() {
             return Err(
-                "--module-root takes a file entry; command strings use the interpreter search path"
+                "--module-root requires imre build or imre run. Use --extension-path for script and -c launches."
                     .into(),
             );
         }
@@ -251,24 +173,11 @@ impl BuildOptions {
                 options.source_path = Some("-c".into());
                 options.compile.command = Some(command);
             }
-            Invocation::Module {
-                name,
-                flags,
-                executable,
-            } => {
-                options.source_path = Some("-m".into());
-                options.compile.module_entry = Some(name);
-                options.compile.script_startup = Some((flags, executable));
-            }
             Invocation::Script {
                 path,
                 flags,
                 executable,
             } => {
-                if path.is_dir() || imre_compiler::is_zip_path(&path) {
-                    options.compile.module_entry = Some("__main__".into());
-                    options.compile.path_entry = true;
-                }
                 options.source_path = Some(path);
                 options.compile.script_startup = Some((flags, executable));
             }
@@ -283,10 +192,10 @@ impl BuildOptions {
         let stdlib = layout.stdlib_dir();
         let stdlib = stdlib.is_dir().then_some(stdlib);
         let venv = layout.venv_system_site;
-        let user_site = if !flags.no_site
+        let user_site_enabled = !flags.no_site
             && imre_ast::layout::InterpreterLayout::user_site_enabled(flags.no_user_site, venv)
-                == Some(true)
-        {
+                == Some(true);
+        let user_site = if user_site_enabled {
             imre_ast::layout::InterpreterLayout::user_base()
                 .map(|base| layout.user_site(&base))
                 .filter(|p| p.is_dir())
@@ -297,40 +206,36 @@ impl BuildOptions {
         };
         let mut prefix_sites = layout.site_packages(!flags.no_site);
         let mut site_dirs = Vec::new();
-        let venv_site = venv.and_then(|_| prefix_sites.next());
-        site_dirs.extend(venv_site.iter().cloned());
-        site_dirs.extend(user_site.clone());
-        site_dirs.extend(prefix_sites);
-        site_dirs.retain(|path| path.is_dir());
-        // site runs before Python prepends the script directory or command cwd.
-        let has_hook = |root: &PathBuf| {
-            root.join("sitecustomize.py").is_file() || root.join("sitecustomize").is_dir()
-        };
-        let stdlib_sitecustomize = !flags.no_site && stdlib.as_ref().is_some_and(has_hook);
-        let sitecustomize = !flags.no_site
-            && options
+        if !flags.no_site {
+            let venv_site = venv.and_then(|_| prefix_sites.next());
+            for dir in venv_site.into_iter().chain(user_site).chain(prefix_sites) {
+                if dir.is_dir() {
+                    site_dirs.extend(
+                        static_site_paths(&dir)
+                            .map_err(|e| format!("{e}\n  Use -S to skip site directories."))?,
+                    );
+                }
+            }
+            for root in options
                 .compile
                 .extension_paths
                 .iter()
+                .chain(&stdlib)
                 .chain(&site_dirs)
-                .any(has_hook);
-        let venv_site_pth = venv_site
-            .filter(|_| !flags.no_site)
-            .and_then(venv_path_inputs);
-        // Process an enabled user site between the two venv prefix visits, including
-        // when the saved program finds path files that were absent at compile time.
-        options.compile.user_site_pth = user_site.filter(|dir| {
-            sitecustomize || venv_site_pth.is_some() || site_path_files(dir).next().is_some()
-        });
-        options.compile.sitecustomize =
-            sitecustomize || options.compile.user_site_pth.is_some() || venv_site_pth.is_some();
-        options.compile.venv_site_pth = venv_site_pth;
-        options.compile.stdlib_sitecustomize = stdlib_sitecustomize;
-        #[cfg(unix)]
-        if layout.stdlib_archive.is_file() {
-            options.compile.installed_stdlib_archive = Some(layout.stdlib_archive.clone());
-        } else {
-            options.compile.stdlib_fallback = Some(super::build_cache::stdlib_archive_path()?);
+            {
+                for hook in std::iter::once("sitecustomize")
+                    .chain(user_site_enabled.then_some("usercustomize"))
+                {
+                    if root.join(format!("{hook}.py")).is_file()
+                        || root.join(hook).join("__init__.py").is_file()
+                    {
+                        return Err(format!(
+                            "{}: native-only Imre cannot run {hook}. Use -S and import required setup explicitly.",
+                            root.display()
+                        ));
+                    }
+                }
+            }
         }
         options.compile.stdlib_dir = stdlib;
         options.compile.site_dirs = site_dirs;
@@ -338,28 +243,21 @@ impl BuildOptions {
     }
 
     /// Append Python import roots after the explicit compiler search paths.
-    fn add_pythonpath(&mut self) {
+    fn add_pythonpath(&mut self) -> Result<(), String> {
         let Some(paths) = env::var_os("PYTHONPATH").filter(|value| !value.is_empty()) else {
-            return;
+            return Ok(());
         };
-        let start = self.compile.extension_paths.len();
         for path in env::split_paths(&paths) {
             let path = if path.as_os_str().is_empty() {
                 PathBuf::from(".")
             } else {
                 path
             };
-            if !path.is_dir() {
-                if !imre_compiler::is_zip_path(&path) {
-                    continue;
-                }
-                self.compile
-                    .python_archive_indices
-                    .push(self.compile.extension_paths.len());
+            if path.exists() {
+                self.add_extension_path(path)?;
             }
-            self.compile.extension_paths.push(path);
         }
-        self.compile.pythonpath = start..self.compile.extension_paths.len();
+        Ok(())
     }
 
     fn read(
@@ -367,8 +265,7 @@ impl BuildOptions {
         command: &OsStr,
         args: &mut impl Iterator<Item = OsString>,
         command_line: bool,
-    ) -> Result<Vec<OsString>, String> {
-        let mut python_flags = Vec::new();
+    ) -> Result<(), String> {
         while let Some(flag) = args.next() {
             if command_line && !flag.as_encoded_bytes().starts_with(b"-") {
                 if self.source_path.replace(flag.into()).is_some() {
@@ -380,13 +277,11 @@ impl BuildOptions {
                 self.help = true;
                 break;
             }
-            if command_line
-                && command == "build"
-                && self.source_path.is_none()
-                && matches!(flag.to_str(), Some("-B" | "-S" | "-BS" | "-SB"))
-            {
-                python_flags.push(flag);
-                continue;
+            if flag == "-m" {
+                return Err(MODULE_LAUNCH.into());
+            }
+            if flag == "--include-module" {
+                return Err(DYNAMIC_IMPORT.into());
             }
             if command == "check" && (flag == "--watch" || flag == "-w") {
                 self.watch = true;
@@ -396,11 +291,13 @@ impl BuildOptions {
                 && flag != "--module-root"
                 && flag != "--extension-path"
                 && flag != "--site-packages"
-                && flag != "--include-module"
                 && flag != "--reachable-only"
                 && flag != "--entry-profile"
             {
-                return Err(USAGE.to_owned());
+                return Err(format!(
+                    "Unknown option for imre check: {}\n{USAGE}",
+                    flag.display()
+                ));
             }
             let mut value = || {
                 args.next()
@@ -408,16 +305,6 @@ impl BuildOptions {
             };
             match flag.to_str() {
                 Some("--") if command_line && command == "run" => break,
-                Some("-m") if command_line && command == "build" => {
-                    if self.source_path.is_some() {
-                        return Err(USAGE.to_owned());
-                    }
-                    let name = value()?
-                        .into_string()
-                        .map_err(|_| "-m requires a UTF-8 module name")?;
-                    self.source_path = Some("-m".into());
-                    self.compile.module_entry = Some(name);
-                }
                 Some("-q" | "--quiet") => self.verbosity = Verbosity::Quiet,
                 Some("-v" | "--verbose") => self.verbosity = Verbosity::Verbose,
                 Some("--no-cache") => self.no_cache = true,
@@ -430,20 +317,13 @@ impl BuildOptions {
                 Some("--module-root") => self.module_root = Some(value()?.into()),
                 Some("--extension-path") => {
                     let path: PathBuf = value()?.into();
-                    self.add_extension_path(path);
+                    self.add_extension_path(path)?;
                 }
                 Some("--site-packages") => {
                     let directory: PathBuf = value()?.into();
                     for path in static_site_paths(&directory)? {
-                        self.compile.application_roots.push(path.clone());
-                        self.add_extension_path(path);
+                        self.add_extension_path(path)?;
                     }
-                }
-                Some("--include-module") => {
-                    let name = value()?
-                        .into_string()
-                        .map_err(|_| "--include-module requires a UTF-8 module name")?;
-                    self.compile.include_modules.insert(name);
                 }
                 Some("-o") if command == "build" => self.output = Some(value()?.into()),
                 Some("--runtime") => self.runtime = Some(value()?.into()),
@@ -484,16 +364,18 @@ impl BuildOptions {
                 _ => return Err(format!("Unknown option: {}\n{USAGE}", flag.display())),
             }
         }
-        Ok(python_flags)
+        Ok(())
     }
 
-    fn add_extension_path(&mut self, path: PathBuf) {
-        if imre_compiler::is_zip_path(&path) {
-            self.compile
-                .python_archive_indices
-                .push(self.compile.extension_paths.len());
+    fn add_extension_path(&mut self, path: PathBuf) -> Result<(), String> {
+        if !path.is_dir() {
+            return Err(format!(
+                "{}: native-only imports require a directory. Extract any archive and use --extension-path DIRECTORY.",
+                path.display()
+            ));
         }
         self.compile.extension_paths.push(path);
+        Ok(())
     }
 }
 
@@ -564,28 +446,18 @@ mod tests {
     }
 
     #[test]
-    fn build_module_is_exclusive_and_keeps_build_options() {
-        let command = OsStr::new("build");
-        let mut options = BuildOptions::default();
-        let mut args = ["-m", "pkg.entry", "-o", "image", "--opt-level", "3"]
-            .map(OsString::from)
-            .into_iter();
-        options.read(command, &mut args, true).unwrap();
-        assert_eq!(options.source_path.as_deref(), Some(Path::new("-m")));
-        assert_eq!(options.compile.module_entry.as_deref(), Some("pkg.entry"));
-        assert_eq!(options.output.as_deref(), Some(Path::new("image")));
-        assert_eq!(options.optimization, OsString::from("3"));
-
-        for words in [
-            &["script.py", "-m", "pkg"][..],
-            &["-m", "pkg", "script.py"][..],
-            &["-m", "pkg", "-m", "other"][..],
-            &["-m", "pkg", "--", "arg"][..],
-            &["-m"][..],
-        ] {
-            let mut options = BuildOptions::default();
-            let mut args = words.iter().copied().map(OsString::from);
-            assert!(options.read(command, &mut args, true).is_err());
+    fn dynamic_entry_flags_are_rejected_on_every_command() {
+        for command in ["build", "run", "check"] {
+            for (flag, expected) in [("-m", MODULE_LAUNCH), ("--include-module", DYNAMIC_IMPORT)] {
+                let mut options = BuildOptions::default();
+                let mut args = [flag, "pkg.entry"].map(OsString::from).into_iter();
+                assert_eq!(
+                    options
+                        .read(OsStr::new(command), &mut args, true)
+                        .unwrap_err(),
+                    expected
+                );
+            }
         }
     }
 
@@ -719,8 +591,12 @@ mod tests {
             );
             assert!(error.contains("expected int, got bool"), "{error}");
         }
-        // An earlier, physically different third-party provider is not promoted merely
-        // because a later marked site happens to contain a module with the same name.
+        // An earlier directory takes precedence over the malformed later package.
+        std::fs::write(
+            third.join("sample/__init__.py"),
+            "def main():\n    print('ok')\n",
+        )
+        .unwrap();
         check(vec![
             "--extension-path".into(),
             third.into_os_string(),

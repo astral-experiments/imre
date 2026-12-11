@@ -1,19 +1,19 @@
 //! A socket closes its descriptor on explicit close or drop, unless detached.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) mod message;
+mod message;
 
 use super::exceptions::{Error, Kind, Result, finish};
 use super::records::{RecordDescriptor, imre_record_new};
 pub(crate) use super::time::Deadline;
 use super::{Bytes, Int, Object, Storage, StorageCell, Str, c_int, errno_error};
 use num_traits::ToPrimitive;
-use std::cell::Cell;
 use std::ffi::{CStr, CString};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+#[cfg(target_vendor = "apple")]
+use std::os::fd::AsRawFd;
+use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::ptr;
-use std::rc::{Rc, Weak};
 use std::time::Duration;
 
 pub(super) struct Socket {
@@ -21,19 +21,11 @@ pub(super) struct Socket {
     kind: i32,
     proto: i32,
     fd: RawFd,
-    installation: u64,
-    tls: Option<Rc<TlsRegistration>>,
     // Python socket timeouts use signed nanoseconds: -1 blocks indefinitely, 0 is nonblocking.
     timeout_ns: i64,
-    // A Python subtype may take responsibility for the fd in its finalizer.
-    close_on_drop: bool,
 }
 
 impl Socket {
-    fn transport_fd(&self) -> RawFd {
-        self.tls.as_ref().map_or(self.fd, |r| r.fd.as_raw_fd())
-    }
-
     fn timeout(&self) -> Option<Duration> {
         u64::try_from(self.timeout_ns)
             .ok()
@@ -52,51 +44,8 @@ impl Socket {
     }
 
     fn close_fd(&mut self) -> io::Result<()> {
-        let owned = match self
-            .tls
-            .as_ref()
-            .map(|r| r.same_description(self.fd))
-            .transpose()
-        {
-            Ok(result) => result.flatten() != Some(false),
-            Err(error) => {
-                if error.raw_os_error() == Some(libc::EBADF) {
-                    self.fd = -1;
-                    self.tls = None;
-                }
-                return Err(error);
-            }
-        };
-        self.tls = None;
         let raw = std::mem::replace(&mut self.fd, -1);
-        if owned && raw >= 0 {
-            close_fd(raw)
-        } else {
-            Ok(())
-        }
-    }
-
-    fn detach(&mut self) -> io::Result<RawFd> {
-        if let Some(registration) = &self.tls
-            && registration.displaced(self.fd)?
-        {
-            // Transfer the registered description, never a stranger's descriptor.
-            let registration = self.tls.take().unwrap();
-            let owned = match Rc::try_unwrap(registration) {
-                Ok(registration) => registration.fd,
-                Err(active) => match active.fd.try_clone() {
-                    Ok(copy) => copy,
-                    Err(error) => {
-                        self.tls = Some(active);
-                        return Err(error);
-                    }
-                },
-            };
-            self.fd = -1;
-            return Ok(owned.into_raw_fd());
-        }
-        self.tls = None;
-        Ok(std::mem::replace(&mut self.fd, -1))
+        if raw >= 0 { close_fd(raw) } else { Ok(()) }
     }
 }
 
@@ -112,9 +61,7 @@ pub(crate) fn close_fd(fd: RawFd) -> io::Result<()> {
 
 impl Drop for Socket {
     fn drop(&mut self) {
-        if self.close_on_drop {
-            let _ = self.close_fd();
-        }
+        let _ = self.close_fd();
     }
 }
 
@@ -142,201 +89,11 @@ pub(crate) fn proto(s: &Object) -> i32 {
 
 /// Descriptor used for socket operations, including changes to the open file status.
 pub(crate) fn fd(s: &Object) -> RawFd {
-    state(s, |s| s.transport_fd())
+    state(s, |s| s.fd)
 }
 
-/// Expose an owned alias for polling or transfer, even after an external dup2.
 pub(crate) fn fileno(s: &Object) -> Result<RawFd> {
-    state(s, |s| {
-        if let Some(registration) = &s.tls
-            && registration.displaced(s.fd)?
-        {
-            s.fd = registration.fd.try_clone()?.into_raw_fd();
-        }
-        Ok(s.fd)
-    })
-    .map_err(errno_error)
-}
-
-/// Check that OpenSSL can use this socket's current descriptor and timeout.
-#[cfg(unix)]
-pub(crate) fn check_tls_mode(socket: &Object) -> Result<()> {
-    state(socket, |s| {
-        // SAFETY: this query only reads the flags of the socket-owned descriptor.
-        let flags = checked(unsafe { libc::fcntl(s.transport_fd(), libc::F_GETFL) })
-            .map_err(errno_error)?;
-        // A finite timeout uses a nonblocking fd so OpenSSL can yield to poll.
-        let nonblocking = flags & libc::O_NONBLOCK != 0;
-        if nonblocking != (s.timeout_ns >= 0) {
-            return Err(Error::new(
-                Kind::NotImplementedError,
-                "socket blocking mode does not match the requested TLS timeout",
-            ));
-        }
-        Ok(())
-    })
-}
-
-/// Own the socket description borrowed by OpenSSL independently of Python's fd number.
-pub(crate) struct TlsRegistration {
-    fd: OwnedFd,
-    read_shut: Cell<bool>,
-    write_shut: Cell<bool>,
-}
-
-impl TlsRegistration {
-    fn new(raw: RawFd) -> io::Result<Self> {
-        Ok(Self {
-            fd: duplicate_fd(raw)?,
-            read_shut: Cell::new(false),
-            write_shut: Cell::new(false),
-        })
-    }
-
-    /// Compare at public-fd ownership boundaries, outside ordinary TLS transfers.
-    fn same_description(&self, raw: RawFd) -> io::Result<Option<bool>> {
-        #[cfg(target_os = "linux")]
-        {
-            let query = linux_raw_sys::general::F_DUPFD_QUERY as libc::c_int;
-            // SAFETY: the query compares two numbers and neither consumes nor changes them.
-            match checked(unsafe { libc::fcntl(self.fd.as_raw_fd(), query, raw) }) {
-                Ok(same) => return Ok(Some(same != 0)),
-                Err(error) if matches!(error.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS)) => {
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        // With the original socket pinned, a usable inode cannot be recycled.
-        // Some kernels do not identify sockets in stat. Keep the base socket's
-        // ordinary fd ownership there, without treating it as proof on reinitialization.
-        let original = socket_file(self.fd.as_raw_fd())?;
-        let exposed = socket_file(raw)?;
-        Ok((original.1 != 0 || exposed.1 != 0).then_some(original == exposed))
-    }
-
-    fn displaced(&self, raw: RawFd) -> io::Result<bool> {
-        match self.same_description(raw) {
-            Ok(result) => Ok(result == Some(false)),
-            Err(error) if error.raw_os_error() == Some(libc::EBADF) => Ok(true),
-            Err(error) => Err(error),
-        }
-    }
-
-    pub(crate) fn fd(&self) -> BorrowedFd<'_> {
-        self.fd.as_fd()
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct TlsEndpoint {
-    socket: crate::ObjectOwner,
-    registration: Weak<TlsRegistration>,
-    pending_client: bool,
-}
-
-impl TlsEndpoint {
-    pub(crate) fn new(socket: crate::ObjectOwner, pending_client: bool) -> io::Result<Self> {
-        let registration = state(&socket, |s| {
-            let reg = match &s.tls {
-                Some(reg) => reg,
-                None => s.tls.insert(Rc::new(TlsRegistration::new(s.fd)?)),
-            };
-            Ok::<_, io::Error>(Rc::downgrade(reg))
-        })?;
-        Ok(Self {
-            socket,
-            registration,
-            pending_client,
-        })
-    }
-
-    /// Report the peer state of a client wrapped before TCP connect.
-    pub(crate) fn check_pending_client(&self) -> Result<()> {
-        if self.pending_client {
-            socket_name(self.socket(), true)?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn transport(&self) -> Option<Rc<TlsRegistration>> {
-        state(&self.socket, |s| {
-            s.tls
-                .as_ref()
-                .filter(|reg| Rc::as_ptr(reg) == self.registration.as_ptr())
-                .cloned()
-        })
-    }
-
-    fn public_transport(&self) -> io::Result<Rc<TlsRegistration>> {
-        let bad_fd = || io::Error::from_raw_os_error(libc::EBADF);
-        let transport = self.transport().ok_or_else(bad_fd)?;
-        if transport.same_description(state(&self.socket, |s| s.fd))? == Some(false) {
-            return Err(bad_fd());
-        }
-        Ok(transport)
-    }
-
-    pub(crate) fn release_to_raw(&self) -> io::Result<()> {
-        self.public_transport()?;
-        state(&self.socket, |s| s.tls = None);
-        Ok(())
-    }
-
-    pub(crate) fn read_shut(&self) -> bool {
-        self.transport().is_some_and(|r| r.read_shut.get())
-    }
-
-    pub(crate) fn fully_shut(&self) -> bool {
-        self.transport()
-            .is_some_and(|r| r.read_shut.get() && r.write_shut.get())
-    }
-
-    pub(crate) fn shutdown(&self, how: i32) -> Result<()> {
-        let transport = self.public_transport().map_err(errno_error)?;
-        shutdown_fd(transport.fd.as_raw_fd(), how)?;
-        if how == libc::SHUT_RD || how == libc::SHUT_RDWR {
-            transport.read_shut.set(true);
-        }
-        if how == libc::SHUT_WR || how == libc::SHUT_RDWR {
-            transport.write_shut.set(true);
-        }
-        Ok(())
-    }
-
-    pub(crate) fn socket(&self) -> &crate::ObjectOwner {
-        &self.socket
-    }
-
-    pub(crate) fn inactive_error(&self, pending_errno: i32) -> Result<i32> {
-        let transport = self.public_transport().map_err(errno_error)?;
-        if transport.read_shut.get() && transport.write_shut.get() {
-            int_option(transport.fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_ERROR)
-        } else {
-            Ok(pending_errno)
-        }
-    }
-
-    pub(crate) fn read_eof<E: From<Error>>(
-        &self,
-        flags: i32,
-        check_signals: impl FnMut() -> std::result::Result<(), E>,
-    ) -> std::result::Result<(), E> {
-        retry_read(self.socket(), check_signals, |until| {
-            let transport = self.public_transport()?;
-            // SAFETY: a zero-length receive cannot write to the empty destination.
-            unsafe { receive_until(transport.fd.as_raw_fd(), [].as_mut_ptr(), 0, flags, until) }
-                .map(|_| ())
-        })
-    }
-}
-
-fn socket_file(fd: RawFd) -> io::Result<(libc::dev_t, libc::ino_t)> {
-    let mut stat = std::mem::MaybeUninit::uninit();
-    // SAFETY: fstat initializes the entire structure on success.
-    checked(unsafe { libc::fstat(fd, stat.as_mut_ptr()) })?;
-    // SAFETY: the preceding fstat succeeded.
-    let stat = unsafe { stat.assume_init() };
-    Ok((stat.st_dev, stat.st_ino))
+    Ok(fd(s))
 }
 
 fn checked(ret: i32) -> io::Result<i32> {
@@ -360,26 +117,6 @@ fn retry<T>(until: Option<Deadline>, mut call: impl FnMut() -> io::Result<T>) ->
     }
 }
 
-/// Dispatch signals before retrying a read and keep the original timeout across handlers.
-fn retry_read<T, E: From<Error>>(
-    socket: &Object,
-    mut check_signals: impl FnMut() -> std::result::Result<(), E>,
-    mut read: impl FnMut(Option<Deadline>) -> io::Result<T>,
-) -> std::result::Result<T, E> {
-    let until = deadline(socket);
-    loop {
-        match read(until) {
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
-                check_signals()?;
-                if until.is_some_and(|end| end.remaining().is_zero()) {
-                    return Err(errno_error(timed_out()).into());
-                }
-            }
-            result => return result.map_err(|error| errno_error(error).into()),
-        }
-    }
-}
-
 pub(crate) struct ReadState {
     fd: RawFd,
     timeout: Option<Duration>,
@@ -387,7 +124,7 @@ pub(crate) struct ReadState {
 
 pub(crate) fn read_state(socket: &Object) -> ReadState {
     state(socket, |s| ReadState {
-        fd: s.transport_fd(),
+        fd: s.fd,
         timeout: s.finite_timeout(),
     })
 }
@@ -460,11 +197,6 @@ pub(crate) fn deadline(socket: &Object) -> Option<Deadline> {
 
 fn timed_out() -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, "timed out")
-}
-
-/// Wait without extending the deadline on a signal, spurious readiness or a long poll interval.
-pub(crate) fn poll_socket(fd: RawFd, events: i16, until: Option<Deadline>) -> io::Result<()> {
-    retry(until, || poll_interruptible(fd, events, until))
 }
 
 pub(crate) fn poll_interruptible(
@@ -563,7 +295,6 @@ socket_constants! {
 pub(crate) enum SocketOption<'a> {
     Integer(i32),
     Buffer(&'a [u8]),
-    Null(libc::socklen_t),
 }
 
 pub(crate) fn set_option(fd: RawFd, level: i32, name: i32, value: SocketOption<'_>) -> Result<()> {
@@ -574,7 +305,6 @@ pub(crate) fn set_option(fd: RawFd, level: i32, name: i32, value: SocketOption<'
                 .map_err(|_| Error::new(Kind::OverflowError, "setsockopt option too large"))?;
             (bytes.as_ptr().cast(), len)
         }
-        SocketOption::Null(len) => (ptr::null(), *len),
     };
     // SAFETY: data is either null or points to len readable bytes throughout the syscall.
     checked(unsafe { libc::setsockopt(fd, level, name, data, len) }).map_err(errno_error)?;
@@ -636,19 +366,6 @@ fn install_owned(
 
 fn install_fd(s: &Object, raw: RawFd, blocking: bool, family: i32, kind: i32, proto: i32) {
     state(s, |s| {
-        // Restoring an alias after detach or close starts a new receiver lifetime.
-        // Reapplying an initializer to the still-open receiver need not invalidate an alias.
-        if s.fd < 0 {
-            s.installation = s.installation.wrapping_add(1);
-        }
-        // A repeated base initializer replaces the number in the same socket.
-        // The caller retains any previous fd, including when raw equals that fd.
-        if s.tls
-            .as_ref()
-            .is_some_and(|tls| tls.same_description(raw).ok().flatten() != Some(true))
-        {
-            s.tls = None;
-        }
         s.fd = raw;
         s.family = family;
         s.kind = kind;
@@ -660,76 +377,12 @@ fn install_fd(s: &Object, raw: RawFd, blocking: bool, family: i32, kind: i32, pr
 pub(crate) fn uninitialized() -> Result<crate::ObjectOwner> {
     Socket {
         fd: -1,
-        installation: 0,
-        tls: None,
         family: 0,
         kind: 0,
         proto: 0,
         timeout_ns: -1,
-        close_on_drop: true,
     }
     .into_owner()
-}
-
-pub(crate) fn adopt_into(
-    socket: &Object,
-    raw: RawFd,
-    mut family: i32,
-    mut kind: i32,
-    mut proto: i32,
-) -> Result<()> {
-    if raw < 0 {
-        return Err(Error::new(Kind::ValueError, "negative file descriptor"));
-    }
-    match peer_call(|addr, len| {
-        // SAFETY: peer_call supplies writable sockaddr storage and its capacity.
-        unsafe { libc::getsockname(raw, addr, len) }
-    }) {
-        Ok((_, addr, _)) if family == -1 => family = i32::from(addr.ss_family),
-        Err(e)
-            if family == -1 || matches!(e.raw_os_error(), Some(libc::EBADF | libc::ENOTSOCK)) =>
-        {
-            return Err(errno_error(e));
-        }
-        // Some valid families (e.g. AF_ALG) do not implement getsockname.
-        _ => {}
-    }
-    if kind == -1 {
-        kind = int_option(raw, libc::SOL_SOCKET, libc::SO_TYPE)?;
-    }
-    #[cfg(target_os = "linux")]
-    if proto == -1 {
-        proto = int_option(raw, libc::SOL_SOCKET, libc::SO_PROTOCOL)?;
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        proto = 0;
-    }
-    #[cfg(target_os = "linux")]
-    let (kind, blocking) = (
-        kind & !(libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC),
-        kind & libc::SOCK_NONBLOCK == 0,
-    );
-    #[cfg(not(target_os = "linux"))]
-    let blocking = true;
-    install_fd(socket, raw, blocking, family, kind, proto);
-    Ok(())
-}
-
-/// Give the subtype finalizer sole authority over the implicit close, including after resurrection.
-pub(crate) fn hand_finalization_to_python(socket: &Object) {
-    state(socket, |s| s.close_on_drop = false);
-}
-
-/// Release the currently installed fd, even if a reader still references the socket.
-/// Both finalization and failed initialization discard close errors.
-pub(crate) fn discard_fd(socket: &Object) {
-    let _ = state(socket, Socket::close_fd);
-}
-
-/// Return the underlying descriptor and disable subsequent closes by this socket.
-pub(crate) fn detach(socket: &Object) -> Result<RawFd> {
-    state(socket, Socket::detach).map_err(errno_error)
 }
 
 /// Return the syscall type, stored socket kind, and initial blocking mode.
@@ -774,24 +427,6 @@ pub(crate) fn open_into(socket: &Object, family: i32, ty: i32, proto: i32) -> Re
     let raw = checked(unsafe { libc::socket(family, flags, proto) }).map_err(errno_error)?;
     let fd = own_socket_fd(raw).map_err(errno_error)?;
     install_owned(socket, fd, blocking, family, kind, proto)
-}
-
-pub(crate) fn socketpair(
-    family: i32,
-    kind: i32,
-    proto: i32,
-) -> Result<(crate::ObjectOwner, crate::ObjectOwner)> {
-    let (flags, kind, blocking) = creation_type(kind);
-
-    let mut pair = [-1; 2];
-    // SAFETY: on success socketpair initializes both entries and transfers both descriptors.
-    checked(unsafe { libc::socketpair(family, flags, proto, pair.as_mut_ptr()) })
-        .map_err(errno_error)?;
-    // SAFETY: the second descriptor needs an owner even if setting up the first endpoint fails.
-    let right = unsafe { OwnedFd::from_raw_fd(pair[1]) };
-    let left = handle(pair[0], blocking, family, kind, proto)?;
-    let right = handle(right.into_raw_fd(), blocking, family, kind, proto)?;
-    Ok((left, right))
 }
 
 #[unsafe(no_mangle)]
@@ -871,13 +506,6 @@ pub(crate) fn hostbyname(host: &[u8]) -> Result<Ipv4Addr> {
     }
 }
 
-pub(crate) struct AddressInfo {
-    pub(crate) ty: i32,
-    pub(crate) protocol: i32,
-    pub(crate) canonical: String,
-    pub(crate) addr: InternetAddress,
-}
-
 struct AddrInfoList(*mut libc::addrinfo);
 
 impl Drop for AddrInfoList {
@@ -895,10 +523,6 @@ pub(crate) enum ResolverFailure {
     Empty,
     UnsupportedAddress,
     WildcardMultiple,
-    NonIpv6,
-    FamilyMismatch,
-    InconsistentFamily,
-    Memory,
 }
 
 impl ResolverFailure {
@@ -936,19 +560,8 @@ impl ResolverFailure {
             Self::WildcardMultiple => {
                 Error::new(Kind::OSError, "wildcard resolved to multiple address")
             }
-            Self::NonIpv6 => Error::new(Kind::OSError, "resolver returned a non-IPv6 address"),
-            Self::FamilyMismatch => Error::new(Kind::OSError, "address family mismatched"),
-            Self::InconsistentFamily => Error::new(
-                Kind::OSError,
-                "resolver returned an inconsistent address family",
-            ),
-            Self::Memory => Error::memory_error(),
         }
     }
-}
-
-fn check_gai(code: i32) -> Result<()> {
-    ResolverFailure::gai(code).map_err(ResolverFailure::into_error)
 }
 
 fn address_list_raw(
@@ -985,171 +598,6 @@ fn address_list_raw(
     Ok(AddrInfoList(res))
 }
 
-fn address_list(
-    host: Option<&[u8]>,
-    service: Option<&[u8]>,
-    family: i32,
-    ty: i32,
-    protocol: i32,
-    flags: i32,
-) -> Result<AddrInfoList> {
-    address_list_raw(host, service, family, ty, protocol, flags)
-        .map_err(ResolverFailure::into_error)
-}
-
-/// Enumerate and free libc's list before returning only native rows or raw failure status.
-pub(crate) fn getaddrinfo_raw(
-    host: Option<&[u8]>,
-    service: Option<&[u8]>,
-    family: i32,
-    ty: i32,
-    protocol: i32,
-    flags: i32,
-) -> std::result::Result<Vec<AddressInfo>, ResolverFailure> {
-    let list = address_list_raw(host, service, family, ty, protocol, flags)?;
-    let mut cursor = list.0;
-    let mut rows = Vec::new();
-    // SAFETY: list owns all nodes and canonical names until this function returns.
-    while let Some(entry) = unsafe { cursor.as_ref() } {
-        // SAFETY: libc supplies the readable address and length owned by list.
-        let addr = unsafe { InternetAddress::read_raw(entry.ai_addr, entry.ai_addrlen)? };
-        if entry.ai_family != addr.family() {
-            return Err(ResolverFailure::InconsistentFamily);
-        }
-        rows.try_reserve(1).map_err(|_| ResolverFailure::Memory)?;
-        let canonical = if entry.ai_canonname.is_null() {
-            String::new()
-        } else {
-            // SAFETY: libc supplies a terminated canonical name on this node.
-            unsafe { CStr::from_ptr(entry.ai_canonname) }
-                .to_string_lossy()
-                .into_owned()
-        };
-        rows.push(AddressInfo {
-            ty: entry.ai_socktype,
-            protocol: entry.ai_protocol,
-            canonical,
-            addr,
-        });
-        cursor = entry.ai_next;
-    }
-    Ok(rows)
-}
-
-/// Resolve the numeric sockaddr first, then let the platform interpret the requested NI flags.
-pub(crate) fn getnameinfo(
-    host: &[u8],
-    port: i32,
-    flowinfo: Option<u32>,
-    scope_id: u32,
-    flags: i32,
-) -> Result<(String, String)> {
-    let list = address_list(
-        Some(host),
-        Some(port.to_string().as_bytes()),
-        libc::AF_UNSPEC,
-        libc::SOCK_DGRAM,
-        0,
-        libc::AI_NUMERICHOST,
-    )?;
-    // SAFETY: address_list returned a non-null list owned until the end of this function.
-    let entry = unsafe { &*list.0 };
-    if !entry.ai_next.is_null() {
-        return Err(Error::new(
-            Kind::OSError,
-            "sockaddr resolved to multiple addresses",
-        ));
-    }
-    // SAFETY: the list guard keeps ai_addr readable for its reported length.
-    let mut addr = unsafe { InternetAddress::read(entry.ai_addr, entry.ai_addrlen)? };
-    match &mut addr {
-        InternetAddress::V4(_) if flowinfo.is_some() => {
-            return Err(Error::new(Kind::OSError, "IPv4 sockaddr must be 2 tuple"));
-        }
-        InternetAddress::V6(v6) => {
-            v6.sin6_flowinfo = flowinfo.unwrap_or(0).to_be();
-            v6.sin6_scope_id = scope_id;
-        }
-        InternetAddress::V4(_) => {}
-    }
-    let (raw, len) = addr.raw_parts();
-    let mut host = [0; libc::NI_MAXHOST as usize];
-    let mut service = [0; 32]; // NI_MAXSERV on supported platforms.
-    // SAFETY: addr lives through the call and both writable lengths match their buffers.
-    check_gai(unsafe {
-        libc::getnameinfo(
-            raw,
-            len,
-            host.as_mut_ptr(),
-            host.len() as _,
-            service.as_mut_ptr(),
-            service.len() as _,
-            flags,
-        )
-    })?;
-    let decode = |buffer: &[libc::c_char]| {
-        // SAFETY: getnameinfo succeeded, so both output buffers are NUL terminated.
-        let bytes = unsafe { CStr::from_ptr(buffer.as_ptr()) }.to_bytes();
-        std::str::from_utf8(bytes)
-            .map(str::to_owned)
-            .map_err(|err| super::bytes::decode_error(bytes, err))
-    };
-    Ok((decode(&host)?, decode(&service)?))
-}
-
-/// Allocate aligned scratch space for a reentrant netdb lookup, doubling on ERANGE.
-#[cfg(target_os = "linux")]
-fn grow_netdb_buffer(buffer: &mut Vec<usize>) -> Result<&mut [std::mem::MaybeUninit<usize>]> {
-    let words = buffer
-        .capacity()
-        .checked_mul(2)
-        .ok_or_else(Error::memory_error)?
-        .max(1024 / size_of::<usize>());
-    buffer
-        .try_reserve_exact(words)
-        .map_err(|_| Error::memory_error())?;
-    Ok(buffer.spare_capacity_mut())
-}
-
-/// Look up a protocol number in the host database, including its configured aliases.
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
-pub(crate) fn protocol_by_name(name: &CStr) -> Result<i32> {
-    unsafe extern "C" {
-        fn getprotobyname_r(
-            name: *const libc::c_char,
-            entry: *mut libc::protoent,
-            buffer: *mut libc::c_char,
-            size: usize,
-            result: *mut *mut libc::protoent,
-        ) -> libc::c_int;
-    }
-
-    let mut entry = std::mem::MaybeUninit::uninit();
-    let mut buffer = Vec::new();
-    loop {
-        let scratch = grow_netdb_buffer(&mut buffer)?;
-        let mut result = ptr::null_mut();
-        // SAFETY: name is terminated and the entry and aligned scratch storage are writable.
-        let rc = unsafe {
-            getprotobyname_r(
-                name.as_ptr(),
-                entry.as_mut_ptr(),
-                scratch.as_mut_ptr().cast(),
-                size_of_val(scratch),
-                &raw mut result,
-            )
-        };
-        if rc == libc::ERANGE {
-            continue;
-        }
-        if rc != 0 || result.is_null() {
-            return Err(Error::new(Kind::OSError, "protocol not found"));
-        }
-        // SAFETY: a successful lookup with a non-null result initialized the entry.
-        return Ok(unsafe { (*result).p_proto });
-    }
-}
-
 #[cfg(target_os = "macos")]
 pub(crate) fn protocol_by_name(name: &CStr) -> Result<i32> {
     // SAFETY: Darwin keeps the netdb result for this thread. Copy the field before
@@ -1157,122 +605,6 @@ pub(crate) fn protocol_by_name(name: &CStr) -> Result<i32> {
     unsafe { libc::getprotobyname(name.as_ptr()).as_ref() }
         .map(|entry| entry.p_proto)
         .ok_or_else(|| Error::new(Kind::OSError, "protocol not found"))
-}
-
-enum Service<'a> {
-    Name(&'a CStr),
-    Port(u16),
-}
-
-/// Copy the requested field while the platform's service entry is still valid.
-fn with_service<T>(
-    key: Service<'_>,
-    protocol: Option<&CStr>,
-    read: impl FnOnce(&libc::servent) -> Result<T>,
-) -> Result<T> {
-    let proto = protocol.map_or(ptr::null(), CStr::as_ptr);
-    let missing = match key {
-        Service::Name(_) => "service/proto not found",
-        Service::Port(_) => "port/proto not found",
-    };
-
-    #[cfg(target_os = "linux")]
-    {
-        unsafe extern "C" {
-            fn getservbyname_r(
-                name: *const libc::c_char,
-                proto: *const libc::c_char,
-                entry: *mut libc::servent,
-                buffer: *mut libc::c_char,
-                size: usize,
-                result: *mut *mut libc::servent,
-            ) -> libc::c_int;
-            fn getservbyport_r(
-                port: libc::c_int,
-                proto: *const libc::c_char,
-                entry: *mut libc::servent,
-                buffer: *mut libc::c_char,
-                size: usize,
-                result: *mut *mut libc::servent,
-            ) -> libc::c_int;
-        }
-
-        let mut entry = std::mem::MaybeUninit::uninit();
-        let mut buffer = Vec::new();
-        loop {
-            let scratch = grow_netdb_buffer(&mut buffer)?;
-            let bytes = size_of_val(scratch);
-            let buf = scratch.as_mut_ptr().cast();
-            let mut result = ptr::null_mut();
-            // SAFETY: both C strings are live or NULL, and the output and scratch storage
-            // remain valid until the requested field has been copied.
-            let rc = unsafe {
-                match key {
-                    Service::Name(name) => getservbyname_r(
-                        name.as_ptr(),
-                        proto,
-                        entry.as_mut_ptr(),
-                        buf,
-                        bytes,
-                        &raw mut result,
-                    ),
-                    Service::Port(port) => getservbyport_r(
-                        i32::from(port.to_be()),
-                        proto,
-                        entry.as_mut_ptr(),
-                        buf,
-                        bytes,
-                        &raw mut result,
-                    ),
-                }
-            };
-            if rc == libc::ERANGE {
-                continue;
-            }
-            if rc != 0 || result.is_null() {
-                return Err(Error::new(Kind::OSError, missing));
-            }
-            // SAFETY: a successful lookup initialized this entry in our live storage.
-            return read(unsafe { &*result });
-        }
-    }
-    #[cfg(target_vendor = "apple")]
-    {
-        // SAFETY: Darwin keeps the returned item in thread-local storage. Copy the field
-        // before another service lookup can replace it; neither reader calls back into Python.
-        unsafe {
-            let result = match key {
-                Service::Name(name) => libc::getservbyname(name.as_ptr(), proto),
-                Service::Port(port) => libc::getservbyport(i32::from(port.to_be()), proto),
-            };
-            read(
-                result
-                    .as_ref()
-                    .ok_or_else(|| Error::new(Kind::OSError, missing))?,
-            )
-        }
-    }
-    #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
-    Err(Error::new(
-        Kind::NotImplementedError,
-        "service lookup requires Linux or Darwin",
-    ))
-}
-
-pub(crate) fn service_by_name(name: &CStr, protocol: Option<&CStr>) -> Result<u16> {
-    with_service(Service::Name(name), protocol, |entry| {
-        Ok(u16::from_be(entry.s_port as u16))
-    })
-}
-
-pub(crate) fn service_by_port(port: u16, protocol: Option<&CStr>) -> Result<String> {
-    with_service(Service::Port(port), protocol, |entry| {
-        // SAFETY: the service entry owns a NUL-terminated canonical name.
-        let name = unsafe { CStr::from_ptr(entry.s_name) }.to_bytes();
-        std::str::from_utf8(name)
-            .map(str::to_owned)
-            .map_err(|err| super::bytes::decode_error(name, err))
-    })
 }
 
 /// Darwin's mDNS resolver also puts the owner of the PTR query in h_aliases.
@@ -1308,7 +640,6 @@ fn is_reverse_owner(addr: std::net::IpAddr, alias: &str) -> bool {
 pub(crate) struct HostEntry {
     pub(crate) name: String,
     pub(crate) aliases: Vec<String>,
-    pub(crate) addresses: Vec<String>,
 }
 
 /// Copy a possibly unaligned, null-terminated pointer list from a live hostent.
@@ -1332,7 +663,7 @@ unsafe fn host_list<T>(
     Ok(result)
 }
 
-/// Copy the names and address bytes while the resolver's hostent storage is live.
+/// Copy the names while the resolver's hostent storage is live.
 unsafe fn copy_host(host: *const libc::hostent, family: i32, length: i32) -> Result<HostEntry> {
     // SAFETY: the caller supplies the resolver's initialized hostent and keeps its
     // backing storage alive and exclusive until this function returns.
@@ -1361,13 +692,6 @@ unsafe fn copy_host(host: *const libc::hostent, family: i32, length: i32) -> Res
         Ok(HostEntry {
             name: name(host.h_name)?,
             aliases: host_list(host.h_aliases, name)?,
-            addresses: host_list(host.h_addr_list, |p| {
-                if family == libc::AF_INET {
-                    Ok(Ipv4Addr::from(p.cast::<[u8; 4]>().read_unaligned()).to_string())
-                } else {
-                    ipv6_text(&p.cast::<libc::in6_addr>().read_unaligned())
-                }
-            })?,
         })
     }
 }
@@ -1466,17 +790,6 @@ fn host_entry(addr: IpAddr, name: Option<&CStr>) -> Result<HostEntry> {
     }
 }
 
-pub(crate) fn hostbyaddr(host: &[u8]) -> Result<HostEntry> {
-    host_entry(lookup_ip(host, libc::AF_UNSPEC)?, None)
-}
-
-pub(crate) fn hostbyname_ex(host: &[u8]) -> Result<HostEntry> {
-    // CPython first resolves an IPv4 address. Its error takes precedence over h_errno.
-    let addr = lookup_ip(host, libc::AF_INET)?;
-    let name = CString::new(host).map_err(|_| Error::new(Kind::TypeError, "embedded null byte"))?;
-    host_entry(addr, Some(&name))
-}
-
 pub(crate) fn hostname() -> Result<Vec<u8>> {
     let mut buffer = [0u8; 1024];
     let n = buffer.len() - 1;
@@ -1542,39 +855,6 @@ fn port_error(name: &str) -> Error {
     )
 }
 
-/// An address passed to bind, connect or sendto, including the exact Unix address length.
-pub(crate) enum SocketAddress {
-    Internet(InternetAddress),
-    Unix(libc::sockaddr_un, libc::socklen_t),
-}
-
-impl SocketAddress {
-    pub(crate) fn unix(path: &[u8]) -> Result<Self> {
-        // SAFETY: sockaddr_un consists of integers and a byte array, including on BSD.
-        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-        addr.sun_family = libc::AF_UNIX as _;
-        // On Linux, empty input requests an autobound address and abstract names are binary.
-        let terminated = !(cfg!(target_os = "linux") && (path.is_empty() || path[0] == 0));
-        if path.len() > addr.sun_path.len() - usize::from(terminated) {
-            return Err(Error::new(Kind::OSError, "AF_UNIX path too long"));
-        }
-        for (dest, byte) in addr.sun_path.iter_mut().zip(path) {
-            *dest = *byte as _;
-        }
-        let len = std::mem::offset_of!(libc::sockaddr_un, sun_path)
-            + path.len()
-            + usize::from(terminated);
-        Ok(Self::Unix(addr, len as _))
-    }
-
-    fn raw_parts(&self) -> (*const libc::sockaddr, libc::socklen_t) {
-        match self {
-            Self::Internet(addr) => addr.raw_parts(),
-            Self::Unix(addr, len) => ((addr as *const libc::sockaddr_un).cast(), *len),
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 pub(crate) enum InternetAddress {
     V4(libc::sockaddr_in),
@@ -1582,13 +862,6 @@ pub(crate) enum InternetAddress {
 }
 
 impl InternetAddress {
-    pub(crate) fn family(&self) -> i32 {
-        match self {
-            Self::V4(_) => libc::AF_INET,
-            Self::V6(_) => libc::AF_INET6,
-        }
-    }
-
     fn ipv4(self) -> Result<libc::sockaddr_in> {
         match self {
             Self::V4(addr) => Ok(addr),
@@ -1635,155 +908,6 @@ impl InternetAddress {
     }
 }
 
-/// Format with the platform routine used by socket addresses, including compatible IPv4 forms.
-pub(crate) fn ipv6_text(ip: &libc::in6_addr) -> Result<String> {
-    unsafe extern "C" {
-        fn inet_ntop(
-            af: libc::c_int,
-            src: *const libc::c_void,
-            dst: *mut libc::c_char,
-            size: libc::socklen_t,
-        ) -> *const libc::c_char;
-    }
-    let mut text = [0; 46]; // INET6_ADDRSTRLEN, including the final NUL.
-    // SAFETY: AF_INET6 selects the initialized in6_addr and the buffer's exact capacity.
-    let ptr = unsafe {
-        inet_ntop(
-            libc::AF_INET6,
-            (ip as *const libc::in6_addr).cast(),
-            text.as_mut_ptr(),
-            text.len() as _,
-        )
-    };
-    if ptr.is_null() {
-        return Err(errno_error(io::Error::last_os_error()));
-    }
-    // SAFETY: success writes a terminated numeric address into text.
-    Ok(unsafe { CStr::from_ptr(ptr) }
-        .to_string_lossy()
-        .into_owned())
-}
-
-/// A shared address plan distinguishes immediate operands from libc resolver work.
-pub(crate) enum AddressPlan {
-    Ready(SocketAddress),
-    Resolve(AddressQuery),
-}
-
-pub(crate) struct AddressQuery {
-    host: Vec<u8>,
-    ipv6: bool,
-    port: i32,
-    flowinfo: u32,
-    scope_id: u32,
-}
-
-/// Only copied native values leave a query; its addrinfo list is freed before return.
-pub(crate) enum ResolvedHost {
-    V4(Ipv4Addr),
-    V6(libc::sockaddr_in6),
-}
-
-impl AddressQuery {
-    pub(crate) fn resolve(&self) -> std::result::Result<ResolvedHost, ResolverFailure> {
-        if self.ipv6 {
-            let list = address_list_raw(
-                Some(&self.host),
-                None,
-                libc::AF_INET6,
-                libc::SOCK_DGRAM,
-                0,
-                0,
-            )?;
-            // SAFETY: the list owns a non-null initialized first address through this copy.
-            let addr =
-                unsafe { InternetAddress::read_raw((*list.0).ai_addr, (*list.0).ai_addrlen)? };
-            return match addr {
-                InternetAddress::V6(addr) => Ok(ResolvedHost::V6(addr)),
-                _ => Err(ResolverFailure::NonIpv6),
-            };
-        }
-        match resolve_ip(&self.host, libc::AF_INET)? {
-            IpAddr::V4(ip) => Ok(ResolvedHost::V4(ip)),
-            _ => Err(ResolverFailure::FamilyMismatch),
-        }
-    }
-
-    pub(crate) fn finish(self, resolved: ResolvedHost, name: &str) -> Result<SocketAddress> {
-        let addr = match resolved {
-            ResolvedHost::V4(ip) => InternetAddress::V4(ipv4_address(ip, self.port, name)?),
-            ResolvedHost::V6(mut addr) => {
-                let port = u16::try_from(self.port).map_err(|_| port_error(name))?;
-                if self.flowinfo > 0xfffff {
-                    return Err(Error::new(
-                        Kind::OverflowError,
-                        format!("{name}(): flowinfo must be 0-1048575."),
-                    ));
-                }
-                addr.sin6_port = port.to_be();
-                addr.sin6_flowinfo = self.flowinfo.to_be();
-                addr.sin6_scope_id = self.scope_id;
-                InternetAddress::V6(addr)
-            }
-        };
-        Ok(SocketAddress::Internet(addr))
-    }
-}
-
-impl AddressPlan {
-    pub(crate) fn resolve(self, name: &str) -> Result<SocketAddress> {
-        match self {
-            Self::Ready(addr) => Ok(addr),
-            Self::Resolve(query) => {
-                let resolved = query.resolve().map_err(ResolverFailure::into_error)?;
-                query.finish(resolved, name)
-            }
-        }
-    }
-}
-
-pub(crate) fn internet_plan(
-    host: Vec<u8>,
-    port: i32,
-    ipv6: bool,
-    flowinfo: u32,
-    scope_id: u32,
-    name: &str,
-) -> Result<AddressPlan> {
-    if ipv6 {
-        if matches!(host.as_slice(), b"<broadcast>" | b"255.255.255.255") {
-            return Err(ResolverFailure::FamilyMismatch.into_error());
-        }
-        let host = if host.is_empty() {
-            b"::".to_vec()
-        } else {
-            host
-        };
-        return Ok(AddressPlan::Resolve(AddressQuery {
-            host,
-            ipv6,
-            port,
-            flowinfo,
-            scope_id,
-        }));
-    }
-    if let Some(ip) = immediate_ip(&host, libc::AF_INET) {
-        let IpAddr::V4(ip) = ip else {
-            return Err(ResolverFailure::FamilyMismatch.into_error());
-        };
-        return Ok(AddressPlan::Ready(SocketAddress::Internet(
-            InternetAddress::V4(ipv4_address(ip, port, name)?),
-        )));
-    }
-    Ok(AddressPlan::Resolve(AddressQuery {
-        host,
-        ipv6,
-        port,
-        flowinfo,
-        scope_id,
-    }))
-}
-
 fn ipv4_address(ip: Ipv4Addr, port: i32, name: &str) -> Result<libc::sockaddr_in> {
     let port = u16::try_from(port).map_err(|_| port_error(name))?;
     // SAFETY: zero is a valid sockaddr_in, including target-specific padding.
@@ -1827,7 +951,7 @@ unsafe fn unpack(pair: *const usize, name: &str) -> Result<libc::sockaddr_in> {
     }
 }
 
-pub(crate) fn bind(s: &Object, addr: &SocketAddress) -> Result<()> {
+pub(crate) fn bind(s: &Object, addr: &InternetAddress) -> Result<()> {
     let (ptr, len) = addr.raw_parts();
     // SAFETY: addr owns the complete socket address through the syscall.
     checked(unsafe { libc::bind(fd(s), ptr, len) })
@@ -1841,8 +965,7 @@ pub(crate) fn bind(s: &Object, addr: &SocketAddress) -> Result<()> {
 pub unsafe extern "C" fn imre_socket_bind(s: &Object, pair: *const usize) {
     // SAFETY: unpack borrows the declared fields.
     finish(
-        unsafe { unpack(pair, "bind") }
-            .and_then(|addr| bind(s, &SocketAddress::Internet(InternetAddress::V4(addr)))),
+        unsafe { unpack(pair, "bind") }.and_then(|addr| bind(s, &InternetAddress::V4(addr))),
         (),
     );
 }
@@ -1877,7 +1000,7 @@ pub extern "C" fn imre_socket_shutdown(s: &Object, how: usize) {
 
 /// Native connect operations, each of which can run without a Python context borrow.
 pub(crate) enum ConnectStep<'a> {
-    Start(&'a SocketAddress),
+    Start(&'a InternetAddress),
     Poll(Option<Deadline>),
     Result,
 }
@@ -1897,13 +1020,13 @@ impl ConnectStep<'_> {
 }
 
 pub(crate) fn connect_state(socket: &Object) -> (RawFd, Option<Duration>) {
-    state(socket, |s| (s.transport_fd(), s.timeout()))
+    state(socket, |s| (s.fd, s.timeout()))
 }
 
 /// Keep kernel results separate from signal-handler exceptions and retain one deadline.
 pub(crate) fn connect_with<E>(
     socket: impl Fn() -> (RawFd, Option<Duration>),
-    addr: &SocketAddress,
+    addr: &InternetAddress,
     mut check_signals: impl FnMut() -> std::result::Result<(), E>,
     mut call: impl FnMut(RawFd, ConnectStep<'_>) -> std::result::Result<io::Result<()>, E>,
 ) -> std::result::Result<io::Result<()>, E> {
@@ -1979,14 +1102,13 @@ fn connect_result(raw: RawFd) -> io::Result<()> {
 pub unsafe extern "C" fn imre_socket_connect(s: &Object, pair: *const usize) {
     // SAFETY: the call retains the exact address tuple.
     finish(
-        unsafe { unpack(pair, "connect") }.and_then(|addr| {
-            connect_address(s, &SocketAddress::Internet(InternetAddress::V4(addr)))
-        }),
+        unsafe { unpack(pair, "connect") }
+            .and_then(|addr| connect_address(s, &InternetAddress::V4(addr))),
         (),
     );
 }
 
-pub(crate) fn connect_address(s: &Object, addr: &SocketAddress) -> Result<()> {
+pub(crate) fn connect_address(s: &Object, addr: &InternetAddress) -> Result<()> {
     connect_with(
         || connect_state(s),
         addr,
@@ -2023,7 +1145,6 @@ fn peer_call(
 
 pub(crate) enum SocketName {
     Internet(InternetAddress),
-    Unix(Vec<u8>),
     NoAddress,
 }
 
@@ -2059,18 +1180,7 @@ pub(crate) fn unpack_socket_name(
         return Ok(SocketName::NoAddress);
     }
     if i32::from(addr.ss_family) == libc::AF_UNIX {
-        // SAFETY: the initialized sockaddr_storage is aligned and large enough for sockaddr_un.
-        let unix = unsafe { &*(addr as *const libc::sockaddr_storage).cast::<libc::sockaddr_un>() };
-        let n = (len as usize).saturating_sub(std::mem::offset_of!(libc::sockaddr_un, sun_path));
-        let path = &unix.sun_path[..n.min(unix.sun_path.len())];
-        let path = if cfg!(target_os = "linux") && path.first() == Some(&0) {
-            path
-        } else {
-            path.split(|&byte| byte == 0).next().unwrap_or_default()
-        };
-        return Ok(SocketName::Unix(
-            path.iter().map(|&byte| byte as u8).collect(),
-        ));
+        return Err(Error::new(Kind::TypeError, "expected IPv4 address"));
     }
     // SAFETY: the kernel initialized addr, and read validates its family and length.
     unsafe { InternetAddress::read((addr as *const libc::sockaddr_storage).cast(), len) }
@@ -2249,76 +1359,6 @@ pub(crate) fn recv_bytes<E: From<Error>>(
     Ok(bytes)
 }
 
-pub(crate) type ReceivedFrom = (usize, libc::sockaddr_storage, libc::socklen_t);
-
-/// Own the message buffer across attempts and preserve the native source address.
-pub(crate) fn recv_from<E: From<Error>>(
-    size: usize,
-    flags: i32,
-    read: impl FnOnce(
-        &mut (dyn FnMut(RawFd) -> io::Result<ReceivedFrom> + Send),
-    ) -> std::result::Result<ReceivedFrom, E>,
-) -> std::result::Result<(Vec<u8>, SocketName), E> {
-    let mut bytes = zeroed_receive_buffer(size)?;
-    let (count, addr, len) = read(&mut |raw| receive_from_once(raw, &mut bytes, flags))?;
-    let peer = unpack_socket_name(&addr, len)?;
-    // MSG_TRUNC may report the full datagram size even when fewer bytes were copied.
-    if count > size {
-        bytes
-            .try_reserve(count - size)
-            .map_err(|_| Error::allocation())?;
-    }
-    bytes.resize(count, 0);
-    if count < size / 2 {
-        crate::compact_bytes(&mut bytes);
-    }
-    Ok((bytes, peer))
-}
-
-/// Read one datagram and retain the kernel address length even for an empty packet.
-pub(crate) fn receive_from_once(
-    raw: RawFd,
-    buffer: &mut [u8],
-    flags: i32,
-) -> io::Result<ReceivedFrom> {
-    // SAFETY: zero initializes the entire socket-address storage, including padding.
-    let mut peer: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
-    let mut len = size_of_val(&peer) as libc::socklen_t;
-    // SAFETY: buffer and peer remain writable up to their respective capacities.
-    let count = unsafe {
-        libc::recvfrom(
-            raw,
-            buffer.as_mut_ptr().cast(),
-            buffer.len(),
-            flags,
-            (&raw mut peer).cast(),
-            &mut len,
-        )
-    };
-    let count = usize::try_from(count).map_err(|_| io::Error::last_os_error())?;
-    Ok((count, peer, len))
-}
-
-pub(crate) fn recv_into_once(raw: RawFd, buffer: &mut [u8], flags: i32) -> io::Result<usize> {
-    // SAFETY: buffer exposes this many exclusively writable bytes during this syscall.
-    unsafe { receive_once(raw, buffer.as_mut_ptr(), buffer.len(), flags) }
-}
-
-/// # Safety
-/// The caller provides len writable bytes for this attempt.
-unsafe fn receive_until(
-    fd: RawFd,
-    buffer: *mut u8,
-    len: usize,
-    flags: i32,
-    until: Option<Deadline>,
-) -> io::Result<usize> {
-    socket_call_interruptible(fd, libc::POLLIN, until, || {
-        // SAFETY: the caller supplies this buffer for the duration of the operation.
-        unsafe { receive_once(fd, buffer, len, flags) }
-    })
-}
-
 /// # Safety
 /// The caller provides len writable bytes. Flags can make the reported count
 /// differ from the number of bytes the kernel initializes.
@@ -2336,25 +1376,6 @@ pub(crate) unsafe fn receive_once(
 pub(crate) fn send(socket: &Object, bytes: &[u8], flags: i32) -> Result<usize> {
     let until = deadline(socket);
     retry(until, || send_until(fd(socket), bytes, flags, until)).map_err(errno_error)
-}
-
-/// Send one addressed message, returning EINTR to the caller for signal dispatch.
-pub(crate) fn send_to_until(
-    raw: RawFd,
-    bytes: &[u8],
-    flags: i32,
-    address: &SocketAddress,
-    until: Option<Deadline>,
-) -> io::Result<usize> {
-    #[cfg(not(target_vendor = "apple"))]
-    let flags = flags | libc::MSG_NOSIGNAL;
-    let (addr, len) = address.raw_parts();
-    socket_call_interruptible(raw, libc::POLLOUT, until, || {
-        // SAFETY: the source slice and address live through this synchronous sendto.
-        let count =
-            unsafe { libc::sendto(raw, bytes.as_ptr().cast(), bytes.len(), flags, addr, len) };
-        usize::try_from(count).map_err(|_| io::Error::last_os_error())
-    })
 }
 
 pub(crate) fn send_until(
@@ -2520,65 +1541,9 @@ fn duplicate_fd(raw: RawFd) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(copy) })
 }
 
-/// The kernel socket identity followed by this receiver's descriptor installation.
-pub(crate) type SendfileIdentity = [u8; 24];
-
-pub(crate) fn sendfile_identity(socket: &Object, raw: RawFd) -> Result<SendfileIdentity> {
-    let mut identity = [0; 24];
-    let installation = state(socket, |s| s.installation);
-    identity[16..].copy_from_slice(&installation.to_ne_bytes());
-    #[cfg(target_os = "linux")]
-    get_option_into(raw, libc::SOL_SOCKET, libc::SO_COOKIE, &mut identity[..8])?;
-    #[cfg(not(target_os = "linux"))]
-    {
-        let (device, inode) = socket_file(raw).map_err(errno_error)?;
-        if inode == 0 {
-            return Err(errno_error(io::Error::from_raw_os_error(libc::ENOTSUP)));
-        }
-        identity[..8].copy_from_slice(&(device as u64).to_ne_bytes());
-        identity[8..16].copy_from_slice(&(inode as u64).to_ne_bytes());
-    }
-    Ok(identity)
-}
-
-pub(crate) fn check_sendfile_owner(
-    socket: &Object,
-    raw: RawFd,
-    expected: &SendfileIdentity,
-) -> Result<()> {
-    if raw < 0 || &sendfile_identity(socket, raw)? != expected {
-        return Err(errno_error(io::Error::from_raw_os_error(libc::EBADF)));
-    }
-    Ok(())
-}
-
-/// Keep the checked description live only inside one kernel call. Drop it before dispatching signals.
-pub(crate) fn sendfile_destination(
-    socket: &Object,
-    expected: &SendfileIdentity,
-) -> Result<OwnedFd> {
-    let owned = duplicate_fd(fd(socket)).map_err(errno_error)?;
-    check_sendfile_owner(socket, owned.as_raw_fd(), expected)?;
-    Ok(owned)
-}
-
-/// Borrow the current socket, or pin the initiating description for this single write attempt.
-pub(crate) fn with_send_fd<T>(
-    socket: &Object,
-    owner: Option<&SendfileIdentity>,
-    write: impl FnOnce(RawFd) -> Result<T>,
-) -> Result<T> {
-    if let Some(identity) = owner {
-        let output = sendfile_destination(socket, identity)?;
-        write(output.as_raw_fd())
-    } else {
-        write(fd(socket))
-    }
-}
-
 /// Duplicate the descriptor and copy the socket's timeout onto the new owner.
 pub(crate) fn dup(s: &Object) -> Result<crate::ObjectOwner> {
-    let (raw, family, kind, proto) = state(s, |s| (s.transport_fd(), s.family, s.kind, s.proto));
+    let (raw, family, kind, proto) = state(s, |s| (s.fd, s.family, s.kind, s.proto));
     let timeout = get_timeout(s);
     let copy = duplicate_fd(raw).map_err(errno_error)?.into_raw_fd();
     let child = handle(copy, timeout.is_none(), family, kind, proto)?;

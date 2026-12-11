@@ -12,7 +12,6 @@ import tempfile
 import tokenize
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from class_data_sources import write_class_data_sources
 from comprehensions import check_programs
 
 
@@ -62,6 +61,9 @@ INVALID_OBJECT_BASES = {
 
 
 REJECTED = {
+    "missing_method_annotation": CELL.replace("amount: int", "amount"),
+    "untyped_constructor": CELL.replace("def __init__(self, value: int)", "def __init__(self, value)"),
+    "staticmethod": CELL.replace("    def add(", "    @staticmethod\n    def add("),
     "contextlib_dormant_bad_annotation": "from contextlib import ExitStack\ndef dormant():\n    status: int = True\n",
     "contextlib_wrong_instance": "from contextlib import ExitStack\ndef consume(stack: ExitStack): pass\nconsume(True)\n",
     "early_class_alias_default": "class Message: pass\ndef create(factory=Alias): return factory()\nAlias = Message\n",
@@ -207,9 +209,6 @@ Cell(1).copy({"unknown": 2})
 
 
 CHECKED = {
-    "missing_method_annotation": CELL.replace("amount: int", "amount"),
-    "untyped_constructor": CELL.replace("def __init__(self, value: int)", "def __init__(self, value)"),
-    "staticmethod": CELL.replace("    def add(", "    @staticmethod\n    def add("),
     "recursive_method": CELL.replace("return self.value", "return self.add(amount)"),
     "mutual_method_recursion": CELL.replace("return self.value", "return self.other(amount)")
         + "    def other(self, amount: int) -> int:\n        return self.add(amount)\n",
@@ -335,16 +334,11 @@ def main() -> None:
         project = temporary / "project"
         shutil.copytree(FIXTURES, project, ignore=shutil.ignore_patterns("__pycache__"))
         verify_upstream_definitions()
-        class_sources = write_class_data_sources(project, PROJECT / "benchmarks/cpython_stdlib/full")
-        runtime_type_errors = ("inherited_copy_reduction.py", "copy_custom_getstate.py", "abc_meta_with_keywords.py")
-        for relative in ["ownership.py", "record_reuse.py", "record_reuse_list.py", "imported/main.py", "string_literals.py", "constant_strings.py", "reassigned_class_string.py", "class_namespace.py", "factory_identity.py", "factory_default.py", "mutable_class_tuple.py", "nested_class_body.py", "class_data_setup.py", "class_scope_default.py", "string_enum_members.py", "string_enum_storage.py", "ordinary_enums.py", "enum_exhaustion.py", "conditional_lists.py", "conditional_methods/main.py", "uv_variant.py", "fixed_lineage.py", "object_base.py", "super_subclass.py", "local_super_subclass.py", "published_local_class.py", "instance_layout.py", "subclass_guard_fields.py", "property_setters.py", "initializer_hook.py", "constructor_fields.py", "constructor_locals.py", "direct_base_initializer.py", "weak_proxy.py", "shallow_copy_protocol.py", "implicit_copy.py", "plain_shallow_copy.py", *runtime_type_errors, "abstract_context_manager.py", "contextlib_exitstack.py", "abc_metaclass.py", "mapping_abc.py", "mapping_alias.py", "mapping_class_values.py", "collections_storage_bases.py", "local_collections_storage.py", "nested_class_with_type_params.py", "generic_parameter_tuple.py", *class_sources]:
+        sources = sorted(path.name for path in project.glob("*.py") if not path.name.startswith("_"))
+        for relative in [*sources, "imported/main.py"]:
             source = project / relative
             reference = run([python, "-E", str(source)], temporary)
-            if relative in runtime_type_errors:
-                assert reference.returncode == 1 and not reference.stdout, reference
-                assert reference.stderr and reference.stderr.splitlines()[-1].startswith("TypeError:"), reference
-            else:
-                require_success(reference)
+            require_success(reference)
             require_success(run([compiler, "check", str(source)], temporary))
             for level in args.opt_levels:
                 executable = temporary / f"{source.parent.name}-{source.stem}-O{level}"
@@ -353,15 +347,11 @@ def main() -> None:
                 command += build_flags
                 if args.sanitize:
                     command.append("--sanitize")
-                modes = (False, True) if relative == "weak_proxy.py" or relative in runtime_type_errors else (relative == "implicit_copy.py",)
+                modes = (False, True) if relative == "weak_proxy.py" else (relative == "implicit_copy.py",)
                 for reachable in modes:
                     require_success(run(command + (["--reachable-only"] if reachable else []), temporary))
                     actual = run([str(executable)], temporary)
-                    if reference.returncode:
-                        assert actual.returncode == reference.returncode, (relative, level, reachable, actual)
-                        assert actual.stderr.splitlines()[-1:] == reference.stderr.splitlines()[-1:], (actual, reference)
-                    else:
-                        require_success(actual)
+                    require_success(actual)
                     assert actual.stdout == reference.stdout, (relative, level, reachable, actual.stdout, reference.stdout)
                     checks += 1
                 executable.unlink()
@@ -373,7 +363,7 @@ def main() -> None:
             case = temporary / name
             write_files(case, files)
             result = run([compiler, "check", str(case / "main.py")], temporary)
-            assert result.returncode > 0 and result.stderr, (name, result.stdout, result.stderr)
+            assert result.returncode == 1 and result.stderr, (name, result.stdout, result.stderr)
             assert "panicked" not in result.stderr and "AddressSanitizer" not in result.stderr, (name, result.stderr)
             if name in INVALID_OBJECT_BASES:
                 reference = run([python, "-I", str(case / "main.py")], temporary)

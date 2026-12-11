@@ -20,37 +20,6 @@ impl Checker<'_> {
         self.bundled_mock_class(class, "Mock")
     }
 
-    /// Check the argument expressions before selecting the boxed constructor. A
-    /// type error inside an expression is independent of how Mock stores it.
-    pub(super) fn boxed_mock_arguments(&mut self, call: &ast::ExprCall) -> Result<bool, String> {
-        let mut boxed = match &call.arguments.args[..] {
-            [] => false,
-            [spec] => {
-                self.evaluated_argument(spec)?;
-                true
-            }
-            _ => return Ok(false),
-        };
-        for keyword in &call.arguments.keywords {
-            match keyword.arg.as_deref() {
-                Some("name") => {
-                    self.expr_expected(&keyword.value, self.types.optional(Type::Str))?;
-                }
-                Some("side_effect") => {
-                    let value = self.evaluated_argument(&keyword.value)?;
-                    boxed |= self
-                        .coerce(value, self.types.optional(Type::Exception), &keyword.value)
-                        .is_err();
-                }
-                _ => {
-                    self.evaluated_argument(&keyword.value)?;
-                    boxed = true;
-                }
-            }
-        }
-        Ok(boxed)
-    }
-
     pub(super) fn native_mock_instance(&self, ty: Type) -> bool {
         matches!(ty, Type::Class(class) if self.native_mock(class))
     }
@@ -97,7 +66,7 @@ impl Checker<'_> {
             name,
             "attach_mock" | "configure_mock" | "mock_calls" | "method_calls" | "assert_has_calls"
         ) {
-            return Err(self.object_runtime_export(&format!("unittest.mock.Mock.{name}"), attr));
+            return Err(self.unsupported_builtin(&format!("unittest.mock.Mock.{name}"), attr));
         }
         // An unimplemented real member must never become a successful child mock.
         if name.starts_with('_')
@@ -138,7 +107,7 @@ impl Checker<'_> {
             value.ty,
             Type::Int | Type::Bool | Type::Str | Type::StrLiteral(_) | Type::Bytes | Type::None
         ) {
-            return Err(self.object_runtime_export("unittest.mock object arguments", node));
+            return Err(self.unsupported_builtin("unittest.mock object arguments", node));
         }
         self.coerce(value, Type::ObjectValue, node)
     }

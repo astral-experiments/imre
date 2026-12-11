@@ -1,7 +1,6 @@
 //! Incremental Zstandard streams. Each object owns one libzstd context.
 use crate::{Error, Kind, Result};
-use zstd_safe::zstd_sys::ZSTD_EndDirective::{ZSTD_e_continue, ZSTD_e_end, ZSTD_e_flush};
-use zstd_safe::{CCtx, CParameter, DCtx, InBuffer, OutBuffer, ResetDirective};
+use zstd_safe::{DCtx, InBuffer, OutBuffer, ResetDirective};
 
 fn zstd_error(operation: &str, code: usize) -> Error {
     Error::new(
@@ -26,92 +25,6 @@ fn output_block(
     let written = out.pos();
     bytes.truncate(start + written);
     Ok((remaining, written == space))
-}
-
-pub(crate) struct Compressor {
-    stream: CCtx<'static>,
-    pub(crate) last_mode: i32,
-}
-
-impl Compressor {
-    pub(super) fn new(level: Option<i32>) -> Result<Self> {
-        let mut stream = CCtx::try_create()
-            .ok_or_else(|| Error::new(Kind::ZstdError, "Unable to create ZSTD_CCtx instance."))?;
-        if let Some(level) = level {
-            let min = zstd_safe::min_c_level();
-            let max = zstd_safe::max_c_level();
-            if !(min..=max).contains(&level) {
-                return Err(Error::new(
-                    Kind::ValueError,
-                    format!("illegal compression level {level}; the valid range is [{min}, {max}]"),
-                ));
-            }
-            stream
-                .set_parameter(CParameter::CompressionLevel(level))
-                .map_err(|e| zstd_error("Unable to set compression level", e))?;
-        }
-        Ok(Self {
-            stream,
-            last_mode: 2,
-        })
-    }
-
-    pub(super) fn set_pledged_input_size(&mut self, size: Option<u64>) -> Result<()> {
-        if size.is_some_and(|n| n >= zstd_safe::CONTENTSIZE_ERROR) {
-            return Err(Error::new(
-                Kind::ValueError,
-                format!(
-                    "size argument should be a positive int less than {}",
-                    zstd_safe::CONTENTSIZE_ERROR
-                ),
-            ));
-        }
-        if self.last_mode != 2 {
-            return Err(Error::new(
-                Kind::ValueError,
-                "set_pledged_input_size() method must be called when last_mode == FLUSH_FRAME",
-            ));
-        }
-        self.stream
-            .set_pledged_src_size(size)
-            .map_err(|e| zstd_error("Unable to set pledged uncompressed content size", e))?;
-        Ok(())
-    }
-
-    pub(super) fn compress(&mut self, data: &[u8], mode: i32) -> Result<Vec<u8>> {
-        let directive = match mode {
-            0 => ZSTD_e_continue,
-            1 => ZSTD_e_flush,
-            2 => ZSTD_e_end,
-            _ => {
-                return Err(Error::new(
-                    Kind::ValueError,
-                    "mode argument wrong value, it should be one of ZstdCompressor.CONTINUE, ZstdCompressor.FLUSH_BLOCK, ZstdCompressor.FLUSH_FRAME.",
-                ));
-            }
-        };
-        let mut input = InBuffer { src: data, pos: 0 };
-        let mut bytes = Vec::new();
-        loop {
-            let step = output_block(&mut bytes, usize::MAX, |out| {
-                self.stream
-                    .compress_stream2(out, &mut input, directive)
-                    .map_err(|e| zstd_error("Unable to compress Zstandard data", e))
-            });
-            match step {
-                Ok((0, _)) if input.pos == data.len() => {
-                    self.last_mode = mode;
-                    return Ok(bytes);
-                }
-                Ok(_) => (),
-                Err(err) => {
-                    let _ = self.stream.reset(ResetDirective::SessionOnly);
-                    self.last_mode = 2;
-                    return Err(err);
-                }
-            }
-        }
-    }
 }
 
 pub(crate) struct Decompressor {
@@ -188,12 +101,5 @@ impl Decompressor {
                 return Ok(bytes);
             }
         }
-    }
-
-    pub(super) fn take_unused_data(&mut self) -> Vec<u8> {
-        debug_assert!(self.eof);
-        self.pending.drain(..self.offset);
-        self.offset = 0;
-        std::mem::take(&mut self.pending)
     }
 }

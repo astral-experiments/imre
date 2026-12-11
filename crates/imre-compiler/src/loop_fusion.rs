@@ -308,9 +308,6 @@ fn loop_prefix(
 
 /// A callback could observe intermediate ownership while a producer is rescheduled.
 fn observable_consumer(expr: &Expr) -> bool {
-    if expr.uses_python_unary_protocol() {
-        return true;
-    }
     if matches!(expr.kind, ExprKind::Binary(Binary::Add, ..)) {
         // A list copy can allocate and optional string addition can raise before
         // the following iteration. Keep those effects in the original loop.

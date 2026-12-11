@@ -131,25 +131,6 @@ impl GzipDecoder {
         self.member.position
     }
 
-    /// A rewind keeps the last header time until another complete header is read.
-    pub(crate) fn rewind(&mut self) {
-        self.unread = 0..0;
-        self.member.position = 0;
-        self.member.decoder.reset(false);
-        self.member.crc.reset();
-        self.member.phase = Phase::Header;
-    }
-
-    /// Decode from the caller's current position without retaining its transport.
-    pub(crate) fn read(
-        &mut self,
-        source: &mut impl Read,
-        out: &mut [MaybeUninit<u8>],
-        on_header: &dyn Fn(u32),
-    ) -> io::Result<usize> {
-        self.decode(source, out, true, on_header)
-    }
-
     pub(super) fn read_file(
         &mut self,
         source: &mut impl Read,

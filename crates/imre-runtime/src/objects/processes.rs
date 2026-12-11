@@ -34,7 +34,7 @@ mod popen;
 mod preexec;
 mod shell_output;
 pub(super) use asynchronous::AsyncProcess;
-pub(crate) use popen::{BoxedPipe, BoxedPopen, BoxedPreparation, ForkExec, PreExec};
+pub(crate) use popen::ForkExec;
 pub(super) use popen::{Popen, retain_live_owner};
 
 #[cfg(target_os = "linux")]
@@ -255,96 +255,6 @@ impl CStrings {
         pointers.extend(strings.iter().map(|value| value.as_ptr()));
         pointers.push(std::ptr::null());
         Ok(Self { strings, pointers })
-    }
-
-    /// Spawn a waitable child, optionally searching the parent's PATH for the executable.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn spawn(
-        &self,
-        executable: &CStr,
-        search_path: bool,
-        environment: Option<&Self>,
-        actions: Option<&libc::posix_spawn_file_actions_t>,
-        attributes: &libc::posix_spawnattr_t,
-    ) -> io::Result<libc::pid_t> {
-        let launch = if search_path {
-            libc::posix_spawnp
-        } else {
-            libc::posix_spawn
-        };
-        let _guard = ENVIRONMENT.lock().unwrap();
-        let envp = environment.map_or_else(native_environ, |env| env.pointers.as_ptr());
-        let mut pid = 0;
-        // SAFETY: libc only reads these live, terminated argv/envp arrays and the
-        // caller's initialized actions and attributes. The lock also protects PATH
-        // lookup by posix_spawnp when the child has an explicit environment.
-        let result = unsafe {
-            launch(
-                &mut pid,
-                executable.as_ptr(),
-                actions.map_or(std::ptr::null(), std::ptr::from_ref),
-                attributes,
-                self.pointers.as_ptr().cast(),
-                envp.cast(),
-            )
-        };
-        if result == 0 {
-            Ok(pid)
-        } else {
-            Err(io::Error::from_raw_os_error(result))
-        }
-    }
-
-    /// Replace the process with its current environment, returning the errno on failure.
-    pub(crate) fn execv(&self, executable: &CStr) -> Error {
-        let _guard = ENVIRONMENT.lock().unwrap();
-        // SAFETY: the path and all argv entries remain live and NUL-terminated,
-        // and the environment lock excludes runtime changes to libc's environ.
-        unsafe { libc::execv(executable.as_ptr(), self.pointers.as_ptr()) };
-        super::errno_error(io::Error::last_os_error())
-    }
-
-    /// Replace the process using the supplied environment. Success never returns.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn execve(&self, executable: &CStr, env: &Self) -> io::Error {
-        // SAFETY: the pathname and both terminated pointer arrays are live for the call.
-        unsafe {
-            libc::execve(
-                executable.as_ptr(),
-                self.pointers.as_ptr(),
-                env.pointers.as_ptr(),
-            )
-        };
-        io::Error::last_os_error()
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn fexecve(&self, fd: RawFd, env: &Self) -> io::Error {
-        // SAFETY: both terminated arrays remain live and fexecve checks the supplied fd.
-        unsafe { libc::fexecve(fd, self.pointers.as_ptr(), env.pointers.as_ptr()) };
-        io::Error::last_os_error()
-    }
-
-    /// Fork with the inherited environment and descriptors; failed execs exit with 127.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn fork_execv(command: Option<(&CStr, &Self)>) -> Result<libc::pid_t> {
-        let image = command.map(|(path, argv)| (path.as_ptr(), argv.pointers.as_ptr()));
-        let _guard = ENVIRONMENT.lock().unwrap();
-        // SAFETY: the environment lock excludes concurrent changes at fork. The
-        // child only calls async-signal-safe functions on the inherited C arrays
-        // and never returns to Rust to drop the guard or the arrays' owners.
-        unsafe {
-            match libc::fork() {
-                0 => {
-                    if let Some((path, argv)) = image {
-                        libc::execv(path, argv);
-                    }
-                    libc::_exit(127)
-                }
-                -1 => Err(super::errno_error(io::Error::last_os_error())),
-                pid => Ok(pid),
-            }
-        }
     }
 
     fn from_environment(env: StringPairs) -> Result<Self> {

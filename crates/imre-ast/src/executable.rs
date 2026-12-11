@@ -1,7 +1,7 @@
 //! Binding restrictions checked when a parsed Python module becomes executable.
 mod mapping_keys;
 
-use indexmap::IndexMap;
+use indexmap::IndexSet;
 use num_bigint::BigInt;
 use ruff_python_ast::{
     self as ast,
@@ -120,13 +120,12 @@ impl From<String> for PatternMessage {
         Self::Syntax(s)
     }
 }
-type Names<'a> = IndexMap<&'a str, &'a str>;
+type Names<'a> = IndexSet<&'a str>;
 
 /// Check captures in store order, comparing private names as written even
 /// when two spellings have the same storage name.
 struct CapturePlan<'a> {
-    spellings: Option<&'a crate::Names>,
-    source: Option<&'a str>,
+    source: &'a str,
 }
 
 pub fn case_bindings<'a>(
@@ -134,32 +133,13 @@ pub fn case_bindings<'a>(
     source: &'a str,
     has_next: bool,
 ) -> Result<impl Iterator<Item = &'a str>, BindingError> {
-    let plan = CapturePlan {
-        spellings: None,
-        source: Some(source),
-    };
-    Ok(plan.case(case, has_next)?.into_keys())
-}
-
-pub fn source_case_bindings<'a>(
-    case: &'a ast::MatchCase,
-    has_next: bool,
-    spellings: Option<&'a crate::Names>,
-) -> Result<Vec<String>, BindingError> {
-    let plan = CapturePlan {
-        spellings,
-        source: None,
-    };
-    Ok(plan
-        .case(case, has_next)?
-        .into_values()
-        .map(str::to_owned)
-        .collect())
+    let plan = CapturePlan { source };
+    Ok(plan.case(case, has_next)?.into_iter())
 }
 
 impl<'a> CapturePlan<'a> {
     fn case(&self, case: &'a ast::MatchCase, has_next: bool) -> Result<Names<'a>, BindingError> {
-        let mut names = IndexMap::new();
+        let mut names = Names::new();
         self.collect(&case.pattern, case.guard.is_some() || !has_next, &mut names)?;
         Ok(names)
     }
@@ -170,8 +150,8 @@ impl<'a> CapturePlan<'a> {
         allow_irrefutable: bool,
         names: &mut Names<'a>,
     ) -> Result<(), BindingError> {
-        let store = |names: &mut Names<'a>, name: &'a str, storage: &'a str| {
-            if names.insert(name, storage).is_none() {
+        let store = |names: &mut Names<'a>, name: &'a str| {
+            if names.insert(name) {
                 Ok(())
             } else {
                 Err((
@@ -206,7 +186,7 @@ impl<'a> CapturePlan<'a> {
                     )?;
                     if let Some(expected) = &first {
                         if next.len() != expected.len()
-                            || !expected.keys().all(|name| next.contains_key(name))
+                            || !expected.iter().all(|name| next.contains(name))
                         {
                             return Err((
                                 or.range(),
@@ -219,8 +199,8 @@ impl<'a> CapturePlan<'a> {
                         first = Some(next);
                     }
                 }
-                for (name, storage) in first.into_iter().flatten() {
-                    store(names, name, storage)?;
+                for name in first.into_iter().flatten() {
+                    store(names, name)?;
                 }
             }
             ast::Pattern::MatchSequence(p) => {
@@ -242,9 +222,7 @@ impl<'a> CapturePlan<'a> {
                 }
             }
             ast::Pattern::MatchMapping(p) => {
-                if let Some(source) = self.source {
-                    mapping_keys::check(p, source)?;
-                }
+                mapping_keys::check(p, self.source)?;
                 for child in &p.patterns {
                     self.collect(child, true, names)?;
                 }
@@ -274,19 +252,14 @@ impl<'a> CapturePlan<'a> {
                 }
             }
             ast::Pattern::MatchValue(value) => {
-                if let Some(source) = self.source
-                    && let Some(reason) = value_pattern_error(&value.value, source)
-                {
+                if let Some(reason) = value_pattern_error(&value.value, self.source) {
                     return Err((value.value.range(), reason.to_owned().into()));
                 }
             }
             ast::Pattern::MatchSingleton(_) | ast::Pattern::MatchStar(_) => {}
         }
         if let Some(id) = capture_name(pattern) {
-            let spelling = self
-                .spellings
-                .map_or(id.as_str(), |names| names.definition(id));
-            store(names, spelling, id.as_str())?;
+            store(names, id.as_str())?;
         }
         Ok(())
     }
@@ -740,7 +713,13 @@ mod tests {
             unreachable!()
         };
         assert_eq!(
-            source_case_bindings(&stmt.cases[0], false, None).unwrap(),
+            case_bindings(
+                &stmt.cases[0],
+                "match []:\n case [a, b] | [b, a]: pass\n",
+                false
+            )
+            .unwrap()
+            .collect::<Vec<_>>(),
             ["a", "b"]
         );
     }

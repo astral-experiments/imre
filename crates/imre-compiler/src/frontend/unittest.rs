@@ -739,15 +739,11 @@ impl Checker<'_> {
         let expected = self.unittest_expected(&args[0], &mut body, this)?;
         let mut locals = Vec::new();
         let live_callback = |checker: &mut Self, ty| -> Result<Option<Expr>, String> {
-            if ty != Type::PythonObject {
+            if ty != Type::Unrepresented {
                 return Ok(None);
             }
-            checker.require_registered_operation(&args[1])?;
-            if let Some(result) = checker.discarded_call(Type::None) {
-                // The registered body binds the original assertion and invokes its captured callback.
-                checker.check_discarded_arguments(call, 2)?;
-                return Ok(Some(result));
-            }
+            checker.defer_layout_error(&args[1]);
+
             Ok(None)
         };
         let checked = (|| {

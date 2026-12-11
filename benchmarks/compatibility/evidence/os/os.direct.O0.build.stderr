@@ -1,2 +1,0 @@
- Compiling /workspace/scratch/imre-cpython-test-fixtures/Lib/test/test_os.py (-O0)
-/workspace/scratch/imre-cpython-test-fixtures/Lib/test/test_os.py:1116:1: Imre: imports must precede executable module statements

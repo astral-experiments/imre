@@ -17,16 +17,12 @@ struct ModuleSlot {
 pub(super) struct ModuleValues {
     /// A reached initializer may still be waiting for a callee during this inference round.
     waiting: RefCell<HashMap<DefinitionId, Failure>>,
-    pub(super) registered_initializers: bool,
-    /// A concrete source read supplies the registered function's ordinary Python binding.
     pub(super) missing_bindings: RefCell<std::collections::BTreeMap<usize, Diagnostic>>,
     pub(super) class_data: RefCell<class_data::Storage>,
     /// The current body or initializer used a return that can still change this round.
     pub(super) provisional_return: Cell<bool>,
     definitions: RefCell<HashMap<(DefinitionId, usize), ModuleSlot>>,
     container_origins: RefCell<HashMap<usize, ValueSource>>,
-    /// Readers of an inferred cell must agree on its layout across functions.
-    object_cells: Rc<RefCell<HashSet<DefinitionId>>>,
     class_slots: RefCell<HashMap<(DefinitionId, usize), usize>>,
     pub(super) unittest_skips: RefCell<HashMap<(DefinitionId, usize), (usize, usize)>>,
     literal_tuples: RefCell<HashMap<ClassLiteral, usize>>,
@@ -37,17 +33,6 @@ pub(super) struct ModuleValues {
 }
 
 impl ModuleValues {
-    pub(super) fn for_initializers(
-        registered_initializers: bool,
-        inference: &inference::Inference,
-    ) -> Self {
-        Self {
-            registered_initializers,
-            object_cells: Rc::clone(&inference.object_cells),
-            ..Self::default()
-        }
-    }
-
     /// Each declaration owns a single tuple for its entire class lifetime,
     /// including references through aliases and subclasses.
     fn initialize_class_tuples(
@@ -297,10 +282,6 @@ impl Checker<'_> {
                 .rebound_values
                 .contains(&definition.statement)
         {
-            if self.globals.object_cells.borrow().contains(&definition) {
-                self.require_registered_operation(at)?;
-                return Ok(Expr::unrepresented());
-            }
             return Ok(Expr {
                 ty: self.types.element(storage.ty).expect("module cell"),
                 kind: ExprKind::Builtin(Builtin::ListGet(None), vec![storage, Expr::integer(0)]),
@@ -483,31 +464,17 @@ impl Checker<'_> {
         let storage = self.globals.slot_value(slot);
         let ty = self.types.element(storage.ty).expect("module cell");
         let value = match statement {
-            ast::Stmt::Assign(assign) => self.assignment_rhs(
-                &assign.targets[0],
-                &assign.value,
-                (ty, None),
-                ResultUse::Fixed,
-            )?,
+            ast::Stmt::Assign(assign) => {
+                self.assignment_rhs(&assign.targets[0], &assign.value, (ty, None))?
+            }
             _ => {
                 let value = self.module_assignment(statement)?;
                 self.coerce(value, ty, statement)?
             }
         };
-        // A widened destination keeps the unrepresented object type instead
-        // of the initializer's type. Revisit readers checked before this write.
-        if value.ty == Type::PythonObject
-            && value.is_unrepresented()
-            && value.ty != ty
-            && let ast::Stmt::Assign(assign) = statement
-            && self
-                .graph
-                .session
-                .inferred_name_store(self.module, &assign.targets[0])
-            && self.globals.object_cells.borrow_mut().insert(first)
-            && let Some(inference) = self.inference
-        {
-            inference.layout_changed();
+        if value.ty == Type::Unrepresented {
+            return Err(self.classified_error(Kind::UnsupportedRepresentation,statement,
+                "module variables need a consistent type across assignments. Use separate variables for different types"));
         }
         Ok(Statement::assign_item(storage, Expr::integer(0), value))
     }
@@ -659,7 +626,7 @@ impl Checker<'_> {
                     .session
                     .unannotated_module_store(self.module, target)
             {
-                return Err(self.scoped_builtin_error("module callable storage", statement));
+                return Err(self.unsupported_builtin("module callable storage", statement));
             }
             return Err(error(
                 self.source,
@@ -737,7 +704,6 @@ impl Checker<'_> {
         if let Some(groups) = self.globals.regex_groups(&value) {
             self.globals.regex_globals.borrow_mut().insert(slot, groups);
         }
-        // The RHS can request the Python frame while establishing this slot's type.
         if let Some(body) = body
             && self.unrepresented.get_mut().is_none()
         {
@@ -807,66 +773,11 @@ pub(super) struct Initialization {
 pub(super) struct InitializationOrder {
     pub module: ModuleId,
     checkpoints: Vec<Checkpoint>,
-    pub(super) source: Option<Box<FixedBodySource>>,
 }
 
 impl Initialization {
     /// Infers values in execution order while deferring callable body checks.
     pub fn lower(
-        checker: Checker<'_>,
-        available: &mut HashSet<DefinitionId>,
-        range: Range<usize>,
-        output: Option<&mut Vec<Self>>,
-    ) -> Result<(), String> {
-        let graph = checker.graph;
-        if !graph.modules[checker.module].initializer_only {
-            return Self::lower_body(checker, available, range, output);
-        }
-        let module = checker.module;
-        let mut output = output;
-        let (result, deferred, _) = graph.isolate_object_requests(|| {
-            Self::lower_body(checker, available, range, output.as_deref_mut())
-        });
-        // An external provider's own annotations constrain its fixed layout.
-        // If that layout fails, Python can execute the provider once the
-        // application has passed its own source checks.
-        let provider_layout = !graph.modules[module].is_program_source()
-            && matches!(&result, Err(Failure::Diagnostic(d))
-                if d.kind == Kind::ExactType && d.operand_declaration().is_none());
-        match result {
-            Err(reason) if reason.is_object() || provider_layout => {
-                graph.register_import_effects.set(true);
-                // Helpers were numbered after the initializers. Reserve this
-                // slot for placement, with no native source to publish.
-                if let Some(output) = output {
-                    output.push(Self {
-                        order: InitializationOrder {
-                            module,
-                            checkpoints: Vec::new(),
-                            source: None,
-                        },
-                        function: ir::Function {
-                            params: Vec::new(),
-                            returns: Type::None,
-                            locals: Vec::new(),
-                            body: Vec::new(),
-                        },
-                        calls: HashSet::new(),
-                    });
-                }
-            }
-            result => result?,
-        }
-        if let Some(reason) = deferred {
-            if !reason.kind.is_object() {
-                return Err(reason.into());
-            }
-            graph.register_import_effects.set(true);
-        }
-        Ok(())
-    }
-
-    fn lower_body(
         mut checker: Checker<'_>,
         available: &mut HashSet<DefinitionId>,
         range: Range<usize>,
@@ -878,14 +789,6 @@ impl Initialization {
         let mut checkpoints = output.as_ref().map(|_| Vec::new());
         let mut pending = None;
         let complete = range.end == module.parsed.syntax().body.len();
-        let tail = (complete
-            && output.is_some()
-            && checker.graph.registered_startup
-            && checker.module != checker.graph.entry
-            && !module.bundled
-            && module.archive.is_none())
-        .then(|| module.executable_suffix())
-        .flatten();
         for index in range {
             checker.globals.provisional_return.set(false);
             // A refused region cannot publish a fixed initializer. Continue checking
@@ -894,16 +797,6 @@ impl Initialization {
                 checkpoints = None;
             }
             let emit = checkpoints.is_some();
-            // A placed tail must account for the entire native segment. Declarations
-            // and imports still run in the receiving Python namespace.
-            if emit
-                && body.is_empty()
-                && let Some((prefix, tail)) = tail
-                && index == prefix.len()
-            {
-                checker.fixed_sites = Some(fixed_body_source::SourceSites::default());
-                body.reserve(tail.len() + 2 * prefix.len());
-            }
             if !emit {
                 body.clear();
             }
@@ -945,13 +838,7 @@ impl Initialization {
             {
                 available.insert(definition);
             }
-            if let Some(site) = module.registered_imports.get(&index) {
-                if module.unread_imports.contains(&statement.range()) {
-                    checker.graph.register_import_effects.set(true);
-                } else {
-                    checker.require_registered_operation(site)?;
-                }
-            }
+
             match statement {
                 ast::Stmt::ClassDef(_) => {
                     let declarations = &checker.classes.declarations;
@@ -968,43 +855,12 @@ impl Initialization {
                             emit.then_some(&mut body),
                             checkpoints.as_mut(),
                         )?;
-                    } else if declarations.registered_classes.contains(&definition) {
-                        checker.require_registered_representation(|| {
-                            if let Some(&(base, name)) = declarations.scoped_bases.get(&definition)
-                            {
-                                checker.classified_error(
-                                    Kind::RegisteredClassDefinition,
-                                    base,
-                                    &format!("{name} requires object lowering"),
-                                )
-                            } else {
-                                checker.classified_error(
-                                    Kind::RegisteredClassDefinition,
-                                    statement,
-                                    "operation requires its compiled object representation",
-                                )
-                            }
-                        })?;
                     }
                     available.insert(definition);
                     continue;
                 }
                 ast::Stmt::FunctionDef(function) => {
                     available.insert(definition);
-                    if let Some(signature) = checker.functions.get(&definition) {
-                        for (source, layout) in function
-                            .parameters
-                            .iter_non_variadic_params()
-                            .zip(&signature.params)
-                        {
-                            if let Some(default) = source.default.as_deref()
-                                && layout.has_python_default()
-                            {
-                                checker.typed_expr(default)?;
-                                checker.require_registered_operation(default)?;
-                            }
-                        }
-                    }
                     if let Some(first) = module.function_binding(checker.module, function) {
                         let Some(signature) = checker.functions.get(&definition) else {
                             continue;
@@ -1118,34 +974,26 @@ impl Initialization {
                             .insert(definition, wait.clone());
                         pending.get_or_insert(wait);
                     }
-                    // The binding exists even when its initializer needs Python storage.
+                    // Leave a placeholder while checking later references.
                     // Preserve a real use-before-initialization error for unreached stores.
                     Err(error) if checker.missing_operation(&error) => {
                         if checker.globals.slot(definition, 0).is_none() {
                             let ty = if module.rebound_values.contains(&index) {
-                                checker.types.list(Type::PythonObject)
+                                checker.types.list(Type::Unrepresented)
                             } else {
-                                Type::PythonObject
+                                Type::Unrepresented
                             };
                             for member in 0..captured.map_or(1, Vec::len) {
                                 checker.globals.insert_member(definition, member, ty);
                             }
                         }
                     }
-                    Err(error) if checker.defer_object_error(&error) => continue,
                     Err(error) => {
-                        return Err(
-                            error.in_entry_statement(checker.ordinary_entry(), statement.start())
-                        );
+                        return Err(error);
                     }
                 }
             } else {
-                let parent = checker
-                    .fixed_sites
-                    .as_mut()
-                    .and_then(|sites| sites.enter(statement.range()));
-                let falls_through = checker.statement(statement, Some(&mut body), None)?;
-                checker.leave_fixed_site(parent);
+                let falls_through = checker.statement(statement, Some(&mut body))?;
                 // An imported module's __main__ block must type-check, but it
                 // cannot read definitions that are still being initialized.
                 if checker.module != checker.graph.entry
@@ -1157,9 +1005,6 @@ impl Initialization {
                     continue;
                 }
                 checker.reachable &= falls_through;
-            }
-            if checker.fault_enabled() && body.len() > start {
-                body.insert(start, checker.fault_line(statement));
             }
             Checkpoint::record(
                 checkpoints.as_mut(),
@@ -1182,19 +1027,6 @@ impl Initialization {
                 order: InitializationOrder {
                     module: checker.module,
                     checkpoints,
-                    source: checker.fixed_sites.take().and_then(|sites| {
-                        let (_, tail) = tail?;
-                        sites
-                            .finish(
-                                tail.len(),
-                                &body,
-                                checker.names,
-                                &checker.locals,
-                                None,
-                                FrameArguments::Python,
-                            )
-                            .map(Box::new)
-                    }),
                 },
                 function: ir::Function {
                     params: Vec::new(),

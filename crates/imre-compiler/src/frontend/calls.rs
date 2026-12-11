@@ -179,31 +179,6 @@ pub(crate) fn missing_required_argument(
     Diagnostic::at(source, call, format!("missing required argument {name:?}"))
 }
 
-/// Return the supplied operands only when all required formals bind.
-pub(crate) fn fixed_call_arguments<'a>(
-    call: &'a ast::ExprCall,
-    parameters: &'a ast::Parameters,
-) -> Option<Vec<SourceArgument<'a>>> {
-    bind_source_arguments(call, parameters)?.complete()
-}
-
-/// Bind the written operands of a proved declaration before checking its omitted formals.
-pub(crate) fn bind_source_arguments<'a>(
-    call: &'a ast::ExprCall,
-    parameters: &'a ast::Parameters,
-) -> Option<FixedArguments<SourceArgument<'a>, &'a ast::ParameterWithDefault>> {
-    bind_source_arguments_after(call, parameters, 0)
-}
-
-/// Bind the written arguments of an already-bound method after its receiver formal.
-pub(crate) fn fixed_bound_call_arguments<'a>(
-    call: &'a ast::ExprCall,
-    parameters: &'a ast::Parameters,
-) -> Option<Vec<SourceArgument<'a>>> {
-    parameters.iter_non_variadic_params().next()?;
-    bind_source_arguments_after(call, parameters, 1)?.complete()
-}
-
 /// Bind fixed source operands after any formal supplied by the callable itself.
 fn bind_source_arguments_after<'a>(
     call: &'a ast::ExprCall,
@@ -313,30 +288,6 @@ fn supplied_fixed_parameters<'a, P, T, M>(
     Some(FixedArguments { supplied, missing })
 }
 
-/// Map written keyword operands to their checked parameters. Positional calls use their source indices.
-pub(super) fn checked_parameter_indices(
-    call: &ast::ExprCall,
-    parameters: &[Parameter],
-) -> Option<Vec<usize>> {
-    if has_unpacking(call) {
-        return None;
-    }
-    if call.arguments.keywords.is_empty() {
-        let (written, omitted) = parameters.split_at_checked(call.arguments.len())?;
-        return (written.iter().all(|p| p.kind.accepts_positional())
-            && omitted.iter().all(|p| p.default.is_some()))
-        .then(Vec::new);
-    }
-    supplied_fixed_parameters(
-        call.arguments.iter_source_order().map(fixed_operand),
-        parameters,
-        |p| (p.name.as_str(), p.kind),
-        |p| p.default.is_none().then_some(()),
-        |index, _| index,
-    )?
-    .complete()
-}
-
 /// A builtin parameter that accepts either a positional or a keyword argument.
 pub(super) fn parameter(name: &str, ty: Type, default: Option<Expr>) -> Parameter {
     ParameterKind::PositionalOrKeyword.parameter(name, ty, default)
@@ -349,12 +300,6 @@ pub(super) struct Parameter {
     pub kind: ParameterKind,
     pub default: Option<Expr>,
     pub sign_only: bool,
-}
-
-impl Parameter {
-    pub(super) fn has_python_default(&self) -> bool {
-        self.default.as_ref().is_some_and(Expr::is_unrepresented)
-    }
 }
 
 /// A source call binds the declaration's parameters after any bound receiver.
@@ -420,7 +365,7 @@ pub(crate) fn scalar_literal(
     expression: &ast::Expr,
     source: &str,
 ) -> std::result::Result<Expr, String> {
-    if let Some(literal) = literals::signed_number(expression, |ty| ty != Type::PythonObject) {
+    if let Some(literal) = literals::signed_number(expression, |ty| ty != Type::Unrepresented) {
         return Ok(literal);
     }
     literals::unsigned_scalar(expression, source)?.ok_or_else(|| {
@@ -644,38 +589,6 @@ pub(super) fn reject_unpacking(call: &ast::ExprCall, source: &str) -> Result<(),
 }
 
 impl Checker<'_> {
-    /// Preserve the live lookup and eager arguments when a checked operand prevents
-    /// an otherwise unsupported method invocation from reaching its binder.
-    pub(super) fn unsupported_method_call(
-        &mut self,
-        call: &ast::ExprCall,
-        method: &ast::ExprAttribute,
-        receiver: Expr,
-        diagnostic: &str,
-    ) -> Result<Expr, String> {
-        let operands = self.graph.session.operand_types(self.module);
-        if !call.arguments.is_empty()
-            && operands.is_bound_method(&call.func)
-            && let Some(returns) = operands.stopped_call_result(call)
-        {
-            let mut stopped = false;
-            let args = registered::values::call_arguments(call, |arg| {
-                self.expr(arg)
-                    .inspect(|value| stopped |= self.terminating_operand(value))
-            });
-            if stopped {
-                return self.registered_method_call_with_values(
-                    call,
-                    method,
-                    receiver,
-                    returns,
-                    Some(args?),
-                );
-            }
-        }
-        Err(error(self.source, call, diagnostic))
-    }
-
     /// Format an unexpected keyword using the runtime's CPython spelling rules.
     pub(super) fn keyword_error_message(
         &self,
@@ -946,19 +859,6 @@ impl Checker<'_> {
             .iter()
             .position(|p| p.kind == ParameterKind::Variadic);
         if pack.is_none() && rest.is_none() && !has_unpacking(call) {
-            let mut written = (offset == 1
-                && self.settled_attributes.is_some()
-                && self.fixed_sites.as_ref().is_some_and(|sites| {
-                    sites.inside_site(call.range())
-                        || call.arguments.len() < params.len()
-                            && sites.site_at(call.range()).is_some()
-                })
-                && matches!(&values[0].kind, ExprKind::Local(_))
-                && call
-                    .func
-                    .as_attribute_expr()
-                    .is_some_and(|field| field.value.is_name_expr()))
-            .then(Vec::new);
             let source = self.source;
             let order = bind_fixed(
                 call.arguments.iter_source_order().map(fixed_operand),
@@ -966,18 +866,7 @@ impl Checker<'_> {
                 |p| (&p.name, p.kind),
                 offset,
                 |index, supplied| {
-                    let mut value = check(self, index, Supplied::Source(supplied))?;
-                    if let Some(args) = &mut written {
-                        if let Some(arg) = self
-                            .fixed_sites
-                            .as_ref()
-                            .and_then(|sites| sites.written_literal(supplied, &mut value))
-                        {
-                            args.push(arg);
-                        } else {
-                            written = None;
-                        }
-                    }
+                    let value = check(self, index, Supplied::Source(supplied))?;
                     if let Some(returns) = stop_return
                         && self.terminating_operand(&value)
                     {
@@ -1010,18 +899,7 @@ impl Checker<'_> {
                 ControlFlow::Continue(order) => order,
                 ControlFlow::Break(stop) => return Ok(ControlFlow::Break(stop)),
             };
-            if let Some(written) = written
-                && let Some(sites) = &mut self.fixed_sites
-                && let std::collections::hash_map::Entry::Vacant(site) =
-                    sites.attributes.entry(call.range())
-                && let Some(method) =
-                    registered::values::CheckedCall::method(call, &mut values[0], written)
-            {
-                site.insert(FixedAttribute::CallValue {
-                    checked: Box::new(method),
-                    placed: false,
-                });
-            }
+
             return self.complete_call_arguments(call, params, values, order, default_owner);
         }
         let mut order = vec![usize::MAX; params.len() + offset];
@@ -1507,7 +1385,7 @@ impl Checker<'_> {
         returns: Type,
         mut arguments: ir::CallArgs,
     ) -> Expr {
-        if let Builtin::Process(op, ir::ProcessSite::Fixed(origin @ None)) = &mut operation
+        if let Builtin::Process(op, origin @ None) = &mut operation
             && let ir::CallSite::Written(range, callee_end) = arguments.site
             && Builtin::process(*op).contract(&arguments.values).may_raise
         {
@@ -1583,7 +1461,11 @@ mod tests {
             .map(|(p, v)| (p.name().as_str(), v.as_name_expr().unwrap().id.as_str()))
             .collect();
         assert_eq!(names, [("x", "b"), ("y", "c"), ("w", "a"), ("z", "d")]);
-        assert!(fixed_bound_call_arguments(call, &f.parameters).is_none());
+        assert!(
+            bind_source_arguments_after(call, &f.parameters, 1)
+                .and_then(FixedArguments::complete)
+                .is_none()
+        );
     }
 
     #[test]
@@ -1619,36 +1501,6 @@ mod tests {
                 valid,
                 "{args}"
             );
-        }
-    }
-
-    #[test]
-    fn saved_source_display_calls_can_use_the_registered_binder() {
-        let project = tempfile::tempdir().unwrap();
-        let entry = project.path().join("main.py");
-        for decl in [
-            "def g(x: int): return x",
-            "def f(x: int): return x\ng = f",
-            "class C:\n    def f(self, x: int): return x\ng = C().f",
-        ] {
-            for args in ["*(42,)", "**{'x': 42}"] {
-                let source = format!("{decl}\nprint(g({args}))\n");
-                std::fs::write(&entry, &source).unwrap();
-                crate::check_file(&entry, None).unwrap();
-                crate::compile_file(&entry, None, &Default::default()).unwrap();
-                for prefix in ["", "import unittest\n"] {
-                    for invalid in ["True", "'bad'"] {
-                        let bad = format!("{prefix}{}", source.replace("42", invalid));
-                        std::fs::write(&entry, &bad).unwrap();
-                        let error = crate::check_file(&entry, None).expect_err(&bad);
-                        assert!(
-                            error.contains("expected int")
-                                || error.contains("invalid-argument-type"),
-                            "{bad}\n{error}"
-                        );
-                    }
-                }
-            }
         }
     }
 }

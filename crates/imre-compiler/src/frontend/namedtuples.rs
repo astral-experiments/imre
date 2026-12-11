@@ -32,9 +32,10 @@ pub(super) fn collect(graph: &SourceGraph, types: &Types) -> std::result::Result
                 ));
             };
             if !call.arguments.keywords.is_empty() {
-                let error =
-                    fail("namedtuple keyword options require native Python object operations");
-                return Err(error.classified(Kind::ScopedClassLayout));
+                let error = fail(
+                    "these namedtuple options are unsupported. Use a positional name and field list",
+                );
+                return Err(error.classified(Kind::UnsupportedRepresentation));
             }
             let name = name.value.to_string();
             let fields: Vec<String> = if let ast::Expr::StringLiteral(value) = names {
@@ -121,7 +122,7 @@ impl Checker<'_> {
                 ),
             };
             if declared {
-                return Err(self.object_builtin_error("namedtuple._asdict", attribute));
+                return Err(self.unsupported_builtin("namedtuple._asdict", attribute));
             }
         }
         Ok(())

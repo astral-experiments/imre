@@ -120,10 +120,8 @@ pub(super) fn finish(protected: &mut Vec<Statement>, (body, falls): statements::
 /// Return the protected checked suite in the operation just appended.
 fn open(enclosing: &mut Vec<Statement>, region: Statement) -> &mut Vec<Statement> {
     match enclosing.push_mut(region) {
-        Statement::Scope { body, .. }
-        | Statement::Try { body, .. }
-        | Statement::With { body, .. } => body,
-        _ => unreachable!("a checked manager opens a scope, try, or Python protocol region"),
+        Statement::Scope { body, .. } | Statement::Try { body, .. } => body,
+        _ => unreachable!("a checked manager opens a scope or try block"),
     }
 }
 
@@ -148,75 +146,6 @@ pub(super) fn enter_native(
             handlers,
             orelse: Vec::new(),
             finalbody: vec![exit],
-        },
-    )
-}
-
-pub(super) fn python_binding<B: unpacking::PatternBinder>(
-    binder: &mut B,
-    target: &ast::Expr,
-) -> StdResult<ir::ContextBinding, B::Error> {
-    let entered = binder.pattern_hidden(Type::PythonObject);
-    let mut value = binder.pattern_local(entered);
-    // Release the entered container after unpacking, before any individual target can suspend.
-    if pattern_elements(target).is_some() {
-        value = unpacking::take_pattern_temporary(value, entered);
-    }
-    let mut body = Vec::with_capacity(1);
-    unpacking::bind_input(binder, target, value, None, &mut body)?;
-    Ok(ir::ContextBinding {
-        entered,
-        body: vec![Statement::Scope {
-            body,
-            clear: vec![entered],
-        }],
-    })
-}
-
-pub(super) fn enter_python(
-    enclosing: &mut Vec<Statement>,
-    site: ir::ContextSite,
-    manager: Expr,
-    binding: Option<ir::ContextBinding>,
-) -> &mut Vec<Statement> {
-    open(
-        enclosing,
-        Statement::With {
-            manager,
-            site,
-            binding,
-            body: Vec::new(),
-        },
-    )
-}
-
-/// Enter the written Python managers in order and give their innermost region its checked suite.
-pub(super) fn python_with<B: unpacking::PatternBinder>(
-    binder: &mut B,
-    source: &str,
-    stmt: &ast::StmtWith,
-    mut manager: impl FnMut(&mut B, &ast::Expr) -> StdResult<Expr, B::Error>,
-    suite: impl FnOnce(&mut B, &[ast::Stmt], &mut Vec<Statement>) -> StdResult<bool, B::Error>,
-) -> StdResult<statements::Block, B::Error> {
-    with_items(
-        binder,
-        &stmt.items,
-        |scope, item, protected| {
-            let value = manager(scope, &item.context_expr)?;
-            let binding = item
-                .optional_vars
-                .as_deref()
-                .map(|target| python_binding(scope, target))
-                .transpose()?;
-            let site = registered::context_site(source, &item.context_expr, stmt.is_async);
-            Ok(Protected::Continue(enter_python(
-                protected, site, value, binding,
-            )))
-        },
-        |scope, protected| {
-            suite(scope, &stmt.body, protected)?;
-            // A manager can suppress an exception from its protected suite.
-            Ok(true)
         },
     )
 }

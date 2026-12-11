@@ -230,7 +230,7 @@ pub unsafe extern "C" fn imre_email_formatdate(
     local: bool,
     usegmt: bool,
 ) -> *const Str {
-    use boxed::CalendarNumber;
+    use date::CalendarNumber;
     let number = match (kind, word) {
         // Raw binary64 positive zero denotes the epoch. Only optional words use zero for None.
         (0, _) | (3 | 4, 0) => None,
@@ -250,7 +250,7 @@ pub unsafe extern "C" fn imre_email_formatdate(
 }
 
 pub(super) fn formatdate(
-    number: Option<&boxed::CalendarNumber>,
+    number: Option<&date::CalendarNumber>,
     local: bool,
     usegmt: bool,
 ) -> Result<Str, Error> {
@@ -261,8 +261,8 @@ pub(super) fn formatdate(
                 .map_err(|_| timed::overflow())?;
             timestamp(now.as_secs_f64())?
         }
-        Some(boxed::CalendarNumber::Int(n)) => n.to_i64().ok_or_else(timed::overflow)?,
-        Some(boxed::CalendarNumber::Float(n)) => timestamp(*n)?,
+        Some(date::CalendarNumber::Int(n)) => n.to_i64().ok_or_else(timed::overflow)?,
+        Some(date::CalendarNumber::Float(n)) => timestamp(*n)?,
     };
     let utc = timed::civil(sec, true)?;
     let year = i64::from(utc.tm_year) + 1900;

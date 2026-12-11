@@ -993,10 +993,6 @@ impl<'ast> Visitor<'ast> for Uses<'_> {
 }
 
 impl Parsers {
-    pub(super) fn has_fixed_call(&self, module: ModuleId, range: TextRange) -> bool {
-        self.calls.contains_key(&(module, range))
-    }
-
     pub(super) fn namespace(&self, class: usize) -> bool {
         self.namespaces.contains(&class)
     }
@@ -1560,7 +1556,7 @@ impl Checker<'_> {
                     kind: ExprKind::Builtin(Builtin::ArgparseChoiceDigits(*digits), Vec::new()),
                 })),
                 Registration::EvaluatedArguments => {
-                    Err(self.scoped_builtin_error("argparse argument registration", call))
+                    Err(self.unsupported_builtin("argparse argument registration", call))
                 }
             };
         }
@@ -1656,26 +1652,16 @@ impl Checker<'_> {
         let argv_type = self.types.list(Type::Str);
         let params = [
             calls::parameter("args", argv_type, Some(Expr::none())),
-            calls::parameter("namespace", Type::PythonObject, Some(Expr::none())),
+            calls::parameter("namespace", Type::Unrepresented, Some(Expr::none())),
         ];
         let supplied = call
             .arguments
             .find_argument_value("namespace", 1)
             .is_some_and(|value| !value.is_none_literal_expr());
-        let mut supplied_class = None;
+        if supplied {
+            return Err(self.unsupported_builtin("a custom argparse namespace", call));
+        }
         let mut bound = self.arguments_with(call, &params, None, |checker, slot, arg| {
-            if supplied {
-                if slot == 1
-                    && let Some(name) = arg.as_name_expr()
-                    && !checker.names.contains_key(name.id.as_str())
-                    && let Some(class) = checker.class_reference(arg)
-                {
-                    // Actions can write to the class itself. Read that binding in its Python frame.
-                    supplied_class = Some(class);
-                    return Ok(registered::values::name_binding(name.id.clone()));
-                }
-                return checker.expr(arg);
-            }
             if slot == 1 || arg.is_none_literal_expr() {
                 return Ok(Expr::none());
             }
@@ -1693,30 +1679,6 @@ impl Checker<'_> {
             }
             checker.expr_expected(arg, argv_type)
         })?;
-        if supplied {
-            // The collected builder name denotes the real parser in the Python frame.
-            let attribute = call.func.as_attribute_expr().unwrap();
-            let builder = attribute
-                .value
-                .as_name_expr()
-                .expect("collected parser name");
-            let receiver = registered::values::name_binding(builder.id.clone());
-            bound.values.truncate(call.arguments.len());
-            let value = self.registered_method_call_with_values(
-                call,
-                attribute,
-                receiver,
-                Type::PythonObject,
-                Some(bound.values),
-            )?;
-            if let Some(class) = supplied_class {
-                let layouts = std::iter::once(&parser.class).chain(&parser.children);
-                self.module_namespace
-                    .supplied_classes
-                    .extend(layouts.map(|&layout| (class, layout)));
-            }
-            return Ok(Some(value));
-        }
         let argv = bound.values.swap_remove(bound.order[0]);
         let process_argv = argv.ty == Type::None;
         let argv = if process_argv {

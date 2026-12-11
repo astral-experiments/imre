@@ -58,7 +58,7 @@ impl Checker<'_> {
             let value = checker.evaluated_argument(node)?;
             checker
                 .coerce(value, params[index].ty, node)
-                .map_err(|_| checker.object_builtin_error("codec stream writer", node))
+                .map_err(|_| checker.unsupported_builtin("codec stream writer", node))
         })?;
         // The factory protocol declares positional-only parameters. These concrete
         // codecs use the ordinary StreamWriter(stream, errors) initializer.

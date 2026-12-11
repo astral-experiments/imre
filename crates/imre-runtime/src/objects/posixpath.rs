@@ -1,7 +1,7 @@
 //! Raw POSIX spellings. Only ASCII slash and dot are special, including in byte paths.
 
 use crate::StrOwner;
-pub(crate) use imre_ast::posixpath::{normalize, root_length};
+pub(crate) use imre_ast::posixpath::normalize;
 use std::ffi::OsString;
 use std::ops::Range;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};

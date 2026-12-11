@@ -28,23 +28,11 @@ impl Memory {
         }
     }
 
-    pub(crate) fn position(&self) -> u64 {
-        self.position
-    }
-
     pub(crate) fn bytes(&self) -> &[u8] {
         &self.data[..self.size]
     }
 
     // A failed __init__ resets the logical length while prior exports retain their full span.
-    pub(crate) fn reset_position_and_size(&mut self) {
-        self.position = 0;
-        self.size = 0;
-    }
-
-    pub(crate) fn storage(&self) -> &[u8] {
-        &self.data
-    }
 
     pub(crate) fn storage_mut(&mut self) -> Result<&mut Vec<u8>> {
         if crate::BytesOwner::get_mut(&mut self.data).is_none() {
@@ -117,53 +105,6 @@ impl Memory {
             }
         };
         self.seek(at)
-    }
-
-    /// An entire buffer can be shared with getvalue; its caller advances after acquiring the snapshot.
-    pub(crate) fn read_memory_bytes(
-        &mut self,
-        limit: Option<usize>,
-        line: bool,
-    ) -> Result<Option<Bytes>> {
-        let data = self.remaining();
-        let end = limit.unwrap_or(usize::MAX).min(data.len());
-        let end = if line {
-            memchr::memchr(b'\n', &data[..end]).map_or(end, |i| i + 1)
-        } else {
-            end
-        };
-        if self.position == 0 && end == data.len() {
-            Ok(None)
-        } else {
-            self.read(Some(end)).map(Some)
-        }
-    }
-
-    /// Shrink a memory buffer without changing its cursor. Larger sizes leave the contents intact.
-    pub(crate) fn truncate_memory(
-        &mut self,
-        size: Option<i64>,
-        retain_storage: bool,
-    ) -> Result<(u64, bool)> {
-        let size = match size {
-            None => self.position,
-            Some(n) => u64::try_from(n)
-                .map_err(|_| Error::new(Kind::ValueError, format!("negative size value {n}")))?,
-        };
-        let changed = size < self.size as u64;
-        if changed && !retain_storage {
-            let end = size as usize;
-            if let Some(data) = crate::BytesOwner::get_mut(&mut self.data) {
-                data.truncate(end);
-            } else {
-                self.data = crate::BytesOwner::try_new(copied(&self.data[..end])?)
-                    .map_err(|_| Error::allocation())?;
-            }
-        }
-        if changed {
-            self.size = size as usize;
-        }
-        Ok((size, changed))
     }
 }
 

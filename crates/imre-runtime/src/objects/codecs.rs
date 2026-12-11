@@ -34,27 +34,6 @@ impl CodePage {
             encode,
         }
     }
-
-    /// Append mapped code points up to the next byte requiring an error handler.
-    pub(crate) fn decode_prefix(
-        &self,
-        points: &mut Vec<u32>,
-        data: &[u8],
-        offset: usize,
-        surrogateescape: bool,
-    ) -> Result<Option<DecodeIssue>> {
-        points
-            .try_reserve(data.len() - offset)
-            .map_err(|_| Error::allocation())?;
-        for (index, &byte) in data.iter().enumerate().skip(offset) {
-            points.push(match self.decode.decode(byte) {
-                Some(ch) => u32::from(ch),
-                None if surrogateescape && !byte.is_ascii() => 0xdc00 + u32::from(byte),
-                None => return Ok(Some(charmap_issue(index))),
-            });
-        }
-        Ok(None)
-    }
 }
 
 static CP1251: LazyLock<CodePage> = LazyLock::new(|| CodePage::new(4, "cp1251"));
@@ -446,39 +425,6 @@ impl FixedUnicode {
         }
     }
 
-    pub(crate) fn width(self) -> usize {
-        match self {
-            Self::Utf16(_) => 2,
-            Self::Utf32Le | Self::Utf32Be => 4,
-        }
-    }
-
-    pub(crate) fn byte_order(self) -> i32 {
-        match self {
-            Self::Utf16(Utf16Order::Little) | Self::Utf32Le => -1,
-            Self::Utf16(Utf16Order::Big) | Self::Utf32Be => 1,
-        }
-    }
-
-    pub(crate) fn with_order(self, order: i32) -> Self {
-        let order = Utf16Order::from_sign(order);
-        match self {
-            Self::Utf16(_) => Self::Utf16(order),
-            _ if matches!(order, Utf16Order::Little) => Self::Utf32Le,
-            _ => Self::Utf32Be,
-        }
-    }
-
-    pub(crate) fn codec_name(self, signature: bool) -> &'static str {
-        if !signature {
-            return self.name();
-        }
-        match self {
-            Self::Utf16(_) => "utf-16",
-            Self::Utf32Le | Self::Utf32Be => "utf-32",
-        }
-    }
-
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Utf16(order) => order.name(),
@@ -720,45 +666,6 @@ impl Codec {
         } else {
             text
         })
-    }
-
-    /// Decode a POSIX filename with the startup codec and Python's surrogateescape policy.
-    pub(crate) fn decode_filesystem(self, data: &[u8]) -> Result<Vec<u32>> {
-        if let Self::Wide(format) = self {
-            return format.decode_filesystem(data);
-        }
-        if matches!(self, Self::Idna) {
-            return self
-                .decode(data, Some("surrogateescape"))
-                .map(|s| s.chars().map(u32::from).collect());
-        }
-        let mut points = Vec::new();
-        points
-            .try_reserve_exact(data.len())
-            .map_err(|_| Error::allocation())?;
-        if matches!(self, Self::Utf8 { .. }) {
-            points.extend(super::interpreter_stdlib::fsdecode(data));
-            return Ok(points);
-        }
-        if let Self::DoubleByte(format) = self {
-            format.decode_filesystem(data, &mut points);
-            return Ok(points);
-        }
-        if let Self::CodePage(page) = self {
-            if let Some(issue) = page.decode_prefix(&mut points, data, 0, true)? {
-                return Err(issue.error(data));
-            }
-        } else {
-            // The remaining codecs are ASCII and Latin-1.
-            points.extend(data.iter().map(|&byte| {
-                if matches!(self, Self::Ascii) && !byte.is_ascii() {
-                    0xdc00 + u32::from(byte)
-                } else {
-                    u32::from(byte)
-                }
-            }));
-        }
-        Ok(points)
     }
 
     pub(crate) fn decode(self, data: &[u8], errors: Option<&str>) -> Result<String> {

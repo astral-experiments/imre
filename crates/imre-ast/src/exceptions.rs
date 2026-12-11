@@ -2,7 +2,7 @@
 
 macro_rules! exception_kinds {
     (
-        boxed_builtins { $($builtin:ident = $builtin_id:literal,)* }
+        builtins { $($builtin:ident = $builtin_id:literal,)* }
         other { $($other:ident = $other_id:literal => $display:literal,)* }
     ) => {
         /// Stable identifiers passed across the generated-code ABI.
@@ -31,11 +31,8 @@ macro_rules! exception_kinds {
             }
         }
 
-        /// Names installed in the boxed builtins dictionary, in insertion order.
-        pub const BOXED_BUILTINS: &[&str] = &[$(stringify!($builtin)),*];
-
-        /// Resolves an exception exposed by the boxed builtins module.
-        pub fn boxed_builtin_kind(name: &str) -> Option<Kind> {
+        /// Resolves an exception exposed by the builtins module.
+        pub fn builtin_kind(name: &str) -> Option<Kind> {
             match name {
                 $(stringify!($builtin) => Some(Kind::$builtin),)*
                 "EnvironmentError" | "IOError" => Some(Kind::OSError),
@@ -46,7 +43,7 @@ macro_rules! exception_kinds {
 }
 
 exception_kinds! {
-    boxed_builtins {
+    builtins {
         BaseException = 0,
         BaseExceptionGroup = 95,
         ExceptionGroup = 34,
@@ -145,7 +142,7 @@ exception_kinds! {
 
 /// Resolves an unqualified exception name accepted by the checked frontend.
 pub fn builtin_id(name: &str) -> Option<u32> {
-    match boxed_builtin_kind(name)? {
+    match builtin_kind(name)? {
         Kind::ChildProcessError | Kind::ProcessLookupError | Kind::BaseExceptionGroup => None,
         kind => Some(kind as u32),
     }

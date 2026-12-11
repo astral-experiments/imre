@@ -95,9 +95,19 @@ impl SliceIndices {
 
     /// Normalizes already decoded bounds against the current sequence length.
     fn from_bounds(length: usize, start: Option<isize>, stop: Option<isize>, step: isize) -> Self {
-        let [start, stop, _] =
-            crate::dynamic::normalize_slice_bounds([start, stop, Some(step)], length as isize);
-        let remaining = crate::dynamic::slice_count(start as i64, stop as i64, step as i64);
+        let length = length as isize;
+        let (low, high) = if step < 0 {
+            (-1, length - 1)
+        } else {
+            (0, length)
+        };
+        let bound = |v: isize| (if v < 0 { v + length } else { v }).clamp(low, high);
+        let start = start
+            .map(bound)
+            .unwrap_or(if step < 0 { high } else { low });
+        let stop = stop.map(bound).unwrap_or(if step < 0 { low } else { high });
+        let distance = if step < 0 { start - stop } else { stop - start };
+        let remaining = (distance.max(0) as usize).div_ceil(step.unsigned_abs());
         Self {
             at: if remaining == 0 { 0 } else { start as usize },
             stride: step.unsigned_abs(),

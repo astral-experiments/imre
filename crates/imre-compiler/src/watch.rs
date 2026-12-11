@@ -25,8 +25,6 @@ enum Fact {
     Exists(bool),
     Identity(Result<PathBuf, String>),
     Bytes(Result<blake3::Hash, String>),
-    WheelRecords(Vec<PathBuf>),
-    SitePathFiles(Vec<PathBuf>),
 }
 
 fn outcome<T, U>(result: &io::Result<T>, map: impl FnOnce(&T) -> U) -> Result<U, String> {
@@ -67,27 +65,10 @@ fn with_source<T>(path: &Path, read: impl FnOnce(&mut File) -> io::Result<T>) ->
 }
 
 impl FileSystem<'_> {
-    /// Record another graph load in the same watch snapshot.
-    pub(crate) fn reborrow(&mut self) -> FileSystem<'_> {
-        FileSystem(self.0.as_deref_mut())
-    }
-
     fn record(&mut self, path: &Path, fact: impl FnOnce() -> Fact) {
         if let Some(inputs) = &mut self.0 {
             inputs.0.push((path.to_owned(), fact()));
         }
-    }
-
-    pub(crate) fn wheel_records(&mut self, path: &Path) -> Vec<PathBuf> {
-        let records = crate::installed_wheels::records(path);
-        self.record(path, || Fact::WheelRecords(records.clone()));
-        records
-    }
-
-    pub(crate) fn site_path_files(&mut self, path: &Path) -> Vec<PathBuf> {
-        let files = crate::site_path_files(path);
-        self.record(path, || Fact::SitePathFiles(files.clone()));
-        files
     }
 
     pub(crate) fn is_file(&mut self, path: &Path) -> bool {
@@ -146,8 +127,6 @@ impl FileSystem<'_> {
 impl Inputs {
     fn fresh(&self) -> bool {
         self.0.iter().all(|(path, fact)| match fact {
-            Fact::WheelRecords(value) => crate::installed_wheels::records(path) == *value,
-            Fact::SitePathFiles(value) => crate::site_path_files(path) == *value,
             Fact::File(value) => path.is_file() == *value,
             Fact::Directory(value) => path.is_dir() == *value,
             Fact::Exists(value) => path.exists() == *value,
@@ -202,15 +181,6 @@ impl WatchPaths {
             }
         }
 
-        for (root, fact) in &inputs.0 {
-            if matches!(fact, Fact::WheelRecords(_) | Fact::SitePathFiles(_))
-                && let Ok(real) = root.canonicalize()
-                && real.is_dir()
-            {
-                names.insert(real.clone());
-                directories.insert(real);
-            }
-        }
         Ok(Self { directories, names })
     }
 }

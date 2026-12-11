@@ -7,26 +7,6 @@ use imre_regex::flags::{
 };
 use ruff_python_ast::UnaryOp;
 
-/// A sealed literal must still be valid when checked in unreachable code.
-fn boxed_lookahead(spelling: &str, verbose: bool, ascii: bool) -> bool {
-    let alphabet = if ascii {
-        imre_regex::Alphabet::Ascii
-    } else {
-        imre_regex::Alphabet::Unicode
-    };
-    let Ok((source, names)) = imre_regex::lookahead_source(spelling, verbose, alphabet, false)
-    else {
-        return false;
-    };
-    let mut seen = HashSet::new();
-    let valid_names = names.iter().flatten().all(|name| {
-        (ruff_python_stdlib::identifiers::is_identifier(name)
-            || ruff_python_stdlib::keyword::is_keyword(name))
-            && seen.insert(name)
-    });
-    valid_names && fancy_regex::Regex::new(&source).is_ok_and(|re| re.captures_len() == names.len())
-}
-
 #[derive(Clone)]
 pub(super) struct CaptureLayout(pub(super) std::sync::Arc<crate::fixed_regex::FixedPattern>);
 
@@ -257,22 +237,9 @@ impl Checker<'_> {
         };
         if self.debug_flags(flags) {
             // Emitting a fresh diagnostic uses the current Python stdout on each compile.
-            return Err(self.scoped_builtin_error("re.DEBUG", flags));
+            return Err(self.unsupported_builtin("re.DEBUG", flags));
         }
         let bits = self.fixed_flags(flags).ok_or_else(|| {
-            // A runtime operand must be evaluated at the call site, with the real
-            // Python callable already loaded. Do not use another Pattern's methods
-            // as evidence about this call.
-            if self.resolve(&call.func) == Some(Binding::Intrinsic(Intrinsic::RegexCompile))
-                && ast::helpers::any_over_expr(flags, |operand| match operand {
-                    ast::Expr::Call(_) => true,
-                    ast::Expr::Name(_) => !matches!(self.resolve(operand),
-                        Some(Binding::Intrinsic(_) | Binding::IntrinsicModule(_))),
-                    _ => false,
-                })
-            {
-                return self.scoped_builtin_error("re.compile", flags);
-            }
             error(self.source, flags, "fixed regex flags must be literal integers or re.ASCII, re.MULTILINE, re.VERBOSE or re.UNICODE, optionally combined with |")
         })?;
         if bits & ASCII_FLAG != 0 && bits & UNICODE_FLAG != 0 {
@@ -404,20 +371,12 @@ impl Checker<'_> {
         )
         .map_err(|message| {
             if message == crate::fixed_regex::NEEDS_CLASS_WARNING {
-                return self.object_builtin_error("regex class warning", pattern);
-            }
-            if alphabet == imre_regex::Alphabet::Bytes
-                && imre_regex::validation_source(&spelling, verbose, alphabet, false).is_ok()
-            {
-                return self.scoped_builtin_error("re.compile", pattern);
-            }
-            if !bytes_pattern && !multiline && boxed_lookahead(&spelling, verbose, ascii) {
-                return self.object_builtin_error("regex lookahead", pattern);
+                return self.unsupported_builtin("regex class warning", pattern);
             }
             error(self.source, pattern, &message)
         })?;
         if ascii && !bytes_pattern && spelling.contains("(?u:") {
-            return Err(self.scoped_builtin_error("re.compile", pattern));
+            return Err(self.unsupported_builtin("re.compile", pattern));
         }
         Ok((literal, std::sync::Arc::new(parsed), ty))
     }
@@ -460,7 +419,7 @@ impl Checker<'_> {
         if ast::helpers::is_constant(pattern) {
             return self.fixed_regex(pattern, bits);
         }
-        Err(self.scoped_builtin_error("re.compile", pattern))
+        Err(self.unsupported_builtin("re.compile", pattern))
     }
 
     /// A greedy class with a known output shape has a single-pass collector. Other Python
@@ -471,7 +430,7 @@ impl Checker<'_> {
             call.arguments.args.as_ref(),
             call.arguments.keywords.as_ref(),
         ) else {
-            return Err(self.scoped_builtin_error(name, call));
+            return Err(self.unsupported_builtin(name, call));
         };
         let (pattern, kind) = match pattern {
             ast::Expr::StringLiteral(pattern) => {
@@ -495,23 +454,18 @@ impl Checker<'_> {
                     Type::Bytes,
                 )
             }
-            _ if self.fixed_sites.is_some() => {
-                let operands = registered::values::call_arguments(call, |arg| self.expr(arg))?;
-                let value = self.call_import_with_operands(call, operands)?;
-                self.require_builtin_scope(name, call);
-                return Ok(value);
-            }
-            _ => return Err(self.scoped_builtin_error(name, call)),
+
+            _ => return Err(self.unsupported_builtin(name, call)),
         };
         let program = pattern
             .ok()
             .and_then(|pattern| {
                 crate::fixed_regex::collection(&pattern, !split, kind == Type::Bytes)
             })
-            .ok_or_else(|| self.scoped_builtin_error(name, call))?;
+            .ok_or_else(|| self.unsupported_builtin(name, call))?;
         let text = self.expr(text)?;
         if text.ty != kind {
-            return Err(self.scoped_builtin_error(name, call));
+            return Err(self.unsupported_builtin(name, call));
         }
         Ok(self.regex_collection_expr(program, split, kind, text))
     }
@@ -533,28 +487,28 @@ impl Checker<'_> {
             call.arguments.args.as_ref(),
             call.arguments.keywords.as_ref(),
         ) else {
-            return Err(self.scoped_builtin_error(method, call));
+            return Err(self.unsupported_builtin(method, call));
         };
         let receiver = self
             .expr(&attribute.value)
-            .map_err(|_| self.scoped_builtin_error(method, call))?;
+            .map_err(|_| self.unsupported_builtin(method, call))?;
         let kind = match receiver.ty {
             Type::RegexPattern => Type::Str,
             Type::RegexBytesPattern => Type::Bytes,
-            _ => return Err(self.scoped_builtin_error(method, call)),
+            _ => return Err(self.unsupported_builtin(method, call)),
         };
         let program = self
             .capture_layout(&receiver)
             .and_then(|layout| {
                 crate::fixed_regex::collection(&layout.0, !split, kind == Type::Bytes)
             })
-            .ok_or_else(|| self.scoped_builtin_error(method, call))?;
+            .ok_or_else(|| self.unsupported_builtin(method, call))?;
         let text = Self::string_value(
             self.expr(subject)
-                .map_err(|_| self.scoped_builtin_error(method, call))?,
+                .map_err(|_| self.unsupported_builtin(method, call))?,
         );
         if text.ty != kind {
-            return Err(self.scoped_builtin_error(method, call));
+            return Err(self.unsupported_builtin(method, call));
         }
         let value = self.regex_collection_expr(program, split, kind, text);
         Ok(Expr {
@@ -642,21 +596,12 @@ impl Checker<'_> {
     ) -> Result<Expr, String> {
         let flags = self.regex_flags(call, 2)?;
         let pattern = &call.arguments.args[0];
-        let mut literal = None;
+        let literal = None;
         let pattern = if matches!(
             pattern,
             ast::Expr::StringLiteral(_) | ast::Expr::BytesLiteral(_)
         ) {
-            if self.fixed_sites.is_some() && call.arguments.len() == 2 {
-                let (spelling, checked, _) = self.parse_regex_literal(pattern, flags)?;
-                if let Some(sites) = self.fixed_sites.as_mut() {
-                    sites.leaf(pattern.range(), &spelling);
-                }
-                literal = Some(checked);
-                spelling
-            } else {
-                self.fixed_regex(pattern, flags)?
-            }
+            self.fixed_regex(pattern, flags)?
         } else {
             let value = self.expr(pattern)?;
             if value.ty == Type::Str {
@@ -668,7 +613,7 @@ impl Checker<'_> {
                     ));
                 }
                 if flags & ASCII_FLAG != 0 {
-                    return Err(self.scoped_builtin_error(
+                    return Err(self.unsupported_builtin(
                         if anchored { "re.match" } else { "re.search" },
                         call,
                     ));
@@ -704,7 +649,7 @@ impl Checker<'_> {
             Builtin::RegexSearch(literal)
         };
         let result = self.pattern_search(pattern, &call.arguments.args[1], operation)?;
-        self.record_positional_call(call, &result);
+
         Ok(result)
     }
 
@@ -745,7 +690,7 @@ impl Checker<'_> {
         call: &ast::ExprCall,
     ) -> Result<Expr, String> {
         if receiver.ty == Type::RegexPattern && attribute.attr.as_str() == "findall" {
-            return Err(self.object_builtin_error("re.Pattern.findall", call));
+            return Err(self.unsupported_builtin("re.Pattern.findall", call));
         }
         self.reject_builtin_keywords(call)?;
         let method = attribute.attr.as_str();
@@ -875,9 +820,7 @@ impl Checker<'_> {
                         "regex groups require a literal integer index or string name",
                     )
                 })?;
-            if let Some(sites) = &mut self.fixed_sites {
-                sites.leaf(arg.range(), &selector);
-            }
+
             if let ExprKind::Unary(UnaryOp::USub, inner) = &selector.kind
                 && matches!(&inner.kind, ExprKind::Int(value) if value == "0")
             {
@@ -938,9 +881,7 @@ impl Checker<'_> {
             )
         };
         let value = capture(operation, ty, receiver, selector);
-        if let Some(sites) = &mut self.fixed_sites {
-            sites.method(call, attribute, &value);
-        }
+
         Ok(value)
     }
 }

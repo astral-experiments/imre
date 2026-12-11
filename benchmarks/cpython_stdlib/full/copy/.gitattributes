@@ -1,3 +1,0 @@
-upstream/** linguist-vendored=true -text whitespace=-trailing-space
-reference-linux.json linguist-generated=true
-native-linux.json linguist-generated=true

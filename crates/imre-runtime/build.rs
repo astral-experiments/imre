@@ -64,45 +64,6 @@ fn write_general_categories(out_dir: &Path) {
     std::fs::write(out_dir.join("unicode_general_categories.rs"), table).unwrap();
 }
 
-// Keep target-specific constants in C so their names and values come from the target headers.
-fn add_confname_table(c: &mut String, table: &str, names: &str) {
-    writeln!(c, "static const struct entry {table}_entries[] = {{").unwrap();
-    for name in names.lines().filter(|line| !line.starts_with('#')) {
-        writeln!(c, "#ifdef _{name}\n{{\"{name}\", _{name}}},\n#endif").unwrap();
-    }
-    writeln!(
-        c,
-        r#"}};
-const struct entry *imre_platform_{table}_entries(size_t *length) {{
-    *length = sizeof({table}_entries) / sizeof({table}_entries[0]);
-    return {table}_entries;
-}}"#
-    )
-    .unwrap();
-}
-
-fn add_configuration_queries(c: &mut String) {
-    c.push_str("#include <unistd.h>\n");
-    add_confname_table(c, "confstr", include_str!("native/confstr-names.txt"));
-    add_confname_table(c, "sysconf", include_str!("native/sysconf-names.txt"));
-    add_confname_table(c, "pathconf", include_str!("native/pathconf-names.txt"));
-    c.push_str(
-        r#"long imre_platform_sysconf(int name, int *error) {
-    errno = 0;
-    long value = sysconf(name);
-    *error = value == -1 ? errno : 0;
-    return value;
-}
-long imre_platform_pathconf(const char *path, int fd, int name, int *error) {
-    errno = 0;
-    long value = path == NULL ? fpathconf(fd, name) : pathconf(path, name);
-    *error = value == -1 ? errno : 0;
-    return value;
-}
-"#,
-    );
-}
-
 fn main() {
     let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     write_class_table(&out_dir, "unicode_alnum.rs", r"[\p{L}\p{N}]");
@@ -155,31 +116,14 @@ fn main() {
         // h_errno may be a macro rather than an exported variable.
         c.push_str("#include <netdb.h>\nint imre_socket_host_errno(void) { return h_errno; }\n");
     }
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
-        // Darwin exposes this action modifier through its termios header.
-        c.push_str("#include <termios.h>\nint imre_platform_tcsasoft(void) { return TCSASOFT; }\n");
-    }
-    let mut native = cc::Build::new();
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
-        native.file("native/mmap.c");
-        println!("cargo:rerun-if-changed=native/mmap.c");
-        println!("cargo:rerun-if-changed=native/confstr-names.txt");
-        println!("cargo:rerun-if-changed=native/sysconf-names.txt");
-        println!("cargo:rerun-if-changed=native/pathconf-names.txt");
-        add_configuration_queries(&mut c);
-    }
     c.push_str(
         "#include <limits.h>\n#ifndef NGROUPS_MAX\n#define NGROUPS_MAX 64\n#endif\n\
          size_t imre_platform_max_groups(void) { return NGROUPS_MAX; }\n",
     );
     let path = out_dir.join("platform.c");
     std::fs::write(&path, c).unwrap();
-    println!("cargo:rerun-if-changed=native/ssl_capabilities.c");
     println!("cargo:rerun-if-changed=native/locale_decode.c");
-    println!("cargo:rerun-if-changed=native/faulthandler.c");
-    native
-        .file("native/faulthandler.c")
-        .file("native/ssl_capabilities.c")
+    cc::Build::new()
         .file(path)
         .file("native/locale_decode.c")
         .compile("imre_errno_headers");

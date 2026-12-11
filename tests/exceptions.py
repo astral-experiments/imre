@@ -1,26 +1,12 @@
 """Compare exception propagation and cleanup with CPython, including sanitizer runs."""
 
 import argparse
-import ast
 import os
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 from textwrap import dedent
-
-
-def upstream_support_payloads() -> str:
-    """Run the original CPython exception classes, including their constructors and methods."""
-    tests = Path(__file__).resolve().parent
-    support = tests.parent / "benchmarks/cpython_stdlib/full/shared/upstream/Lib/test/support/__init__.py"
-    source = support.read_text()
-    names = ["Error", "TestFailed", "TestFailedWithDetails", "TestDidNotRun"]
-    classes = [node for node in ast.parse(source).body if isinstance(node, ast.ClassDef) and node.name in names]
-    assert [node.name for node in classes] == names
-    fragments = [ast.get_source_segment(source, node) for node in classes]
-    calls = (tests / "fixtures/exceptions/support_payload_calls.py").read_text()
-    return "\n\n".join([*fragments, calls])
 
 
 ACCEPTED = {
@@ -106,17 +92,15 @@ except KeyError as error:
     default.append(2)
     print(str(error) == repr(key))
 """,
-    "upstream_support_payloads": upstream_support_payloads(),
-    "boxed_payload": (Path(__file__).parent / "fixtures/exceptions/boxed_payload.py").read_text(),
+    "payload_object_views": (Path(__file__).parent / "fixtures/exceptions/payload_object_views.py").read_text(),
     "retained_key_repr": (Path(__file__).parent / "fixtures/exceptions/retained_key_repr.py").read_text(),
     "retained_field_str": (Path(__file__).parent / "fixtures/exceptions/retained_field_str.py").read_text(),
     "inherited_payload": (Path(__file__).parent / "fixtures/exceptions/inherited_payload.py").read_text(),
-    "http_exception": (Path(__file__).parent / "fixtures/exceptions/http_exception.py").read_text(),
     "property_setter": (Path(__file__).parent / "fixtures/exceptions/property_setter.py").read_text(),
     "warning_hierarchy": (Path(__file__).parent / "fixtures/exceptions/warning_hierarchy.py").read_text(),
     **{
         name: (Path(__file__).parent / f"fixtures/exceptions/{name}.py").read_text()
-        for name in ("generic_args", "generic_args_processes", "generic_args_groups", "generic_args_records")
+        for name in ("generic_args_processes", "generic_args_groups", "generic_args_records")
     },
     "explicit_base": (Path(__file__).parent / "fixtures/exceptions/explicit_base.py").read_text(),
     "assertion_arguments": """
@@ -133,7 +117,6 @@ for with_message in (False, True):
     except AssertionError as error:
         print(error.args)
 """,
-    "constructor_arguments": (Path(__file__).parent / "fixtures/exceptions/constructor_arguments.py").read_text(),
     "import_error": (Path(__file__).parent / "fixtures/exceptions/import_error.py").read_text(),
     "private_forwarding_parameter_names": """
 class Problem(Exception):
@@ -1383,13 +1366,6 @@ raise Reversed()
 }
 
 ERRORS = {
-    "implicit_exception_constructor_args": ("""
-from dataclasses import dataclass
-@dataclass
-class Payload(Exception):
-    field: str
-raise Payload("x")
-""", "Payload"),
     "fixed_mapped_digit_traceback": (
         """\
 def successor_sum(text: str) -> int:
@@ -1399,10 +1375,6 @@ def successor_sum(text: str) -> int:
 
 print(successor_sum("1x"))
 """,
-        "ValueError",
-    ),
-    "mapped_digit_traceback": (
-        (Path(__file__).parent / "fixtures/exceptions/mapped_digit_traceback.py").read_text(),
         "ValueError",
     ),
     "unhandled_key_repr_globals": (
@@ -1436,10 +1408,6 @@ class Notice(ValueError):
 raise Notice("rendering notice")
 """,
         "Notice",
-    ),
-    "unhandled_skip_class": (
-        'import unittest\nraise unittest.SkipTest("skip")\n',
-        "unittest.case.SkipTest",
     ),
     "unhandled_json_class": (
         'import json\njson.loads("{")\n',
@@ -1582,37 +1550,6 @@ def run(command: list[str], *, timeout: int | None = 60) -> subprocess.Completed
     )
 
 
-def check_stdlib_assert_import(compiler, python, flags, levels, temporary):
-    project = temporary / "stdlib_assert_import"
-    project.mkdir()
-    fixture = Path(__file__).parent / "fixtures" / "exceptions" / project.name
-    sources = [project / "main.py", project / "checks.py"]
-    for path in sources:
-        path.write_bytes((fixture / path.name).read_bytes())
-    expected = run([python, "-B", str(sources[0])])
-    assert expected.returncode == 0 and not expected.stderr, expected
-
-    binaries = []
-    for level in levels:
-        binary = project / f"saved-O{level}"
-        built = run(
-            [compiler, "build", str(sources[0]), "-o", str(binary), "--no-cache",
-             "--opt-level", level, *flags],
-            timeout=None,
-        )
-        assert built.returncode == 0, (level, built.stderr)
-        binaries.append(binary)
-
-    for path in sources:
-        path.unlink()
-    for binary in binaries:
-        actual = run([str(binary)])
-        assert (actual.returncode, actual.stdout, actual.stderr) == (
-            0, expected.stdout, "",
-        ), (binary, actual, expected)
-    return len(binaries)
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", required=True, type=Path)
@@ -1635,12 +1572,11 @@ def main() -> None:
     passed = 0
     with tempfile.TemporaryDirectory(prefix="imre-exceptions-") as directory:
         temporary = Path(directory)
-        passed += check_stdlib_assert_import(compiler, args.python, flags, args.opt_levels, temporary)
         for name, source in REJECTED.items():
             path = temporary / f"{name}.py"
             path.write_text(dedent(source), encoding="utf-8")
             result = run([compiler, "check", str(path)])
-            assert result.returncode > 0 and result.stderr, (name, result)
+            assert result.returncode == 1 and result.stderr, (name, result)
             if name == "separate_payload_layouts":
                 assert "multiple independent exception payload layouts" in result.stderr, result
             if name == "exception_binder_adjacent_error":
@@ -1700,15 +1636,11 @@ def main() -> None:
                     reference,
                 )
                 if category:
-                    if name == "mapped_digit_traceback":
-                        assert actual.stdout == (
-                            "callback before\ncallback caught\nidentity True True\n"
-                        )
-                    if name in {"mapped_digit_traceback", "fixed_mapped_digit_traceback"}:
+                    if name == "fixed_mapped_digit_traceback":
                         # Both executions use the same filename. Compare every frame in order.
                         frames = [line for line in reference.stderr.splitlines() if line.startswith('  File "')]
                         actual_frames = [line for line in actual.stderr.splitlines() if line.startswith('  File "')]
-                        assert len(frames) == (4 if name == "mapped_digit_traceback" else 2)
+                        assert len(frames) == 2
                         assert actual_frames == frames, (actual.stderr, reference.stderr)
                         assert actual.stderr.splitlines()[-1] == reference.stderr.splitlines()[-1]
                     if name in CHAIN_REPORTS:

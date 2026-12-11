@@ -109,7 +109,7 @@ pub(super) fn reaching_declaration<'db>(
         loop {
             let (id, outer) = parents.next()?;
             if outer.kind() == ty_python_core::scope::ScopeKind::Class
-                && super::class_cell::implicit_cell(symbol.name())
+                && implicit_cell(symbol.name())
             {
                 return None;
             }
@@ -484,4 +484,11 @@ pub(super) fn value_error<'db>(
             .filter(|(value, _)| !value.is_starred_expr())
             .find_map(|(value, annotation)| check(annotation, value)),
     }
+}
+
+fn implicit_cell(name: &str) -> bool {
+    matches!(
+        name,
+        "__class__" | "__classdict__" | "__conditional_annotations__"
+    )
 }

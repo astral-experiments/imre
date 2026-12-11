@@ -1,6 +1,6 @@
 # Rust, CPython and Imre
 
-Median elapsed time in milliseconds, including startup, imports and file I/O. Lower is faster. The [original suite chart](results/runtime-suite.svg) shows all six workloads for each runtime. The project README now shows the [application benchmarks](applications/README.md).
+Median elapsed time in milliseconds, including startup, imports and file I/O. Lower is faster. The [original suite chart](results/runtime-suite.svg) shows all six workloads for each runtime. These measurements predate the native-only transition. See also the [application benchmarks](applications/README.md).
 
 ![Six panels comparing median elapsed time for Rust, Imre and CPython on inventory reconciliation, Base45 decoding, Luhn checksums, telemetry and offline conformance reporting.](results/runtime-suite.svg)
 

@@ -57,13 +57,7 @@ jobs:
           umask 022
           mkdir -p "$ARCHIVE_NAME"
           cp "target/$TARGET/dist/imre" "target/$TARGET/dist/libimre_runtime.a" LICENSE-APACHE LICENSE-MIT "$ARCHIVE_NAME/"
-          "$ARCHIVE_NAME/imre" --emit-bundled-stdlib > "$ARCHIVE_NAME/imre-stdlib.zip"
-          # ensurepip needs a real wheel filename when it passes the resource to pip.
-          ensurepip_dir="$ARCHIVE_NAME/lib/imre3.14/ensurepip"
-          mkdir -p "$ensurepip_dir/_bundled"
-          install -m 644 crates/imre-compiler/stdlib/argparse.py "$ARCHIVE_NAME/lib/imre3.14/"
-          install -m 644 stdlib/ensurepip/*.py licenses/CPython.txt "$ensurepip_dir/"
-          install -m 644 stdlib/ensurepip/_bundled/*.whl "$ensurepip_dir/_bundled/"
+          cp licenses/CPython.txt "$ARCHIVE_NAME/LICENSE-CPython"
           cp examples/conformance_report/upstream/LICENSE "$ARCHIVE_NAME/LICENSE-Ruff"
           cp licenses/Optik.txt "$ARCHIVE_NAME/LICENSE-Optik"
           cargo metadata --locked --format-version 1 --filter-platform "$TARGET" > "$RUNNER_TEMP/imre-packages.json"
@@ -74,7 +68,6 @@ jobs:
             jemalloc_manifest=$(jq -er '.packages[] | select(.name == "tikv-jemalloc-sys") | .manifest_path' "$RUNNER_TEMP/imre-packages.json")
             cp "$(dirname "$jemalloc_manifest")/jemalloc/COPYING" "$ARCHIVE_NAME/LICENSE-jemalloc"
             python3 scripts/bundle-linux-toolchain.py "$ARCHIVE_NAME/imre-toolchain"
-            python3 scripts/build-bundled-providers.py "$ARCHIVE_NAME/imre"
           fi
           tar czvf "$ARCHIVE_FILE" "$ARCHIVE_NAME"
           shasum -a 256 "$ARCHIVE_FILE" > "$ARCHIVE_FILE.sha256"
@@ -83,9 +76,6 @@ jobs:
         run: |
           tar -xzf "imre-$TARGET.tar.gz" -C "$RUNNER_TEMP"
           cd "$RUNNER_TEMP"
-          cmp "$GITHUB_WORKSPACE/crates/imre-compiler/stdlib/argparse.py" "./imre-$TARGET/lib/imre3.14/argparse.py"
-          cmp "$GITHUB_WORKSPACE"/stdlib/ensurepip/_bundled/*.whl "./imre-$TARGET"/lib/imre3.14/ensurepip/_bundled/*.whl
-          "./imre-$TARGET/imre" -m ensurepip --version
           "./imre-$TARGET/imre" build-target --output-dir sdk > reported-target.json
           cmp reported-target.json sdk/target.json
           test -s sdk/include/Python.h && test -s sdk/setuptools/pyproject.toml && test -s sdk/scikit/Imre.cmake
@@ -117,10 +107,10 @@ jobs:
               test "$(IMRE_CACHE_TRACE=1 "$bindir/imre" run hello.py 2>cache.log)" = 42
               grep -Fx "imre cache hit" cache.log
               test "$("$bindir/imre" run hello.py --allocator jemalloc)" = 42
-              echo "from json.decoder import JSONDecoder; from json.encoder import JSONEncoder; print(JSONDecoder().decode(JSONEncoder().encode([42]))[0])" > boxed.py
-              "$bindir/imre" build boxed.py --opt-level 3 --no-cache --verbose-link -o boxed 2>boxed-link.log
-              grep -F -- "\"$bindir/imre-toolchain/lib/imre-stdlib/O3/providers.a\"" boxed-link.log
-              test "$(./boxed)" = 42
+              echo "exec(input())" > unsupported.py
+              if "$bindir/imre" build unsupported.py -o unsupported 2>diagnostic.log; then exit 1; fi
+              grep -F -- "unsupported.py:1:" diagnostic.log
+              test ! -e unsupported
             ' < "imre-$TARGET.tar.gz"
 
       - name: Upload binary
@@ -185,11 +175,7 @@ jobs:
           export IMRE_UNMANAGED_INSTALL="$RUNNER_TEMP/imre-install"
           sh target/distrib/imre-installer.sh
           sh target/distrib/imre-installer.sh
-          test -s "$IMRE_UNMANAGED_INSTALL/imre-stdlib.zip"
-          origin=$("$IMRE_UNMANAGED_INSTALL/imre" -c 'import argparse; print(argparse.__file__)')
-          cmp crates/imre-compiler/stdlib/argparse.py "$origin"
-          cmp stdlib/ensurepip/_bundled/*.whl "$IMRE_UNMANAGED_INSTALL"/lib/imre3.14/ensurepip/_bundled/*.whl
-          "$IMRE_UNMANAGED_INSTALL/imre" -m ensurepip --version
+          test "$("$IMRE_UNMANAGED_INSTALL/imre" -I -c "print(40 + 2)")" = 42
           echo 'print(40 + 2)' > "$RUNNER_TEMP/hello.py"
           test "$(env -i HOME="$RUNNER_TEMP" PATH=/usr/bin:/bin \
             "$IMRE_UNMANAGED_INSTALL/imre" run "$RUNNER_TEMP/hello.py" --verbose-link 2>"$RUNNER_TEMP/install-link.log")" = 42

@@ -1,9 +1,6 @@
 """Compare compiled dataclasses and statically bound descriptors with CPython."""
 
 import argparse
-import ast
-import hashlib
-import json
 import shutil
 import subprocess
 import sys
@@ -34,8 +31,8 @@ SLOTS = ITEM.replace("@dataclass\n", "@dataclass(slots=True)\n")
 ERASE = "\ndef hold(value: object) -> object:\n    return value\n"
 STRUCT = "from imre import struct\n@struct\nclass Point:\n    x: float\n"
 REJECTED = {
-    "boxed_unchecked_attribute": SLOTS + "def observe(value: object) -> int:\n    return value.other\nobserve(Item(2))\n",
-    "boxed_bad_index": SLOTS + ERASE + "def observe(value: object) -> object:\n    return value['invalid']\nobserve(hold(Item(2)))\n",
+    "object_unchecked_attribute": SLOTS + "def observe(value: object) -> int:\n    return value.other\nobserve(Item(2))\n",
+    "object_bad_index": SLOTS + ERASE + "def observe(value: object) -> object:\n    return value['invalid']\nobserve(hold(Item(2)))\n",
     "struct_identity": STRUCT + "p = Point(1.0)\nprint(p is p)\n",
     "struct_id": STRUCT + "print(id(Point(1.0)))\n",
     "struct_field_write": STRUCT + "p = Point(1.0)\np.x = 2.0\n",
@@ -164,53 +161,6 @@ ERRORS = {
 }
 
 
-def write_upstream_teststats(fixtures: Path) -> None:
-    """Exercise the unchanged dataclass and its three methods from pinned libregrtest."""
-    suite = ROOT / "benchmarks/cpython_stdlib/full/shared"
-    key = "Lib/test/libregrtest/result.py"
-    source = (suite / "upstream" / key).read_bytes()
-    git_blob = hashlib.sha1(b"blob " + str(len(source)).encode() + b"\0" + source).hexdigest()
-    assert git_blob == json.loads((suite / "UPSTREAM.json").read_text())["files"][key]
-    cls = next(n for n in ast.parse(source).body if isinstance(n, ast.ClassDef) and n.name == "TestStats")
-    start = min(d.lineno for d in cls.decorator_list) - 1
-    original = b"".join(source.splitlines(keepends=True)[start:cls.end_lineno])
-    driver = """
-@dataclasses.dataclass(slots=True)
-class UnittestResult:
-    testsRun: int
-    failures: list[str]
-    skipped: list[str]
-
-@dataclasses.dataclass(slots=True)
-class DoctestResult:
-    attempted: int
-    failed: int
-    skipped: int
-
-def retain(value: object) -> object:
-    return value
-
-def display(value: object, original: TestStats) -> None:
-    print(repr(value))
-    print(str(value))
-    print(value is original)
-    print(value == original)
-    print(isinstance(value, tuple))
-    if isinstance(value, TestStats):
-        print(value.tests_run)
-        print(value.failures)
-        print(value.skipped)
-
-stats = TestStats.from_unittest(UnittestResult(3, ["failed"], []))
-stored = retain(stats)
-display(stored, stats)
-stats.accumulate(TestStats.from_doctest(DoctestResult(5, 0, 2)))
-display(stored, stats)
-display((8, 1, 2), stats)
-"""
-    (fixtures / "upstream_teststats.py").write_bytes(b"import dataclasses\n\n" + original + driver.encode())
-
-
 def check_return_diagnostic(name: str, stderr: str) -> None:
     if name in {"property_wrong_return", "property_wrong_return_read"}:
         assert "main.py:7:16" in stderr, (name, stderr)
@@ -247,7 +197,6 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="imre-dataclass-oracle-") as directory:
         fixtures = Path(directory) / "dataclasses"
         shutil.copytree(FIXTURES, fixtures, ignore=shutil.ignore_patterns("__pycache__"))
-        write_upstream_teststats(fixtures)
         if version != "True":
             (fixtures / "nan_alias.py").unlink()
             print("Shared-NaN differential requires CPython >=3.13; other dataclass checks remain enabled")

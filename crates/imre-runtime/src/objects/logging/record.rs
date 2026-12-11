@@ -557,19 +557,7 @@ pub(crate) fn percent_integer_field(
     percent_numeric_field(field, operands.into_iter().map(|n| owned(n.into_raw(), 2)))
 }
 
-/// Render a floating-point field with any starred operands before its binary64 value.
-pub(crate) fn percent_float_field(
-    field: &str,
-    stars: impl Iterator<Item = Int>,
-    number: f64,
-) -> Result<String> {
-    let args = stars
-        .map(|n| owned(n.into_raw(), 2))
-        .chain(std::iter::once(owned(number.to_bits() as usize, 7)));
-    percent_numeric_field(field, args)
-}
-
-/// The boxed caller has already looked up a named field's mapping key.
+/// The caller has already looked up a named field's mapping key.
 fn percent_numeric_field(field: &str, mut args: impl Iterator<Item = OwnedWord>) -> Result<String> {
     let field = match field.strip_prefix('(') {
         Some(mapping) => mapping_key(mapping)?.1,

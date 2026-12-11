@@ -1,20 +1,10 @@
-//! The noninteractive input protocol shared by native and boxed values.
+//! Noninteractive input.
 
 #[derive(Clone, Copy)]
 pub(crate) enum StreamName {
     Stdin,
     Stdout,
     Stderr,
-}
-
-impl StreamName {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Stdin => "stdin",
-            Self::Stdout => "stdout",
-            Self::Stderr => "stderr",
-        }
-    }
 }
 
 pub(crate) trait Backend {

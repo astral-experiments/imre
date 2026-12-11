@@ -103,7 +103,7 @@ impl Checker<'_> {
         }
         let Some((flags, _)) = &self.graph.command_startup else {
             if attr.attr.as_str() == "warn_default_encoding" {
-                return Err(self.object_builtin_error("sys.flags.warn_default_encoding", attr));
+                return Err(self.unsupported_builtin("sys.flags.warn_default_encoding", attr));
             }
             return Ok(
                 (attr.attr.as_str() == "context_aware_warnings").then(|| Expr {
@@ -128,10 +128,8 @@ impl Checker<'_> {
         Ok(Some(Expr::integer(i64::from(setting))))
     }
 
-    /// Resolve a sealed standard input binding without invoking the object runtime.
     pub(super) fn fixed_stdin(&self, node: &ast::Expr) -> bool {
-        self.registered.is_none()
-            && self.resolve(node) == Some(Binding::Intrinsic(Intrinsic::Stdin))
+        self.resolve(node) == Some(Binding::Intrinsic(Intrinsic::Stdin))
     }
 
     /// Lower a stream assignment, including a lazily selected input file.
@@ -602,7 +600,7 @@ impl Checker<'_> {
                 ))
             )
         {
-            return Err(self.scoped_builtin_error("io.TextIOWrapper.reconfigure", call));
+            return Err(self.unsupported_builtin("io.TextIOWrapper.reconfigure", call));
         }
         if receiver != Some(Binding::Intrinsic(Intrinsic::Stderr)) {
             return Ok(None);

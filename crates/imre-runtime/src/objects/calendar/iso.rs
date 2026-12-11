@@ -1,9 +1,8 @@
 //! Parse calendar or ISO week dates followed by an optional clock and UTC offset.
 
-use super::{boxed::Calendar, *};
+use super::{date::Calendar, *};
 use crate::objects::{exceptions::write_string_repr, values::ReprWriter};
 mod time;
-pub(crate) use time::parse as parse_time;
 
 pub(crate) struct Parsed {
     pub(crate) date: [i32; 3],
@@ -74,18 +73,6 @@ pub(crate) fn parse(text: &str) -> Option<Parsed> {
         clock,
         offset,
     })
-}
-
-/// CPython gates exact UTF-8 byte lengths, then consumes the fixed-size fields.
-/// In a ten-byte input a compact date therefore leaves two trailing bytes unread.
-pub(crate) fn parse_date_only(text: &str) -> Option<[i32; 3]> {
-    let bytes = text.as_bytes();
-    match bytes.len() {
-        7 | 8 => parse_date(bytes),
-        10 if bytes[4] == b'-' => parse_date(bytes),
-        10 => parse_date(&bytes[..8]),
-        _ => None,
-    }
 }
 
 /// # Safety

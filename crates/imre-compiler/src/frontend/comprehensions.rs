@@ -69,21 +69,6 @@ impl Helpers {
         functions[id - self.first] = Some(helper);
     }
 
-    pub(super) fn only_direct_locals_since(
-        &self,
-        start: usize,
-        locals: &HashMap<String, local_functions::Binding>,
-    ) -> bool {
-        let ids = self.first + start..self.first + self.len();
-        ids.is_empty()
-            || locals
-                .values()
-                .filter_map(|local| local.direct_definition())
-                .filter(|id| ids.contains(id))
-                .count()
-                == ids.len()
-    }
-
     pub fn take_functions(&self) -> impl Iterator<Item = Helper> {
         let functions = self.functions.take();
         assert_eq!(functions.len(), self.reserved.replace(0));
@@ -91,37 +76,6 @@ impl Helpers {
             .into_iter()
             .map(|helper| helper.expect("reserved helper has a checked body"))
     }
-}
-
-/// Declare the same targets in the lexical frame and its Python namespace.
-/// The creating frame acquires the outer iterator before the names shadow it.
-pub(super) fn acquire_in_namespace<T>(
-    plan: &Plan<'_>,
-    input: &mut pipelines::Prepared,
-    namespace: usize,
-    parent: Option<usize>,
-    declare: impl FnOnce(&[String]) -> T,
-) -> (Vec<Statement>, T) {
-    let mut names = plan.collect_target_names::<Vec<_>>();
-    names.sort_unstable();
-    names.dedup();
-    let scope = declare(&names);
-    let mut body = std::mem::take(&mut input.evaluate);
-    body.append(&mut input.acquire);
-    body.push(Statement::Assign(
-        namespace,
-        Expr {
-            ty: Type::PythonObject,
-            kind: ExprKind::Builtin(
-                Builtin::RegisteredNamespace(names),
-                parent
-                    .map(|slot| Expr::local(slot, Type::PythonObject))
-                    .into_iter()
-                    .collect(),
-            ),
-        },
-    ));
-    (body, scope)
 }
 
 /// The result escapes the display. Private slots unwind together, except for
@@ -247,7 +201,7 @@ pub(super) trait EagerDisplay: ClauseLowering<Body = Vec<Statement>> {
                 ),
                 (Collector::Display(_), Output::List(_) | Output::Set(_), None) => {
                     let (empty, operation) = if matches!(output, Output::Set(_)) {
-                        let element = if ty == Type::PythonObject {
+                        let element = if ty == Type::Unrepresented {
                             ty
                         } else {
                             item.ty
@@ -305,13 +259,6 @@ pub(super) fn filter_suite(conditions: Vec<Expr>, mut accepted: Vec<Statement>) 
     accepted
 }
 
-pub(super) fn async_pull(clause: &ast::Comprehension) -> Option<ir::AsyncPull> {
-    clause.is_async.then(|| ir::AsyncPull {
-        range: clause.target.range(),
-        header: None,
-    })
-}
-
 impl ClauseLowering for Checker<'_> {
     type Input = Iteration;
     type Error = Failure;
@@ -322,7 +269,7 @@ impl ClauseLowering for Checker<'_> {
     }
 
     fn input(&mut self, clause: &ast::Comprehension) -> Result<Iteration, String> {
-        self.iteration_input(&clause.iter, None, async_pull(clause))
+        self.iteration_input(&clause.iter, None, clause.is_async)
     }
 
     fn with_target(
@@ -411,9 +358,7 @@ impl EagerDisplay for Checker<'_> {
                     }
                 });
                 let value = self.guarded_element(item, element, guarded)?;
-                let ty = if self.registered.is_some() && value.ty == Type::PythonObject {
-                    Type::PythonObject
-                } else if is_set {
+                let ty = if is_set {
                     if !self.comprehension_key(value.ty) {
                         return Err(error(
                             self.source,
@@ -634,17 +579,7 @@ impl Checker<'_> {
         let first_private = self.locals.len();
         let first_pull = matches!(&input, Iteration::Container { iterable, .. } if iterable.is_nonempty_list_literal());
         // Acquire the outer iterator before declaring the comprehension's shadowing names.
-        let enclosing = self.namespace;
-        let (mut prefix, scope) = if self.registered.is_some() {
-            let Iteration::Prepared(cursor) = &mut input else {
-                unreachable!("Python iterables have an explicit acquisition")
-            };
-            let slot = self.hidden(Type::PythonObject);
-            self.namespace = Some(slot);
-            acquire_in_namespace(display, cursor, slot, enclosing, |names| {
-                self.enter_comprehension(names.iter().cloned())
-            })
-        } else {
+        let (mut prefix, scope) = {
             (
                 Vec::new(),
                 self.enter_comprehension(display.collect_target_names::<Vec<_>>()),
@@ -667,7 +602,7 @@ impl Checker<'_> {
         self.before_pull(display, 0);
         let mut mapping = None;
         let discarded = self.discarded_function_body();
-        let emit = (self.inference.is_none() || self.registered.is_some()) && !discarded;
+        let emit = (self.inference.is_none()) && !discarded;
         let checked = self.comprehension_body(
             display,
             input,
@@ -677,10 +612,9 @@ impl Checker<'_> {
                 if emit && gather_input.is_some() && ty == Type::ListInt {
                     mapping = cx.dictionary_gather_mapping(display, item);
                 }
-                mapping.is_some() || cx.registered.is_none() && cx.unrepresented.borrow().is_some()
+                mapping.is_some() || cx.unrepresented.borrow().is_some()
             },
         );
-        self.namespace = enclosing;
         let exports = self.leave_comprehension(scope);
         self.locals[result] = checked?;
         if let (Some(mut input), Some(mapping)) = (gather_input, mapping) {
@@ -874,7 +808,7 @@ impl Checker<'_> {
     }
 
     fn comprehension_key(&self, ty: Type) -> bool {
-        self.types.hashable_key(ty) || self.registered.is_some() && ty == Type::PythonObject
+        self.types.hashable_key(ty)
     }
 
     fn guarded_element(
@@ -999,10 +933,7 @@ async def invalid(values: list[int]) -> int:
                 result.unwrap_err(),
                 "callable values cannot be stored in containers or tuples"
             );
-            assert!(
-                !lowered.iter().any(|name| name == "__init__"),
-                "{lowered:?}"
-            );
+            assert!(lowered.iter().any(|name| name == "apply"), "{lowered:?}");
         }
     }
 

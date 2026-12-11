@@ -182,6 +182,36 @@ pub(super) fn local_assignments(
     (scan.guarded, scan.nullable)
 }
 
+/// The scan guards possible stores before definite assignment is known.
+/// When every use is proven bound, the extra writes obscure loop patterns.
+/// These private flags are only read as locals by `checked_bound_read`.
+pub(super) fn remove_unread_flags(body: &mut Vec<Statement>, flags: &HashMap<String, usize>) {
+    if flags.is_empty() {
+        return;
+    }
+    let mut unread: HashSet<_> = flags.values().copied().collect();
+    ir::walk_expressions(body, &mut |expr| {
+        if let ExprKind::Local(slot) = expr.kind {
+            unread.remove(&slot);
+        }
+    });
+    if unread.is_empty() {
+        return;
+    }
+    let keep = |stmt: &Statement| {
+        !matches!(stmt, Statement::Assign(slot, expr)
+            if unread.contains(slot) && matches!(expr.kind, ExprKind::Bool(true)))
+    };
+    body.retain(keep);
+    ir::rewrite_statements(body, &mut |stmt| {
+        ir::statement_children_mut(stmt, |child| {
+            if let ir::ChildMut::Suite(body) = child {
+                body.retain(keep);
+            }
+        });
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{CompileOptions, compile};

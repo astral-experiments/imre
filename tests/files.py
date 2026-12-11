@@ -17,19 +17,25 @@ from contextlib import ExitStack
 from pathlib import Path
 from textwrap import dedent
 
-from fixture_entry import imported_fixture
 
 ACCEPTED = {
-    "boxed_external_binary": """
-        from io import BytesIO
-        from typing import BinaryIO
-        def install(stream: BinaryIO) -> dict[str, object]:
-            return {"stream": stream}
-        stream = BytesIO(b"hello")
-        print(install(stream)["stream"] is stream, stream.read())
-    """,
-    "module_rebind": 'import sys\nsys.argv = ["replacement"]\nprint(sys.argv)',
-    "str_resource_list": "print(str([open('input.txt', 'r')]))",
+    "argument_aliases": r"""
+import sys as process
+from bridge import arguments as args
+from bridge import opened
+
+print(len(args))
+for index in range(1, len(process.argv)):
+    print(args[index])
+args[0] = "shared program identity"
+print(process.argv[0])
+process.argv.append("added")
+print(args.pop())
+args[1] = "replaced empty argument"
+print(process.argv[1])
+with opened() as stream:
+    print(stream.read())
+""",
     "typing_member": "from typing import Any\nvalue: Any = 1",
     "whole_regular_file": """
         with open("large.bin", "wb") as output:
@@ -95,41 +101,6 @@ ACCEPTED = {
         with ZipFile("empty-path.zip") as archive:
             print(archive.namelist())
     """,
-    "binary_update_path_builtin": """
-        with open("checked-update.bin", "wb+") as stream:
-            stream.write(b"payload")
-            stream.seek(0)
-            print(stream.read())
-    """,
-    "binary_update_fd_builtin": """
-        import os
-        fd = os.open("checked-update.bin", os.O_CREAT | os.O_RDWR, 0o600)
-        with open(fd, "wb+", closefd=False) as stream:
-            stream.write(b"fd")
-        os.lseek(fd, 0, os.SEEK_SET)
-        print(os.read(fd, 2))
-        os.close(fd)
-    """,
-    "named_text_update_builtin": """
-        from pathlib import Path
-
-        def destination() -> Path:
-            print("destination")
-            return Path("typed-update.txt")
-
-        with open(destination(), "w+") as stream:
-            print(stream.write("contents"))
-            stream.seek(0)
-            print(stream.read())
-
-        with open(file="typed-update.txt", mode="+r", encoding="utf-8") as stream:
-            print(stream.read())
-    """,
-    "script_search_path": """import sys
-print(sys.path[0])
-sys.path.insert(0, "extra")
-print(sys.path[0])
-""",
     "string_io_import": "from io import StringIO\nStringIO()",
     "concat_write_order": r"""
 from typing import TextIO
@@ -644,23 +615,6 @@ with open("output.txt", "w", encoding="utf-8") as output:
     output.write("no descriptor exhaustion")
 print("finished")
 """,
-    "argument_aliases": r"""
-import sys as process
-from bridge import arguments as args
-from bridge import opened
-
-print(len(args))
-for index in range(1, len(process.argv)):
-    print(args[index])
-args[0] = "shared program identity"
-print(process.argv[0])
-process.argv.append("added")
-print(args.pop())
-args[1] = "replaced empty argument"
-print(process.argv[1])
-with opened() as stream:
-    print(stream.read())
-""",
 }
 
 if sys.platform == "linux":
@@ -850,7 +804,7 @@ def seed(directory: Path, case: str) -> None:
         member.extra = b"\x75\x70\x05\x00\x01" + binascii.crc32(b"original").to_bytes(4, "little")
         with zipfile.ZipFile(directory / "empty-path.zip", "w") as archive:
             archive.writestr(member, b"payload")
-    if case in {"zipimport_resources", "boxed_zipimport_resources"}:
+    if case == "zipimport_resources":
         for name, method in [("stored.zip", zipfile.ZIP_STORED), ("deflated.zip", zipfile.ZIP_DEFLATED)]:
             with zipfile.ZipFile(directory / name, "w") as archive:
                 archive.writestr(zipfile.ZipInfo("pkg/templates/page.html"), b"hello {{ name }}", compress_type=method)
@@ -995,13 +949,13 @@ def main() -> None:
             path = temporary / "gzip_writer.py"
             path.write_text(f"import gzip\nwith {call} as f:\n    f.write(b'x')\n")
             result = run([compiler, "check", str(path)], temporary)
-            assert result.returncode == 0, (call, result.stderr)
+            assert result.returncode == 1 and result.stderr, (call, result.stderr)
             passed += 1
         for name, source in REJECTED.items():
             path = temporary / f"{name}.py"
             path.write_text(dedent(source), encoding="utf-8")
             result = run([compiler, "check", str(path)], temporary)
-            assert result.returncode > 0 and result.stderr, (name, result)
+            assert result.returncode == 1 and result.stderr, (name, result)
             passed += 1
         for module in ["sys", "io", "gzip", "zlib"]:
             project = temporary / f"shadow-{module}"
@@ -1009,7 +963,7 @@ def main() -> None:
             (project / "main.py").write_text(f"import {module}\n")
             (project / f"{module}.py").write_text("def value() -> int:\n    return 1\n")
             result = run([compiler, "check", str(project / "main.py")], temporary)
-            assert result.returncode > 0 and b"standard-library" in result.stderr, (
+            assert result.returncode == 1 and b"standard-library" in result.stderr, (
                 module,
                 result.stderr,
             )
@@ -1023,18 +977,12 @@ def main() -> None:
                 continue
             source = fixture.read_text(encoding="utf-8")
             cases.append((fixture.stem, source, None))
-            if fixture.stem == "zipimport_resources":
-                cases.append(("boxed_zipimport_resources", source, None))
         cases += [
             (name, source, category) for name, (source, category) in ERRORS.items()
         ]
         for name, source, category in cases:
             project = temporary / name
             project.mkdir()
-            if name == "script_search_path" and os.name == "posix":
-                alias = temporary / "linked-script-directory"
-                alias.symlink_to(project.name, target_is_directory=True)
-                project = alias
             path = project / "main.py"
             path.write_text(dedent(source), encoding="utf-8")
             (project / "bridge.py").write_text(BRIDGE, encoding="utf-8")
@@ -1052,8 +1000,6 @@ def main() -> None:
             )
             check_result(reference, category, f"CPython {name}")
             expected_files = snapshot(reference_dir)
-            entry = (imported_fixture(project, path)
-                     if name in {"boxed_zipimport_resources", "named_text_update", "binary_update"} else path)
             for level in args.opt_levels:
                 binary = project / f"native-O{level}"
                 llvm = project / f"native-O{level}.ll"
@@ -1061,7 +1007,7 @@ def main() -> None:
                     [
                         compiler,
                         "build",
-                        str(entry),
+                        str(path),
                         "--module-root",
                         str(project),
                         "-o",

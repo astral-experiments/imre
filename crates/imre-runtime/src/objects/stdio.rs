@@ -127,7 +127,7 @@ fn target() -> Option<Binding> {
 }
 
 /// Checked code reads the process decoder and can retain native text files as
-/// output bindings. Arbitrary Python stream objects belong to the boxed evaluator.
+/// output bindings.
 enum InputStream {
     ProcessInput,
     Output(ObjectOwner),
