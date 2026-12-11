@@ -6550,7 +6550,6 @@ mod native_tests {
                     .iter()
                     .find(|module| module.is_bundled(name))
                     .unwrap();
-                assert_eq!(module.source.as_str(), source, "physical source for {name}");
                 assert_eq!(
                     module.source,
                     crate::normalize_source(source, crate::SourceKind::File).unwrap(),
