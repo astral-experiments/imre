@@ -2,10 +2,9 @@
 # requires-python = ">=3.11"
 # dependencies = ["matplotlib==3.10.8"]
 # ///
-"""Render the workload panels and print the README and benchmark-guide tables."""
+"""Render the workload panels and print the timing tables."""
 
 import argparse
-import gzip
 import json
 import statistics
 from pathlib import Path
@@ -204,73 +203,10 @@ def workload_panels(rows, path, *, applications=False):
     save(fig, path, "Median runtime by workload")
 
 
-def frozen_flask_panel(report, path):
-    engines = {
-        "imre": "Frozen Flask on Imre",
-        "rust": "Rust / Hyper",
-    }
-    if any(
-        row["server"] == "cpython" and row["profile"] == "mixed"
-        for row in report["trials"]
-    ):
-        engines["cpython"] = "Stock Flask / CPython"
-    settings = report["settings"]
-    concurrency = settings["concurrency"]
-    first, rounds = settings["first_round"], settings["rounds"]
-    expected_rounds = list(range(first, first + rounds))
-    runs = [report, *report.get("additional_runs", ())]
-    medians = {}
-    for engine in engines:
-        rates = []
-        for run in runs:
-            trials = [
-                row
-                for row in run["trials"]
-                if row["server"] == engine
-                and row["profile"] == "mixed"
-                and row["concurrency"] == concurrency
-            ]
-            if sorted(row["round"] for row in trials) != expected_rounds:
-                raise ValueError(f"Incomplete mixed HTTP trials for {engine}")
-            rates.extend(row["RPS"] for row in trials)
-        medians[engine] = statistics.median(rates)
-
-    fig, ax = benchmark_card(
-        408 + 29 * (len(engines) - 4),
-        "Frozen Flask throughput",
-        f"{rounds * len(runs)} rounds · {concurrency} clients",
-    )
-    label(
-        ax,
-        48,
-        158,
-        f"{settings['requests']:,} requests per round, split across health checks, HTML greetings and JSON sums.",
-        16,
-        color=MUTED,
-    )
-    rule(ax, 48, 192, 872, 192)
-    label(ax, 52, 217, "Median requests per second", 17)
-    label(ax, 868, 217, "Higher is faster", 13, color=MUTED, align="right")
-    bars(
-        ax,
-        medians,
-        52,
-        251,
-        816,
-        engines=engines,
-        label_width=180,
-        value_format="{:,.0f}",
-    )
-    save(fig, path, "Frozen Flask mixed HTTP throughput")
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("results", type=Path)
     parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument(
-        "--flask-results", type=Path, help="also chart a mixed HTTP comparison receipt"
-    )
     args = parser.parse_args()
     report = json.loads(args.results.read_bytes())
     if not report.get("complete", True):
@@ -325,10 +261,6 @@ def main():
         rows.append((case, medians))
     filename = "applications.svg" if applications else "runtime-suite.svg"
     workload_panels(rows, args.output_dir / filename, applications=applications)
-    if args.flask_results:
-        opener = gzip.open if args.flask_results.suffix == ".gz" else open
-        with opener(args.flask_results, "rt") as stream:
-            frozen_flask_panel(json.load(stream), args.output_dir / "frozen-flask.svg")
     print("\n".join(times), "\n\n", "\n".join(spreads), sep="")
 
 
