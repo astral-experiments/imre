@@ -40,6 +40,7 @@ mod shared;
 #[cfg(unix)]
 mod signals;
 use imre_ast::source_arguments;
+mod string_cache;
 mod string_cursor;
 mod string_owner;
 mod sumprod;

@@ -9537,28 +9537,84 @@ impl Emitter<'_, '_> {
             .is_some_and(|range| range.min >= 0)
     }
 
+    fn int_item_operation(&self, table: Type, key: Type, op: Binary) -> Option<u32> {
+        if !matches!(table, Type::Dict(_))
+            || !matches!(key, Type::Str | Type::Int | Type::Bytes | Type::Bool)
+            || self.module.types.mapping(table) != Some((key, Type::Int))
+        {
+            return None;
+        }
+        match op {
+            Binary::Add => Some(0),
+            Binary::Subtract => Some(1),
+            _ => None,
+        }
+    }
+
     /// Combine the lookup and store only when the RHS cannot raise or change the entry.
     fn accumulate_int_item(&mut self, table: &Value, key: &Value, op: Binary, rhs: &Expr) -> bool {
+        let Some(operation) = self.int_item_operation(table.ty, key.ty, op) else {
+            return false;
+        };
         let pure_rhs = matches!(rhs.kind, ExprKind::Local(_))
             || rhs.tagged_integer_literal().is_some()
             || matches!(&rhs.kind, ExprKind::Field(parent, _) if matches!(parent.kind, ExprKind::Local(_)) && matches!(parent.ty, Type::Class(_)));
-        if !matches!(table.ty, Type::Dict(_))
-            || !matches!(key.ty, Type::Str | Type::Int | Type::Bytes | Type::Bool)
-            || self.module.types.mapping(table.ty) != Some((key.ty, Type::Int))
-            || rhs.ty != Type::Int
-            || !pure_rhs
-            || !matches!(op, Binary::Add | Binary::Subtract)
-        {
+        if rhs.ty != Type::Int || !pure_rhs {
             return false;
         }
         let right = self.operand(rhs);
         let key = self.key_word(key);
-        let operation = u32::from(matches!(op, Binary::Subtract));
         self.checked_line(format!(
             "call void @imre_dict_accumulate_int(ptr {}, i64 {key}, i64 {}, i32 {operation})",
             table.operand, right.value.operand
         ));
         self.release_operand(&right);
+        true
+    }
+
+    /// Fuse d[k] = d.get(k, default) +/- delta. Bare locals are definitely
+    /// bound (guarded reads have a different IR shape). Neither operand can
+    /// raise or change the lookup, so the later target reads are redundant.
+    fn accumulate_default_item(&mut self, table: &Expr, key: &Expr, value: &Expr) -> bool {
+        let ExprKind::Binary(op, lookup, delta) = &value.kind else {
+            return false;
+        };
+        let ExprKind::Builtin(Builtin::DictGetDefault, args) = &lookup.kind else {
+            return false;
+        };
+        let [receiver, index, default] = args.as_slice() else {
+            return false;
+        };
+        let Some(operation) = self.int_item_operation(table.ty, key.ty, *op) else {
+            return false;
+        };
+        let same_local = |a: &Expr, b: &Expr| {
+            a.ty == b.ty
+                && matches!((&a.kind, &b.kind), (ExprKind::Local(i), ExprKind::Local(j)) if i == j)
+        };
+        if !same_local(table, receiver)
+            || !same_local(key, index)
+            || ![default, delta.as_ref()].into_iter().all(|expr| {
+                expr.ty == Type::Int
+                    && (matches!(expr.kind, ExprKind::Local(_))
+                        || expr.tagged_integer_literal().is_some())
+            })
+        {
+            return false;
+        }
+        let table = self.operand(receiver);
+        let key = self.operand(index);
+        let default = self.operand(default);
+        let delta = self.operand(delta);
+        let word = self.key_word(&key.value);
+        self.checked_line(format!(
+            "call void @imre_dict_accumulate_default(ptr {}, i64 {word}, i64 {}, i64 {}, i32 {operation})",
+            table.value.operand, default.value.operand, delta.value.operand
+        ));
+        self.release_operand(&delta);
+        self.release_operand(&default);
+        self.release_operand(&key);
+        self.release_operand(&table);
         true
     }
 
@@ -10818,6 +10874,7 @@ declare i32 @imre_defaultdict_has_factory(ptr)
 declare void @imre_defaultdict_set_factory(ptr, i32, i32)
 declare void @imre_dict_set(ptr, i64, i64)
 declare void @imre_dict_accumulate_int(ptr, i64, i64, i32)
+declare void @imre_dict_accumulate_default(ptr, i64, i64, i64, i32)
 declare void @imre_dict_delete(ptr, i64)
 declare void @imre_dict_clear(ptr)
 declare ptr @imre_dict_iter(ptr, i32)
@@ -11634,6 +11691,38 @@ mod tests {
             2
         );
         assert!(llvm.contains("call i64 @imre_dict_get("));
+    }
+
+    #[test]
+    fn integer_dictionary_get_updates_fuse_both_operations() {
+        let source = "def update(d: dict[str, int], k: str, initial: int, delta: int):
+    d[k] = d.get(k, 0) + 1
+    d[k] = d.get(k, initial) - delta
+update({'a': 2}, 'b', 3, 4)
+";
+        let llvm = compile(source, &CompileOptions::default()).unwrap();
+        let calls: Vec<_> = llvm
+            .lines()
+            .filter(|line| line.contains("call void @imre_dict_accumulate_default("))
+            .collect();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[0].contains("i32 0)"));
+        assert!(calls[1].contains("i32 1)"));
+        assert!(!llvm.contains("call i64 @imre_dict_get_default("));
+    }
+
+    #[test]
+    fn dictionary_get_updates_require_matching_locals_and_inert_operands() {
+        let source = "def update(d: dict[str, int], other: dict[str, int], k: str, alt: str):
+    d[alt] = d.get(k, 0) + 1
+    other[k] = d.get(k, 0) + 1
+    d[k] = d.get(k, d.pop(alt, 0)) + 1
+    d[k] = d.get(k, 0) + d.pop(k)
+update({'a': 2}, {'a': 5}, 'a', 'b')
+";
+        let llvm = compile(source, &CompileOptions::default()).unwrap();
+        assert!(!llvm.contains("call void @imre_dict_accumulate_default("));
+        assert_eq!(llvm.matches("call i64 @imre_dict_get_default(").count(), 4);
     }
 
     #[test]

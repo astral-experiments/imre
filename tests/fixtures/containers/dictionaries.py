@@ -394,7 +394,53 @@ def iteration() -> None:
     print(holder.values[999])
 
 
+def long_keys(part: str) -> None:
+    key = part * 1024
+    equal = (part * 512) * 2
+    values = {key: 0}
+    seen = {key}
+    total = 0
+    for i in range(31):
+        values[equal] = i
+        seen.add(equal)
+        if key in seen:
+            total += values[key]
+    print(key == equal, hash(key) == hash(equal), total, len(values), len(seen))
+
+    # Both containers must keep the old key when its local binding changes.
+    key += "!"
+    print(key in values, key in seen, values[equal], equal in seen)
+    del values[equal]
+    seen.discard(equal)
+    print(len(values), len(seen))
+
+    # The lookup key is now unshared. Appending must invalidate its cached hash.
+    equal += "!"
+    values[equal] = 42
+    seen.add(equal)
+    fresh = part * 1024 + "!"
+    print(hash(equal) == hash(fresh), values[key], values[fresh], key in seen, fresh in seen)
+
+
+def count_updates(key: str, default: int, delta: int) -> None:
+    counts: dict[str, int] = {}
+    alias = counts
+    try:
+        counts[key] += 1
+    except KeyError as error:
+        print(str(error), len(alias))
+    counts[key] = counts.get(key, default) + delta
+    saved = counts[key]
+    counts[key] = counts.get(key, -1) - delta
+    print(alias[key], saved)
+    counts[key] = counts.get(key, 0) + counts.pop(key)
+    counts[key] = counts.get(key, counts.pop(key)) - 1
+    print(alias[key])
+
+
 basic_maps()
+count_updates("n", 1 << 100, (1 << 130) - 1)
+long_keys("a\0é界🙂")
 owned_values()
 evaluation_order()
 iteration()

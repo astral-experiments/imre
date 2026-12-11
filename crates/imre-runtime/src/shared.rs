@@ -12,10 +12,10 @@ use std::ptr::NonNull;
 use allocator_api2::alloc::AllocError;
 use allocator_api2::boxed::Box;
 
-// The low bit tracks a lazily allocated string index. Keeping it in the
+// The low bit tracks lazy string metadata. Keeping it in the
 // weak count leaves the size of every allocation (especially short strings)
 // unchanged. Weak counts advance by two, with the usual overflow checks.
-const INDEXED: usize = 1;
+const CACHED: usize = 1;
 const WEAK_UNIT: usize = 2;
 
 #[repr(C)]
@@ -28,10 +28,10 @@ struct Allocation<T> {
 }
 
 impl<T> Allocation<T> {
-    fn forget_index(&self) {
-        if self.weak.get() & INDEXED != 0 {
-            crate::string_cursor::forget(std::ptr::from_ref(self).addr());
-            self.weak.set(self.weak.get() & !INDEXED);
+    fn forget_metadata(&self) {
+        if self.weak.get() & CACHED != 0 {
+            crate::string_cache::forget(std::ptr::from_ref(self).addr());
+            self.weak.set(self.weak.get() & !CACHED);
         }
     }
 }
@@ -75,7 +75,7 @@ fn release_weak<T>(pointer: NonNull<Allocation<T>>) {
     // SAFETY: the caller transfers a live weak count, including the implicit one.
     let allocation = unsafe { pointer.as_ref() };
     let count = allocation.weak.get() - WEAK_UNIT;
-    debug_assert_ne!(count, INDEXED, "last owner must release its string index");
+    debug_assert_ne!(count, CACHED, "last owner must release its string metadata");
     allocation.weak.set(count);
     if count == 0 {
         if Layout::new::<Allocation<T>>() == Layout::new::<Allocation<crate::Str>>() {
@@ -184,7 +184,7 @@ impl<T> Shared<T> {
         // SAFETY: the last strong owner has exclusive access to the initialized value.
         unsafe {
             let allocation = self.0.as_ref();
-            allocation.forget_index();
+            allocation.forget_metadata();
             (*allocation.value.get()).assume_init_drop();
         }
     }
@@ -196,7 +196,7 @@ impl<T> Shared<T> {
             return Err(this);
         }
         let this = ManuallyDrop::new(this);
-        allocation.forget_index();
+        allocation.forget_metadata();
         allocation.strong.set(0);
         // SAFETY: the only strong count is consumed, and weak upgrades now fail.
         let value = unsafe { (*allocation.value.get()).assume_init_read() };
@@ -211,9 +211,9 @@ impl<T> Shared<T> {
     fn unique(this: &mut Self, preserve_prefix: bool) -> Option<&mut T> {
         // SAFETY: this owner keeps the counters live.
         let allocation = unsafe { this.0.as_ref() };
-        if allocation.strong.get() == 1 && allocation.weak.get() & !INDEXED == WEAK_UNIT {
+        if allocation.strong.get() == 1 && allocation.weak.get() & !CACHED == WEAK_UNIT {
             if !preserve_prefix {
-                allocation.forget_index();
+                allocation.forget_metadata();
             }
             // SAFETY: there are no other owners or observers that could upgrade.
             Some(unsafe { (*allocation.value.get()).assume_init_mut() })
@@ -244,14 +244,14 @@ impl<T> Shared<T> {
 }
 
 impl Shared<crate::Str> {
-    pub(crate) fn mark_indexed(&self) {
+    pub(crate) fn mark_cached(&self) {
         // SAFETY: the strong owner roots the allocation and its counters.
         let weak = &unsafe { self.0.as_ref() }.weak;
-        weak.set(weak.get() | INDEXED);
+        weak.set(weak.get() | CACHED);
     }
 
     /// Every byte of the existing prefix must remain intact. All other
-    /// edits must use get_mut, which invalidates the cached offsets.
+    /// edits must use get_mut, which invalidates all string metadata.
     pub(crate) fn get_mut_for_append(this: &mut Self) -> Option<&mut crate::Str> {
         Self::unique(this, true)
     }

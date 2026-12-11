@@ -1,5 +1,7 @@
 # Benchmarks
 
+The [native kernels](kernels/README.md) compare dictionary, Unicode and integer operations across Imre, CPython and optimized Rust.
+
 The [application benchmarks](applications/README.md) compare Imre, Rust and CPython on developer tools and road routing. Published samples are historical and predate the native-only compiler.
 
 The [original runtime suite](runtime-suite.md) retains the inventory, Base45, Luhn, telemetry and conformance workloads for compiler diagnostics.
