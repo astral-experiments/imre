@@ -90,14 +90,6 @@ static ERROR_TAIL: AtomicUsize = AtomicUsize::new(0);
 // Match the bounded pending-call capacity on CPython's main thread.
 static WAKEUP_ERRORS: [AtomicI32; 32] = [const { AtomicI32::new(0) }; 32];
 
-pub(crate) fn replace_wakeup_fd(fd: i32, warn_on_full: bool) -> i32 {
-    let mut target = i64::from(fd);
-    if warn_on_full {
-        target |= WARN_ON_FULL;
-    }
-    WAKEUP.swap(target, Ordering::AcqRel) as i32
-}
-
 fn queue_wakeup_error(error: i32) {
     let ticket = ERROR_TAIL.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |tail| {
         // Another producer and the reader can both pass this tail snapshot.
@@ -116,19 +108,6 @@ fn queue_wakeup_error(error: i32) {
 pub(crate) fn has_wakeup_errors() -> bool {
     let head = ERROR_HEAD.load(Ordering::Relaxed);
     WAKEUP_ERRORS[head % WAKEUP_ERRORS.len()].load(Ordering::Acquire) != 0
-}
-
-pub(crate) fn wakeup_errors() -> impl Iterator<Item = io::Error> {
-    (0..WAKEUP_ERRORS.len()).map_while(|_| {
-        let head = ERROR_HEAD.load(Ordering::Relaxed);
-        let code = WAKEUP_ERRORS[head % WAKEUP_ERRORS.len()].swap(0, Ordering::Acquire);
-        // An interrupted producer will request dispatch when its entry is ready.
-        if code == 0 {
-            return None;
-        }
-        ERROR_HEAD.store(head.wrapping_add(1), Ordering::Release);
-        Some(io::Error::from_raw_os_error(code))
-    })
 }
 
 fn wake_selector(number: i32) {
@@ -210,20 +189,6 @@ pub(crate) fn disposition(number: i32) -> io::Result<Option<Disposition>> {
     current_action(number).map(Disposition::decode)
 }
 
-pub(crate) fn set_interrupt(number: i32, interrupt: bool) -> io::Result<()> {
-    let mut action = current_action(number)?;
-    if interrupt {
-        action.sa_flags &= !libc::SA_RESTART;
-    } else {
-        action.sa_flags |= libc::SA_RESTART;
-    }
-    // SAFETY: preserve the installed handler, mask and other flags from sigaction.
-    if unsafe { libc::sigaction(number, &action, std::ptr::null_mut()) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
 pub(crate) fn install(number: i32, handler: Disposition) -> io::Result<()> {
     // SAFETY: initialize the mask and handler before passing the action to POSIX.
     let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
@@ -252,13 +217,6 @@ pub(crate) fn record_handler(number: usize, handler: Option<Disposition>) {
         None => FOREIGN,
     };
     DISPOSITIONS[number].store(state, Ordering::Release);
-}
-
-/// Honor the interpreter disposition even if a native library has changed sigaction.
-pub(crate) fn interrupt_main(number: i32) {
-    if DISPOSITIONS[number as usize].load(Ordering::Acquire) != SUPPRESSED {
-        trip(number);
-    }
 }
 
 pub(crate) fn initialize_interrupt() {
@@ -312,23 +270,6 @@ pub(crate) fn nsig() -> i32 {
     }
 }
 
-/// Kernel-pending signals are not inherited. Clear their Python counterparts
-/// while delivery is blocked, before any new signal can be recorded in the child.
-#[cfg(target_os = "linux")]
-pub(crate) fn clear_pending_after_fork() {
-    ERROR_HEAD.store(0, Ordering::Relaxed);
-    ERROR_TAIL.store(0, Ordering::Relaxed);
-    WRITERS.store(0, Ordering::Relaxed);
-    for slot in &WAKEUP_ERRORS {
-        slot.store(0, Ordering::Relaxed);
-    }
-    for bit in &PENDING {
-        bit.store(false, Ordering::Relaxed);
-    }
-    SIGNALS_PENDING.store(false, Ordering::Release);
-    TRIPPED.store(false, Ordering::Release);
-}
-
 pub(crate) fn begin_dispatch() -> bool {
     TRIPPED.load(Ordering::Acquire) && is_main() && TRIPPED.swap(false, Ordering::AcqRel)
 }
@@ -352,10 +293,7 @@ pub(crate) fn resume_dispatch() {
 pub(crate) fn take(number: i32) -> bool {
     PENDING[number as usize].swap(false, Ordering::AcqRel)
 }
-/// Read the pending interrupt without consuming it before entering its logical Python frame.
-pub(crate) fn interrupt_pending() -> bool {
-    PENDING[libc::SIGINT as usize].load(Ordering::Acquire)
-}
+
 pub(crate) fn take_interrupt() -> bool {
     if !begin_dispatch() {
         return false;

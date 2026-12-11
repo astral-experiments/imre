@@ -1,23 +1,12 @@
 //! Checked exception dispatch and protected control transfers.
-
-use super::{CheckedBody, Entry};
+use super::Emitter;
 use crate::ir::{ExceptHandler, ExceptionMatcher, Expr, ExprKind, Statement, Type};
 use crate::llvm::{Completion, Value};
 
-/// The native frame owns the exception pointer. The registered frame roots a
-/// Python handle across the handler chain.
-enum Caught {
-    Native(Value),
-    Registered(String),
-}
-
-impl CheckedBody<'_, '_, '_, '_> {
+impl Emitter<'_, '_> {
     /// Leave the active cleanups before branching to the target's lexical depth.
     pub(super) fn jump_from_regions(&mut self, label: String, depth: usize) {
-        match &mut self.0 {
-            Entry::Native(e) => e.route(Completion::Jump { label, depth }),
-            Entry::Registered(f) => f.jump_from_regions(label, depth),
-        }
+        self.route(Completion::Jump { label, depth });
     }
 
     /// Resume the saved action when cleanup falls through. The final destination
@@ -31,10 +20,7 @@ impl CheckedBody<'_, '_, '_, '_> {
         let (last, tested) = targets.split_last().expect("reachable finalbody");
         for (index, target) in tested.iter().enumerate() {
             let test = format!("icmp eq {tag}, {index}");
-            let selected = match &mut self.0 {
-                Entry::Native(code) => code.instruction(test),
-                Entry::Registered(frame) => frame.value(&test),
-            };
+            let selected = self.instruction(test);
             self.when(&selected, |code| resume(code, target));
         }
         resume(self, last);
@@ -48,36 +34,23 @@ impl CheckedBody<'_, '_, '_, '_> {
         finalbody: &[Statement],
     ) {
         let catches_error = !handlers.is_empty() || !finalbody.is_empty();
-        let run = |code: &mut CheckedBody<'_, '_, '_, '_>, exit| {
-            code.try_except(body, handlers, otherwise, catches_error, exit);
-        };
-        match &mut self.0 {
-            Entry::Native(code) => {
-                if handlers.is_empty()
-                    && otherwise.is_empty()
-                    && finalbody.iter().all(|statement| {
-                        matches!(
-                            statement,
-                            Statement::Expr(Expr {
-                                kind: ExprKind::None,
-                                ..
-                            })
-                        )
+        if handlers.is_empty()
+            && otherwise.is_empty()
+            && finalbody.iter().all(|statement| {
+                matches!(
+                    statement,
+                    Statement::Expr(Expr {
+                        kind: ExprKind::None,
+                        ..
                     })
-                {
-                    return code.block(body);
-                }
-                code.with_try_cleanups(finalbody, |code, done, depth| {
-                    run(&mut CheckedBody::native(code), Some((done, depth)));
-                });
-            }
-            Entry::Registered(frame) if !finalbody.is_empty() => {
-                frame.finalized(finalbody, |frame| {
-                    run(&mut CheckedBody::registered(frame.reborrow()), None);
-                });
-            }
-            Entry::Registered(_) => run(self, None),
+                )
+            })
+        {
+            return self.block(body);
         }
+        self.with_try_cleanups(finalbody, |code, done, depth| {
+            code.try_except(body, handlers, otherwise, catches_error, (done, depth));
+        });
     }
 
     /// Emit the protected and else suites, then consume the pending exception
@@ -88,58 +61,26 @@ impl CheckedBody<'_, '_, '_, '_> {
         handlers: &[ExceptHandler],
         otherwise: &[Statement],
         catches_error: bool,
-        native_exit: Option<(String, usize)>,
+        (done, depth): (String, usize),
     ) {
-        if handlers.is_empty() && native_exit.is_none() {
-            // The registered finally already installed its landing pad.
-            self.emit_block(body);
+        let dispatch = self.label();
+        self.protected_suites(body, otherwise, catches_error.then_some(&dispatch));
+        if !self.body().terminated {
+            self.jump_from_regions(done.clone(), depth);
+        }
+        if !catches_error {
             return;
         }
-        let dispatch = self.block_name();
-        self.protected_suites(body, otherwise, catches_error.then_some(&dispatch));
-        let (caught, done, depth) = if let Some((done, depth)) = native_exit {
-            if !self.body().terminated {
-                self.jump_from_regions(done.clone(), depth);
-            }
-            let code = self.fixed();
-            if !catches_error {
-                return;
-            }
-            code.start(&dispatch);
-            if handlers.is_empty() {
-                code.route(Completion::Error);
-                return;
-            }
-            let exception = code.call("imre_error_take", Type::Exception, &[]);
-            (Caught::Native(exception), done, depth)
-        } else {
-            let (exception, done, depth) = self.python().enter_handlers(&dispatch);
-            (Caught::Registered(exception), done, depth)
-        };
-        if let Caught::Registered(exception) = &caught
-            && matches!(handlers[0].matcher, ExceptionMatcher::Subgroup(..))
-        {
-            self.python().groups(handlers, exception, &done);
-        } else if self.ordinary_handlers(handlers, &caught, &done, depth) {
-            match &caught {
-                Caught::Native(exception) => {
-                    let code = self.fixed();
-                    code.void_call("imre_error_set", &[exception]);
-                    code.release(exception);
-                    code.route(Completion::Error);
-                }
-                Caught::Registered(exception) => self.python().raise(exception, None, true),
-            }
+        self.start(&dispatch);
+        if handlers.is_empty() {
+            self.route(Completion::Error);
+            return;
         }
-        if let Caught::Registered(_) = caught {
-            self.python().leave_handlers(&done);
-        }
-    }
-
-    fn handler_target(&mut self) -> &mut String {
-        match &mut self.0 {
-            Entry::Native(code) => &mut code.body.error_target,
-            Entry::Registered(frame) => &mut frame.body.error_target,
+        let exception = self.call("imre_error_take", Type::Exception, &[]);
+        if self.ordinary_handlers(handlers, &exception, &done, depth) {
+            self.void_call("imre_error_set", &[&exception]);
+            self.release(&exception);
+            self.route(Completion::Error);
         }
     }
 
@@ -152,43 +93,27 @@ impl CheckedBody<'_, '_, '_, '_> {
         handler: Option<&str>,
     ) {
         let enclosing = handler.map(|handler| {
-            let previous = std::mem::replace(self.handler_target(), handler.into());
-            let depth = match &mut self.0 {
-                Entry::Native(code) => Some(std::mem::replace(
-                    &mut code.handler_depth,
-                    code.cleanups.len(),
-                )),
-                Entry::Registered(_) => None,
-            };
+            let previous = std::mem::replace(&mut self.body.error_target, handler.into());
+            let depth = std::mem::replace(&mut self.handler_depth, self.cleanups.len());
             (previous, depth)
         });
         self.emit_block(body);
         if let Some((previous, depth)) = enclosing {
-            *self.handler_target() = previous;
-            if let Some(depth) = depth {
-                self.fixed().handler_depth = depth;
-            }
+            self.body.error_target = previous;
+            self.handler_depth = depth;
         }
         self.emit_block(otherwise);
     }
 
     /// Enter the handler's binding, emit its checked suite, then unwind a normal
     /// exit through the same lexical cleanup as an explicit loop transfer.
-    fn caught_arm(&mut self, handler: &ExceptHandler, caught: &Caught, done: &str, depth: usize) {
-        match caught {
-            Caught::Native(exception) => self.fixed().catch_exception(handler.name, exception),
-            Caught::Registered(exception) => self.python().enter_handler_arm(handler, exception),
-        }
+    fn caught_arm(&mut self, handler: &ExceptHandler, caught: &Value, done: &str, depth: usize) {
+        self.catch_exception(handler.name, caught);
         self.emit_block(&handler.body);
         if !self.body().terminated {
             self.jump_from_regions(done.to_owned(), depth);
         }
-        match &mut self.0 {
-            Entry::Registered(frame) => frame.leave_handler_arm(),
-            Entry::Native(code) => {
-                code.cleanups.pop();
-            }
-        }
+        self.cleanups.pop();
     }
 
     /// Emit each match and its handler once. A bare handler consumes the exception
@@ -196,18 +121,12 @@ impl CheckedBody<'_, '_, '_, '_> {
     fn ordinary_handlers(
         &mut self,
         handlers: &[ExceptHandler],
-        caught: &Caught,
+        caught: &Value,
         done: &str,
         depth: usize,
     ) -> bool {
-        let exception = match caught {
-            Caught::Native(value) => &value.operand,
-            Caught::Registered(handle) => handle,
-        };
-        let pending = match &self.0 {
-            Entry::Native(code) => code.temporaries.clone(),
-            Entry::Registered(_) => Vec::new(),
-        };
+        let exception = &caught.operand;
+        let pending = self.temporaries.clone();
         for handler in handlers {
             let condition = match &handler.matcher {
                 ExceptionMatcher::Any => {
@@ -218,33 +137,18 @@ impl CheckedBody<'_, '_, '_, '_> {
                     let Some((&first, rest)) = kinds.split_first() else {
                         continue;
                     };
-                    let code = self.fixed();
-                    let mut matched = code.exception_matches(exception, first);
+                    let mut matched = self.exception_matches(exception, first);
                     for &kind in rest {
-                        let next = code.exception_matches(exception, kind);
-                        matched = code.instruction(format!("or i1 {matched}, {next}"));
+                        let next = self.exception_matches(exception, kind);
+                        matched = self.instruction(format!("or i1 {matched}, {next}"));
                     }
                     matched
                 }
-                ExceptionMatcher::WrittenCategory(kind, ..)
-                    if matches!(caught, Caught::Native(_)) =>
-                {
-                    self.fixed().exception_matches(exception, *kind)
-                }
-                ExceptionMatcher::WrittenCategory(..) | ExceptionMatcher::Object(..) => {
-                    let frame = self.python();
-                    let class = frame.handler_class(&handler.matcher);
-                    let matched = frame.op("matches", &[exception, &class]);
-                    frame.value(&format!("icmp eq i64 {matched}, 2"))
-                }
-                ExceptionMatcher::Subgroup(..) => unreachable!("subgroups use group dispatch"),
             };
             self.when(&condition, |code| {
                 code.caught_arm(handler, caught, done, depth)
             });
-            if let Entry::Native(code) = &mut self.0 {
-                code.temporaries.clone_from(&pending);
-            }
+            self.temporaries.clone_from(&pending);
         }
         true
     }

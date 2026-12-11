@@ -512,12 +512,12 @@ impl Checker<'_> {
             return Err(error(self.source, call, "next takes at most one default"));
         }
         let source = self.expr(source)?;
-        if source.ty == Type::PythonObject {
+        if source.ty == Type::Unrepresented {
             let mut args = vec![source];
             if let [default] = rest {
                 args.push(self.expr(default)?);
             }
-            return Ok(self.registered_builtin_call(call, "next", args));
+            return Err(self.unsupported_builtin("next", call));
         }
         self.next_value(source, rest, call)
     }

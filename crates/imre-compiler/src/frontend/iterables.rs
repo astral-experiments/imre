@@ -15,13 +15,11 @@ impl Checker<'_> {
         let Some(call) = expression.as_call_expr() else {
             return Ok(None);
         };
-        if self.registered.is_some()
-            || !matches!(
-                self.bound_callback_pipeline(call),
-                Some(pipelines::CallbackPipeline::MapBuiltin { converter, .. })
-                    if converter.id == "int"
-            )
-        {
+        if !matches!(
+            self.bound_callback_pipeline(call),
+            Some(pipelines::CallbackPipeline::MapBuiltin { converter, .. })
+                if converter.id == "int"
+        ) {
             return Ok(None);
         }
         let (source, mapped) = self.consumer_source(expression, None)?;
@@ -31,13 +29,13 @@ impl Checker<'_> {
                 iterable: value,
                 items: false,
             }) => value,
-            _ => return Err(self.scoped_builtin_error("map", call)),
+            _ => return Err(self.unsupported_builtin("map", call)),
         };
         if !matches!(
             source.ty,
             Type::ListInt | Type::List(_) | Type::Str | Type::Bytes
         ) {
-            return Err(self.scoped_builtin_error("map", call));
+            return Err(self.unsupported_builtin("map", call));
         }
         let input = self.iteration_value(source, false, mapped.unwrap_or(expression))?;
         let (body, result) =
@@ -58,7 +56,7 @@ impl Checker<'_> {
                                 vec![Compare::Greater.operator()],
                             ),
                         },
-                        vec![Statement::Break(None)],
+                        vec![Statement::Break],
                         Vec::new(),
                     ));
                 }
@@ -104,7 +102,7 @@ impl Checker<'_> {
             let args = self.accumulate_args(scan)?;
             if let Some(expected) = element {
                 self.expect(expected, args.element, source)
-                    .map_err(|_| self.scoped_builtin_error("itertools.accumulate", scan))?;
+                    .map_err(|_| self.unsupported_builtin("itertools.accumulate", scan))?;
             }
             if args.source.ty == Type::ListInt && args.function.ty == Type::None {
                 let mut operands = vec![args.source];
@@ -260,6 +258,22 @@ impl Checker<'_> {
     /// `map` acquires its source iterator before `start` is evaluated, but
     /// conversion is lazy. Ordinary `sum` acquires its iterator afterward.
     pub(super) fn sum_call(&mut self, call: &ast::ExprCall) -> Result<Expr, String> {
+        self.integer_sum(call).map_err(|error| {
+            // Only explain a type mismatch owned by sum. Errors in a nested
+            // expression such as sum([f(wrong)]) keep their original context.
+            let item = match call.arguments.args.first() {
+                Some(ast::Expr::List(list)) => list.elts.iter().any(|item| error.is_storage_mismatch(item)),
+                _ => false,
+            };
+            if item || error.is_storage_mismatch(call) {
+                error.map_message(|message| format!("{message}. Native sum requires integers. Use a loop if ordinary addition gives the desired result"))
+            } else {
+                error
+            }
+        })
+    }
+
+    fn integer_sum(&mut self, call: &ast::ExprCall) -> Result<Expr, String> {
         if !(1..=2).contains(&call.arguments.args.len())
             || call.arguments.keywords.len() > 1
             || call
@@ -284,9 +298,8 @@ impl Checker<'_> {
             && self.class_reference(&method.value).is_none()
         {
             let receiver = self.expr(&method.value)?;
-            if receiver.ty == Type::PythonObject {
-                let iterable = self.call_on(view, Some(receiver))?;
-                return self.bind_registered_builtin_call(call, "sum", vec![iterable]);
+            if receiver.ty == Type::Unrepresented {
+                return Err(self.unsupported_call(call));
             }
             if view.arguments.is_empty()
                 && self
@@ -375,13 +388,6 @@ impl Checker<'_> {
             ty: Type::Int,
             kind: ExprKind::Builtin(Builtin::ListSum, operands),
         };
-        if self
-            .fixed_sites
-            .as_ref()
-            .is_some_and(|sites| sites.has_written_operands(call))
-        {
-            self.record_named_call(call, &value);
-        }
         Ok(value)
     }
 
@@ -569,12 +575,12 @@ impl Checker<'_> {
         if let ast::Expr::Call(call) = expression
             && let Some(mapped) = self.bound_callback_pipeline(call)
         {
-            let (callee, converter, source) = match mapped {
-                pipelines::CallbackPipeline::MapBuiltin {
-                    callee,
-                    converter,
-                    source,
-                } if converter.id == "int" => (callee, converter, source),
+            let source = match mapped {
+                pipelines::CallbackPipeline::MapBuiltin { converter, source }
+                    if converter.id == "int" =>
+                {
+                    source
+                }
                 mapped => {
                     let input = self.callback_input(call, element, mapped, true)?;
                     self.hint_empty_iteration(&input, element);
@@ -588,38 +594,7 @@ impl Checker<'_> {
                     "map requires the builtin int converter and one concrete iterable",
                 ));
             }
-            // This consumer keeps only the iterable. A Python call needs the loaded
-            // map and converter too. Method recovery can still use its field reads.
-            if self.class.is_none() || self.settled_attributes.is_none() {
-                self.fixed_sites = None;
-            }
-            let mut input = self.expansion_source(source, None)?;
-            if self.fixed_sites.is_none()
-                && self.inference.is_none()
-                && self.registered.is_none()
-                && let Some(sites) = self.settled_attributes.as_deref_mut()
-                && let ExpansionSource::Value(value) = &mut input
-                && let Some(parameter) = source.as_name_expr()
-                && let std::collections::hash_map::Entry::Vacant(site) = sites.entry(call.range())
-                && let Some(checked) =
-                    registered::values::CheckedCall::with_parameter(parameter, value, |value| {
-                        let converter = registered::values::located(
-                            converter.range(),
-                            converter.start(),
-                            registered::values::name_binding(converter.id.clone()),
-                        );
-                        registered::values::name_call(
-                            call,
-                            callee.id.as_str(),
-                            vec![converter, value],
-                        )
-                    })
-            {
-                site.insert(FixedAttribute::CallValue {
-                    checked: Box::new(checked),
-                    placed: false,
-                });
-            }
+            let input = self.expansion_source(source, None)?;
             return Ok((input, Some(source)));
         }
         Ok((self.expansion_source(expression, element)?, None))
@@ -634,8 +609,8 @@ impl Checker<'_> {
         if !convert {
             return Ok(value);
         }
-        if value.ty == Type::PythonObject
-            && self.missing_operation(&self.scoped_builtin_error("int", node))
+        if value.ty == Type::Unrepresented
+            && self.missing_operation(&self.unsupported_builtin("int", node))
         {
             return Ok(Expr {
                 ty: Type::Int,

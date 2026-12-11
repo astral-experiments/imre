@@ -12,11 +12,11 @@ fn operation(operation: ProcessOperation, ty: Type, args: Vec<Expr>) -> Expr {
     }
 }
 
-fn command_path(ty: Type, allow_boxed: bool) -> bool {
+fn command_path(ty: Type) -> bool {
     matches!(
         ty,
         Type::Str | Type::StrLiteral(_) | Type::Bytes | Type::Path | Type::PurePath(_)
-    ) || (allow_boxed && ty == Type::PythonObject)
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -27,8 +27,8 @@ enum LaunchApi {
     Run,
 }
 
-/// A child callback or platform-specific setting needs the boxed Popen constructor.
-pub(super) fn boxed_launch_keywords(call: &ast::ExprCall) -> bool {
+/// The native launcher cannot evaluate arbitrary hooks in child processes.
+pub(super) fn unsupported_launch_keywords(call: &ast::ExprCall) -> bool {
     call.arguments.args.len() >= 7
         || call.arguments.keywords.iter().any(|kw| {
             matches!(
@@ -172,7 +172,6 @@ pub(super) fn process_error_view(
             }
             ExprKind::Call(..)
             | ExprKind::Invoke { .. }
-            | ExprKind::Builtin(Builtin::UnrepresentedCall, _)
             | ExprKind::Construct { .. }
             | ExprKind::Builtin(
                 Builtin::Process(
@@ -192,11 +191,11 @@ pub(super) fn process_error_view(
                 return;
             }
             ExprKind::Builtin(
-                Builtin::Process(ProcessOperation::CheckOutput { capture, .. }, site),
+                Builtin::Process(ProcessOperation::CheckOutput { capture, .. }, _),
                 args,
             ) => {
                 timed = true;
-                (*capture, site.formal(args, 0).ty)
+                (*capture, args[0].ty)
             }
             ExprKind::Builtin(
                 Builtin::Process(
@@ -226,7 +225,7 @@ pub(super) fn process_error_view(
             ExprKind::Builtin(
                 Builtin::Process(
                     op @ (ProcessOperation::PopenWait | ProcessOperation::Call { .. }),
-                    site,
+                    _,
                 ),
                 args,
             ) => {
@@ -237,7 +236,7 @@ pub(super) fn process_error_view(
                         ..
                     }
                 );
-                let command = match site.formal(args, 0).ty {
+                let command = match args[0].ty {
                     Type::Popen(_, _, id) => types.command_type(id),
                     ty => ty,
                 };
@@ -753,8 +752,7 @@ impl Checker<'_> {
         if list.elts.iter().any(ast::Expr::is_starred_expr) {
             return Ok(None);
         }
-        self.with_expression_site(source, |checker| checker.process_argument_list(list))
-            .map(Some)
+        self.process_argument_list(list).map(Some)
     }
 
     /// Evaluate a fresh command list in source order, including mixed path representations.
@@ -774,16 +772,6 @@ impl Checker<'_> {
                 }
             })
             .collect::<Vec<_>>();
-        if self.registered.is_none()
-            && kinds.contains(&Type::PythonObject)
-            && kinds.iter().all(|&ty| command_path(ty, true))
-        {
-            self.require_registered_operation(display)?;
-            return Ok(Expr {
-                ty: Type::PythonObject,
-                kind: ExprKind::List(items),
-            });
-        }
         let ty = if kinds.is_empty() {
             Some(Type::Str)
         } else {
@@ -813,33 +801,25 @@ impl Checker<'_> {
             Some(list) => list,
             None => self.expr(arg)?,
         };
-        let accepts = |allow_boxed| {
-            let scalar = |ty| command_path(ty, allow_boxed);
-            let element = |ty| {
-                scalar(ty)
-                    || self
-                        .types
-                        .members(ty)
-                        .is_some_and(|members| members.into_iter().all(scalar))
-            };
-            scalar(value.ty)
-                || self.types.element(value.ty).is_some_and(element)
+        let element = |ty| {
+            command_path(ty)
                 || self
                     .types
-                    .fields(value.ty)
-                    .is_some_and(|fields| fields.into_iter().all(element))
+                    .members(ty)
+                    .is_some_and(|members| members.into_iter().all(command_path))
         };
-        if !accepts(false) {
-            if self.registered.is_some() || !accepts(true) {
-                return Err(error(
-                    self.source,
-                    arg,
-                    "command requires str, bytes, Path, or a list or tuple of these",
-                ));
-            }
-            // The registered call owns path validation for a live Python operand.
-            // Keep checking all other supplied arguments in the fixed pass.
-            self.require_registered_operation(arg)?;
+        if !(command_path(value.ty)
+            || self.types.element(value.ty).is_some_and(element)
+            || self
+                .types
+                .fields(value.ty)
+                .is_some_and(|fields| fields.into_iter().all(element)))
+        {
+            return Err(error(
+                self.source,
+                arg,
+                "command requires str, bytes, Path, or a list or tuple of these",
+            ));
         }
         Ok(value)
     }
@@ -848,8 +828,8 @@ impl Checker<'_> {
     /// path has a null word; every present value has its own exact storage kind.
     fn optional_exec_path(&mut self, expression: &ast::Expr) -> Result<Expr, String> {
         let value = self.expr(expression)?;
-        if self.registered.is_none() && value.ty == Type::PythonObject {
-            self.require_registered_operation(expression)?;
+        if value.ty == Type::Unrepresented {
+            self.defer_layout_error(expression);
             return Ok(value);
         }
         let ty = self.types.payload(value.ty).unwrap_or(value.ty);
@@ -935,9 +915,7 @@ impl Checker<'_> {
                 })
         {
             // A discarded call still supplies the streams inspected in its exception handler.
-            return Err(
-                self.object_builtin_error_with_checked_calls("subprocess pipe encoding", call)
-            );
+            return Err(self.unsupported_builtin("subprocess pipe encoding", call));
         }
         let directory = self.types.optional(Type::Str);
         let environment = self.types.optional(self.types.dict(Type::Str, Type::Str));
@@ -1210,40 +1188,7 @@ impl Checker<'_> {
                 ),
             ),
         };
-        if self.registered.is_none()
-            && self.namespace.is_none()
-            && let Some(attribute) = call.func.as_attribute_expr()
-            && let Some(name) = attribute.value.as_name_expr()
-            && !self.names.contains_key(name.id.as_str())
-            && !ruff_python_stdlib::identifiers::is_mangled_private(name.id.as_str())
-            && let Some(sites) = &mut self.fixed_sites
-            && sites.has_written_arguments(call, &args.values)
-        {
-            let source = self.graph.modules[self.module]
-                .registered_values()
-                .operands(self.source, self.graph.python_optimization());
-            if let Some(target) =
-                source.imported_call(name, call, self.graph.session.operand_types(self.module))
-            {
-                let ir::CallSite::Written(range, end) = args.site else {
-                    unreachable!()
-                };
-                let origin = self.fixed_origin(range, Some((end, b'(')));
-                let site = ir::ProcessSite::Written(Box::new(ir::NativeArguments {
-                    origin,
-                    range,
-                    written: call.arguments.len(),
-                    order: args.order,
-                }));
-                let value = Expr {
-                    ty,
-                    kind: ExprKind::Builtin(Builtin::Process(op, site), args.values),
-                };
-                let sites = self.fixed_sites.as_mut().unwrap();
-                sites.written_call(call, &value, || Some(target));
-                return Ok(value);
-            }
-        }
+
         Ok(self.ordered_builtin(Builtin::process(op), ty, args))
     }
 
@@ -1566,7 +1511,7 @@ impl Checker<'_> {
     ) -> Result<Expr, String> {
         let name = attribute.attr.as_str();
         if name == "keys" {
-            return Err(self.scoped_builtin_error("environment keys view", call));
+            return Err(self.unsupported_builtin("environment keys view", call));
         }
         if name == "get" && !bytes {
             return self.environ_get(call);
@@ -1631,9 +1576,7 @@ impl Checker<'_> {
             ty,
             kind: ExprKind::Field(Box::new(receiver), field),
         };
-        if let Some(sites) = &mut self.fixed_sites {
-            sites.field(attribute, &value);
-        }
+
         Ok(value)
     }
 
@@ -1744,86 +1687,5 @@ impl Checker<'_> {
             ty,
             Builtin::process(ProcessOperation::TimeoutField(field)),
         )))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn checked_stream_modes_keep_the_written_literals() {
-        let project = tempfile::tempdir().unwrap();
-        let path = project.path().join("app.py");
-        std::fs::write(
-            &path,
-            concat!(
-                "import subprocess\n",
-                "def capture(command: list[str]) -> str:\n",
-                "    result = subprocess.run(command, text=True, capture_output=True, universal_newlines=None)\n",
-                "    return result.stdout\n",
-                "print(capture(['echo']))\n",
-            ),
-        )
-        .unwrap();
-        let mut graph = SourceGraph::load(&path, None, &[]).unwrap();
-        let crate::CheckedProgram::Native(fixed) = crate::checked_lower(&mut graph).unwrap() else {
-            panic!("expected the native subprocess operation")
-        };
-        let types = graph.session.operand_types(graph.entry);
-        let parsed = types.parsed();
-        let def = parsed.suite()[1].as_function_def_stmt().unwrap();
-        let call = def.body[0]
-            .as_assign_stmt()
-            .unwrap()
-            .value
-            .as_call_expr()
-            .unwrap();
-        let module = call
-            .func
-            .as_attribute_expr()
-            .unwrap()
-            .value
-            .as_name_expr()
-            .unwrap();
-        let source = registered::function_source(&graph, graph.entry);
-        let mut held = source.imported_call(module, call, types).unwrap();
-        assert!(
-            matches!(held, FixedAttribute::OriginalCall(index) if index == call.node_index.load())
-        );
-        assert!(held.bind_original(source));
-        let Some((Some(_), bound)) = held.call_binding() else {
-            panic!("expected the original callable and its keyword layout");
-        };
-        assert_eq!(bound.range, call.range());
-        assert!(
-            matches!(&bound.arguments, ir::RegisteredArguments::Keywords { positional: 1, names }
-            if names.iter().map(|name| name.as_str()).eq(["text", "capture_output", "universal_newlines"]))
-        );
-        let mut calls = 0;
-        for function in &fixed.ir.0.functions {
-            ir::walk_expressions(&function.body, &mut |expr| {
-                if let ExprKind::Builtin(
-                    Builtin::Process(ProcessOperation::Run { .. }, site),
-                    args,
-                ) = &expr.kind
-                {
-                    calls += 1;
-                    assert!(
-                        matches!(site, ir::ProcessSite::Written(site) if site.range == bound.range)
-                    );
-                    let written = expr.named_call_arguments().unwrap();
-                    assert_eq!(written.len(), 4);
-                    assert!(args.len() > written.len());
-                    assert!(std::ptr::eq(written.as_ptr(), args.as_ptr()));
-                    assert!(std::ptr::eq(site.formal(args, 7), &args[1]));
-                    assert!(std::ptr::eq(site.formal(args, 15), &args[2]));
-                    assert!(matches!(site.formal(args, 7).kind, ExprKind::Bool(true)));
-                    assert!(matches!(site.formal(args, 15).kind, ExprKind::Bool(true)));
-                    assert!(matches!(site.formal(args, 16).kind, ExprKind::None));
-                }
-            });
-        }
-        assert_eq!(calls, 1);
     }
 }

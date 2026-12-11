@@ -93,7 +93,7 @@ REJECTED.update(
     }
 )
 
-COMPATIBILITY_REJECTIONS = {
+UNUSED_CODE_REJECTIONS = {
     "operator_in_dead_code": (
         "def unused(value: float | None) -> float:\n    return 0.0\n    return value + 1.0\n",
         "Imre: arithmetic requires int or float operands",
@@ -112,7 +112,7 @@ COMPATIBILITY_REJECTIONS = {
     ),
 }
 REJECTED.update(
-    {name: source for name, (source, _) in COMPATIBILITY_REJECTIONS.items()}
+    {name: source for name, (source, _) in UNUSED_CODE_REJECTIONS.items()}
 )
 
 CHECKED = {
@@ -147,8 +147,8 @@ ERRORS = {
 
 
 def check_rejection(name: str, stderr: str) -> None:
-    if name in COMPATIBILITY_REJECTIONS:
-        assert COMPATIBILITY_REJECTIONS[name][1] in stderr, (name, stderr)
+    if name in UNUSED_CODE_REJECTIONS:
+        assert UNUSED_CODE_REJECTIONS[name][1] in stderr, (name, stderr)
 
 
 if __name__ == "__main__":

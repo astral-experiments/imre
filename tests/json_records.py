@@ -19,6 +19,14 @@ IMPORT = "from imre.json import decode\n"
 ITEM = "class Item:\n    value: int\n    def __init__(self, value: int) -> None:\n        self.value = value\n"
 
 REJECTED = {
+    "json_ordering": 'import json\nrows = json.loads("[]")\nprint(rows[0] < rows[1])\n',
+    "dynamic_json_key": 'import json\nrow = json.loads("{}")\nkey = "absent"\nprint(row[key])\n',
+    "unhashable_json_key": 'import json\nrow = json.loads("{}")\nprint(row[["field"]])\n',
+    "nested_json_item_mutation": (
+        "import json\nfrom typing import Any\n"
+        'rows: list[dict[str, Any]] = json.loads("{}").get("rows", [])\n'
+        "rows[0] = rows[1]\n"
+    ),
     "mutate_json_rows": 'from typing import Any\ndef mutate(rows: list[dict[str, Any]], other: dict[str, Any]) -> None:\n    rows[0] = other\n',
     "sort_json_alias": 'from typing import Any\ndef mutate(rows: list[dict[str, Any]]) -> None:\n    rows.sort(key=lambda row: 1)\ndef pass_alias(rows: list[dict[str, Any]]) -> None:\n    alias = rows\n    mutate(alias)\n',
     "append_json_rows": 'from typing import Any\ndef mutate(rows: list[dict[str, Any]]) -> None:\n    rows.append(rows[0])\n',
@@ -86,42 +94,12 @@ IMPORTED_REJECTIONS = {
 }
 
 if __name__ == "__main__":
-    row = 'import json\nrows = json.loads(\'[{"field":"ready"}]\')\n'
     assignments.main(
         fixtures=FIXTURES,
         rejections=REJECTED,
         imported_rejections=IMPORTED_REJECTIONS,
-        errors={
-            "json_ordering": (
-                'import json\nrows = json.loads("[]")\nprint(rows[0] < rows[1])\n',
-                "IndexError: list index out of range",
-            ),
-            "missing_json_key": (row + 'key = "absent"\nrows[0][key]\n', "KeyError"),
-            "nested_json_item_mutation": (
-                "import json\n"
-                "from typing import Any\n"
-                'rows: list[dict[str, Any]] = json.loads("{}").get("rows", [])\n'
-                "rows[0] = rows[1]\n",
-                "IndexError: list index out of range",
-            ),
-            "unhashable_json_key": (row + 'key = ["field"]\nrows[0][key]\n', "TypeError"),
-        },
+        errors={},
         label="typed JSON",
         description=__doc__,
         thinlto_build_timeout=120,
-        # Compiling the bundled JSON provider at O3 can exceed the usual fixture budget.
-        build_timeouts=dict.fromkeys(
-            (
-                "dynamic_json_key",
-                "json_instances",
-                "json_options",
-                "json_ordering",
-                "missing_json_key",
-                "nested_json_item_mutation",
-                "nested_json_list_mutation",
-                "root_json_cycle",
-                "unhashable_json_key",
-            ),
-            300,
-        ),
     )

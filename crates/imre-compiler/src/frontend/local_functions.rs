@@ -62,7 +62,6 @@ pub(super) struct Binding {
     comparators: HashMap<u32, Comparator>,
     pub(super) overload_stub: bool,
     function: Option<Function>,
-    direct_only: bool,
     pub(super) generic: Option<Rc<ast::StmtFunctionDef>>,
     instances: HashMap<Type, Function>,
     later_writes: HashSet<String>,
@@ -167,14 +166,6 @@ impl Binding {
                 .is_some_and(|f| comprehensions::function_reads(f).contains(name))
     }
 
-    /// A plain nested definition read only at direct calls owns no value in the caller.
-    pub(super) fn direct_definition(&self) -> Option<usize> {
-        self.function
-            .as_ref()
-            .filter(|_| self.direct_only)
-            .map(|function| function.signature.id)
-    }
-
     pub(super) fn is_bound(&self) -> bool {
         self.function.is_some() || self.generic.is_some()
     }
@@ -272,9 +263,6 @@ impl Checker<'_> {
         stmts: &[ast::Stmt],
         include_classes: bool,
     ) -> Result<(), String> {
-        if self.registered_local_start.is_some() {
-            return Ok(());
-        }
         let mut cmp_inputs = None;
         let mut suite_functions = HashSet::new();
         for (index, statement) in stmts.iter().enumerate() {
@@ -311,7 +299,7 @@ impl Checker<'_> {
             }
             if reserved(name) && self.graph.modules[self.module].is_program_source() {
                 return Err(
-                    self.scoped_builtin_error("a local definition shadowing a builtin", statement)
+                    self.unsupported_builtin("a local definition shadowing a builtin", statement)
                 );
             }
             if reserved(name)
@@ -354,7 +342,6 @@ impl Checker<'_> {
                     comparators: HashMap::new(),
                     overload_stub: false,
                     function: None,
-                    direct_only: false,
                     generic: None,
                     value_slot: None,
                     instances: HashMap::new(),
@@ -382,9 +369,7 @@ impl Checker<'_> {
             .and_then(|binding| binding.sites.pop_front())
         else {
             if self.module_scope && self.graph.command_startup.is_some() {
-                return Err(
-                    self.scoped_builtin_error("conditional function definition", definition)
-                );
+                return Err(self.unsupported_builtin("conditional function definition", definition));
             }
             return Err(error(
                 self.source,
@@ -437,15 +422,15 @@ impl Checker<'_> {
             );
             return Ok(None);
         }
-        let boxed = callback_parameter(definition);
-        if !boxed
+        let callback = callback_parameter(definition);
+        if !callback
             && definition.type_params.is_none()
             && definition
                 .parameters
                 .iter_non_variadic_params()
                 .any(|p| p.annotation().is_none())
         {
-            return Err(self.scoped_builtin_error("local function argument binding", definition));
+            return Err(self.unsupported_builtin("local function argument binding", definition));
         }
         let wraps = match definition.decorator_list.as_slice() {
             [decorator] => decorator.expression.as_call_expr().filter(|call| {
@@ -459,7 +444,7 @@ impl Checker<'_> {
             return Ok(None);
         }
         if definition.type_params.is_some() {
-            return Err(self.scoped_builtin_error("a generic local function", definition));
+            return Err(self.unsupported_builtin("a generic local function", definition));
         }
         let policy = self.local_cache_policy(definition)?;
         let decorator = self.local_dispatch_decorator(definition)?;
@@ -486,7 +471,7 @@ impl Checker<'_> {
             None,
             &inference::Inference::default(),
         )?;
-        if boxed {
+        if callback {
             signature.params[0].ty = self.types.callback_argument();
         }
         let function = self.lift_local(
@@ -540,18 +525,6 @@ impl Checker<'_> {
             ));
         }
         let binding = self.local_functions.get_mut(name).unwrap();
-        // The Python frame creates the callable and evaluates its defaults.
-        // A direct helper with only constant defaults has no binding effects to carry.
-        binding.direct_only = !site.value_read
-            && object.is_none()
-            && function.captures.is_empty()
-            && !function.signature.asynchronous
-            && definition.decorator_list.is_empty()
-            && function
-                .signature
-                .params
-                .iter()
-                .all(|param| param.default.as_ref().is_none_or(ir::Constant::is_constant));
         binding.function = Some(function);
         binding.value_slot = object.as_ref().map(|(slot, _)| *slot);
         Ok(object.map(|(slot, value)| Statement::Assign(slot, value)))
@@ -609,7 +582,7 @@ impl Checker<'_> {
         let signature = Signature {
             parameter_declarations: Arc::default(),
             id: 0,
-            physical_frame: false,
+            plain_source_signature: false,
             asynchronous: false,
             method: None,
             returns: Type::None,
@@ -684,7 +657,7 @@ impl Checker<'_> {
             let signature = Signature {
                 parameter_declarations: Arc::default(),
                 id: 0,
-                physical_frame: false,
+                plain_source_signature: false,
                 asynchronous: true,
                 method: None,
                 returns: result,
@@ -860,37 +833,16 @@ impl Checker<'_> {
             }
             _ => None,
         };
-        // A native callable owns its stable captured callable. A registered enclosing
-        // frame instead uses the original Python closure cell.
-        let bound_capture = capture.is_some()
-            && !self.graph.registered_startup
-            && self.registered_local_start.is_none()
-            && self.unrepresented.borrow().is_none();
-        let captured_method = !bound_capture
-            && capture
-                .and_then(|slot| self.narrowed.get(&slot))
-                .and_then(|&ty| self.saved_method(ty))
-                .is_some_and(|(method, _)| !method.asynchronous);
-        let python_frame =
-            self.inference.is_none() && (self.unrepresented.borrow().is_some() || captured_method);
-        let first_helper = self.helpers.len();
-        if python_frame {
-            helper.checked_call_contracts = captured_method;
-            helper.registered = Some(self.graph.modules[self.module].registered_values());
-            helper.registered_local_start = Some(signature.params.len());
-            for &slot in &params {
-                helper.locals[slot] = Type::PythonObject;
-            }
-        }
+        let bound_capture = capture.is_some() && self.unrepresented.borrow().is_none();
         let mut body = self.inference.is_none().then(Vec::new);
-        let falls = helper.function_body(definition, &definition.body, body.as_mut(), None)?;
+        let falls = helper.function_body(definition, &definition.body, body.as_mut())?;
         if let Some(mut returns) = helper.inferred_returns.take() {
             if falls || returns.is_empty() {
                 returns.push(Type::None);
             }
             let result = returns[0];
             if !returns.iter().all(|&ty| ty == result) {
-                return Err(self.scoped_builtin_error("local function return storage", definition));
+                return Err(self.unsupported_builtin("local function return storage", definition));
             }
             signature.returns = result;
         }
@@ -907,38 +859,7 @@ impl Checker<'_> {
             ));
         }
         helper.finish_region(Ok(()))?;
-        if python_frame && let Some(statements) = body.take() {
-            // The Python binder installs only source parameters. Captured names use the
-            // original closure cells each time the checked body reads or assigns them.
-            params.truncate(signature.params.len());
-            let mut names = helper.namespace_bindings;
-            names.extend(helper.names.into_iter().map(|(name, slot)| {
-                (
-                    slot,
-                    registered::LocalBinding {
-                        name,
-                        namespace: None,
-                    },
-                )
-            }));
-            if helper.calls.is_empty()
-                && self.helpers.len() == first_helper
-                && let Some(function) = registered::RegisteredFunction::from_checked_body(
-                    ir::Function {
-                        params,
-                        returns: signature.returns,
-                        locals: helper.locals,
-                        body: statements,
-                    },
-                    names,
-                    helper.frame_arguments,
-                )
-            {
-                self.graph
-                    .register_function(self.module, definition.start(), function);
-            }
-        } else if let Some(mut body) = body {
-            helper.fault_frame(&mut body, definition.name.as_str(), definition.start());
+        if let Some(body) = body {
             if bound_capture {
                 params.rotate_right(1);
             }

@@ -621,9 +621,6 @@ impl Builtin {
             | Self::SysGetRecursionLimit
             | Self::SysMaxSize
             | Self::SysContextAwareWarnings
-            | Self::FaultFrame { .. }
-            | Self::FaultLine(_)
-            | Self::RegisteredLocation(..)
             | Self::GeneratorFrameLeave
             | Self::IntExtremum { .. }
             | Self::IntBitCount
@@ -701,45 +698,9 @@ impl Builtin {
             | Self::GetBoundedInAppendWindow { .. }
             | Self::JoinBufferAppend
             | Self::SortByKeys(_) => Contract::new(true, PreservesOwners),
-            Self::ObjectCall(..)
-            | Self::RegisteredImport(_)
-            | Self::RegisteredSuspend(..)
-            | Self::RegisteredAssertionFailure { .. }
-            | Self::RegisteredNamespaceAnnotation(_)
-            | Self::RegisteredAnnotationFormat
-            | Self::RegisteredAnnotations { .. }
-            | Self::BindAnnotationExpression(_)
-            | Self::RegisteredDeleteName(..)
-            | Self::RegisteredDefinition(_)
-            | Self::RegisteredClassNamespace(..)
-            | Self::RegisteredLambda(..)
-            | Self::GeneratorInput { .. }
-            | Self::RegisteredGenerator(..)
-            | Self::RegisteredTypeAlias(_)
-            | Self::RegisteredSuite(_)
-            | Self::RegisteredInput(_)
-            | Self::RegisteredDiscard
-            | Self::RegisteredDisplayHook
-            | Self::RegisteredName(_)
-            | Self::RegisteredLocalScalar(_)
-            | Self::RegisteredInPlace(_)
-            | Self::RegisteredAttribute { .. }
-            | Self::RegisteredSpread
+            Self::ListSpread
             | Self::Unrepresented
-            | Self::UnrepresentedCall
-            | Self::RegisteredSubscript(..)
-            | Self::RegisteredIndexConstant(_)
-            | Self::RegisteredSlice
-            | Self::RegisteredEllipsis
-            | Self::RegisteredComplex(..)
-            | Self::FormatConversion(_)
             | Self::FormatField(_)
-            | Self::RegisteredString(_)
-            | Self::RegisteredTemplate
-            | Self::RegisteredInterpolation { .. }
-            | Self::RegisteredNamespace(_)
-            | Self::RegisteredUnpack { .. }
-            | Self::RegisteredIter(_)
             | Self::SortByComparator => Contract::new(true, Unknown),
             Self::ListReserveRange | Self::StructCyclePrefix => {
                 Contract::new(false, PreservesOwners)
@@ -922,7 +883,6 @@ impl Builtin {
     }
 }
 
-#[cfg(any(debug_assertions, test, feature = "verify-ir"))]
 impl Builtin {
     /// Checks the operand and result representations required by native lowerings.
     /// Dominance, aliasing and the truth of recorded bounds remain pass proofs.
@@ -1251,8 +1211,6 @@ impl Binary {
     /// Includes sequence allocation, optional string errors and mixed numeric conversion.
     pub(crate) fn may_raise_with_operands(self, left: Type, right: Type) -> bool {
         self.may_raise()
-            || left == Type::PythonObject
-            || right == Type::PythonObject
             || (self == Self::Add
                 && matches!(
                     left,

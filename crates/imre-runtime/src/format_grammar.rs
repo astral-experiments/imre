@@ -1,4 +1,4 @@
-//! Shared by typed and boxed string.Formatter cursors. Delimiters are ASCII.
+//! Native string.Formatter grammar. Delimiters are ASCII.
 use std::ops::Range;
 
 pub(super) type Result<T> = std::result::Result<T, &'static str>;

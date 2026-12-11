@@ -110,3 +110,8 @@ except TypeError as error: print(str(error))
 for letter in [Letter.A, Letter.Wide, Letter.Two]:
     try: print(ord(letter))
     except TypeError as error: print(str(error))
+
+# Native strings admit every Unicode scalar value.
+for ordinal in range(0x110000):
+    if not 0xD800 <= ordinal <= 0xDFFF:
+        assert ord(chr(ordinal)) == ordinal

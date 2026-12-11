@@ -8,10 +8,7 @@ import subprocess
 import sys
 import tempfile
 
-SOURCE = (
-    Path(__file__).resolve().parents[1]
-    / "benchmarks/cpython_stdlib/full/time/operations.py"
-)
+SOURCE = Path(__file__).resolve().parent / "fixtures/time_local.py"
 ZONES = ("UTC0", "EST5EDT,M3.2.0/2,M11.1.0/2")
 
 

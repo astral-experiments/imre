@@ -1,14 +1,12 @@
 //! Unicode 16 single-character names used by Python regex escapes.
 
-use super::EscapeError;
-
 /// Consume the operand of a Python regex named escape, committing the iterator only on success.
 /// Error offsets count characters from the backslash, including tokenizer lookahead.
 pub(super) fn named_scalar(
     input: &mut (impl Iterator<Item = char> + Clone),
     bytes: bool,
-) -> Result<char, EscapeError> {
-    let syntax = |message: &str, at| EscapeError::Syntax(message.to_owned(), at);
+) -> Result<char, String> {
+    let syntax = |message: &str, at| format!("{message} at offset {at} in named regex escape");
 
     let eof = |at| syntax("bad escape (end of pattern)", at);
     let mut end = input.clone();
@@ -37,7 +35,8 @@ pub(super) fn named_scalar(
             } else {
                 None
             };
-            let scalar = scalar.ok_or(EscapeError::Undefined(name))?;
+            let scalar =
+                scalar.ok_or_else(|| format!("unknown character name {name:?} in regex escape"))?;
             *input = end;
             return Ok(scalar);
         }

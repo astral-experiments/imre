@@ -72,13 +72,13 @@ impl Drop for Watch {
 }
 
 #[test]
-fn watch_checks_object_fallback_after_type_inference() {
+fn watch_rechecks_an_inferred_native_body() {
     let dir = tempfile::tempdir().unwrap();
     let entry = dir.path().join("main.py");
     let helper = dir.path().join("helper.py");
-    fs::write(&entry, "import helper\n").unwrap();
+    fs::write(&entry, "from helper import keep\nprint(keep(True))\n").unwrap();
     // The list element hint keeps the incremental type database alive.
-    let valid = "import ast\nast.parse('1')\ndef keep(flag: bool) -> int:\n    if flag:\n        values = []\n    else:\n        values = [1]\n    return len(values)\nkeep(True)\n";
+    let valid = "def keep(flag: bool) -> int:\n    if flag:\n        values = []\n    else:\n        values = [1]\n    return len(values)\n";
     fs::write(&helper, valid).unwrap();
     let watch = Watch::start("--watch", &entry, None);
     watch.expect(&entry, None, true);
@@ -89,26 +89,6 @@ fn watch_checks_object_fallback_after_type_inference() {
     .unwrap();
     watch.expect(&entry, None, false);
     fs::write(&helper, valid).unwrap();
-    watch.expect(&entry, None, true);
-}
-
-#[test]
-fn watch_tracks_package_source_discovered_by_object_fallback() {
-    let dir = tempfile::tempdir().unwrap();
-    let entry = dir.path().join("main.py");
-    let package = dir.path().join("local_backend_resource");
-    fs::create_dir(&package).unwrap();
-    fs::write(
-        &entry,
-        "import ast\nimport pkgutil\nast.parse('1')\npkgutil.get_data('local_backend_resource', 'payload')\n",
-    )
-    .unwrap();
-    let watch = Watch::start("--watch", &entry, None);
-    watch.expect(&entry, None, true);
-    let initializer = package.join("__init__.py");
-    fs::write(&initializer, "if :\n").unwrap();
-    watch.expect(&entry, None, false);
-    fs::write(&initializer, "label = 'ready'\n").unwrap();
     watch.expect(&entry, None, true);
 }
 

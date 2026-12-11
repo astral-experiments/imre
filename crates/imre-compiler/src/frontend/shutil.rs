@@ -463,7 +463,7 @@ impl Checker<'_> {
             result,
             args,
         );
-        self.record_positional_call(call, &value);
+
         Ok(value)
     }
 }

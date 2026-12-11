@@ -19,7 +19,7 @@ impl Checker<'_> {
                     .iter()
                     .any(|kw| kw.arg.as_deref() == Some("version")))
         {
-            return Err(self.scoped_builtin_error("random.seed", call));
+            return Err(self.unsupported_builtin("random.seed", call));
         }
         let specs = match op {
             Op::Shuffle => vec![("x", None)],
@@ -60,11 +60,11 @@ impl Checker<'_> {
                     return if matches!(value.ty, Type::ListInt | Type::List(_)) {
                         Ok(value)
                     } else {
-                        Err(checker.object_builtin_error("random.shuffle", node))
+                        Err(checker.unsupported_builtin("random.shuffle", node))
                     };
                 }
                 if op == Op::Seed && value.ty == Type::Float {
-                    return Err(checker.scoped_builtin_error("random.seed", node));
+                    return Err(checker.unsupported_builtin("random.seed", node));
                 }
                 if op == Op::Seed && matches!(value.ty, Type::None | Type::Str | Type::Bytes)
                     || op == Op::Randrange && i == 1 && value.ty == Type::None

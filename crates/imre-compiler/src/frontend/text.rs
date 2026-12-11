@@ -559,11 +559,11 @@ impl Checker<'_> {
             && !matches!(value.ty, Type::Int | Type::Bool | Type::IntEnum(_))
             && !matches!(call.func.as_ref(), ast::Expr::Attribute(attr) if attr.attr.as_str() == "zfill")
         {
-            return Err(self.object_builtin_error("indirect str.zfill width", width));
+            return Err(self.unsupported_builtin("indirect str.zfill width", width));
         }
         let size = self
             .index_word(value, width, false)
-            .map_err(|_| self.object_builtin_error("str.zfill width", width))?;
+            .map_err(|_| self.unsupported_builtin("str.zfill width", width))?;
         self.graph.checked_argument_type(self.module, width.range());
         Ok(Expr {
             ty: Type::Str,
@@ -755,13 +755,12 @@ impl Checker<'_> {
             });
         }
         let optional_string = self.types.optional(Type::Str);
-        let (mut operation, returns, parameters) = match name {
+        let (operation, returns, parameters) = match name {
             "lower" => (TextOperation::Lower, Type::Str, vec![]),
             "upper" => (TextOperation::Upper, Type::Str, vec![]),
             "split" | "rsplit" => (
                 TextOperation::Split {
                     reverse: name == "rsplit",
-                    written: None,
                 },
                 self.types.list(Type::Str),
                 vec![
@@ -801,8 +800,6 @@ impl Checker<'_> {
             ),
             "find" => {
                 let mut parameters = vec![PositionalOnly.parameter("sub", Type::Str, None)];
-                // An omitted bound belongs to the native search ABI. A Python
-                // method selected on a live receiver sees only supplied operands.
                 if !matches!(call.arguments.args.as_ref(), [sub] if !sub.is_starred_expr())
                     || !call.arguments.keywords.is_empty()
                 {
@@ -836,18 +833,6 @@ impl Checker<'_> {
                     checker.direct_argument(arg, parameter.ty, parameter.sign_only)
                 }
             })?;
-        if let TextOperation::Split { written, .. } = &mut operation
-            && !calls::has_unpacking(call)
-            && arguments
-                .order
-                .iter()
-                .copied()
-                .eq(0..arguments.values.len())
-        {
-            // The binder appends omitted defaults after the receiver and supplied arguments.
-            // A permutation into native formal order would no longer be a written prefix.
-            *written = Some((1 + call.arguments.len()) as u8);
-        }
         Ok(self.ordered_builtin(Builtin::Text(operation), returns, arguments))
     }
 

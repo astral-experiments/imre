@@ -1,6 +1,4 @@
 //! Filesystem and standard stream settings captured before user code runs.
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
-pub(crate) mod langinfo;
 pub(crate) mod localeconv;
 
 use crate::objects::Codec;
@@ -264,11 +262,6 @@ pub(crate) fn with_errno_message<T>(
     })
 }
 
-/// Decode the errno message using the active locale and CPython's surrogateescape policy.
-pub(crate) fn strerror(code: i32) -> crate::Result<Vec<u32>> {
-    with_errno_message(code, |message| decode_locale_points(message, true))
-}
-
 /// Decode a C string using the active character locale, while holding the locale lock.
 fn decode_locale_points(value: &CStr, surrogateescape: bool) -> crate::Result<Vec<u32>> {
     unsafe extern "C" {
@@ -315,24 +308,6 @@ fn decode_locale(value: &CStr) -> crate::Result<String> {
         .into_iter()
         .map(|point| char::from_u32(point).expect("strict locale decoder emits scalar values"))
         .collect())
-}
-
-/// Copy and decode the selected category before another change can invalidate its name.
-pub(crate) fn set_locale(
-    category: libc::c_int,
-    name: Option<&CStr>,
-) -> Option<crate::Result<String>> {
-    with_process_locale(|| {
-        // SAFETY: a null name queries the category, otherwise the CString is live.
-        let value =
-            unsafe { libc::setlocale(category, name.map_or(std::ptr::null(), CStr::as_ptr)) };
-        if value.is_null() {
-            return None;
-        }
-        // SAFETY: a successful setlocale returns a NUL-terminated name.
-        let value = unsafe { CStr::from_ptr(value) };
-        Some(decode_locale(value))
-    })
 }
 
 /// Use the selected character locale on this thread and restore the previous locale.

@@ -7,8 +7,7 @@ use crate::objects::files::{FileState, errno_error};
 use std::cell::RefCell;
 
 mod active;
-mod boxed;
-pub(crate) use boxed::{BoxedPipe, BoxedPopen, BoxedPreparation};
+
 mod communicate;
 mod control;
 mod poll;

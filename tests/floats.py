@@ -315,7 +315,7 @@ def main() -> None:
             path.write_text(source)
             result = run([compiler, "check", str(path)], temporary)
             assert (
-                result.returncode > 0
+                result.returncode == 1
                 and result.stderr
                 and "panicked" not in result.stderr
             ), (name, result)

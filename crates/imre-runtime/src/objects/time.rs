@@ -12,11 +12,6 @@ use std::ffi::CStr;
 use std::io;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub(crate) use super::stdlib::imre_wall_time as wall_time;
-
-#[cfg(target_os = "linux")]
-mod linux_clock;
-
 /// Monotonic time remaining in one operation, including time spent in callbacks.
 #[derive(Clone, Copy)]
 pub(crate) struct Deadline {
@@ -149,65 +144,6 @@ const MONOTONIC_CLOCK: (libc::clockid_t, &str) =
 const MONOTONIC_CLOCK: (libc::clockid_t, &str) =
     (libc::CLOCK_MONOTONIC, "clock_gettime(CLOCK_MONOTONIC)");
 
-/// Return the POSIX clock provider and its measured resolution in seconds.
-pub(crate) fn clock_info(name: &[u8]) -> Result<(&'static str, bool, f64), Error> {
-    let (clock, implementation) = match name {
-        b"time" => (libc::CLOCK_REALTIME, "clock_gettime(CLOCK_REALTIME)"),
-        b"perf_counter" | b"monotonic" => MONOTONIC_CLOCK,
-        #[cfg(any(
-            target_os = "linux",
-            target_os = "android",
-            target_vendor = "apple",
-            target_os = "freebsd"
-        ))]
-        b"process_time" => (
-            libc::CLOCK_PROCESS_CPUTIME_ID,
-            "clock_gettime(CLOCK_PROCESS_CPUTIME_ID)",
-        ),
-        #[cfg(any(
-            target_os = "linux",
-            target_os = "android",
-            target_vendor = "apple",
-            target_os = "freebsd"
-        ))]
-        b"thread_time" => (
-            libc::CLOCK_THREAD_CPUTIME_ID,
-            "clock_gettime(CLOCK_THREAD_CPUTIME_ID)",
-        ),
-        _ => return Err(Error::new(Kind::ValueError, "unknown clock")),
-    };
-    #[cfg(target_os = "linux")]
-    let (implementation, resolution) = linux_clock::probe(clock, implementation)?;
-    #[cfg(not(target_os = "linux"))]
-    let resolution = clock_resolution(clock).map_err(super::errno_error)?;
-    Ok((implementation, clock != libc::CLOCK_REALTIME, resolution))
-}
-
-fn clock_resolution(clock: libc::clockid_t) -> io::Result<f64> {
-    let mut resolution = std::mem::MaybeUninit::<libc::timespec>::uninit();
-    // SAFETY: clock_getres initializes the timespec on success.
-    if unsafe { libc::clock_getres(clock, resolution.as_mut_ptr()) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: the successful clock_getres call initialized both fields.
-    let resolution = unsafe { resolution.assume_init() };
-    Ok(resolution.tv_sec as f64 + resolution.tv_nsec as f64 * 1e-9)
-}
-
-/// Convert normalized POSIX seconds and nanoseconds to a checked Python timestamp.
-pub(crate) fn timestamp_ns(seconds: impl Into<i64>, nanos: impl Into<i64>) -> Result<i64, Error> {
-    seconds
-        .into()
-        .checked_mul(1_000_000_000)
-        .and_then(|whole| whole.checked_add(nanos.into()))
-        .ok_or_else(|| {
-            Error::new(
-                Kind::OverflowError,
-                "timestamp too large to convert to C PyTime_t",
-            )
-        })
-}
-
 /// Read the specified POSIX clock, retaining errors from the underlying system call.
 pub(crate) fn clock_stamp(clock: libc::clockid_t) -> io::Result<libc::timespec> {
     let mut stamp = std::mem::MaybeUninit::<libc::timespec>::uninit();
@@ -219,68 +155,6 @@ pub(crate) fn clock_stamp(clock: libc::clockid_t) -> io::Result<libc::timespec> 
     Ok(unsafe { stamp.assume_init() })
 }
 
-/// Process-wide user and system CPU time, excluding time asleep or in child processes.
-pub(crate) fn process_time() -> Result<f64, Error> {
-    #[cfg(any(
-        target_os = "linux",
-        target_os = "android",
-        target_vendor = "apple",
-        target_os = "freebsd"
-    ))]
-    if let Ok(stamp) = clock_stamp(libc::CLOCK_PROCESS_CPUTIME_ID) {
-        let ns = timestamp_ns(stamp.tv_sec, stamp.tv_nsec)?;
-        return Ok(ns as f64 / 1e9);
-    }
-    let (seconds, _) = process_clock_fallback()?;
-    Ok(seconds)
-}
-
-/// Read the remaining POSIX process CPU clocks in CPython order, with their clock info.
-fn process_clock_fallback() -> Result<(f64, (&'static str, f64)), Error> {
-    let mut usage = std::mem::MaybeUninit::uninit();
-    // SAFETY: getrusage initializes usage on success.
-    if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } == 0 {
-        // SAFETY: getrusage returned success.
-        let usage = unsafe { usage.assume_init() };
-        let user = timestamp_ns(usage.ru_utime.tv_sec, usage.ru_utime.tv_usec * 1000)?;
-        let system = timestamp_ns(usage.ru_stime.tv_sec, usage.ru_stime.tv_usec * 1000)?;
-        let ns = i128::from(user) + i128::from(system);
-        return Ok((ns as f64 / 1e9, ("getrusage(RUSAGE_SELF)", 1e-6)));
-    }
-    let mut times = std::mem::MaybeUninit::uninit();
-    // SAFETY: times initializes the process accounting snapshot on success.
-    if unsafe { libc::times(times.as_mut_ptr()) } != !0 {
-        // SAFETY: times returned success; _SC_CLK_TCK is a standard sysconf key.
-        let times = unsafe { times.assume_init() };
-        // SAFETY: sysconf takes a POSIX configuration selector and no pointers.
-        let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-        if ticks <= 0 {
-            return Err(super::errno_error(io::Error::last_os_error()));
-        }
-        let ns = |t: libc::clock_t| i128::from(t) * 1_000_000_000 / i128::from(ticks);
-        let total = ns(times.tms_utime) + ns(times.tms_stime);
-        return Ok((total as f64 / 1e9, ("times()", 1.0 / ticks as f64)));
-    }
-    unsafe extern "C" {
-        fn clock() -> libc::clock_t;
-    }
-    // SAFETY: clock takes no arguments; POSIX defines CLOCKS_PER_SEC as one million.
-    let ticks = unsafe { clock() };
-    if ticks == !0 {
-        return Err(Error::new(
-            Kind::RuntimeError,
-            "the processor time used is not available or its value cannot be represented",
-        ));
-    }
-    Ok((ticks as f64 / 1e6, ("clock()", 1e-6)))
-}
-
-/// Sample the monotonic clock directly in signed nanoseconds, preserving its full precision.
-pub(crate) fn monotonic_time_ns() -> Result<i64, Error> {
-    let stamp = clock_stamp(MONOTONIC_CLOCK.0).map_err(super::errno_error)?;
-    timestamp_ns(stamp.tv_sec, stamp.tv_nsec)
-}
-
 /// Read the process-independent clock used by CPython's monotonic and performance counters.
 pub(crate) fn monotonic_time() -> std::io::Result<std::time::Duration> {
     let stamp = clock_stamp(MONOTONIC_CLOCK.0)?;
@@ -288,33 +162,6 @@ pub(crate) fn monotonic_time() -> std::io::Result<std::time::Duration> {
         stamp.tv_sec as u64,
         stamp.tv_nsec as u32,
     ))
-}
-
-/// Sample local time half a year apart, as CPython does on Unix with tm_gmtoff.
-pub(crate) fn timezone_samples() -> Result<[(i64, String); 2], Error> {
-    const YEAR: i64 = (365 * 24 + 6) * 3600;
-    let january = wall_time() as i64 / YEAR * YEAR;
-    let sample = |stamp| -> Result<_, Error> {
-        let tm = timed::civil(stamp, false)?;
-        if !(-48 * 3600..=48 * 3600).contains(&tm.tm_gmtoff) {
-            return Err(Error::new(Kind::RuntimeError, "invalid GMT offset"));
-        }
-        let name: &[u8] = if tm.tm_zone.is_null() {
-            b"   "
-        } else {
-            // SAFETY: libc supplies the NUL-terminated abbreviation for this conversion.
-            unsafe { CStr::from_ptr(tm.tm_zone) }.to_bytes()
-        };
-        // CPython copies at most nine bytes of each abbreviation before decoding.
-        let name = super::codecs::Codec::Utf8 { signature: false }
-            .decode(&name[..name.len().min(9)], None)?;
-        Ok((-tm.tm_gmtoff, name))
-    };
-    let mut zones = [sample(january)?, sample(january + YEAR / 2)?];
-    if zones[0].0 < zones[1].0 {
-        zones.swap(0, 1);
-    }
-    Ok(zones)
 }
 
 /// The nine sequence fields and two named timezone attributes of a civil time.
@@ -520,66 +367,6 @@ impl LocalTime {
             tm,
             zone: Vec::new(),
         })
-    }
-
-    pub(crate) fn now() -> Result<Self, Error> {
-        Ok(Self {
-            tm: timed::civil(timed::float_seconds(wall_time())?, false)?,
-            zone: Vec::new(),
-        })
-    }
-
-    fn normalize(&mut self) -> Result<(), Error> {
-        if self.tm.tm_mon == -1 {
-            self.tm.tm_mon = 0;
-        }
-        if self.tm.tm_mday == 0 {
-            self.tm.tm_mday = 1;
-        }
-        if self.tm.tm_yday == -1 {
-            self.tm.tm_yday = 0;
-        }
-        for (field, limit, name) in [
-            (self.tm.tm_mon, 11, "month"),
-            (self.tm.tm_mday, 31, "day of month"),
-            (self.tm.tm_hour, 23, "hour"),
-            (self.tm.tm_min, 59, "minute"),
-            (self.tm.tm_sec, 61, "seconds"),
-            (self.tm.tm_wday, 6, "day of week"),
-            (self.tm.tm_yday, 365, "day of year"),
-        ] {
-            if !(0..=limit).contains(&field) {
-                return Err(Error::new(Kind::ValueError, format!("{name} out of range")));
-            }
-        }
-        self.tm.tm_isdst = self.tm.tm_isdst.clamp(-1, 1);
-        Ok(())
-    }
-
-    /// Return validated Python calendar fields for the locale-independent asctime formatter.
-    pub(crate) fn asctime_fields(mut self) -> Result<[i64; 9], Error> {
-        self.normalize()?;
-        Ok([
-            i64::from(self.tm.tm_year) + 1900,
-            i64::from(self.tm.tm_mon) + 1,
-            i64::from(self.tm.tm_mday),
-            i64::from(self.tm.tm_hour),
-            i64::from(self.tm.tm_min),
-            i64::from(self.tm.tm_sec),
-            i64::from((self.tm.tm_wday + 6) % 7),
-            i64::from(self.tm.tm_yday) + 1,
-            i64::from(self.tm.tm_isdst),
-        ])
-    }
-
-    pub(crate) fn strftime(mut self, pattern: &[u32]) -> Result<Vec<u32>, Error> {
-        self.normalize()?;
-        if !self.zone.is_empty() {
-            self.tm.tm_zone = self.zone.as_mut_ptr().cast();
-        }
-        Ok(crate::sys::with_process_locale(|| {
-            format_clock(pattern, &self.tm)
-        }))
     }
 
     pub(crate) fn set_zone(&mut self, name: &str) {

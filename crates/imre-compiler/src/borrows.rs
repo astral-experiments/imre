@@ -401,7 +401,6 @@ mod tests {
             class_fields: vec![vec![Type::Class(0)]],
             class_metadata: Vec::new(),
             command_flags: None,
-            builtin_module_sources: None,
             json_records: Vec::new(),
             globals: Vec::new(),
             source_frames: Vec::new(),
@@ -984,12 +983,12 @@ def total(rows: list[Row], fail: bool) -> int:
         let read = Statement::Expr(sequence_read(0, 2, ty));
         let inner = Statement::While(
             Expr::local(1, Type::Bool),
-            vec![read.clone(), Statement::Break(None)],
+            vec![read.clone(), Statement::Break],
             Vec::new(),
         );
         let outer = Statement::While(
             Expr::local(1, Type::Bool),
-            vec![read.clone(), inner, Statement::Break(None)],
+            vec![read.clone(), inner, Statement::Break],
             Vec::new(),
         );
         module.functions.push(function(
@@ -1023,12 +1022,12 @@ def total(rows: list[Row], fail: bool) -> int:
         let read = Statement::Expr(length(0, Type::ListInt));
         let inner = Statement::While(
             Expr::local(1, Type::Bool),
-            vec![read.clone(), Statement::Break(None)],
+            vec![read.clone(), Statement::Break],
             Vec::new(),
         );
         let outer = Statement::While(
             Expr::local(1, Type::Bool),
-            vec![read.clone(), inner, Statement::Break(None)],
+            vec![read.clone(), inner, Statement::Break],
             Vec::new(),
         );
         let function = function(
@@ -1066,7 +1065,7 @@ def total(rows: list[Row], fail: bool) -> int:
                             reset,
                             Statement::Expr(length(1, ty)),
                             Statement::Expr(sequence_read(1, 3, ty)),
-                            Statement::Break(None),
+                            Statement::Break,
                         ],
                         Vec::new(),
                     ),

@@ -30,7 +30,7 @@ impl<'units> Output<'units> {
         split: bool,
     ) -> Self {
         #[cfg(test)]
-        crate::single_emission_tests::record_llvm_start(None);
+        crate::single_emission_tests::record_llvm_start();
         let count = units.len();
         let mut next = vec![0; count];
         let functions = functions
@@ -291,7 +291,7 @@ impl<'units> Output<'units> {
             "unnamed_addr constant",
             format_args!("[{} x i8]", bytes.len()),
         );
-        write_byte_string(output, bytes.iter().copied(), ByteEscapes::All);
+        write_byte_string(output, bytes.iter().copied());
     }
 
     pub fn global(
@@ -365,7 +365,7 @@ impl<'units> Output<'units> {
     ) {
         emit_program(module, ranges, sanitize, &mut self, program);
         for (integers, unit) in self.integers.into_iter().zip(self.units.iter_mut()) {
-            integers.write(&mut unit.llvm_ir, false);
+            integers.write(&mut unit.llvm_ir);
             unit.llvm_ir.insert_str(0, &self.common);
         }
     }
@@ -391,19 +391,18 @@ impl crate::ProgramOutput {
         } else {
             (std::slice::from_ref(source), (0, "__main__"), &[][..])
         };
-        let Ok(()) = self.emit_sources(
-            sources.iter().map(Ok::<_, std::convert::Infallible>),
-            entry,
-            split,
-            program,
-            |_, _, source, separate| Ok((source.name.as_str(), separate.then(String::new))),
-            |program, units, entry| {
-                let output = Output::new(owners.iter().copied(), units, entry, split);
-                let ranges = crate::ranges::analyze(module);
-                output.emit(module, &ranges, sanitize, program);
-                Ok(None)
-            },
-        );
+        let mut units: Vec<_> = sources
+            .iter()
+            .enumerate()
+            .map(|(id, source)| {
+                let name = if id == entry.0 { entry.1 } else { &source.name };
+                crate::CodegenUnit::new(name, String::new())
+            })
+            .collect();
+        let output = Output::new(owners.iter().copied(), &mut units, entry.0, split);
+        let ranges = crate::ranges::analyze(module);
+        output.emit(module, &ranges, sanitize, program);
+        self.compilation.units = units;
     }
 }
 

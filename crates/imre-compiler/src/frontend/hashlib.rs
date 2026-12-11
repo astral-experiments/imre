@@ -50,26 +50,6 @@ impl Checker<'_> {
         call: &ast::ExprCall,
         constructor: Intrinsic,
     ) -> Result<Expr, String> {
-        if constructor == Intrinsic::HashNew {
-            let name = call
-                .arguments
-                .args
-                .first()
-                .or_else(|| call.arguments.find_keyword("name").map(|kw| &kw.value));
-            // Keep object dispatch available for mutable provider modules and buffer
-            // types the typed constructor cannot lower.
-            if name.is_some_and(|expr| match expr {
-                ast::Expr::StringLiteral(lit) => {
-                    let name = lit.value.to_str();
-                    name.eq_ignore_ascii_case("md5")
-                        || name.eq_ignore_ascii_case("ssl3-md5")
-                        || name == "1.2.840.113549.2.5"
-                }
-                _ => true,
-            }) {
-                self.graph.needs_object_runtime.set(true);
-            }
-        }
         if matches!(
             constructor,
             Intrinsic::NamedHash("blake2b" | "blake2s") | Intrinsic::HashNew
@@ -91,9 +71,8 @@ impl Checker<'_> {
                 )
             )
         }) {
-            self.graph.needs_object_runtime.set(true);
             return Err(self.classified_error(
-                Kind::Object,
+                Kind::UnsupportedRepresentation,
                 call,
                 "BLAKE2 parameter conversion requires native object dispatch",
             ));

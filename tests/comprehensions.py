@@ -17,6 +17,7 @@ BOOTSTRAP = (
 )
 
 REJECTED = {
+    "heterogeneous_source": 'values = [value for value in [1, "wrong"]]\n',
     "readonly_sequence_method": "from collections.abc import Sequence\ndef mutate(xs: Sequence[int]) -> None:\n    xs.append(2)  # ty: ignore[unresolved-attribute]\n",
     "readonly_sequence_alias": "from typing import Sequence\ndef leak(xs: Sequence[int]) -> None:\n    alias = xs\n    alias[0] = 1\n",
     "wrong_tuple_sequence_element": "from typing import Sequence\ndef read(xs: Sequence[int]) -> int:\n    return xs[0]\nprint(read(('s',)))\n",
@@ -64,7 +65,6 @@ REJECTED["dict_key_invalidates_field"] = FIELD_CASE + "    return {invalidate(r)
 REJECTED["last_filter_invalidates_field"] = FIELD_CASE + "    return {0: r.tag for r in rows if r.tag is not None if invalidate(r)}\n"
 
 CHECKED = {
-    "heterogeneous_source": 'values = [value for value in [1, "wrong"]]\n',
     "direct_helper_recursion": "def recursive(value: int) -> list[int]:\n    return [recursive(value)[0] for item in range(0)]\nrecursive(1)\n",
     "nested_helper_recursion": "def first(value: int) -> list[list[int]]:\n    return [[second(value) for inner in range(0)] for outer in range(0)]\ndef second(value: int) -> int:\n    return first(value)[0][0]\nfirst(1)\n",
     "method_helper_recursion": "class Item:\n    def __init__(self) -> None:\n        pass\n    def values(self) -> list[int]:\n        return [self.values()[0] for index in range(0)]\nItem().values()\n",
@@ -297,7 +297,7 @@ def main() -> None:
                 [compiler, "check", str(case / "main.py"), "--module-root", str(case)],
                 temporary,
             )
-            assert result.returncode > 0 and result.stderr, (name, result)
+            assert result.returncode == 1 and result.stderr, (name, result)
             assert (
                 "panicked" not in result.stderr
                 and "AddressSanitizer" not in result.stderr

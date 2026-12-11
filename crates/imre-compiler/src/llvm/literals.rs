@@ -11,9 +11,6 @@ fn lazy_constructor(ty: Type) -> Option<&'static str> {
 }
 
 fn immutable_literal(value: &Expr) -> bool {
-    if value.uses_python_unary_protocol() {
-        return false;
-    }
     match &value.kind {
         ExprKind::Int(_)
         | ExprKind::Float(_)

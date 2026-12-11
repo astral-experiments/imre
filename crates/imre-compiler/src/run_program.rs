@@ -1,18 +1,15 @@
 //! Keep the named image available to its loader, then unlink it before user code.
 
-use std::ffi::OsString;
-use std::io::{self, ErrorKind, Read, Write};
-use std::os::fd::AsRawFd;
+use std::ffi::{CStr, CString, OsString};
+use std::io::{self, Write};
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Child, Command, ExitStatus};
-use std::time::Duration;
+use std::process::{Command, ExitStatus};
 
 use tempfile::TempDir;
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(super) mod fatal_signals;
 
 /// Keep the compiler's own children waitable, then restore Python's inherited action.
 pub(super) struct CompileChildren(Option<libc::sigaction>);
@@ -63,135 +60,140 @@ impl Drop for CompileChildren {
     }
 }
 
-/// Only participating images can exchange cleanup status and reap an exec helper.
-fn supports_exec(path: &Path) -> bool {
-    use object::{Object, ObjectSection};
-
-    let Ok(file) = std::fs::File::open(path) else {
-        return false;
-    };
-    let reader = object::read::ReadCache::new(file);
-    let Ok(image) = object::File::parse(&reader) else {
-        return false;
-    };
-    let section = if cfg!(target_os = "macos") {
-        "__imre_exec_v1"
-    } else {
-        ".imre.exec.v1"
-    };
-    let prefix = b".imre-exec-fd-";
-    image.section_by_name(section).is_some_and(|section| {
-        section.size() == prefix.len() as u64 && section.data().ok() == Some(prefix.as_slice())
-    })
-}
-
 pub(super) fn launch(
     output: &Path,
     directory: TempDir,
     source: &Path,
     args: impl Iterator<Item = OsString>,
-    python: Option<&imre_compiler::CommandFlags>,
-    boxed_imports: bool,
 ) -> io::Result<ExitStatus> {
     let (mut control, peer) = UnixStream::pair()?;
-    let fd = peer.as_raw_fd();
+    let peer_fd = peer.as_raw_fd();
     // The runtime reads the kernel's executable name. argv[0] remains the source.
-    let direct = cfg!(any(target_os = "linux", target_os = "macos"))
-        && python.is_some_and(|flags| flags.faulthandler || supports_exec(output));
-    // Older and custom images retain the wrapper. Its wait must succeed, while
-    // the child still inherits the original SIGCHLD disposition.
-    let legacy_wait = (python.is_some() && !direct)
-        .then(CompileChildren::prepare)
-        .transpose()?;
-    let inherited = legacy_wait.as_ref().and_then(|guard| guard.0);
-    let name = if direct {
-        format!(".imre-exec-fd-{fd}")
-    } else {
-        format!(".imre-run-fd-{fd}")
-    };
+    let name = format!(".imre-exec-fd-{peer_fd}");
     let executable = directory.path().join(&name);
     std::fs::rename(output, &executable)?;
-    if python.is_none() && boxed_imports {
-        // Native run shares its image with build, which resolves installed sources
-        // beside the program. Make the launcher's archive visible at that location.
-        let archive = super::installation_file("imre-stdlib.zip")?;
-        let target = directory.path().join("imre-stdlib.zip");
-        if archive.is_file() {
-            std::os::unix::fs::symlink(archive, target)?;
-        } else {
-            std::fs::write(target, super::packaged_stdlib_zip())?;
-        }
-    }
-
     let mut program = Command::new(executable);
     program.arg0(source).args(args);
     // SAFETY: the peer is live through exec. fcntl only makes this descriptor
     // inheritable in the process about to become the compiled program.
     unsafe {
         program.pre_exec(move || {
-            if let Some(action) = &inherited
-                && libc::sigaction(libc::SIGCHLD, action, std::ptr::null_mut()) != 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+            if libc::fcntl(peer_fd, libc::F_SETFD, 0) < 0 {
                 return Err(io::Error::last_os_error());
             }
             Ok(())
         })
     };
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if direct {
-        return fatal_signals::exec(program, directory, name, control, peer);
+    let image = CString::new(program.get_program().as_bytes())?;
+    let dir = CString::new(directory.path().as_os_str().as_bytes())?;
+    let mut argv = Vec::new();
+    for arg in std::env::args_os() {
+        argv.extend_from_slice(arg.as_bytes());
+        argv.push(0);
+    }
+    let fd = control.as_raw_fd();
+    // A fatal signal to the process group immediately after fork must not
+    // kill the cleanup child. Only the execing thread restores its old mask.
+    // SAFETY: an all-zero bit pattern is valid for sigset_t on Linux and macOS.
+    let mut previous = unsafe { std::mem::zeroed() };
+    // SAFETY: sigfillset initializes mask before pthread_sigmask reads it.
+    // Both sets are live and distinct throughout pthread_sigmask.
+    let blocked = unsafe {
+        let mut mask = std::mem::zeroed();
+        libc::sigfillset(&mut mask);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &mask, &mut previous)
+    };
+    if blocked != 0 {
+        return Err(io::Error::from_raw_os_error(blocked));
+    }
+    // SAFETY: the child uses only the inherited buffers and async-signal-safe
+    // syscalls before _exit. No allocation, locks or destructors after fork.
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        // SAFETY: the child owns its descriptor table and never returns.
+        unsafe {
+            libc::close(peer_fd);
+            // Group signals directed at the Python process must not prevent cleanup.
+            libc::setpgid(0, 0);
+        }
+        cleanup(fd, &image, &dir, &argv);
     }
 
-    control.write_all(name.as_bytes())?;
-    control.set_read_timeout(Some(Duration::from_millis(100)))?;
-    let mut child = program.spawn()?;
+    let fork_error = (pid < 0).then(io::Error::last_os_error);
+    // SAFETY: previous is the mask saved by the successful pthread_sigmask.
+    let restored =
+        unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &previous, std::ptr::null_mut()) };
+    if let Some(error) = fork_error {
+        return Err(error);
+    }
+
+    // The helper unlinks exactly our image and removes the directory if empty,
+    // even when exec fails or the parent disappears before acknowledgment.
+    let _ = directory.keep();
+    let mut challenge = name.into_bytes();
+    challenge.extend_from_slice(&pid.to_ne_bytes());
+    let sent = if restored == 0 {
+        control.write_all(&challenge)
+    } else {
+        Err(io::Error::from_raw_os_error(restored))
+    };
+    drop(control);
+    let error = match sent {
+        Ok(()) => program.exec(),
+        Err(e) => e,
+    };
     drop(peer);
-    let started = wait_for_start(&mut control, &mut child);
-    let cleanup = if matches!(started, Ok(Some(_))) {
-        directory.close()
-    } else {
-        // A custom launcher or an older runtime can still use the original path.
-        Ok(())
-    };
-    // Older runtimes only acknowledge startup. New ones request the original
-    // vector when sys.orig_argv is reachable; argv[0] in the child remains source.
-    let sent = if matches!(started, Ok(Some(2))) {
-        let mut writer = io::BufWriter::new(&control);
-        std::env::args_os()
-            .try_for_each(|arg| {
-                writer.write_all(arg.as_encoded_bytes())?;
-                writer.write_all(&[0])
-            })
-            .and_then(|()| writer.flush())
-    } else {
-        Ok(())
-    };
-    drop(control); // EOF releases the runtime after removal.
-    let status = child.wait();
-    cleanup?;
-    started?;
-    sent?;
-    status
+    // Failed exec. Closing the socket above lets the helper finish before we return.
+    // SAFETY: pid is the child returned by fork, and waitpid accepts a null status pointer.
+    while unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) } < 0
+        && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+    {}
+    Err(error)
 }
 
-fn wait_for_start(control: &mut UnixStream, child: &mut Child) -> io::Result<Option<u8>> {
-    let mut ready = [0];
-    loop {
-        match control.read(&mut ready) {
-            Ok(n) => return Ok((n == 1 && matches!(ready[0], 1 | 2)).then_some(ready[0])),
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                // A nonparticipating executable can leave its socket with a
-                // grandchild. Its own exit must still finish imre run.
-                if child.try_wait()?.is_some() {
-                    return Ok(None);
-                }
-            }
-            Err(e) if e.kind() == ErrorKind::ConnectionReset => return Ok(None),
-            Err(e) => return Err(e),
+fn cleanup(fd: RawFd, image: &CStr, dir: &CStr, argv: &[u8]) -> ! {
+    let mut ready = 0u8;
+    // SAFETY: the pointers and slices were prepared before fork. The image is
+    // no longer needed once its runtime acknowledges loading or closes its fd.
+    unsafe {
+        while libc::read(fd, (&raw mut ready).cast(), 1) < 0
+            && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+        {}
+        let mut errno: libc::c_int = 0;
+        if libc::unlink(image.as_ptr()) != 0 {
+            errno = io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO);
         }
+        if libc::rmdir(dir.as_ptr()) != 0 && errno == 0 {
+            errno = io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO);
+        }
+        if matches!(ready, 1 | 2) {
+            send_all(fd, &errno.to_ne_bytes());
+            if errno == 0 && ready == 2 {
+                send_all(fd, &(argv.len() as u64).to_ne_bytes());
+                send_all(fd, argv);
+            }
+        }
+        libc::_exit(i32::from(errno != 0));
+    }
+}
+
+// Called only in the helper, where _exit closes the socket on error.
+fn send_all(fd: RawFd, mut bytes: &[u8]) {
+    while !bytes.is_empty() {
+        // SAFETY: the slice stays live throughout send, including retries.
+        let n = unsafe { libc::send(fd, bytes.as_ptr().cast(), bytes.len(), libc::MSG_NOSIGNAL) };
+        if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        if n <= 0 {
+            // SAFETY: only the post-fork cleanup child calls send_all. _exit terminates
+            // it without running destructors.
+            unsafe { libc::_exit(1) };
+        }
+        bytes = &bytes[n as usize..];
     }
 }

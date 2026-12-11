@@ -1,4 +1,4 @@
-//! Ordinary source statements shared by typed code and registered Python scopes.
+//! Lowering of ordinary Python statements.
 
 use super::*;
 
@@ -15,8 +15,8 @@ pub(super) fn append_block(output: &mut Vec<Statement>, block: Vec<Statement>) {
 
 pub(super) fn loop_transfer(stmt: &ast::Stmt) -> Option<Statement> {
     match stmt {
-        ast::Stmt::Break(_) => Some(Statement::Break(Some(stmt.range()))),
-        ast::Stmt::Continue(_) => Some(Statement::Continue(stmt.range())),
+        ast::Stmt::Break(_) => Some(Statement::Break),
+        ast::Stmt::Continue(_) => Some(Statement::Continue),
         _ => None,
     }
 }
@@ -75,66 +75,23 @@ pub(super) fn push_if(
     (yes, no)
 }
 
-pub(super) trait StatementLowering {
-    type Error;
-
-    fn assignment(
-        &mut self,
-        annotation: Option<&ast::StmtAnnAssign>,
-        targets: &[ast::Expr],
-        rhs: &ast::Expr,
-        body: &mut Vec<Statement>,
-    ) -> StdResult<bool, Self::Error>;
-    fn branch(
-        &mut self,
-        branch: &ast::StmtIf,
-        body: &mut Vec<Statement>,
-    ) -> StdResult<bool, Self::Error>;
-    fn definition(
-        &mut self,
-        def: &ast::StmtFunctionDef,
-        body: &mut Vec<Statement>,
-    ) -> StdResult<Option<Statement>, Self::Error>;
-    /// The enclosing block can already own this statement's checkpoint.
-    fn position_only(&mut self, _range: TextRange) -> Option<Statement> {
-        None
-    }
-    fn effect(&mut self, value: &ast::Expr) -> StdResult<(Option<Statement>, bool), Self::Error>;
-    fn returned(&mut self, ret: &ast::StmtReturn) -> StdResult<Statement, Self::Error>;
-    fn raised_value(
-        &mut self,
-        raise: &ast::StmtRaise,
-        value: &ast::Expr,
-    ) -> StdResult<Statement, Self::Error>;
-    fn for_loop(&mut self, loop_: &ast::StmtFor) -> StdResult<Block, Self::Error>;
-    /// Record a reachable exit when this scope has an enclosing loop.
-    fn record_loop_transfer(&mut self, transfer: &Statement) -> bool;
-    fn other_statement(
-        &mut self,
-        stmt: &ast::Stmt,
-        output: &mut Vec<Statement>,
-    ) -> StdResult<bool, Self::Error>;
-
+impl Checker<'_> {
     /// Return the single completed operation. Compound lowerings write their block into `body`.
-    fn source_statement(
+    pub(super) fn source_statement(
         &mut self,
         stmt: &ast::Stmt,
-        module: bool,
         body: &mut Vec<Statement>,
-    ) -> StdResult<(Option<Statement>, bool), Self::Error> {
+    ) -> Result<(Option<Statement>, bool)> {
         Ok(match stmt {
             _ if !matches!(stmt, ast::Stmt::AnnAssign(a) if a.target.is_name_expr())
                 && let Some((targets, rhs)) = imre_ast::assignment_parts(stmt) =>
             {
-                (
-                    None,
-                    self.assignment(stmt.as_ann_assign_stmt(), targets, rhs, body)?,
-                )
+                (None, self.assignment_statement(targets, rhs, body)?)
             }
             ast::Stmt::If(branch) => (None, self.branch(branch, body)?),
-            ast::Stmt::FunctionDef(def) => (self.definition(def, body)?, true),
+            ast::Stmt::FunctionDef(def) => (self.define_local_function(def)?, true),
             ast::Stmt::Expr(expr) => self.effect(&expr.value)?,
-            ast::Stmt::Return(ret) if !module => (Some(self.returned(ret)?), false),
+            ast::Stmt::Return(ret) if !self.module_scope => (Some(self.returned(ret)?), false),
             ast::Stmt::For(loop_) => {
                 let (statements, continues) = self.for_loop(loop_)?;
                 append_block(body, statements);
@@ -144,80 +101,25 @@ pub(super) trait StatementLowering {
                 Some(raised(raise, |value| self.raised_value(raise, value))?),
                 false,
             ),
-            ast::Stmt::Pass(_) => (self.position_only(stmt.range()), true),
+            ast::Stmt::Pass(_) => (None, true),
             _ => match loop_transfer(stmt) {
                 Some(transfer) if self.record_loop_transfer(&transfer) => (Some(transfer), false),
                 _ => (None, self.other_statement(stmt, body)?),
             },
         })
     }
-}
-
-impl StatementLowering for Checker<'_> {
-    type Error = Failure<String>;
-
     fn branch(&mut self, branch: &ast::StmtIf, body: &mut Vec<Statement>) -> Result<bool, String> {
         let start = body.len();
         let result = self.if_chain(branch, Some(body));
         if result.is_err() {
             body.truncate(start);
-        } else if let Some(sites) = &mut self.fixed_sites
-            && let [statement @ Statement::If(..)] = &body[start..]
-        {
-            sites.statement(branch.test.range(), statement);
         }
         result
     }
 
-    fn assignment(
-        &mut self,
-        _annotation: Option<&ast::StmtAnnAssign>,
-        targets: &[ast::Expr],
-        rhs: &ast::Expr,
-        body: &mut Vec<Statement>,
-    ) -> Result<bool, String> {
-        let continues = self.assignment_statement(targets, rhs, body)?;
-        if continues
-            && !self.module_scope
-            && self.reachable
-            && let [ast::Expr::Name(name)] = targets
-            && let Some(source) = self.frame_locals(rhs)
-            && let Some(&slot) = self.names.get(name.id.as_str())
-            && !self.declared_slots.contains_key(&slot)
-        {
-            self.assigned.set_value_source(slot, Some(source));
-        }
-        Ok(continues)
-    }
-
-    fn definition(
-        &mut self,
-        def: &ast::StmtFunctionDef,
-        _body: &mut Vec<Statement>,
-    ) -> Result<Option<Statement>, String> {
-        if self.registered_local_start.is_some() {
-            let header = imre_ast::function_definition_expressions(def)
-                .map(|expr| self.expr(expr))
-                .collect::<Result<Vec<_>, _>>()?;
-            let value = registered::function_definition(def, header);
-            return Ok(Some(self.bind_local_definition(&def.name, value)?));
-        }
-        self.define_local_function(def)
-    }
-
-    fn position_only(&mut self, range: TextRange) -> Option<Statement> {
-        if self.fault_enabled() {
-            return None;
-        }
-        let sites = self.fixed_sites.as_mut()?;
-        let statement = Statement::Position(range, None);
-        sites.record(range, ir::Node::Statement(&statement));
-        Some(statement)
-    }
-
-    fn effect(&mut self, expr: &ast::Expr) -> Result<(Option<Statement>, bool), String> {
+    pub(super) fn effect(&mut self, expr: &ast::Expr) -> Result<(Option<Statement>, bool), String> {
         if expr.is_string_literal_expr() || expr.is_ellipsis_literal_expr() {
-            return Ok((self.position_only(expr.range()), true));
+            return Ok((None, true));
         }
         if self.module_scope
             && let ast::Expr::Name(name) = expr
@@ -225,7 +127,7 @@ impl StatementLowering for Checker<'_> {
             && self.graph.closed_missing_module_probe(self.module, expr)
         {
             let failure = unbound_locals::module_name_failure(name.id.as_str());
-            return Ok((Some(self.statement_at(expr, failure)), false));
+            return Ok((Some(failure), false));
         }
         if let ast::Expr::Yield(yielded) = expr
             && let Some(element) = self.generator_item
@@ -266,12 +168,7 @@ impl StatementLowering for Checker<'_> {
                 _ => {}
             }
         }
-        if self.checked_callback_effects
-            && let Some(value) = self.registered_callback(expr)?
-        {
-            return Ok((Some(Statement::Expr(value)), true));
-        }
-        let mut value = self.expr_for(expr, ResultUse::Python)?;
+        let mut value = self.expr(expr)?;
         // Only a direct call selects one implementation; a dispatched override may return.
         let continues = !self.terminating_call(&value);
         if self.inference.is_some() && self.discarded_function_body() {
@@ -283,10 +180,10 @@ impl StatementLowering for Checker<'_> {
             _ => &mut value,
         };
         if let ExprKind::Builtin(
-            Builtin::Process(op @ ir::ProcessOperation::Run { streams: 4, .. }, site),
+            Builtin::Process(op @ ir::ProcessOperation::Run { streams: 4, .. }, _),
             args,
         ) = &mut result.kind
-            && site.formal(args, 0).ty == self.types.list(Type::Str)
+            && args[0].ty == self.types.list(Type::Str)
             && let ast::Expr::Call(call) = expr
             && call
                 .arguments
@@ -301,10 +198,7 @@ impl StatementLowering for Checker<'_> {
             result.ty = Type::Int;
             value.ty = Type::Int;
         }
-        Ok((
-            Some(self.statement_at(expr, Statement::Expr(value))),
-            continues,
-        ))
+        Ok((Some(Statement::Expr(value)), continues))
     }
 
     fn returned(&mut self, ret: &ast::StmtReturn) -> Result<Statement, String> {
@@ -343,9 +237,8 @@ impl StatementLowering for Checker<'_> {
                                 && checker.types.element(expected) == Some(Type::ObjectValue)
                             {
                                 // An existing mutable owner cannot change representation.
-                                // Its checked source needs the Python calling convention.
                                 return Err(checker.classified_error(
-                                    Kind::ScopedObject,
+                                    Kind::UnsupportedRepresentation,
                                     site,
                                     "the inferred return retains its original mutable storage",
                                 ));
@@ -359,7 +252,7 @@ impl StatementLowering for Checker<'_> {
                 }
             } else {
                 origin = value.range();
-                let expected = self.registered_result_contract.unwrap_or(self.returns);
+                let expected = self.returns;
                 self.with_declared_operand(|checker| {
                     checker.expr_in_context(
                         value,
@@ -375,70 +268,16 @@ impl StatementLowering for Checker<'_> {
         };
         let terminates = self.terminating_call(&value);
         self.explicit_return |= !terminates;
-        if !terminates
-            && let Some(tail) = self.python_result_tail
-            && !matches!(self.value_source(&value), Some(ValueSource::PythonCall))
-        {
-            if ret.start() != tail {
-                return Err(self.classified_error(
-                    Kind::ScopedObject,
-                    ret,
-                    "the return requires its fixed source layout",
-                ));
-            }
-            self.python_result_tail = None;
-        }
-        let operand = if let Some(types) = &mut self.inferred_returns {
+
+        if let Some(types) = &mut self.inferred_returns {
             if !terminates {
                 types.push(value.ty);
             }
-            None
         } else {
-            let source_result = !terminates
-                && self.checked_call_contracts
-                && self.registered_result_contract.is_none()
-                && value.ty == Type::PythonObject
-                && if self.returns.builtin_scalar_name().is_some() {
-                    ret.value.as_deref().is_some_and(|expression| {
-                        self.graph.session.scalar_type(self.module, expression)
-                            == Some(self.returns)
-                    })
-                } else {
-                    // The source check for this Python frame enforces its declared return.
-                    self.registered.is_some() && self.return_declaration.is_some()
-                };
-            if !terminates && !source_result {
-                let expected = self.registered_result_contract.unwrap_or(self.returns);
+            if !terminates {
+                let expected = self.returns;
                 let actual = value.ty;
-                let checked = if self.registered_result_contract.is_some()
-                    && value.ty == Type::PythonObject
-                {
-                    // The Python frame returns the original handle, even when its source
-                    // operand carries a checked type from a live call.
-                    let actual = value.checked_operand_type();
-                    if actual == Type::PythonObject {
-                        if self.types.is_display_container(expected)
-                            && let (Some(site), Some(declaration)) =
-                                (ret.value.as_deref(), self.return_declaration)
-                            && !self
-                                .graph
-                                .session
-                                .operand_types(self.module)
-                                .accepts_return_operand(site, declaration.annotation)
-                        {
-                            return Err(self.classified_error(
-                                Kind::ScopedObject,
-                                site,
-                                "the return requires its fixed source layout",
-                            ));
-                        }
-                        Ok(value)
-                    } else {
-                        self.expect(expected, actual, &origin).map(|()| value)
-                    }
-                } else {
-                    self.coerce(value, expected, &origin)
-                };
+                let checked = self.coerce(value, expected, &origin);
                 value = checked.map_err(|failure| {
                     if matches!(&failure, Failure::Diagnostic(d) if d.kind == Kind::ExactType) {
                         // Dormant numeric subtypes satisfy the source declaration,
@@ -453,7 +292,7 @@ impl StatementLowering for Checker<'_> {
                                 .unreachable_range(self.module, origin)
                                 .is_some()
                         {
-                            return failure.classify(Kind::ScopedObject);
+                            return failure.classify(Kind::UnsupportedRepresentation);
                         }
                         failure
                             .expected_from(self.return_declaration, origin)
@@ -469,21 +308,11 @@ impl StatementLowering for Checker<'_> {
                     );
                 }
             }
-            ret.value.as_deref()
         };
         if terminates && value.ty != self.returns {
-            // The fixed call never returns. Leave the return site unplaced so a Python
-            // frame can return the actual value of a live replacement.
             return Ok(Statement::Expr(value));
         }
-        if !terminates && self.reachable {
-            self.record_caller_frame_return();
-        }
-        let statement = Statement::Return(value);
-        Ok(match operand {
-            Some(operand) => self.statement_at(operand, statement),
-            None => statement,
-        })
+        Ok(Statement::Return(value))
     }
 
     fn for_loop(&mut self, loop_: &ast::StmtFor) -> Result<Block, String> {
@@ -495,12 +324,12 @@ impl StatementLowering for Checker<'_> {
         let input = self.hidden(Type::TextIO);
         let name = format!("@stdin{input}");
         let mut lowered = loop_.clone();
-        lowered.iter = Box::new(ast::Expr::Name(ast::ExprName {
+        *lowered.iter = ast::Expr::Name(ast::ExprName {
             node_index: ast::AtomicNodeIndex::NONE,
             range: loop_.iter.range(),
             id: name.clone().into(),
             ctx: ast::ExprContext::Load,
-        }));
+        });
         self.names.insert(name.clone(), input);
         self.assigned.insert(input);
         let result = self.iteration(&lowered, true);
@@ -531,9 +360,6 @@ impl StatementLowering for Checker<'_> {
         raise: &ast::StmtRaise,
         value: &ast::Expr,
     ) -> Result<Statement, String> {
-        if self.registered.is_some() {
-            return registered::raised_value(raise, value, |value| self.expr(value));
-        }
         let raised = match self.raised_class(value)? {
             Some(exception) => exception,
             None => self.expr_expected(value, Type::Exception)?,
@@ -543,14 +369,14 @@ impl StatementLowering for Checker<'_> {
             None => (raised, None),
         };
         let origin = self.fixed_origin(raise.range(), None);
-        Ok(self.statement_at(value, Statement::raise_at(raised, cause, Some(origin))))
+        Ok(Statement::raise_at(raised, cause, Some(origin)))
     }
 
     fn record_loop_transfer(&mut self, transfer: &Statement) -> bool {
         if self.loop_breaks.is_empty() {
             return false;
         }
-        if self.reachable && matches!(transfer, Statement::Break(_)) {
+        if self.reachable && matches!(transfer, Statement::Break) {
             let mut exits = self.take_breaks();
             self.merge_exit(&mut exits);
             *self.loop_breaks.last_mut().unwrap() = exits;
@@ -565,26 +391,7 @@ impl StatementLowering for Checker<'_> {
     ) -> Result<bool, String> {
         // A nested try keeps this frame live while its protected and cleanup suites are checked.
         match stmt {
-            ast::Stmt::Try(_)
-                if self.graph.modules[self.module]
-                    .optional_imports
-                    .contains_key(&stmt.range()) =>
-            {
-                let error = self.scoped_builtin_error("an optional standard-library import", stmt);
-                self.defer_object_error(&error);
-                Ok(true)
-            }
-            ast::Stmt::Try(try_) if !try_.is_star => {
-                let start = output.len();
-                let continues = self.try_statement(try_, output)?;
-                if let Some(sites) = &mut self.fixed_sites
-                    && let [statement] = &output[start..]
-                    && let Some(first) = try_.body.first()
-                {
-                    sites.statement(first.range(), statement);
-                }
-                Ok(continues)
-            }
+            ast::Stmt::Try(try_) if !try_.is_star => self.try_statement(try_, output),
             _ => {
                 let (statements, continues) = self.specialized_statement(stmt)?;
                 append_block(output, statements);

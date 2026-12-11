@@ -3,13 +3,13 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use ruff_db::parsed::ParsedModuleRef;
 use ruff_python_ast::{self as ast, name::Name};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
-use crate::analysis::{CheckedDiagnostic, FallbackCalls, Session};
+use crate::analysis::{CheckedDiagnostic, Session};
 use crate::frontend::phase::Diagnostic;
 use crate::ir::{
     Builtin, CopyOperation, FnmatchOperation, PosixPathOperation, SysEncoding, UnicodeProperty,
@@ -30,13 +30,11 @@ pub(crate) fn same_source_path(left: &Path, right: &Path) -> bool {
     left == right
 }
 
-mod boxed_exports;
 mod declarations;
 pub(crate) mod doctest;
 mod empty_keywords;
 mod entry_profile;
-#[cfg(test)]
-mod module_entry_tests;
+
 mod namedtuple_fields;
 mod ordered_imports;
 mod os;
@@ -46,12 +44,6 @@ pub(crate) use reachability::{http_command_key, inert_defaults, inert_literal};
 mod type_aliases;
 
 pub(crate) type ModuleId = usize;
-
-pub(crate) fn valid_module_operand(name: &str) -> bool {
-    name.split('.').all(|part| {
-        !part.is_empty() && Path::new(part).file_name().is_some_and(|file| file == part)
-    })
-}
 
 /// Return the package used to resolve imports originating in this module.
 pub(crate) fn import_package(module: &str, is_package: bool) -> &str {
@@ -99,41 +91,13 @@ fn stat_mode_source() -> Option<&'static str> {
     }
 }
 
-/// Borrow a packaged input only when it has the fixed registration's physical origin.
 macro_rules! bundled_source {
-    ($path:tt, from $package:tt) => {
-        $crate::zip_entry::packaged_fixed!(($path $package), Some((
-            $path,
-            include_str!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../benchmarks/cpython_stdlib/full/", $package, "/upstream/Lib/", $path
-            )),
-        )))
-    };
     ($path:tt) => {
-        $crate::zip_entry::packaged_fixed!(($path), Some((
+        Some((
             $path,
             include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/stdlib/", $path)),
-        )))
+        ))
     };
-}
-pub(crate) use bundled_source;
-
-/// Module paths using the same single-byte encoding provider.
-pub(crate) fn charmap_provider_path(name: &str, boxed: bool) -> Option<&'static str> {
-    Some(match name {
-        "encodings.cp1251" => "encodings/cp1251.py",
-        "encodings.cp1252" => "encodings/cp1252.py",
-        "encodings.cp424" => "encodings/cp424.py",
-        "encodings.cp437" => "encodings/cp437.py",
-        // Keep these codec modules on the object importer. Exposing their source
-        // to the checked graph would send literal imports through boxed evaluation.
-        "encodings.iso8859_2" if boxed => "encodings/iso8859_2.py",
-        "encodings.koi8_r" if boxed => "encodings/koi8_r.py",
-        "encodings.iso8859_15" => "encodings/iso8859_15.py",
-        "encodings.koi8_u" => "encodings/koi8_u.py",
-        _ => return None,
-    })
 }
 
 fn bundled_package(name: &str) -> bool {
@@ -146,255 +110,22 @@ fn sealed_package_child(name: &str) -> bool {
     })
 }
 
-/// A fixed interface and the Python initializer supplying its remaining bindings.
-struct ShippedInterface {
-    filename: &'static str,
-    fixed: &'static str,
-    runtime: &'static str,
-}
-
-fn shipped_interface(name: &str) -> Option<ShippedInterface> {
-    match name {
-        "socketserver" => Some(ShippedInterface {
-            filename: "socketserver.py",
-            fixed: include_str!("../stdlib/socketserver.py"),
-            runtime: include_str!(
-                "../../../benchmarks/cpython_stdlib/full/socketserver/upstream/Lib/socketserver.py"
-            ),
-        }),
-        _ => None,
-    }
-}
-
-/// Python source modules bundled for runtime imports.
+/// Python implementations available to the closed native source graph.
 pub(crate) fn bundled_runtime_source(name: &str) -> Option<(&'static str, &'static str)> {
     match name {
-        "bisect" => bundled_source!("bisect.py"),
-        "ssl" => bundled_source!("ssl.py"),
-        "unittest.main" => bundled_source!("unittest/main.py"),
-        "unittest.result" => bundled_source!("unittest/result.py"),
-        "unittest.runner" => bundled_source!("unittest/runner.py"),
-        "unittest.suite" => bundled_source!("unittest/suite.py"),
-        "unittest.signals" => bundled_source!("unittest/signals.py"),
-        // CPython 3.14.5 Lib/unittest/_log.py. See stdlib/docstrings/LICENSE.
-        "unittest._log" => bundled_source!("unittest/_log.py"),
-        // CPython 3.14.5 Lib/unittest/util.py. See stdlib/docstrings/LICENSE.
-        "unittest.util" => bundled_source!("unittest/util.py"),
-        // CPython 3.14.5 Lib/unittest/async_case.py. See licenses/CPython.txt.
-        "unittest.async_case" => bundled_source!("unittest/async_case.py"),
-        "unittest.case" => Some((
-            "unittest/case.py",
-            include_str!("../stdlib/unittest/boxed_case.py"),
-        )),
-        "pickle" => bundled_source!("pickle.py"),
-        // CPython 3.14.5 Lib/_colorize.py. See licenses/CPython.txt.
-        "_colorize" => bundled_source!("_colorize.py"),
-        // CPython 3.14.5 Lib/_pyio.py. See licenses/CPython.txt.
-        "_pyio" => bundled_source!("_pyio.py"),
-        // CPython 3.14.5 Lib/_strptime.py and its calendar dependency. See licenses/CPython.txt.
-        "_strptime" => bundled_source!("_strptime.py"),
-        "calendar" => bundled_source!("calendar.py"),
-        "html" => bundled_source!("html/__init__.py"),
-        "html.entities" => bundled_source!("html/entities.py"),
-        // CPython 3.14.5's file wrapper and shared stream reader. See licenses/CPython.txt.
-        "lzma" => bundled_source!("lzma.py"),
-        "compression" => bundled_source!("compression/__init__.py"),
-        "compression.zstd" => bundled_source!("compression/zstd/__init__.py"),
-        "compression.zstd._zstdfile" => bundled_source!("compression/zstd/_zstdfile.py"),
-        "compression._common" => bundled_source!("compression/_common/__init__.py"),
-        "compression._common._streams" => bundled_source!("compression/_common/_streams.py"),
-        // CPython 3.14.5 Lib/zoneinfo. See licenses/CPython.txt.
-        "zoneinfo" => bundled_source!("zoneinfo/__init__.py"),
-        "zoneinfo._common" => bundled_source!("zoneinfo/_common.py"),
-        "zoneinfo._tzpath" => bundled_source!("zoneinfo/_tzpath.py"),
-        "zoneinfo._zoneinfo" => bundled_source!("zoneinfo/_zoneinfo.py"),
-        // CPython 3.14.5 Lib/fractions.py and its numeric ABCs. See licenses/CPython.txt.
-        "fractions" => bundled_source!("fractions.py"),
-        "ipaddress" => bundled_source!("ipaddress.py"),
-        "numbers" => bundled_source!("numbers.py"),
-        "statistics" => bundled_source!("statistics.py"),
-        // CPython 3.14.5 Lib/wave.py. See licenses/CPython.txt.
-        "wave" => bundled_source!("wave.py"),
-        "_compat_pickle" => bundled_source!("_compat_pickle.py"),
-        "_tokenize" => bundled_source!("_tokenize.py"),
-        "__future__" => bundled_source!("__future__.py"),
-        "__hello__" => bundled_source!("__hello__.py"),
-        "ast" => bundled_source!("ast.py"),
-        "_ast_unparse" => bundled_source!("_ast_unparse.py"),
-        "stat" => {
-            static SOURCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-            let modes = stat_mode_source()?;
-            Some((
-                "stat.py",
-                SOURCE.get_or_init(|| {
-                    format!("{modes}\n{}", include_str!("../stdlib/stat/boxed.py"))
-                }),
-            ))
-        }
-        "zipimport" if cfg!(unix) => Some((
-            "zipimport.py",
-            concat!(
-                include_str!("../stdlib/zipimport_boxed.py"),
-                "\n",
-                include_str!("../stdlib/zipimport.py"),
-                "\n",
-                include_str!("../stdlib/zipimport_source.py"),
-            ),
-        )),
-        "importlib.metadata._files" => Some((
-            "importlib/metadata/_files.py",
-            include_str!("../stdlib/importlib/metadata_files.py"),
-        )),
-        "importlib.metadata._adapters" => Some((
-            "importlib/metadata/_adapters.py",
-            include_str!("../stdlib/importlib/metadata_adapters.py"),
-        )),
-        "importlib.metadata" => Some((
-            "importlib/metadata/__init__.py",
-            concat!(
-                include_str!("../stdlib/importlib/metadata_boxed.py"),
-                "\n",
-                include_str!("../stdlib/importlib/metadata_version.py"),
-                "\n",
-                include_str!("../stdlib/importlib/metadata_entrypoints.py"),
-            ),
-        )),
-        "queue" => bundled_source!("queue.py"),
-        "csv" => bundled_source!("csv.py"),
-        "contextvars" => bundled_source!("contextvars.py", from "contextvars"),
-        "copy" => Some((
-            "copy.py",
-            include_str!("../../../benchmarks/cpython_stdlib/full/copy/upstream/Lib/copy.py"),
-        )),
-        "copyreg" => bundled_source!("copyreg.py"),
-        "dis" => bundled_source!("dis.py"),
-        "opcode" => bundled_source!("opcode.py"),
-        "_opcode_metadata" => bundled_source!("_opcode_metadata.py"),
-        "tracemalloc" => bundled_source!("tracemalloc.py"),
-        "warnings" => Some((
-            "warnings.py",
-            include_str!(
-                "../../../benchmarks/cpython_stdlib/full/warnings/upstream/Lib/warnings.py"
-            ),
-        )),
-        "_py_warnings" => bundled_source!("_py_warnings.py"),
-        "re" => bundled_source!("re/__init__.py"),
-        "re._constants" => bundled_source!("re/_constants.py"),
+        "http" => bundled_source!("http/__init__.py"),
+        // CPython 3.14.5 grammar tables are compiled like other native source modules.
+        "keyword" => bundled_source!("keyword.py"),
+        "colorsys" => bundled_source!("colorsys.py"),
         "decimal" => bundled_source!("decimal.py"),
         "_imre_decimal_ratio" => bundled_source!("_imre_decimal_ratio.py"),
-        // CPython 3.14.5 Lib/py_compile.py. See stdlib/docstrings/LICENSE.
-        "py_compile" => bundled_source!("py_compile.py"),
-        "pyexpat" => bundled_source!("pyexpat.py"),
-        "xml" => bundled_source!("xml/__init__.py"),
-        "xml.etree" => bundled_source!("xml/etree/__init__.py"),
-        "xml.etree.ElementPath" => bundled_source!("xml/etree/ElementPath.py"),
-        "xml.etree.ElementTree" => bundled_source!("xml/etree/ElementTree.py"),
-        "xml.parsers" => bundled_source!("xml/parsers/__init__.py"),
-        "xml.parsers.expat" => bundled_source!("xml/parsers/expat.py"),
-        // CPython 3.14.5 Lib/pprint.py. See stdlib/docstrings/LICENSE.
-        "pprint" => bundled_source!("pprint.py"),
-        "difflib" => Some((
-            "difflib.py",
-            include_str!("../../../benchmarks/cpython_stdlib/full/difflib/upstream/Lib/difflib.py"),
-        )),
-        "heapq" => Some((
-            "heapq.py",
-            include_str!("../../../benchmarks/cpython_stdlib/full/heapq/upstream/Lib/heapq.py"),
-        )),
-        "importlib" => Some((
-            "importlib/__init__.py",
-            concat!(
-                include_str!(
-                    "../../../benchmarks/cpython_stdlib/full/importlib/upstream/Lib/importlib/__init__.py"
-                ),
-                "\n",
-                include_str!("../stdlib/importlib/native_specs.py"),
-            ),
-        )),
-        "os" => bundled_source!("os.py"),
-        "genericpath" => bundled_source!("genericpath.py"),
-        "posixpath" => bundled_source!("posixpath.py"),
-        "pkgutil" => Some((
-            "pkgutil.py",
-            concat!(
-                include_str!("../stdlib/pkgutil/boxed.py"),
-                "\n",
-                include_str!("../stdlib/pkgutil/iter_modules.py"),
-            ),
-        )),
-        "_collections_abc" => bundled_source!("_collections_abc.py"),
-        "unittest.mock" => Some((
-            "unittest/mock.py",
-            concat!(
-                include_str!("../stdlib/unittest/mock.py"),
-                "\n",
-                include_str!("../stdlib/unittest/mock_calls.py"),
-            ),
-        )),
-        // CPython 3.14.5 Lib/weakref.py and Lib/_weakrefset.py.
-        "weakref" => bundled_source!("weakref.py"),
-        "_weakrefset" => bundled_source!("_weakrefset.py"),
-        "abc" => bundled_source!("abc.py"),
-        "quopri" => bundled_source!("quopri.py"),
-        "base64" => bundled_source!("base64.py"),
-        // CPython 3.14.5 Lib/code.py and Lib/codeop.py. See stdlib/docstrings/LICENSE.
-        "code" => bundled_source!("code.py"),
-        "codecs" => bundled_source!("codecs.py"),
-        "encodings" => bundled_source!("encodings/__init__.py"),
-        "encodings.aliases" => Some((
-            "encodings/aliases.py",
-            include_str!(
-                "../../../benchmarks/cpython_stdlib/full/linecache/upstream/Lib/encodings/aliases.py"
-            ),
-        )),
-        "encodings.ascii" => bundled_source!("encodings/ascii.py"),
-        "encodings.latin_1" => bundled_source!("encodings/latin_1.py"),
-        "encodings.utf_8" => bundled_source!("encodings/utf_8.py"),
-        "encodings.utf_8_sig" => bundled_source!("encodings/utf_8_sig.py"),
-        "encodings.utf_16" => Some((
-            "encodings/utf_16.py",
-            include_str!("../stdlib/encodings/utf_wide.py"),
-        )),
-        "encodings.utf_32" => Some((
-            "encodings/utf_32.py",
-            include_str!("../stdlib/encodings/utf_wide.py"),
-        )),
-        "encodings.idna" => bundled_source!("encodings/idna.py"),
-        "encodings.euc_jp" => Some((
-            "encodings/euc_jp.py",
-            include_str!("../stdlib/encodings/multibyte.py"),
-        )),
-        "encodings.shift_jis" => Some((
-            "encodings/shift_jis.py",
-            include_str!("../stdlib/encodings/multibyte.py"),
-        )),
-        "codeop" => bundled_source!("codeop.py"),
-        "keyword" => Some((
-            "keyword.py",
-            include_str!("../../../benchmarks/cpython_stdlib/full/keyword/upstream/Lib/keyword.py"),
-        )),
-        "token" => bundled_source!("token.py"),
-        "tokenize" => Some((
-            "tokenize.py",
-            include_str!(
-                "../../../benchmarks/cpython_stdlib/full/linecache/upstream/Lib/tokenize.py"
-            ),
-        )),
-        "collections" => Some((
-            "collections/__init__.py",
-            concat!(
-                include_str!("../stdlib/collections/__init__.py"),
-                "\n",
-                include_str!("../stdlib/collections/bootstrap.py"),
-                "\n",
-                include_str!("../stdlib/collections/recursive_repr.py"),
-                "\n",
-                include_str!("../stdlib/collections/containers.py"),
-            ),
-        )),
-        // CPython 3.14.5 Lib/configparser.py.
-        "configparser" => bundled_source!("configparser.py"),
-        "contextlib" => bundled_source!("contextlib.py"),
+        "_imre_uuid" => bundled_source!("_imre_uuid.py"),
+        "uuid" => bundled_source!("uuid.py"),
+        "string" => bundled_source!("string/__init__.py"),
+        "email" => bundled_source!("email/__init__.py"),
+        "socketserver" => bundled_source!("socketserver.py"),
+        "__hello__" => bundled_source!("__hello__.py"),
+        "unittest.mock" => bundled_source!("unittest/mock.py"),
         "_imre_socketserver_poll" => Some((
             "_imre_socketserver_poll.py",
             if cfg!(any(target_os = "linux", target_os = "macos")) {
@@ -403,109 +134,7 @@ pub(crate) fn bundled_runtime_source(name: &str) -> Option<(&'static str, &'stat
                 include_str!("../stdlib/_socketserver_no_poll.py")
             },
         )),
-        "_imre_socketserver_reader" => Some((
-            "_imre_socketserver_reader.py",
-            include_str!("../stdlib/_socketserver_reader.py"),
-        )),
-        "inspect" => bundled_source!("inspect.py"),
-        "dataclasses" => bundled_source!("dataclasses.py"),
-        "itertools" => bundled_source!("itertools.py"),
-        "signal" if cfg!(unix) => bundled_source!("signal.py"),
-        "typing" => bundled_source!("typing.py"),
-        "logging" => Some((
-            "logging/__init__.py",
-            concat!(
-                include_str!("../stdlib/logging/records.py"),
-                "\n",
-                include_str!("../stdlib/logging/formatters.py"),
-                "\n",
-                include_str!("../stdlib/logging/boxed_handler.py"),
-                "\n",
-                include_str!("../stdlib/logging/stream.py.inc"),
-                "\n",
-                include_str!("../stdlib/logging/boxed_stream.py.inc"),
-                "\n",
-                include_str!("../stdlib/logging/boxed.py"),
-            ),
-        )),
-        // CPython 3.14.5 Lib/logging/config.py.
-        "logging.config" => bundled_source!("logging/config.py"),
-        // CPython 3.14.5 Lib/logging/handlers.py.
-        "logging.handlers" => Some((
-            "logging/handlers.py",
-            include_str!("../stdlib/logging/boxed_handlers.py"),
-        )),
-        "platform" => Some((
-            "platform.py",
-            concat!(
-                include_str!("../stdlib/platform/version.py"),
-                "\n",
-                include_str!("../stdlib/platform/metadata.py"),
-            ),
-        )),
-        // CPython 3.14.5 Lib/ftplib.py. See stdlib/docstrings/LICENSE.
-        "ftplib" if cfg!(unix) => bundled_source!("ftplib.py"),
-        "mimetypes" if cfg!(unix) => Some((
-            "mimetypes.py",
-            include_str!(
-                "../../../benchmarks/cpython_stdlib/full/mimetypes/upstream/Lib/mimetypes.py"
-            ),
-        )),
-        name if let Some(source) = shipped_interface(name) => {
-            Some((source.filename, source.runtime))
-        }
-        // CPython 3.14.5 Lib/string/__init__.py, blob eab5067c9b133ea1210efacd92eb5f69c2336236.
-        "string" => Some((
-            "string/__init__.py",
-            include_str!("../stdlib/string/cpython.py"),
-        )),
-        "string.templatelib" => bundled_source!("string/templatelib.py"),
-        "email" => bundled_source!("email/__init__.py"),
-        "email._encoded_words" => bundled_source!("email/_encoded_words.py", from "email"),
-        "email._header_value_parser" => {
-            bundled_source!("email/_header_value_parser.py", from "email")
-        }
-        "email._parseaddr" => bundled_source!("email/_parseaddr.py", from "email"),
-        "email._policybase" => bundled_source!("email/_policybase.py"),
-        "email.base64mime" => bundled_source!("email/base64mime.py"),
-        "email.charset" => bundled_source!("email/charset.py"),
-        "email.contentmanager" => bundled_source!("email/contentmanager.py"),
-        "email.encoders" => bundled_source!("email/encoders.py"),
-        "email.errors" => bundled_source!("email/errors.py", from "email"),
-        "email.feedparser" => bundled_source!("email/feedparser.py"),
-        "email.generator" => bundled_source!("email/generator.py"),
-        "email.header" => bundled_source!("email/header.py"),
-        "email.headerregistry" => bundled_source!("email/headerregistry.py"),
-        "email.iterators" => bundled_source!("email/iterators.py"),
-        "email.message" => Some((
-            "email/message.py",
-            include_str!("../stdlib/email/boxed_message.py"),
-        )),
-        "email.parser" => bundled_source!("email/parser.py"),
-        "email.policy" => bundled_source!("email/policy.py"),
-        "email.quoprimime" => bundled_source!("email/quoprimime.py"),
-        "email.utils" => bundled_source!("email/utils.py", from "email"),
-        "http" => bundled_source!("http/__init__.py"),
-        "http.client" => bundled_source!("http/client.py", from "http"),
-        "http.cookiejar" => Some((
-            "http/cookiejar.py",
-            include_str!(
-                "../../../benchmarks/cpython_stdlib/full/http/upstream/Lib/http/cookiejar.py"
-            ),
-        )),
-        "http.server" => bundled_source!("http/server.py", from "http"),
-        "locale" => bundled_source!("locale.py"),
-        "_imre_gettext_locale" => bundled_source!("_imre_gettext_locale.py"),
-        // CPython 3.14.5 Lib/colorsys.py. See licenses/CPython.txt.
-        "colorsys" => bundled_source!("colorsys.py"),
-        "getopt" => bundled_source!("getopt.py"),
-        // CPython 3.14.5 Lib/optparse.py. See licenses/Optik.txt and licenses/CPython.txt.
-        "optparse" => bundled_source!("optparse.py"),
-        "gettext" => bundled_source!("gettext.py"),
-        "_imre_uuid" => bundled_source!("_imre_uuid.py"),
-        "uuid" => bundled_source!("uuid.py"),
-        _ => charmap_provider_path(name, false)
-            .map(|path| (path, include_str!("../stdlib/encodings/charmap.py"))),
+        _ => None,
     }
 }
 
@@ -534,10 +163,6 @@ pub(crate) struct DefinitionId {
 pub(crate) enum Binding {
     Module(ModuleId),
     Definition(DefinitionId),
-    /// The owning Python module initializes the checked class object.
-    RegisteredClass(ruff_db::files::FileRange),
-    /// The value stored by a shipped function definition after applying its decorators.
-    RegisteredValue(ruff_db::files::FileRange),
     /// The module initializer establishes this binding when its guard executes.
     ConditionalValue,
     /// A class defined by the runtime arm of a TYPE_CHECKING guard.
@@ -550,12 +175,6 @@ pub(crate) enum Binding {
     Intrinsic(Intrinsic),
 }
 
-impl Binding {
-    pub(crate) fn is_registered_object(self) -> bool {
-        matches!(self, Self::RegisteredClass(_) | Self::RegisteredValue(_))
-    }
-}
-
 #[derive(Clone, Debug)]
 pub(crate) enum ImportSnapshot {
     Intrinsic(Intrinsic),
@@ -565,7 +184,6 @@ pub(crate) enum ImportSnapshot {
 /// Sealed namespaces expose only compiler-known symbols, never module values.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum IntrinsicModule {
-    RuntimeSource(&'static str),
     ContextVars,
     ContextVarsNative,
     Importlib,
@@ -714,7 +332,6 @@ pub(crate) enum IntrinsicModule {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Intrinsic {
-    RuntimeImport(&'static str),
     Context,
     ContextVar,
     ContextToken,
@@ -939,7 +556,6 @@ pub(crate) enum Intrinsic {
     BinasciiError,
     BinasciiIncomplete,
     PackageNotFoundError,
-    RegisteredImport(&'static str),
     Socket,
     GaiError,
     HError,
@@ -955,11 +571,8 @@ pub(crate) enum Intrinsic {
     UnicodeNormalize {
         check: bool,
     },
-    /// Available in an object program, without requesting one when the export is used.
-    ObjectOnlyExport(&'static str),
-    ObjectRuntimeExport(&'static str),
-    /// Bind the object provider when this export is used, after checking typed calls.
-    ScopedObjectExport(&'static str),
+    /// Qualified identity used by typed intrinsics and unsupported-call diagnostics.
+    Named(&'static str),
     WeakProxy,
     WeakProxyClass {
         callable: bool,
@@ -1114,9 +727,9 @@ pub(crate) enum Intrinsic {
 }
 
 impl Intrinsic {
-    pub(crate) const DATACLASS_FIELD: Self = Self::ScopedObjectExport("dataclasses.field");
-    pub(crate) const ARGUMENT_PARSER: Self = Self::ScopedObjectExport("argparse.ArgumentParser");
-    pub(crate) const REGEX_DEBUG: Self = Self::ScopedObjectExport("re.DEBUG");
+    pub(crate) const DATACLASS_FIELD: Self = Self::Named("dataclasses.field");
+    pub(crate) const ARGUMENT_PARSER: Self = Self::Named("argparse.ArgumentParser");
+    pub(crate) const REGEX_DEBUG: Self = Self::Named("re.DEBUG");
 
     pub(crate) fn unary_float_math(self) -> Option<(&'static str, Builtin)> {
         match self {
@@ -1133,7 +746,7 @@ impl Intrinsic {
 
     pub(crate) fn scoped_class_base(self) -> Option<&'static str> {
         match self {
-            Self::ScopedObjectExport(
+            Self::Named(
                 name @ ("enum.Flag"
                 | "unittest.IsolatedAsyncioTestCase"
                 | "importlib.abc.SourceLoader"),
@@ -1142,19 +755,18 @@ impl Intrinsic {
         }
     }
 
-    pub(crate) const SYS_IMPORT_REGISTRY: Self = Self::ScopedObjectExport("sys import registry");
-    pub(crate) const SOCKET_MSG_PEEK: Self = Self::ScopedObjectExport("socket.MSG_PEEK");
-    pub(crate) const PICKLER: Self = Self::ObjectRuntimeExport("pickle.Pickler");
-    pub(crate) const IO_BASE: Self = Self::ObjectRuntimeExport("io.IOBase");
-    pub(crate) const RAW_IO_BASE: Self = Self::ObjectRuntimeExport("io.RawIOBase");
-    pub(crate) const BUFFERED_IO_BASE: Self = Self::ObjectRuntimeExport("io.BufferedIOBase");
-    pub(crate) const TEXT_IO_BASE: Self = Self::ObjectRuntimeExport("io.TextIOBase");
-    pub(crate) const TYPING_IO: Self = Self::ObjectOnlyExport("typing.IO");
-    pub(crate) const TYPING_PROTOCOL: Self = Self::ObjectRuntimeExport("typing.Protocol");
-    pub(crate) const TYPING_MAPPING: Self = Self::ObjectRuntimeExport("typing.Mapping");
-    pub(crate) const TYPING_SEQUENCE: Self = Self::ObjectRuntimeExport("typing.Sequence");
+    pub(crate) const SYS_IMPORT_REGISTRY: Self = Self::Named("sys import registry");
+    pub(crate) const SOCKET_MSG_PEEK: Self = Self::Named("socket.MSG_PEEK");
+    pub(crate) const PICKLER: Self = Self::Named("pickle.Pickler");
+    pub(crate) const IO_BASE: Self = Self::Named("io.IOBase");
+    pub(crate) const RAW_IO_BASE: Self = Self::Named("io.RawIOBase");
+    pub(crate) const BUFFERED_IO_BASE: Self = Self::Named("io.BufferedIOBase");
+    pub(crate) const TEXT_IO_BASE: Self = Self::Named("io.TextIOBase");
+    pub(crate) const TYPING_IO: Self = Self::Named("typing.IO");
+    pub(crate) const TYPING_PROTOCOL: Self = Self::Named("typing.Protocol");
+    pub(crate) const TYPING_MAPPING: Self = Self::Named("typing.Mapping");
+    pub(crate) const TYPING_SEQUENCE: Self = Self::Named("typing.Sequence");
 
-    /// Subclasses of these immutable types keep their calendar value in the object runtime.
     pub(crate) fn is_subclassable_calendar(self) -> bool {
         use crate::ir::CalendarType::{Date, DateTime, Delta};
         matches!(
@@ -1191,8 +803,6 @@ impl IntrinsicModule {
             "_datetime" => Some(Self::DatetimeNative),
             "abc" => Some(Self::Abc),
             "asyncio" => Some(Self::Asyncio),
-            "concurrent" => Some(Self::RuntimeSource("concurrent")),
-            "concurrent.futures" => Some(Self::RuntimeSource("concurrent.futures")),
             "contextvars" => Some(Self::ContextVars),
             "_contextvars" => Some(Self::ContextVarsNative),
             "inspect" => Some(Self::Inspect),
@@ -1328,11 +938,9 @@ impl IntrinsicModule {
         }
         if self == Self::Bisect {
             return Some(match name {
-                "bisect_left" => {
-                    Binding::Intrinsic(Intrinsic::ScopedObjectExport("bisect.bisect_left"))
-                }
+                "bisect_left" => Binding::Intrinsic(Intrinsic::Named("bisect.bisect_left")),
                 "bisect_right" | "bisect" => {
-                    Binding::Intrinsic(Intrinsic::ScopedObjectExport("bisect.bisect_right"))
+                    Binding::Intrinsic(Intrinsic::Named("bisect.bisect_right"))
                 }
                 _ => Binding::ConditionalValue,
             });
@@ -1340,14 +948,10 @@ impl IntrinsicModule {
         if self == Self::Calendar {
             return Some(match name {
                 "Calendar" | "TextCalendar" => return None,
-                "monthcalendar" => {
-                    Binding::Intrinsic(Intrinsic::ScopedObjectExport("calendar.monthcalendar"))
-                }
-                "firstweekday" => {
-                    Binding::Intrinsic(Intrinsic::ScopedObjectExport("calendar.firstweekday"))
-                }
+                "monthcalendar" => Binding::Intrinsic(Intrinsic::Named("calendar.monthcalendar")),
+                "firstweekday" => Binding::Intrinsic(Intrinsic::Named("calendar.firstweekday")),
                 "setfirstweekday" => {
-                    Binding::Intrinsic(Intrinsic::ScopedObjectExport("calendar.setfirstweekday"))
+                    Binding::Intrinsic(Intrinsic::Named("calendar.setfirstweekday"))
                 }
                 _ => Binding::ConditionalValue,
             });
@@ -1373,7 +977,7 @@ impl IntrinsicModule {
         #[cfg(target_os = "linux")]
         if self == Self::Select && imre_ast::epoll::FLAGS.iter().any(|&(flag, _)| name == flag) {
             // Resolve the target ABI flag in the same runtime as the epoll descriptor.
-            return Some(Binding::Intrinsic(Intrinsic::ObjectRuntimeExport(
+            return Some(Binding::Intrinsic(Intrinsic::Named(
                 "select epoll constant",
             )));
         }
@@ -1481,53 +1085,34 @@ impl IntrinsicModule {
         let symbol = match (self, name) {
             (Self::Array, "array") => Intrinsic::NominalClass("array.array"),
             (Self::Numbers, "Number") => Intrinsic::Number,
-            (Self::Numbers, "Rational") => Intrinsic::ScopedObjectExport("numbers.Rational"),
-            (Self::Ast, "parse") => Intrinsic::ObjectRuntimeExport("ast.parse"),
-            (Self::Ast, "walk") => Intrinsic::ObjectRuntimeExport("ast.walk"),
-            (Self::Ast, "unparse") => Intrinsic::ObjectRuntimeExport("ast.unparse"),
-            (Self::Ast, "iter_fields") => Intrinsic::ObjectRuntimeExport("ast.iter_fields"),
-            (Self::Ast, "iter_child_nodes") => {
-                Intrinsic::ObjectRuntimeExport("ast.iter_child_nodes")
-            }
-            (Self::Ast, "NodeVisitor") => Intrinsic::ObjectRuntimeExport("ast.NodeVisitor"),
-            (Self::Ast, "NodeTransformer") => Intrinsic::ObjectRuntimeExport("ast.NodeTransformer"),
-            (Self::Ast, "literal_eval") => Intrinsic::ObjectRuntimeExport("ast.literal_eval"),
-            (Self::Ast, name) => {
-                Intrinsic::ObjectRuntimeExport(imre_ast::python_nodes::find(name)?.qualified_name)
-            }
-            (Self::Marshal, "dumps") => Intrinsic::ObjectRuntimeExport("marshal.dumps"),
-            (Self::Marshal, "loads") => Intrinsic::ObjectRuntimeExport("marshal.loads"),
+            (Self::Numbers, "Rational") => Intrinsic::Named("numbers.Rational"),
+            (Self::Ast, "parse") => Intrinsic::Named("ast.parse"),
+            (Self::Ast, "walk") => Intrinsic::Named("ast.walk"),
+            (Self::Ast, "unparse") => Intrinsic::Named("ast.unparse"),
+            (Self::Ast, "iter_fields") => Intrinsic::Named("ast.iter_fields"),
+            (Self::Ast, "iter_child_nodes") => Intrinsic::Named("ast.iter_child_nodes"),
+            (Self::Ast, "NodeVisitor") => Intrinsic::Named("ast.NodeVisitor"),
+            (Self::Ast, "NodeTransformer") => Intrinsic::Named("ast.NodeTransformer"),
+            (Self::Ast, "literal_eval") => Intrinsic::Named("ast.literal_eval"),
+            (Self::Marshal, "dumps") => Intrinsic::Named("marshal.dumps"),
+            (Self::Marshal, "loads") => Intrinsic::Named("marshal.loads"),
             (Self::Marshal, "version") => {
                 Intrinsic::IntConstant(i64::from(imre_ast::MARSHAL_VERSION))
             }
-            (Self::Codecs | Self::CodecsNative, "register") => {
-                Intrinsic::ObjectRuntimeExport("_codecs.register")
-            }
+            (Self::Codecs | Self::CodecsNative, "register") => Intrinsic::Named("_codecs.register"),
             (Self::Codecs | Self::CodecsNative, "unregister") => {
-                Intrinsic::ObjectRuntimeExport("_codecs.unregister")
+                Intrinsic::Named("_codecs.unregister")
             }
             (Self::Pickle, "Pickler") => Intrinsic::PICKLER,
-            (Self::PickleNative, "dumps") => Intrinsic::ScopedObjectExport("_pickle.dumps"),
-            (Self::PickleNative, "PickleError") => {
-                Intrinsic::ScopedObjectExport("_pickle.PickleError")
-            }
-            (Self::PickleNative, "PicklingError") => {
-                Intrinsic::ScopedObjectExport("_pickle.PicklingError")
-            }
-            (Self::PickleNative, "UnpicklingError") => {
-                Intrinsic::ScopedObjectExport("_pickle.UnpicklingError")
-            }
-            (Self::Struct, "_clearcache") => Intrinsic::ScopedObjectExport("struct._clearcache"),
-            (Self::Tempfile, "gettempdir") => Intrinsic::ScopedObjectExport("tempfile.gettempdir"),
-            (Self::Tempfile, "gettempdirb") => {
-                Intrinsic::ScopedObjectExport("tempfile.gettempdirb")
-            }
-            (Self::Tempfile, "gettempprefix") => {
-                Intrinsic::ScopedObjectExport("tempfile.gettempprefix")
-            }
-            (Self::Tempfile, "gettempprefixb") => {
-                Intrinsic::ScopedObjectExport("tempfile.gettempprefixb")
-            }
+            (Self::PickleNative, "dumps") => Intrinsic::Named("_pickle.dumps"),
+            (Self::PickleNative, "PickleError") => Intrinsic::Named("_pickle.PickleError"),
+            (Self::PickleNative, "PicklingError") => Intrinsic::Named("_pickle.PicklingError"),
+            (Self::PickleNative, "UnpicklingError") => Intrinsic::Named("_pickle.UnpicklingError"),
+            (Self::Struct, "_clearcache") => Intrinsic::Named("struct._clearcache"),
+            (Self::Tempfile, "gettempdir") => Intrinsic::Named("tempfile.gettempdir"),
+            (Self::Tempfile, "gettempdirb") => Intrinsic::Named("tempfile.gettempdirb"),
+            (Self::Tempfile, "gettempprefix") => Intrinsic::Named("tempfile.gettempprefix"),
+            (Self::Tempfile, "gettempprefixb") => Intrinsic::Named("tempfile.gettempprefixb"),
             (Self::CollectionsAbc, "Sequence") => {
                 Intrinsic::NominalClass("collections.abc.Sequence")
             }
@@ -1545,60 +1130,50 @@ impl IntrinsicModule {
             (Self::AnnotationFormat, "FORWARDREF") => Intrinsic::AnnotationFormat(3),
             (Self::AnnotationFormat, "STRING") => Intrinsic::AnnotationFormat(4),
             // Execution requests the native loader. Binding the name alone stays on the typed path.
-            (Self::Importlib, "import_module") => {
-                Intrinsic::RegisteredImport("importlib.import_module")
-            }
+            (Self::Importlib, "import_module") => Intrinsic::Named("importlib.import_module"),
             (Self::Importlib, "invalidate_caches") => {
-                Intrinsic::ObjectRuntimeExport("importlib.invalidate_caches")
+                Intrinsic::Named("importlib.invalidate_caches")
             }
-            (Self::Importlib, "reload") => Intrinsic::ObjectOnlyExport("importlib.reload"),
-            (Self::ImportlibLoaderAbc, "Loader") => {
-                Intrinsic::ObjectRuntimeExport("importlib._abc.Loader")
-            }
+            (Self::Importlib, "reload") => Intrinsic::Named("importlib.reload"),
+            (Self::ImportlibLoaderAbc, "Loader") => Intrinsic::Named("importlib._abc.Loader"),
             (Self::ImportlibReaders | Self::ImportlibResourceReaders, "FileReader") => {
-                Intrinsic::ObjectRuntimeExport("importlib.resources.readers.FileReader")
+                Intrinsic::Named("importlib.resources.readers.FileReader")
             }
             (Self::ImportlibReaders | Self::ImportlibResourceReaders, "ZipReader") => {
-                Intrinsic::ObjectRuntimeExport("importlib.resources.readers.ZipReader")
+                Intrinsic::Named("importlib.resources.readers.ZipReader")
             }
             (Self::ImportlibReaders | Self::ImportlibResourceReaders, "MultiplexedPath") => {
-                Intrinsic::ObjectRuntimeExport("importlib.resources.readers.MultiplexedPath")
+                Intrinsic::Named("importlib.resources.readers.MultiplexedPath")
             }
             (Self::ImportlibReaders | Self::ImportlibResourceReaders, "NamespaceReader") => {
-                Intrinsic::ObjectRuntimeExport("importlib.resources.readers.NamespaceReader")
+                Intrinsic::Named("importlib.resources.readers.NamespaceReader")
             }
             (Self::ImportlibMetadata, "PackageNotFoundError") => Intrinsic::PackageNotFoundError,
             (Self::ImportlibMachinery, "ModuleSpec") => Intrinsic::ModuleSpec,
             (Self::ImportlibMachinery, "FrozenImporter") => {
-                Intrinsic::ScopedObjectExport("importlib.machinery.FrozenImporter")
+                Intrinsic::Named("importlib.machinery.FrozenImporter")
             }
             (Self::ImportlibMachinery, "BuiltinImporter") => {
-                Intrinsic::ScopedObjectExport("importlib.machinery.BuiltinImporter")
+                Intrinsic::Named("importlib.machinery.BuiltinImporter")
             }
             (Self::ImportlibMachinery | Self::ImportlibBootstrapExternal, "NamespaceLoader") => {
-                Intrinsic::ObjectRuntimeExport("_frozen_importlib_external.NamespaceLoader")
+                Intrinsic::Named("_frozen_importlib_external.NamespaceLoader")
             }
-            (Self::ImportlibAbc, "SourceLoader") => {
-                Intrinsic::ScopedObjectExport("importlib.abc.SourceLoader")
-            }
+            (Self::ImportlibAbc, "SourceLoader") => Intrinsic::Named("importlib.abc.SourceLoader"),
             (Self::ImportlibBootstrapExternal, "SourceFileLoader") => {
-                Intrinsic::ObjectRuntimeExport("_frozen_importlib_external.SourceFileLoader")
+                Intrinsic::Named("_frozen_importlib_external.SourceFileLoader")
             }
             (
                 Self::ImportlibMachinery | Self::ImportlibBootstrapExternal,
                 "SourcelessFileLoader",
-            ) => Intrinsic::ObjectRuntimeExport("_frozen_importlib_external.SourcelessFileLoader"),
-            (Self::ImportlibUtil, "find_spec") => {
-                Intrinsic::RegisteredImport("importlib.util.find_spec")
-            }
+            ) => Intrinsic::Named("_frozen_importlib_external.SourcelessFileLoader"),
+            (Self::ImportlibUtil, "find_spec") => Intrinsic::Named("importlib.util.find_spec"),
             (Self::ImportlibUtil, "cache_from_source") => Intrinsic::CachePath { reverse: false },
             (Self::ImportlibUtil, "source_from_cache") => Intrinsic::CachePath { reverse: true },
             (Self::Future, "annotations") => Intrinsic::FutureAnnotations,
             (Self::Logging, "Formatter") => Intrinsic::LogFormatter,
-            (Self::Time, "strptime") => Intrinsic::ScopedObjectExport("time.strptime"),
-            (Self::Time, "_STRUCT_TM_ITEMS") => {
-                Intrinsic::ScopedObjectExport("time._STRUCT_TM_ITEMS")
-            }
+            (Self::Time, "strptime") => Intrinsic::Named("time.strptime"),
+            (Self::Time, "_STRUCT_TM_ITEMS") => Intrinsic::Named("time._STRUCT_TM_ITEMS"),
             (Self::Time, "struct_time") => Intrinsic::StructTime,
             (Self::Time, "mktime") => Intrinsic::Mktime,
             (Self::Time, "gmtime") => Intrinsic::ClockConverter(true),
@@ -1625,7 +1200,7 @@ impl IntrinsicModule {
             (Self::Logging, "INFO") => Intrinsic::LogLevel(20),
             (Self::Abc, "ABC") => Intrinsic::Abc,
             (Self::Abc, "ABCMeta") => Intrinsic::AbcMeta,
-            (Self::Abc, "get_cache_token") => Intrinsic::ObjectRuntimeExport("abc.get_cache_token"),
+            (Self::Abc, "get_cache_token") => Intrinsic::Named("abc.get_cache_token"),
             (Self::Abc, "abstractmethod") => Intrinsic::AbstractMethod,
             (Self::Asyncio, "create_subprocess_exec") => Intrinsic::CreateSubprocessExec,
             (Self::Asyncio, "run") => Intrinsic::RunLoop,
@@ -1650,37 +1225,27 @@ impl IntrinsicModule {
                 "cache" => crate::ir::LinecacheOperation::Cache,
                 _ => return None,
             }),
-            (Self::Inspect, "getdoc") => Intrinsic::ScopedObjectExport("inspect.getdoc"),
-            (Self::Inspect, "ismemberdescriptor") => {
-                Intrinsic::ScopedObjectExport("inspect.ismemberdescriptor")
-            }
-            (Self::Inspect, "trace") => Intrinsic::ScopedObjectExport("inspect.trace"),
-            (Self::Inspect, "getinnerframes") => {
-                Intrinsic::ScopedObjectExport("inspect.getinnerframes")
-            }
-            (Self::Inspect, "Attribute") => Intrinsic::ScopedObjectExport("inspect.Attribute"),
+            (Self::Inspect, "getdoc") => Intrinsic::Named("inspect.getdoc"),
+            (Self::Inspect, "ismemberdescriptor") => Intrinsic::Named("inspect.ismemberdescriptor"),
+            (Self::Inspect, "trace") => Intrinsic::Named("inspect.trace"),
+            (Self::Inspect, "getinnerframes") => Intrinsic::Named("inspect.getinnerframes"),
+            (Self::Inspect, "Attribute") => Intrinsic::Named("inspect.Attribute"),
             (Self::Inspect, "classify_class_attrs") => {
-                Intrinsic::ScopedObjectExport("inspect.classify_class_attrs")
+                Intrinsic::Named("inspect.classify_class_attrs")
             }
-            (Self::Inspect, "getmembers") => Intrinsic::ScopedObjectExport("inspect.getmembers"),
-            (Self::Inspect, "getmembers_static") => {
-                Intrinsic::ScopedObjectExport("inspect.getmembers_static")
-            }
-            (Self::Inspect, "isdatadescriptor") => {
-                Intrinsic::ScopedObjectExport("inspect.isdatadescriptor")
-            }
-            (Self::Inspect, "isabstract") => Intrinsic::ScopedObjectExport("inspect.isabstract"),
-            (Self::Inspect, "isasyncgen") => Intrinsic::ScopedObjectExport("inspect.isasyncgen"),
-            (Self::Inspect, "isasyncgenfunction") => {
-                Intrinsic::ScopedObjectExport("inspect.isasyncgenfunction")
-            }
-            (Self::Inspect, "iscoroutine") => Intrinsic::ScopedObjectExport("inspect.iscoroutine"),
-            (Self::Inspect, "isgenerator") => Intrinsic::ScopedObjectExport("inspect.isgenerator"),
+            (Self::Inspect, "getmembers") => Intrinsic::Named("inspect.getmembers"),
+            (Self::Inspect, "getmembers_static") => Intrinsic::Named("inspect.getmembers_static"),
+            (Self::Inspect, "isdatadescriptor") => Intrinsic::Named("inspect.isdatadescriptor"),
+            (Self::Inspect, "isabstract") => Intrinsic::Named("inspect.isabstract"),
+            (Self::Inspect, "isasyncgen") => Intrinsic::Named("inspect.isasyncgen"),
+            (Self::Inspect, "isasyncgenfunction") => Intrinsic::Named("inspect.isasyncgenfunction"),
+            (Self::Inspect, "iscoroutine") => Intrinsic::Named("inspect.iscoroutine"),
+            (Self::Inspect, "isgenerator") => Intrinsic::Named("inspect.isgenerator"),
             (Self::Inspect, "isgeneratorfunction") => {
-                Intrinsic::ScopedObjectExport("inspect.isgeneratorfunction")
+                Intrinsic::Named("inspect.isgeneratorfunction")
             }
-            (Self::Inspect, "ispackage") => Intrinsic::ScopedObjectExport("inspect.ispackage"),
-            (Self::Inspect, "isawaitable") => Intrinsic::ScopedObjectExport("inspect.isawaitable"),
+            (Self::Inspect, "ispackage") => Intrinsic::Named("inspect.ispackage"),
+            (Self::Inspect, "isawaitable") => Intrinsic::Named("inspect.isawaitable"),
             (Self::Inspect, "getattr_static") => Intrinsic::InspectGetattrStatic,
             (Self::Inspect, "ismethoddescriptor") => Intrinsic::InspectIsMethodDescriptor,
             (Self::Inspect, "iscoroutinefunction") => Intrinsic::InspectCoroutine { mark: false },
@@ -1704,53 +1269,40 @@ impl IntrinsicModule {
                 Intrinsic::IntConstant(i64::from(libc::CLOCK_REALTIME))
             }
             #[cfg(target_os = "linux")]
-            (Self::Time, "clock_gettime") => Intrinsic::ObjectRuntimeExport("time.clock_gettime"),
+            (Self::Time, "clock_gettime") => Intrinsic::Named("time.clock_gettime"),
             #[cfg(target_os = "linux")]
-            (Self::Time, "clock_gettime_ns") => {
-                Intrinsic::ObjectRuntimeExport("time.clock_gettime_ns")
-            }
+            (Self::Time, "clock_gettime_ns") => Intrinsic::Named("time.clock_gettime_ns"),
             (Self::Time, "sleep") => Intrinsic::TimeSleep,
             (Self::Time, "time") => Intrinsic::WallTime,
             (Self::Signal | Self::SignalNative, "signal") if cfg!(unix) => {
-                Intrinsic::ObjectRuntimeExport("_signal.signal")
+                Intrinsic::Named("_signal.signal")
             }
             (Self::Signal | Self::SignalNative, "getsignal") if cfg!(unix) => {
-                Intrinsic::ObjectRuntimeExport("_signal.getsignal")
+                Intrinsic::Named("_signal.getsignal")
             }
             (Self::Signal | Self::SignalNative, "default_int_handler") if cfg!(unix) => {
-                Intrinsic::ObjectRuntimeExport("_signal.default_int_handler")
+                Intrinsic::Named("_signal.default_int_handler")
             }
             (Self::Signal | Self::SignalNative, "SIG_DFL" | "SIG_IGN") if cfg!(unix) => {
-                Intrinsic::ObjectRuntimeExport("signal.Handlers")
+                Intrinsic::Named("signal.Handlers")
             }
-            (Self::Signal, "Handlers") if cfg!(unix) => {
-                Intrinsic::ObjectRuntimeExport("signal.Handlers")
-            }
+            (Self::Signal, "Handlers") if cfg!(unix) => Intrinsic::Named("signal.Handlers"),
             (Self::Signal, "SIGINT") => Intrinsic::IntConstant(2),
             (Self::Signal, "SIGTERM") => Intrinsic::IntConstant(15),
             (Self::Signal | Self::SignalNative, "pause") if cfg!(unix) => {
-                Intrinsic::ScopedObjectExport("_signal.pause")
+                Intrinsic::Named("_signal.pause")
             }
             (Self::Signal | Self::SignalNative, "alarm") if cfg!(unix) => {
-                Intrinsic::ObjectRuntimeExport("_signal.alarm")
+                Intrinsic::Named("_signal.alarm")
             }
-            (Self::Signal, "SIGALRM") if cfg!(unix) => {
-                Intrinsic::ObjectRuntimeExport("signal.SIGALRM")
-            }
-            (Self::Signal, "Signals") if cfg!(unix) => {
-                Intrinsic::ObjectRuntimeExport("signal.Signals")
-            }
+            (Self::Signal, "SIGALRM") if cfg!(unix) => Intrinsic::Named("signal.SIGALRM"),
+            (Self::Signal, "Signals") if cfg!(unix) => Intrinsic::Named("signal.Signals"),
             #[cfg(unix)]
-            (Self::Signal, "sigpending") => Intrinsic::ObjectRuntimeExport("signal.sigpending"),
+            (Self::Signal, "sigpending") => Intrinsic::Named("signal.sigpending"),
             #[cfg(unix)]
-            (Self::SignalNative, "sigpending") => {
-                Intrinsic::ObjectRuntimeExport("_signal.sigpending")
-            }
+            (Self::SignalNative, "sigpending") => Intrinsic::Named("_signal.sigpending"),
             #[cfg(unix)]
-            (Self::Signal | Self::SignalNative, "NSIG") => {
-                Intrinsic::ObjectRuntimeExport("signal.NSIG")
-            }
-            // Signal numbers are IntEnum instances when accessed through the boxed module.
+            (Self::Signal | Self::SignalNative, "NSIG") => Intrinsic::Named("signal.NSIG"),
             #[cfg(unix)]
             (
                 Self::Signal | Self::SignalNative,
@@ -1760,7 +1312,7 @@ impl IntrinsicModule {
                 | "SIGXCPU" | "SIGXFSZ" | "SIGVTALRM" | "SIGPROF" | "SIGWINCH" | "SIGIO"
                 | "SIGPOLL" | "SIGPWR" | "SIGSYS" | "SIGSTKFLT" | "SIGEMT" | "SIGRTMIN"
                 | "SIGRTMAX",
-            ) => Intrinsic::ObjectRuntimeExport("signal.Signals"),
+            ) => Intrinsic::Named("signal.Signals"),
             // Native executables have no adaptive bytecode interpreter.
             (Self::Opcode, "ENABLE_SPECIALIZATION" | "ENABLE_SPECIALIZATION_FT") => {
                 Intrinsic::IntConstant(0)
@@ -1789,10 +1341,10 @@ impl IntrinsicModule {
             (Self::Functools, "singledispatch") => Intrinsic::SingleDispatch,
             (Self::Functools, "update_wrapper") => Intrinsic::UpdateWrapper,
             (Self::Functools, "wraps") => Intrinsic::Wraps,
-            (Self::Glob, "glob") => Intrinsic::ObjectOnlyExport("glob.glob"),
-            (Self::Glob, "iglob") => Intrinsic::ObjectOnlyExport("glob.iglob"),
-            (Self::Glob, "escape") => Intrinsic::ObjectOnlyExport("glob.escape"),
-            (Self::Glob, "translate") => Intrinsic::ObjectOnlyExport("glob.translate"),
+            (Self::Glob, "glob") => Intrinsic::Named("glob.glob"),
+            (Self::Glob, "iglob") => Intrinsic::Named("glob.iglob"),
+            (Self::Glob, "escape") => Intrinsic::Named("glob.escape"),
+            (Self::Glob, "translate") => Intrinsic::Named("glob.translate"),
             (Self::Fnmatch, "fnmatch" | "fnmatchcase") => {
                 Intrinsic::Fnmatch(FnmatchOperation::Match {
                     normcase: name == "fnmatch",
@@ -1819,12 +1371,10 @@ impl IntrinsicModule {
             (Self::Tomli, "loads") => Intrinsic::TomliLoads,
             (Self::Tomli, "load") => Intrinsic::TomliLoad,
             (Self::TomliW, "dump") => Intrinsic::TomliDump,
-            (Self::Enum, "Flag") => Intrinsic::ScopedObjectExport("enum.Flag"),
+            (Self::Enum, "Flag") => Intrinsic::Named("enum.Flag"),
             (Self::Enum, "Enum") => Intrinsic::StandardEnum,
             (Self::Dataclasses, "is_dataclass") => Intrinsic::IsDataclass,
-            (Self::Subprocess, "__all__") if cfg!(unix) => {
-                Intrinsic::ObjectRuntimeExport("subprocess.__all__")
-            }
+            (Self::Subprocess, "__all__") if cfg!(unix) => Intrinsic::Named("subprocess.__all__"),
             (Self::Subprocess, "PIPE") => Intrinsic::Pipe,
             (Self::Subprocess, "DEVNULL") => Intrinsic::Devnull,
             (Self::Subprocess, "check_output") => Intrinsic::CheckOutput,
@@ -1837,10 +1387,8 @@ impl IntrinsicModule {
             (Self::Sys, "stderr" | "__stderr__") => Intrinsic::Stderr,
             (Self::Sys, "exception") => Intrinsic::SysException,
             (Self::Traceback, "print_exc") => Intrinsic::TracebackPrintExc,
-            (Self::Traceback, "format_tb") => Intrinsic::ScopedObjectExport("traceback.format_tb"),
-            (Self::Traceback, "print_list") => {
-                Intrinsic::ScopedObjectExport("traceback.print_list")
-            }
+            (Self::Traceback, "format_tb") => Intrinsic::Named("traceback.format_tb"),
+            (Self::Traceback, "print_list") => Intrinsic::Named("traceback.print_list"),
             (Self::Traceback, "format_exc") => {
                 Intrinsic::TracebackFormatter("traceback.format_exc")
             }
@@ -1851,7 +1399,7 @@ impl IntrinsicModule {
                 Intrinsic::TracebackFormatter("traceback.print_exception")
             }
             (Self::Sys, "_get_cpu_count_config") if cfg!(target_os = "linux") => {
-                Intrinsic::ObjectRuntimeExport("sys._get_cpu_count_config")
+                Intrinsic::Named("sys._get_cpu_count_config")
             }
             (Self::Sys, "_getframemodulename") => Intrinsic::SysGetFrameModuleName,
             (Self::Sys, "getrecursionlimit") => Intrinsic::SysGetRecursionLimit,
@@ -1865,41 +1413,27 @@ impl IntrinsicModule {
             (Self::Locale | Self::LocaleNative, "CHAR_MAX") => {
                 Intrinsic::IntConstant(i64::from(std::ffi::c_char::MAX))
             }
-            (Self::LocaleNative, "localeconv") => {
-                Intrinsic::ScopedObjectExport("_locale.localeconv")
-            }
-            (Self::Locale, "localeconv") => Intrinsic::ScopedObjectExport("locale.localeconv"),
-            (Self::Locale, "format_string") => {
-                Intrinsic::ScopedObjectExport("locale.format_string")
-            }
-            (Self::Locale, "localize") => Intrinsic::ScopedObjectExport("locale.localize"),
-            (Self::LocaleNative, "setlocale") => {
-                Intrinsic::ObjectRuntimeExport("_locale.setlocale")
-            }
-            (Self::Locale | Self::LocaleNative, "Error") => {
-                Intrinsic::ObjectRuntimeExport("_locale.Error")
-            }
-            (Self::Locale | Self::LocaleNative, "LC_ALL") => {
-                Intrinsic::ObjectRuntimeExport("_locale.LC_ALL")
-            }
+            (Self::LocaleNative, "localeconv") => Intrinsic::Named("_locale.localeconv"),
+            (Self::Locale, "localeconv") => Intrinsic::Named("locale.localeconv"),
+            (Self::Locale, "format_string") => Intrinsic::Named("locale.format_string"),
+            (Self::Locale, "localize") => Intrinsic::Named("locale.localize"),
+            (Self::LocaleNative, "setlocale") => Intrinsic::Named("_locale.setlocale"),
+            (Self::Locale | Self::LocaleNative, "Error") => Intrinsic::Named("_locale.Error"),
+            (Self::Locale | Self::LocaleNative, "LC_ALL") => Intrinsic::Named("_locale.LC_ALL"),
             (Self::Locale | Self::LocaleNative, "LC_COLLATE") => {
-                Intrinsic::ObjectRuntimeExport("_locale.LC_COLLATE")
+                Intrinsic::Named("_locale.LC_COLLATE")
             }
-            (Self::Locale | Self::LocaleNative, "LC_CTYPE") => {
-                Intrinsic::ObjectRuntimeExport("_locale.LC_CTYPE")
-            }
+            (Self::Locale | Self::LocaleNative, "LC_CTYPE") => Intrinsic::Named("_locale.LC_CTYPE"),
             (Self::Locale | Self::LocaleNative, "LC_MESSAGES") => {
-                Intrinsic::ObjectRuntimeExport("_locale.LC_MESSAGES")
+                Intrinsic::Named("_locale.LC_MESSAGES")
             }
             (Self::Locale | Self::LocaleNative, "LC_MONETARY") => {
-                Intrinsic::ObjectRuntimeExport("_locale.LC_MONETARY")
+                Intrinsic::Named("_locale.LC_MONETARY")
             }
             (Self::Locale | Self::LocaleNative, "LC_NUMERIC") => {
-                Intrinsic::ObjectRuntimeExport("_locale.LC_NUMERIC")
+                Intrinsic::Named("_locale.LC_NUMERIC")
             }
-            (Self::Locale | Self::LocaleNative, "LC_TIME") => {
-                Intrinsic::ObjectRuntimeExport("_locale.LC_TIME")
-            }
+            (Self::Locale | Self::LocaleNative, "LC_TIME") => Intrinsic::Named("_locale.LC_TIME"),
             (Self::Sys, "getdefaultencoding") => Intrinsic::SysEncoding(SysEncoding::Default),
             (Self::Sys, "getfilesystemencoding") => Intrinsic::SysEncoding(SysEncoding::Filesystem),
             (Self::Sys, "getfilesystemencodeerrors") => {
@@ -1911,10 +1445,8 @@ impl IntrinsicModule {
                 Intrinsic::SYS_IMPORT_REGISTRY
             }
             (Self::Sys, "flags") => Intrinsic::SysFlags,
-            (Self::Sys, "float_info") => Intrinsic::ScopedObjectExport("sys.float_info"),
-            (Self::Sys, "float_repr_style") => {
-                Intrinsic::ScopedObjectExport("sys.float_repr_style")
-            }
+            (Self::Sys, "float_info") => Intrinsic::Named("sys.float_info"),
+            (Self::Sys, "float_repr_style") => Intrinsic::Named("sys.float_repr_style"),
             (Self::Sys, "implementation") => Intrinsic::SysImplementation,
             (Self::Sys, "pycache_prefix") => Intrinsic::SysPycachePrefix,
             (Self::Sys, "dont_write_bytecode") => Intrinsic::SysDontWriteBytecode,
@@ -1928,11 +1460,9 @@ impl IntrinsicModule {
             (Self::Sys, "platform") => Intrinsic::SysPlatform,
             (Self::Sys, "maxsize") => Intrinsic::SysMaxSize,
             #[cfg(target_os = "linux")]
-            (Self::Select, "epoll") => Intrinsic::ObjectRuntimeExport("select.epoll"),
+            (Self::Select, "epoll") => Intrinsic::Named("select.epoll"),
             #[cfg(target_os = "linux")]
-            (Self::Selectors, "EpollSelector") => {
-                Intrinsic::ObjectRuntimeExport("selectors.EpollSelector")
-            }
+            (Self::Selectors, "EpollSelector") => Intrinsic::Named("selectors.EpollSelector"),
             (Self::Select, "poll") => Intrinsic::Readiness(crate::ir::Readiness::New),
             (Self::Select, "select") => Intrinsic::Readiness(crate::ir::Readiness::Select),
             (Self::Select, "POLLIN") => Intrinsic::DescriptorConstant("pollin"),
@@ -1955,11 +1485,13 @@ impl IntrinsicModule {
             (Self::Builtins, "len") => Intrinsic::BuiltinsLen,
             (Self::Builtins, "ascii") => Intrinsic::BuiltinsAscii,
             (Self::Builtins, "print") => Intrinsic::BuiltinsPrint,
-            (Self::Builtins, "bin") => Intrinsic::ScopedObjectExport("builtins.bin"),
+            (Self::Builtins, "bin") => Intrinsic::Named("builtins.bin"),
             (Self::Builtins, "hex") => Intrinsic::BuiltinsHex,
             (Self::Builtins, "open") => Intrinsic::BuiltinsOpen,
-            (Self::Builtins, "oct") => Intrinsic::ScopedObjectExport("builtins.oct"),
-            (Self::Builtins, "exec") => Intrinsic::ScopedObjectExport("builtins.exec"),
+            (Self::Builtins, "oct") => Intrinsic::Named("builtins.oct"),
+            (Self::Builtins, "eval") => Intrinsic::Named("builtins.eval"),
+            (Self::Builtins, "compile") => Intrinsic::Named("builtins.compile"),
+            (Self::Builtins, "exec") => Intrinsic::Named("builtins.exec"),
             (Self::Sys, "argv") => Intrinsic::Argv,
             (Self::Sys, "orig_argv") => Intrinsic::OrigArgv,
             (Self::Sys, "executable") => Intrinsic::SysExecutable,
@@ -1968,13 +1500,13 @@ impl IntrinsicModule {
             (Self::Sys, "__displayhook__") => Intrinsic::SysDisplayHook,
             (Self::LoggingHandlers, "TimedRotatingFileHandler") => Intrinsic::TimedFileHandler,
             (Self::LoggingHandlers, "QueueHandler") => {
-                Intrinsic::ScopedObjectExport("logging.handlers.QueueHandler")
+                Intrinsic::Named("logging.handlers.QueueHandler")
             }
             (Self::LoggingHandlers, "QueueListener") => {
-                Intrinsic::ScopedObjectExport("logging.handlers.QueueListener")
+                Intrinsic::Named("logging.handlers.QueueListener")
             }
             (Self::LoggingHandlers, "SysLogHandler") => {
-                Intrinsic::ScopedObjectExport("logging.handlers.SysLogHandler")
+                Intrinsic::Named("logging.handlers.SysLogHandler")
             }
             (Self::Datetime, "time") => Intrinsic::ClockTime,
             (Self::Datetime, "date") => Intrinsic::Calendar(crate::ir::CalendarType::Date),
@@ -1984,7 +1516,7 @@ impl IntrinsicModule {
             (Self::Datetime, "UTC") => Intrinsic::CalendarUtc,
             (Self::Datetime, "MINYEAR") => Intrinsic::IntConstant(1),
             (Self::Datetime, "MAXYEAR") => Intrinsic::IntConstant(9999),
-            (Self::Datetime, "tzinfo") => Intrinsic::ObjectRuntimeExport("datetime.tzinfo"),
+            (Self::Datetime, "tzinfo") => Intrinsic::Named("datetime.tzinfo"),
             (Self::Logging, "Logger") => Intrinsic::Logger,
             (Self::Logging, "Manager") => Intrinsic::LogManager,
             (Self::Logging, "root") => Intrinsic::LogRoot,
@@ -2029,41 +1561,35 @@ impl IntrinsicModule {
             (Self::Typing | Self::CollectionsAbc, "Iterator") => Intrinsic::Iterator,
             (Self::Io, "UnsupportedOperation") => Intrinsic::UnsupportedOperation,
             (Self::Gzip, "open") => Intrinsic::GzipOpen,
-            (Self::Gzip, "compress") => Intrinsic::ScopedObjectExport("gzip.compress"),
-            (Self::Gzip, "decompress") => Intrinsic::ScopedObjectExport("gzip.decompress"),
-            (Self::Types, "FunctionType") => Intrinsic::ObjectOnlyExport("types.FunctionType"),
-            (Self::Types, "GenericAlias") => Intrinsic::ScopedObjectExport("types.GenericAlias"),
+            (Self::Gzip, "compress") => Intrinsic::Named("gzip.compress"),
+            (Self::Gzip, "decompress") => Intrinsic::Named("gzip.decompress"),
+            (Self::Types, "FunctionType") => Intrinsic::Named("types.FunctionType"),
+            (Self::Types, "GenericAlias") => Intrinsic::Named("types.GenericAlias"),
             (Self::Types, "ModuleType") => Intrinsic::ModuleType,
             (Self::Types, "SimpleNamespace") => Intrinsic::SimpleNamespace,
             (Self::Types, "TracebackType") => Intrinsic::NominalClass("traceback"),
             (Self::Types, "FrameType") => Intrinsic::NominalClass("frame"),
             (Self::Types, "CodeType") => Intrinsic::NominalClass("code"),
             (Self::Codecs | Self::CodecsNative, "utf_8_decode") => {
-                Intrinsic::ObjectRuntimeExport("codecs.utf_8_decode")
+                Intrinsic::Named("codecs.utf_8_decode")
             }
-            (Self::Thread | Self::Threading, "get_ident") => {
-                Intrinsic::ObjectRuntimeExport("_thread.get_ident")
-            }
+            (Self::Thread | Self::Threading, "get_ident") => Intrinsic::Named("_thread.get_ident"),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             (Self::Thread | Self::Threading, "get_native_id") => {
-                Intrinsic::ObjectRuntimeExport("_thread.get_native_id")
+                Intrinsic::Named("_thread.get_native_id")
             }
             (Self::Thread | Self::Threading, "TIMEOUT_MAX") => {
-                Intrinsic::ObjectRuntimeExport("_thread.TIMEOUT_MAX")
+                Intrinsic::Named("_thread.TIMEOUT_MAX")
             }
             #[cfg(unix)]
-            (Self::Thread, "interrupt_main") => {
-                Intrinsic::ObjectRuntimeExport("_thread.interrupt_main")
-            }
+            (Self::Thread, "interrupt_main") => Intrinsic::Named("_thread.interrupt_main"),
             (Self::Threading, "Lock") | (Self::Thread, "LockType") => {
-                Intrinsic::ObjectRuntimeExport("_thread.lock")
+                Intrinsic::Named("_thread.lock")
             }
             (Self::Threading, "local") | (Self::Thread, "_local") => {
-                Intrinsic::ObjectRuntimeExport("_thread._local")
+                Intrinsic::Named("_thread._local")
             }
-            (Self::Thread | Self::Functools, "RLock") => {
-                Intrinsic::ObjectRuntimeExport("_thread.RLock")
-            }
+            (Self::Thread | Self::Functools, "RLock") => Intrinsic::Named("_thread.RLock"),
             (Self::WeakRef, "proxy") => Intrinsic::WeakProxy,
             (Self::WeakRef, "ProxyType") => Intrinsic::WeakProxyClass { callable: false },
             (Self::WeakRef, "CallableProxyType") => Intrinsic::WeakProxyClass { callable: true },
@@ -2079,9 +1605,7 @@ impl IntrinsicModule {
             (Self::UnicodeData, "east_asian_width") => {
                 Intrinsic::UnicodeProperty(UnicodeProperty::EastAsianWidth)
             }
-            (Self::UnicodeData, "decomposition") => {
-                Intrinsic::ObjectRuntimeExport("unicodedata.decomposition")
-            }
+            (Self::UnicodeData, "decomposition") => Intrinsic::Named("unicodedata.decomposition"),
             (Self::UnicodeData, "normalize") => Intrinsic::UnicodeNormalize { check: false },
             (Self::UnicodeData, "is_normalized") => Intrinsic::UnicodeNormalize { check: true },
             (Self::Codecs, "lookup") => Intrinsic::CodecLookup,
@@ -2101,27 +1625,23 @@ impl IntrinsicModule {
                 Intrinsic::CodecNativeBom(b"\xff\xfe\0\0", b"\0\0\xfe\xff")
             }
             (Self::Socket | Self::SocketNative, "herror") => Intrinsic::HError,
-            (Self::Socket, "MsgFlag") => Intrinsic::ScopedObjectExport("socket.MsgFlag"),
+            (Self::Socket, "MsgFlag") => Intrinsic::Named("socket.MsgFlag"),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            (Self::Socket, "AI_CANONNAME") => Intrinsic::ScopedObjectExport("socket.AI_CANONNAME"),
+            (Self::Socket, "AI_CANONNAME") => Intrinsic::Named("socket.AI_CANONNAME"),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            (Self::SocketNative, "AI_CANONNAME") => {
-                Intrinsic::ScopedObjectExport("_socket.AI_CANONNAME")
-            }
+            (Self::SocketNative, "AI_CANONNAME") => Intrinsic::Named("_socket.AI_CANONNAME"),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            (Self::Socket, "AI_V4MAPPED") => Intrinsic::ScopedObjectExport("socket.AI_V4MAPPED"),
+            (Self::Socket, "AI_V4MAPPED") => Intrinsic::Named("socket.AI_V4MAPPED"),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            (Self::SocketNative, "AI_V4MAPPED") => {
-                Intrinsic::ScopedObjectExport("_socket.AI_V4MAPPED")
-            }
+            (Self::SocketNative, "AI_V4MAPPED") => Intrinsic::Named("_socket.AI_V4MAPPED"),
             (Self::Socket, "MSG_PEEK") => Intrinsic::SOCKET_MSG_PEEK,
-            (Self::SocketNative, "MSG_PEEK") => Intrinsic::ScopedObjectExport("_socket.MSG_PEEK"),
+            (Self::SocketNative, "MSG_PEEK") => Intrinsic::Named("_socket.MSG_PEEK"),
             (
                 Self::Socket | Self::SocketNative,
                 "MSG_OOB" | "MSG_DONTROUTE" | "MSG_DONTWAIT" | "MSG_EOR" | "MSG_TRUNC"
                 | "MSG_CTRUNC" | "MSG_WAITALL" | "MSG_NOSIGNAL" | "MSG_CMSG_CLOEXEC"
                 | "MSG_ERRQUEUE" | "MSG_CONFIRM" | "MSG_MORE" | "MSG_FASTOPEN" | "MSG_EOF",
-            ) => Intrinsic::ScopedObjectExport("socket message flags"),
+            ) => Intrinsic::Named("socket message flags"),
             #[cfg(unix)]
             (Self::Socket | Self::SocketNative, "SO_ERROR") => {
                 Intrinsic::IntConstant(i64::from(libc::SO_ERROR))
@@ -2131,55 +1651,45 @@ impl IntrinsicModule {
                 Intrinsic::IntConstant(i64::from(libc::TCP_QUICKACK))
             }
             #[cfg(target_os = "linux")]
-            (Self::Socket, "SOCK_NONBLOCK") => {
-                Intrinsic::ScopedObjectExport("socket.SOCK_NONBLOCK")
-            }
+            (Self::Socket, "SOCK_NONBLOCK") => Intrinsic::Named("socket.SOCK_NONBLOCK"),
             #[cfg(target_os = "linux")]
             (Self::SocketNative, "SOCK_NONBLOCK") => {
                 Intrinsic::IntConstant(i64::from(libc::SOCK_NONBLOCK))
             }
             #[cfg(target_os = "linux")]
-            (Self::Socket, "SOCK_CLOEXEC") => Intrinsic::ScopedObjectExport("socket.SOCK_CLOEXEC"),
+            (Self::Socket, "SOCK_CLOEXEC") => Intrinsic::Named("socket.SOCK_CLOEXEC"),
             #[cfg(target_os = "linux")]
             (Self::SocketNative, "SOCK_CLOEXEC") => {
                 Intrinsic::IntConstant(i64::from(libc::SOCK_CLOEXEC))
             }
             #[cfg(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos"))]
-            (Self::Socket, "getprotobyname") => {
-                Intrinsic::ScopedObjectExport("socket.getprotobyname")
-            }
+            (Self::Socket, "getprotobyname") => Intrinsic::Named("socket.getprotobyname"),
             #[cfg(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos"))]
-            (Self::SocketNative, "getprotobyname") => {
-                Intrinsic::ScopedObjectExport("_socket.getprotobyname")
-            }
-            (Self::Socket, "htonl") => Intrinsic::ScopedObjectExport("socket.htonl"),
-            (Self::Socket, "htons") => Intrinsic::ScopedObjectExport("socket.htons"),
-            (Self::Socket, "ntohl") => Intrinsic::ScopedObjectExport("socket.ntohl"),
-            (Self::Socket, "ntohs") => Intrinsic::ScopedObjectExport("socket.ntohs"),
-            (Self::SocketNative, "htonl") => Intrinsic::ScopedObjectExport("_socket.htonl"),
-            (Self::SocketNative, "htons") => Intrinsic::ScopedObjectExport("_socket.htons"),
-            (Self::SocketNative, "ntohl") => Intrinsic::ScopedObjectExport("_socket.ntohl"),
-            (Self::SocketNative, "ntohs") => Intrinsic::ScopedObjectExport("_socket.ntohs"),
-            (Self::Socket, "timeout") => Intrinsic::ScopedObjectExport("socket.timeout"),
-            (Self::SocketNative, "timeout") => Intrinsic::ScopedObjectExport("_socket.timeout"),
+            (Self::SocketNative, "getprotobyname") => Intrinsic::Named("_socket.getprotobyname"),
+            (Self::Socket, "htonl") => Intrinsic::Named("socket.htonl"),
+            (Self::Socket, "htons") => Intrinsic::Named("socket.htons"),
+            (Self::Socket, "ntohl") => Intrinsic::Named("socket.ntohl"),
+            (Self::Socket, "ntohs") => Intrinsic::Named("socket.ntohs"),
+            (Self::SocketNative, "htonl") => Intrinsic::Named("_socket.htonl"),
+            (Self::SocketNative, "htons") => Intrinsic::Named("_socket.htons"),
+            (Self::SocketNative, "ntohl") => Intrinsic::Named("_socket.ntohl"),
+            (Self::SocketNative, "ntohs") => Intrinsic::Named("_socket.ntohs"),
+            (Self::Socket, "timeout") => Intrinsic::Named("socket.timeout"),
+            (Self::SocketNative, "timeout") => Intrinsic::Named("_socket.timeout"),
             (Self::SocketNative, "getdefaulttimeout") => {
-                Intrinsic::ScopedObjectExport("_socket.getdefaulttimeout")
+                Intrinsic::Named("_socket.getdefaulttimeout")
             }
             (Self::SocketNative, "setdefaulttimeout") => {
-                Intrinsic::ScopedObjectExport("_socket.setdefaulttimeout")
+                Intrinsic::Named("_socket.setdefaulttimeout")
             }
-            (Self::Socket, "getdefaulttimeout") => {
-                Intrinsic::ScopedObjectExport("socket.getdefaulttimeout")
-            }
-            (Self::Socket, "setdefaulttimeout") => {
-                Intrinsic::ScopedObjectExport("socket.setdefaulttimeout")
-            }
+            (Self::Socket, "getdefaulttimeout") => Intrinsic::Named("socket.getdefaulttimeout"),
+            (Self::Socket, "setdefaulttimeout") => Intrinsic::Named("socket.setdefaulttimeout"),
             (Self::Socket, "_GLOBAL_DEFAULT_TIMEOUT") => {
-                Intrinsic::ScopedObjectExport("socket._GLOBAL_DEFAULT_TIMEOUT")
+                Intrinsic::Named("socket._GLOBAL_DEFAULT_TIMEOUT")
             }
             #[cfg(unix)]
-            (Self::Socket, "fromfd") => Intrinsic::ScopedObjectExport("socket.fromfd"),
-            (Self::Socket, "SocketIO") => Intrinsic::ScopedObjectExport("socket.SocketIO"),
+            (Self::Socket, "fromfd") => Intrinsic::Named("socket.fromfd"),
+            (Self::Socket, "SocketIO") => Intrinsic::Named("socket.SocketIO"),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             (Self::Socket | Self::SocketNative, "IPV6_RECVHOPLIMIT") => {
                 Intrinsic::SocketConstant("ipv6_recvhoplimit")
@@ -2228,7 +1738,7 @@ impl IntrinsicModule {
                 "SHUT_RD" => "shut_rd",
                 "SHUT_WR" => "shut_wr",
                 "SHUT_RDWR" => "shut_rdwr",
-                _ => return boxed_exports::symbol(self, name),
+                _ => return None,
             }),
             (Self::Codecs, "getwriter") => Intrinsic::CodecGetWriter,
             (Self::Hashlib, "sha1") => Intrinsic::Sha1,
@@ -2245,28 +1755,24 @@ impl IntrinsicModule {
             (Self::Hashlib, "sha3_512") => Intrinsic::NamedHash("sha3_512"),
             (Self::Hashlib, "shake_128") => Intrinsic::NamedHash("shake_128"),
             (Self::Hashlib, "shake_256") => Intrinsic::NamedHash("shake_256"),
-            (Self::Base64, "a85encode") => Intrinsic::ScopedObjectExport("base64.a85encode"),
-            (Self::Base64, "a85decode") => Intrinsic::ScopedObjectExport("base64.a85decode"),
-            (Self::Base64, "b85encode") => Intrinsic::ScopedObjectExport("base64.b85encode"),
-            (Self::Base64, "b85decode") => Intrinsic::ScopedObjectExport("base64.b85decode"),
-            (Self::Base64, "z85encode") => Intrinsic::ScopedObjectExport("base64.z85encode"),
-            (Self::Base64, "z85decode") => Intrinsic::ScopedObjectExport("base64.z85decode"),
-            (Self::Base64, "standard_b64decode") => {
-                Intrinsic::ScopedObjectExport("base64.standard_b64decode")
-            }
-            (Self::Base64, "urlsafe_b64decode") => {
-                Intrinsic::ScopedObjectExport("base64.urlsafe_b64decode")
-            }
+            (Self::Base64, "a85encode") => Intrinsic::Named("base64.a85encode"),
+            (Self::Base64, "a85decode") => Intrinsic::Named("base64.a85decode"),
+            (Self::Base64, "b85encode") => Intrinsic::Named("base64.b85encode"),
+            (Self::Base64, "b85decode") => Intrinsic::Named("base64.b85decode"),
+            (Self::Base64, "z85encode") => Intrinsic::Named("base64.z85encode"),
+            (Self::Base64, "z85decode") => Intrinsic::Named("base64.z85decode"),
+            (Self::Base64, "standard_b64decode") => Intrinsic::Named("base64.standard_b64decode"),
+            (Self::Base64, "urlsafe_b64decode") => Intrinsic::Named("base64.urlsafe_b64decode"),
             (Self::Base64, "urlsafe_b64encode") => Intrinsic::UrlsafeB64encode,
-            (Self::Base64, "encodebytes") => Intrinsic::ScopedObjectExport("base64.encodebytes"),
+            (Self::Base64, "encodebytes") => Intrinsic::Named("base64.encodebytes"),
             (Self::Base64, "b64encode") => Intrinsic::Base64Encode,
             (Self::Base64, "b64decode") => Intrinsic::Base64Decode,
-            (Self::Base64, "b16encode") => Intrinsic::ScopedObjectExport("base64.b16encode"),
-            (Self::Base64, "b16decode") => Intrinsic::ScopedObjectExport("base64.b16decode"),
-            (Self::Base64, "b32encode") => Intrinsic::ScopedObjectExport("base64.b32encode"),
-            (Self::Base64, "b32decode") => Intrinsic::ScopedObjectExport("base64.b32decode"),
-            (Self::Base64, "b32hexencode") => Intrinsic::ScopedObjectExport("base64.b32hexencode"),
-            (Self::Base64, "b32hexdecode") => Intrinsic::ScopedObjectExport("base64.b32hexdecode"),
+            (Self::Base64, "b16encode") => Intrinsic::Named("base64.b16encode"),
+            (Self::Base64, "b16decode") => Intrinsic::Named("base64.b16decode"),
+            (Self::Base64, "b32encode") => Intrinsic::Named("base64.b32encode"),
+            (Self::Base64, "b32decode") => Intrinsic::Named("base64.b32decode"),
+            (Self::Base64, "b32hexencode") => Intrinsic::Named("base64.b32hexencode"),
+            (Self::Base64, "b32hexdecode") => Intrinsic::Named("base64.b32hexdecode"),
             (Self::Binascii, "unhexlify") => Intrinsic::BinasciiUnhexlify("binascii.unhexlify"),
             (Self::Binascii, "a2b_hex") => Intrinsic::BinasciiUnhexlify("binascii.a2b_hex"),
             (Self::Binascii, "a2b_base64") => Intrinsic::BinasciiDecode,
@@ -2289,17 +1795,13 @@ impl IntrinsicModule {
             (Self::Zipfile, "ZipFile") => Intrinsic::ZipFile,
             (Self::Zipfile, "ZipInfo") => Intrinsic::ZipInfo,
             (Self::Io | Self::IoNative, "BlockingIOError") => {
-                Intrinsic::ObjectRuntimeExport("io.BlockingIOError")
+                Intrinsic::Named("io.BlockingIOError")
             }
             (Self::Io, "SEEK_SET") => Intrinsic::IntConstant(0),
             (Self::Io, "SEEK_CUR") => Intrinsic::IntConstant(1),
             (Self::Io, "SEEK_END") => Intrinsic::IntConstant(2),
-            (Self::Io | Self::IoNative, "text_encoding") => {
-                Intrinsic::ObjectRuntimeExport("_io.text_encoding")
-            }
-            (Self::Io | Self::IoNative, "open_code") => {
-                Intrinsic::ObjectRuntimeExport("io.open_code")
-            }
+            (Self::Io | Self::IoNative, "text_encoding") => Intrinsic::Named("_io.text_encoding"),
+            (Self::Io | Self::IoNative, "open_code") => Intrinsic::Named("io.open_code"),
             (Self::Io, "BytesIO") => Intrinsic::BytesIo,
             (Self::Io, "IOBase") => Intrinsic::IO_BASE,
             (Self::Io, "RawIOBase") => Intrinsic::RAW_IO_BASE,
@@ -2340,31 +1842,29 @@ impl IntrinsicModule {
             (Self::Collections | Self::CollectionsNative, "defaultdict") => Intrinsic::DefaultDict,
             (Self::Collections | Self::CollectionsNative, "deque") => Intrinsic::Deque,
             (Self::Collections | Self::CollectionsNative, "_deque_iterator") => {
-                Intrinsic::ObjectRuntimeExport("collections._deque_iterator")
+                Intrinsic::Named("collections._deque_iterator")
             }
             (Self::CollectionsNative, "_deque_reverse_iterator") => {
-                Intrinsic::ObjectRuntimeExport("_collections._deque_reverse_iterator")
+                Intrinsic::Named("_collections._deque_reverse_iterator")
             }
             (Self::Collections, "ChainMap") => Intrinsic::ChainMap,
             (Self::Collections | Self::CollectionsNative, "OrderedDict") => Intrinsic::OrderedDict,
             (Self::Collections, "namedtuple") => Intrinsic::NamedTuple,
             (Self::Collections, "Counter") => Intrinsic::Counter,
             (Self::OperatorNative, "_compare_digest") => {
-                Intrinsic::ObjectRuntimeExport("_operator._compare_digest")
+                Intrinsic::Named("_operator._compare_digest")
             }
             (Self::Operator | Self::OperatorNative, "add" | "__add__") => {
-                Intrinsic::ObjectRuntimeExport("operator.add")
+                Intrinsic::Named("operator.add")
             }
-            (Self::Operator | Self::OperatorNative, "is_") => {
-                Intrinsic::ScopedObjectExport("operator.is_")
-            }
+            (Self::Operator | Self::OperatorNative, "is_") => Intrinsic::Named("operator.is_"),
             (Self::Operator | Self::OperatorNative, "is_not") => {
-                Intrinsic::ScopedObjectExport("operator.is_not")
+                Intrinsic::Named("operator.is_not")
             }
             (Self::Operator, "attrgetter") => Intrinsic::AttrGetter,
-            (Self::Operator, "itemgetter") => Intrinsic::ObjectRuntimeExport("operator.itemgetter"),
+            (Self::Operator, "itemgetter") => Intrinsic::Named("operator.itemgetter"),
             (Self::Operator | Self::OperatorNative, "methodcaller") => {
-                Intrinsic::ScopedObjectExport("operator.methodcaller")
+                Intrinsic::Named("operator.methodcaller")
             }
             (Self::Operator, "length_hint") => Intrinsic::LengthHint,
             (Self::Operator | Self::OperatorNative, "call") | (Self::Operator, "__call__") => {
@@ -2373,60 +1873,65 @@ impl IntrinsicModule {
             (Self::Operator | Self::OperatorNative, "not_") | (Self::Operator, "__not__") => {
                 Intrinsic::OperatorNot
             }
-            (Self::Gc, "is_finalized") => Intrinsic::ScopedObjectExport("gc.is_finalized"),
-            (Self::Gc, "is_tracked") => Intrinsic::ScopedObjectExport("gc.is_tracked"),
+            (Self::Gc, "is_finalized") => Intrinsic::Named("gc.is_finalized"),
+            (Self::Gc, "is_tracked") => Intrinsic::Named("gc.is_tracked"),
             (Self::Math, "acos") => Intrinsic::MathAcos,
-            (Self::Math, "acosh") => Intrinsic::ScopedObjectExport("math.acosh"),
+            (Self::Math, "acosh") => Intrinsic::Named("math.acosh"),
             (Self::Math, "asin") => Intrinsic::MathAsin,
-            (Self::Math, "asinh") => Intrinsic::ScopedObjectExport("math.asinh"),
+            (Self::Math, "asinh") => Intrinsic::Named("math.asinh"),
             (Self::Math, "atan") => Intrinsic::MathAtan,
-            (Self::Math, "atan2") => Intrinsic::ScopedObjectExport("math.atan2"),
-            (Self::Math, "atanh") => Intrinsic::ScopedObjectExport("math.atanh"),
-            (Self::Math, "cbrt") => Intrinsic::ScopedObjectExport("math.cbrt"),
+            (Self::Math, "atan2") => Intrinsic::Named("math.atan2"),
+            (Self::Math, "atanh") => Intrinsic::Named("math.atanh"),
+            (Self::Math, "cbrt") => Intrinsic::Named("math.cbrt"),
             (Self::Math, "perm") => Intrinsic::MathPerm,
-            (Self::Math, "factorial") => Intrinsic::ScopedObjectExport("math.factorial"),
-            (Self::Math, "comb") => Intrinsic::ScopedObjectExport("math.comb"),
-            (Self::Math, "cos") => Intrinsic::ScopedObjectExport("math.cos"),
-            (Self::Math, "cosh") => Intrinsic::ScopedObjectExport("math.cosh"),
+            (Self::Math, "factorial") => Intrinsic::Named("math.factorial"),
+            (Self::Math, "comb") => Intrinsic::Named("math.comb"),
+            (Self::Math, "copysign") => Intrinsic::Named("math.copysign"),
+            (Self::Codecs, "CodecInfo") => Intrinsic::Named("codecs.CodecInfo"),
+            (Self::Contextlib, "ContextDecorator") => {
+                Intrinsic::Named("contextlib.ContextDecorator")
+            }
+            (Self::Math, "cos") => Intrinsic::Named("math.cos"),
+            (Self::Math, "cosh") => Intrinsic::Named("math.cosh"),
             (Self::Math, "degrees") => Intrinsic::MathDegrees,
             (Self::Math, "fmod") => Intrinsic::MathFmod,
             (Self::Math, "radians") => Intrinsic::MathRadians,
             (Self::Math, "erfc") => Intrinsic::MathErfc,
-            (Self::Math, "exp") => Intrinsic::ScopedObjectExport("math.exp"),
-            (Self::Math, "exp2") => Intrinsic::ScopedObjectExport("math.exp2"),
-            (Self::Math, "expm1") => Intrinsic::ScopedObjectExport("math.expm1"),
-            (Self::Math, "fabs") => Intrinsic::ScopedObjectExport("math.fabs"),
-            (Self::Math, "fma") => Intrinsic::ScopedObjectExport("math.fma"),
-            (Self::Math, "frexp") => Intrinsic::ScopedObjectExport("math.frexp"),
-            (Self::Math, "fsum") => Intrinsic::ScopedObjectExport("math.fsum"),
-            (Self::Math, "gamma") => Intrinsic::ScopedObjectExport("math.gamma"),
-            (Self::Math, "dist") => Intrinsic::ScopedObjectExport("math.dist"),
-            (Self::Math, "erf") => Intrinsic::ScopedObjectExport("math.erf"),
-            (Self::Math, "hypot") => Intrinsic::ScopedObjectExport("math.hypot"),
-            (Self::Math, "isclose") => Intrinsic::ScopedObjectExport("math.isclose"),
-            (Self::Math, "isfinite") => Intrinsic::ScopedObjectExport("math.isfinite"),
-            (Self::Math, "lcm") => Intrinsic::ScopedObjectExport("math.lcm"),
+            (Self::Math, "exp") => Intrinsic::Named("math.exp"),
+            (Self::Math, "exp2") => Intrinsic::Named("math.exp2"),
+            (Self::Math, "expm1") => Intrinsic::Named("math.expm1"),
+            (Self::Math, "fabs") => Intrinsic::Named("math.fabs"),
+            (Self::Math, "fma") => Intrinsic::Named("math.fma"),
+            (Self::Math, "frexp") => Intrinsic::Named("math.frexp"),
+            (Self::Math, "fsum") => Intrinsic::Named("math.fsum"),
+            (Self::Math, "gamma") => Intrinsic::Named("math.gamma"),
+            (Self::Math, "dist") => Intrinsic::Named("math.dist"),
+            (Self::Math, "erf") => Intrinsic::Named("math.erf"),
+            (Self::Math, "hypot") => Intrinsic::Named("math.hypot"),
+            (Self::Math, "isclose") => Intrinsic::Named("math.isclose"),
+            (Self::Math, "isfinite") => Intrinsic::Named("math.isfinite"),
+            (Self::Math, "lcm") => Intrinsic::Named("math.lcm"),
             (Self::Math, "log10") => Intrinsic::MathLog10,
-            (Self::Math, "log1p") => Intrinsic::ScopedObjectExport("math.log1p"),
-            (Self::Math, "log2") => Intrinsic::ScopedObjectExport("math.log2"),
-            (Self::Math, "ldexp") => Intrinsic::ScopedObjectExport("math.ldexp"),
-            (Self::Math, "lgamma") => Intrinsic::ScopedObjectExport("math.lgamma"),
-            (Self::Math, "nextafter") => Intrinsic::ScopedObjectExport("math.nextafter"),
-            (Self::Math, "pow") => Intrinsic::ScopedObjectExport("math.pow"),
-            (Self::Math, "prod") => Intrinsic::ScopedObjectExport("math.prod"),
-            (Self::Math, "sumprod") => Intrinsic::ScopedObjectExport("math.sumprod"),
-            (Self::Math, "remainder") => Intrinsic::ScopedObjectExport("math.remainder"),
-            (Self::Math, "sin") => Intrinsic::ScopedObjectExport("math.sin"),
-            (Self::Math, "sinh") => Intrinsic::ScopedObjectExport("math.sinh"),
-            (Self::Math, "sqrt") => Intrinsic::ScopedObjectExport("math.sqrt"),
-            (Self::Math, "tan") => Intrinsic::ScopedObjectExport("math.tan"),
-            (Self::Math, "tanh") => Intrinsic::ScopedObjectExport("math.tanh"),
-            (Self::Math, "ulp") => Intrinsic::ScopedObjectExport("math.ulp"),
-            (Self::Math, "pi") => Intrinsic::ScopedObjectExport("math.pi"),
-            (Self::Math, "e") => Intrinsic::ScopedObjectExport("math.e"),
-            (Self::Math, "tau") => Intrinsic::ScopedObjectExport("math.tau"),
-            (Self::Math, "inf") => Intrinsic::ScopedObjectExport("math.inf"),
-            (Self::Math, "nan") => Intrinsic::ScopedObjectExport("math.nan"),
+            (Self::Math, "log1p") => Intrinsic::Named("math.log1p"),
+            (Self::Math, "log2") => Intrinsic::Named("math.log2"),
+            (Self::Math, "ldexp") => Intrinsic::Named("math.ldexp"),
+            (Self::Math, "lgamma") => Intrinsic::Named("math.lgamma"),
+            (Self::Math, "nextafter") => Intrinsic::Named("math.nextafter"),
+            (Self::Math, "pow") => Intrinsic::Named("math.pow"),
+            (Self::Math, "prod") => Intrinsic::Named("math.prod"),
+            (Self::Math, "sumprod") => Intrinsic::Named("math.sumprod"),
+            (Self::Math, "remainder") => Intrinsic::Named("math.remainder"),
+            (Self::Math, "sin") => Intrinsic::Named("math.sin"),
+            (Self::Math, "sinh") => Intrinsic::Named("math.sinh"),
+            (Self::Math, "sqrt") => Intrinsic::Named("math.sqrt"),
+            (Self::Math, "tan") => Intrinsic::Named("math.tan"),
+            (Self::Math, "tanh") => Intrinsic::Named("math.tanh"),
+            (Self::Math, "ulp") => Intrinsic::Named("math.ulp"),
+            (Self::Math, "pi") => Intrinsic::Named("math.pi"),
+            (Self::Math, "e") => Intrinsic::Named("math.e"),
+            (Self::Math, "tau") => Intrinsic::Named("math.tau"),
+            (Self::Math, "inf") => Intrinsic::Named("math.inf"),
+            (Self::Math, "nan") => Intrinsic::Named("math.nan"),
             (Self::Copy, "copy") => Intrinsic::ShallowCopy,
             (Self::Copy, "deepcopy") => Intrinsic::DeepCopy,
             (Self::Itertools, "product") => {
@@ -2441,9 +1946,7 @@ impl IntrinsicModule {
             (Self::Itertools, "combinations_with_replacement") => {
                 Intrinsic::Combinatorial(crate::ir::Combinatorial::CombinationsWithReplacement)
             }
-            (Self::Itertools, "accumulate") => {
-                Intrinsic::ObjectRuntimeExport("itertools.accumulate")
-            }
+            (Self::Itertools, "accumulate") => Intrinsic::Named("itertools.accumulate"),
             (Self::Itertools, "count") => Intrinsic::Count,
             (Self::Itertools, "tee") => Intrinsic::Tee,
             (Self::Itertools, "islice") => Intrinsic::Islice,
@@ -2454,30 +1957,26 @@ impl IntrinsicModule {
             (Self::CollectionsAbc, "Set") => Intrinsic::AbstractSet,
             (Self::Tomllib, "load") => Intrinsic::TomllibLoad,
             (Self::Tomllib, "TOMLDecodeError") => Intrinsic::TomlDecodeError,
-            (Self::Zlib, "compressobj") => Intrinsic::ScopedObjectExport("zlib.compressobj"),
+            (Self::Zlib, "compressobj") => Intrinsic::Named("zlib.compressobj"),
             (Self::Zlib, "ZLIB_VERSION" | "ZLIB_RUNTIME_VERSION") => {
                 Intrinsic::StringConstant(imre_ast::zlib::VERSION)
             }
-            (Self::Lzma, "__all__") => Intrinsic::ScopedObjectExport("lzma.__all__"),
-            (Self::Lzma, "LZMACompressor") => Intrinsic::ScopedObjectExport("lzma.LZMACompressor"),
-            (Self::Lzma, "LZMADecompressor") => {
-                Intrinsic::ScopedObjectExport("lzma.LZMADecompressor")
-            }
-            (Self::Lzma, "LZMAError") => Intrinsic::ScopedObjectExport("lzma.LZMAError"),
-            (Self::Lzma, "LZMAFile") => Intrinsic::ScopedObjectExport("lzma.LZMAFile"),
-            (Self::Lzma, "compress") => Intrinsic::ScopedObjectExport("lzma.compress"),
-            (Self::Lzma, "decompress") => Intrinsic::ScopedObjectExport("lzma.decompress"),
-            (Self::Lzma, "is_check_supported") => {
-                Intrinsic::ScopedObjectExport("lzma.is_check_supported")
-            }
-            (Self::Lzma, "open") => Intrinsic::ScopedObjectExport("lzma.open"),
+            (Self::Lzma, "__all__") => Intrinsic::Named("lzma.__all__"),
+            (Self::Lzma, "LZMACompressor") => Intrinsic::Named("lzma.LZMACompressor"),
+            (Self::Lzma, "LZMADecompressor") => Intrinsic::Named("lzma.LZMADecompressor"),
+            (Self::Lzma, "LZMAError") => Intrinsic::Named("lzma.LZMAError"),
+            (Self::Lzma, "LZMAFile") => Intrinsic::Named("lzma.LZMAFile"),
+            (Self::Lzma, "compress") => Intrinsic::Named("lzma.compress"),
+            (Self::Lzma, "decompress") => Intrinsic::Named("lzma.decompress"),
+            (Self::Lzma, "is_check_supported") => Intrinsic::Named("lzma.is_check_supported"),
+            (Self::Lzma, "open") => Intrinsic::Named("lzma.open"),
             (Self::Lzma, "_decode_filter_properties") => {
-                Intrinsic::ScopedObjectExport("lzma._decode_filter_properties")
+                Intrinsic::Named("lzma._decode_filter_properties")
             }
             (Self::Lzma, "_encode_filter_properties") => {
-                Intrinsic::ScopedObjectExport("lzma._encode_filter_properties")
+                Intrinsic::Named("lzma._encode_filter_properties")
             }
-            (Self::Zlib, "decompressobj") => Intrinsic::ScopedObjectExport("zlib.decompressobj"),
+            (Self::Zlib, "decompressobj") => Intrinsic::Named("zlib.decompressobj"),
             (Self::Zlib, "error") => Intrinsic::ZlibError,
             (Self::Zlib, "adler32") => Intrinsic::Adler32,
             (Self::ImreJson, "decode") => Intrinsic::JsonDecode,
@@ -2493,9 +1992,9 @@ impl IntrinsicModule {
             (Self::Imre, "struct") => Intrinsic::Struct,
             (Self::Dataclasses, "dataclass") => Intrinsic::Dataclass,
             (Self::Dataclasses, "field") => Intrinsic::DATACLASS_FIELD,
-            (Self::Dataclasses, "fields") => Intrinsic::ObjectOnlyExport("dataclasses.fields"),
+            (Self::Dataclasses, "fields") => Intrinsic::Named("dataclasses.fields"),
             (Self::Dataclasses, "asdict") => Intrinsic::AsDict,
-            (Self::Dataclasses, "KW_ONLY") => Intrinsic::ObjectRuntimeExport("dataclasses.KW_ONLY"),
+            (Self::Dataclasses, "KW_ONLY") => Intrinsic::Named("dataclasses.KW_ONLY"),
             (Self::Pathlib, "Path" | "PosixPath") => Intrinsic::Path,
             (Self::Pathlib, "PurePath" | "PurePosixPath") => {
                 Intrinsic::PurePath(crate::ir::PathFlavor::Posix)
@@ -2504,13 +2003,13 @@ impl IntrinsicModule {
                 Intrinsic::PurePath(crate::ir::PathFlavor::Windows)
             }
             (Self::Random, "shuffle") => Intrinsic::Random(crate::ir::RandomOperation::Shuffle),
-            (Self::Random, "randbytes") => Intrinsic::ScopedObjectExport("random.randbytes"),
-            (Self::Random, "sample") => Intrinsic::ScopedObjectExport("random.sample"),
-            (Self::Random, "Random") => Intrinsic::ScopedObjectExport("random.Random"),
-            (Self::Random, "uniform") => Intrinsic::ScopedObjectExport("random.uniform"),
-            (Self::Random, "expovariate") => Intrinsic::ScopedObjectExport("random.expovariate"),
-            (Self::Random, "gauss") => Intrinsic::ScopedObjectExport("random.gauss"),
-            (Self::Random, "choices") => Intrinsic::ObjectRuntimeExport("random.choices"),
+            (Self::Random, "randbytes") => Intrinsic::Named("random.randbytes"),
+            (Self::Random, "sample") => Intrinsic::Named("random.sample"),
+            (Self::Random, "Random") => Intrinsic::Named("random.Random"),
+            (Self::Random, "uniform") => Intrinsic::Named("random.uniform"),
+            (Self::Random, "expovariate") => Intrinsic::Named("random.expovariate"),
+            (Self::Random, "gauss") => Intrinsic::Named("random.gauss"),
+            (Self::Random, "choices") => Intrinsic::Named("random.choices"),
             (Self::Random, "choice") => Intrinsic::RandomChoice { secure: false },
             (Self::Secrets, "choice") => Intrinsic::RandomChoice { secure: true },
             (Self::Random, "seed") => Intrinsic::Random(crate::ir::RandomOperation::Seed),
@@ -2551,80 +2050,52 @@ impl IntrinsicModule {
             (Self::Subprocess, "CalledProcessError") => Intrinsic::CalledProcessError,
             (Self::Subprocess, "TimeoutExpired") => Intrinsic::TimeoutExpired,
             (Self::Posix, "_path_splitroot_ex") | (Self::PosixPath, "splitroot") => {
-                Intrinsic::ObjectRuntimeExport("posix._path_splitroot_ex")
+                Intrinsic::Named("posix._path_splitroot_ex")
             }
             (Self::Posix, name) => os::symbol(name)?,
-            (Self::Os, "makedirs") if cfg!(unix) => Intrinsic::ObjectRuntimeExport("os.makedirs"),
-            (Self::Os, "removedirs") if cfg!(unix) => {
-                Intrinsic::ObjectRuntimeExport("os.removedirs")
-            }
-            (Self::Os, "execvp") if cfg!(target_os = "linux") => {
-                Intrinsic::ObjectRuntimeExport("os.execvp")
-            }
-            (Self::Os, "execvpe") if cfg!(target_os = "linux") => {
-                Intrinsic::ObjectRuntimeExport("os.execvpe")
-            }
-            (Self::Os, "_execvpe") if cfg!(target_os = "linux") => {
-                Intrinsic::ObjectRuntimeExport("os._execvpe")
-            }
-            (Self::Os, "spawnv") if cfg!(target_os = "linux") => {
-                Intrinsic::ObjectRuntimeExport("os.spawnv")
-            }
-            (Self::Os, "spawnve") if cfg!(target_os = "linux") => {
-                Intrinsic::ObjectRuntimeExport("os.spawnve")
-            }
-            (Self::Os, "spawnvp") if cfg!(target_os = "linux") => {
-                Intrinsic::ObjectRuntimeExport("os.spawnvp")
-            }
-            (Self::Os, "spawnvpe") if cfg!(target_os = "linux") => {
-                Intrinsic::ObjectRuntimeExport("os.spawnvpe")
-            }
-            (Self::Os, "spawnl") if cfg!(target_os = "linux") => {
-                Intrinsic::ObjectRuntimeExport("os.spawnl")
-            }
-            (Self::Os, "spawnle") if cfg!(target_os = "linux") => {
-                Intrinsic::ObjectRuntimeExport("os.spawnle")
-            }
-            (Self::Os, "spawnlp") if cfg!(target_os = "linux") => {
-                Intrinsic::ObjectRuntimeExport("os.spawnlp")
-            }
-            (Self::Os, "spawnlpe") if cfg!(target_os = "linux") => {
-                Intrinsic::ObjectRuntimeExport("os.spawnlpe")
-            }
+            (Self::Os, "makedirs") if cfg!(unix) => Intrinsic::Named("os.makedirs"),
+            (Self::Os, "removedirs") if cfg!(unix) => Intrinsic::Named("os.removedirs"),
+            (Self::Os, "execvp") if cfg!(target_os = "linux") => Intrinsic::Named("os.execvp"),
+            (Self::Os, "execvpe") if cfg!(target_os = "linux") => Intrinsic::Named("os.execvpe"),
+            (Self::Os, "_execvpe") if cfg!(target_os = "linux") => Intrinsic::Named("os._execvpe"),
+            (Self::Os, "spawnv") if cfg!(target_os = "linux") => Intrinsic::Named("os.spawnv"),
+            (Self::Os, "spawnve") if cfg!(target_os = "linux") => Intrinsic::Named("os.spawnve"),
+            (Self::Os, "spawnvp") if cfg!(target_os = "linux") => Intrinsic::Named("os.spawnvp"),
+            (Self::Os, "spawnvpe") if cfg!(target_os = "linux") => Intrinsic::Named("os.spawnvpe"),
+            (Self::Os, "spawnl") if cfg!(target_os = "linux") => Intrinsic::Named("os.spawnl"),
+            (Self::Os, "spawnle") if cfg!(target_os = "linux") => Intrinsic::Named("os.spawnle"),
+            (Self::Os, "spawnlp") if cfg!(target_os = "linux") => Intrinsic::Named("os.spawnlp"),
+            (Self::Os, "spawnlpe") if cfg!(target_os = "linux") => Intrinsic::Named("os.spawnlpe"),
             (Self::Os, "P_WAIT") if cfg!(target_os = "linux") => Intrinsic::IntConstant(0),
             (Self::Os, "P_NOWAIT" | "P_NOWAITO") if cfg!(target_os = "linux") => {
                 Intrinsic::IntConstant(1)
             }
             (Self::Os, "process_cpu_count") if cfg!(target_os = "linux") => {
-                Intrinsic::ObjectRuntimeExport("os.process_cpu_count")
+                Intrinsic::Named("os.process_cpu_count")
             }
-            (Self::Os, "walk") if cfg!(unix) => Intrinsic::ObjectRuntimeExport("os.walk"),
-            (Self::Os, "fwalk") if cfg!(unix) => Intrinsic::ObjectRuntimeExport("os.fwalk"),
+            (Self::Os, "walk") if cfg!(unix) => Intrinsic::Named("os.walk"),
+            (Self::Os, "fwalk") if cfg!(unix) => Intrinsic::Named("os.fwalk"),
             (Self::Os, "F_OK") => Intrinsic::AccessMode(0),
             (Self::Os, "X_OK") => Intrinsic::AccessMode(1),
             (Self::Os, "W_OK") => Intrinsic::AccessMode(2),
             (Self::Os, "R_OK") => Intrinsic::AccessMode(4),
-            (Self::Os, "supports_dir_fd") if cfg!(unix) => {
-                Intrinsic::ObjectRuntimeExport("os.supports_dir_fd")
-            }
-            (Self::Os, "supports_fd") if cfg!(unix) => {
-                Intrinsic::ObjectRuntimeExport("os.supports_fd")
-            }
+            (Self::Os, "supports_dir_fd") if cfg!(unix) => Intrinsic::Named("os.supports_dir_fd"),
+            (Self::Os, "supports_fd") if cfg!(unix) => Intrinsic::Named("os.supports_fd"),
             (Self::Os, "supports_follow_symlinks") if cfg!(unix) => {
-                Intrinsic::ObjectRuntimeExport("os.supports_follow_symlinks")
+                Intrinsic::Named("os.supports_follow_symlinks")
             }
             (Self::Os, "supports_effective_ids") if cfg!(unix) => {
-                Intrinsic::ObjectRuntimeExport("os.supports_effective_ids")
+                Intrinsic::Named("os.supports_effective_ids")
             }
             (Self::Os, "environ") => Intrinsic::Environ,
             (Self::Os, "environb") if cfg!(unix) => Intrinsic::EnvironBytes,
             (Self::Os, "supports_bytes_environ") => Intrinsic::BoolConstant(cfg!(unix)),
             (Self::Os, "getenv") => Intrinsic::GetEnv,
-            (Self::Os, "getenvb") if cfg!(unix) => Intrinsic::ScopedObjectExport("os.getenvb"),
+            (Self::Os, "getenvb") if cfg!(unix) => Intrinsic::Named("os.getenvb"),
             (Self::Os, "getcwd") => Intrinsic::GetCwd { bytes: false },
             (Self::Os, "getcwdb") if cfg!(unix) => Intrinsic::GetCwd { bytes: true },
             (Self::Os, "fspath") => Intrinsic::FsPath,
-            (Self::Os, "_fspath") if cfg!(unix) => Intrinsic::ObjectRuntimeExport("os._fspath"),
+            (Self::Os, "_fspath") if cfg!(unix) => Intrinsic::Named("os._fspath"),
             (Self::Os, "fsdecode") => Intrinsic::FsDecode,
             (Self::Os, "fsencode") => Intrinsic::FsEncode,
             (Self::PosixPath, "normcase") => Intrinsic::PosixNormcase,
@@ -2642,73 +2113,65 @@ impl IntrinsicModule {
             (Self::PosixPath, "normpath") => Intrinsic::PosixPath(PosixPathOperation::Normpath),
             (Self::PosixPath, "abspath") => Intrinsic::PosixPath(PosixPathOperation::Abspath),
             (Self::UrllibRobotParser, "RobotFileParser") => {
-                Intrinsic::ScopedObjectExport("urllib.robotparser.RobotFileParser")
+                Intrinsic::Named("urllib.robotparser.RobotFileParser")
             }
             (Self::UrllibRequest, "OpenerDirector") => {
-                Intrinsic::ScopedObjectExport("urllib.request.OpenerDirector")
+                Intrinsic::Named("urllib.request.OpenerDirector")
             }
             (Self::UrllibRequest, "HTTPPasswordMgr") => {
-                Intrinsic::ScopedObjectExport("urllib.request.HTTPPasswordMgr")
+                Intrinsic::Named("urllib.request.HTTPPasswordMgr")
             }
             (Self::UrllibRequest, "HTTPPasswordMgrWithDefaultRealm") => {
-                Intrinsic::ScopedObjectExport("urllib.request.HTTPPasswordMgrWithDefaultRealm")
+                Intrinsic::Named("urllib.request.HTTPPasswordMgrWithDefaultRealm")
             }
             (Self::UrllibRequest, "HTTPPasswordMgrWithPriorAuth") => {
-                Intrinsic::ScopedObjectExport("urllib.request.HTTPPasswordMgrWithPriorAuth")
+                Intrinsic::Named("urllib.request.HTTPPasswordMgrWithPriorAuth")
             }
             (Self::UrllibRequest, "AbstractBasicAuthHandler") => {
-                Intrinsic::ScopedObjectExport("urllib.request.AbstractBasicAuthHandler")
+                Intrinsic::Named("urllib.request.AbstractBasicAuthHandler")
             }
             (Self::UrllibRequest, "HTTPBasicAuthHandler") => {
-                Intrinsic::ScopedObjectExport("urllib.request.HTTPBasicAuthHandler")
+                Intrinsic::Named("urllib.request.HTTPBasicAuthHandler")
             }
             (Self::UrllibRequest, "ProxyBasicAuthHandler") => {
-                Intrinsic::ScopedObjectExport("urllib.request.ProxyBasicAuthHandler")
+                Intrinsic::Named("urllib.request.ProxyBasicAuthHandler")
             }
             (Self::UrllibRequest, "AbstractDigestAuthHandler") => {
-                Intrinsic::ScopedObjectExport("urllib.request.AbstractDigestAuthHandler")
+                Intrinsic::Named("urllib.request.AbstractDigestAuthHandler")
             }
             (Self::UrllibRequest, "HTTPCookieProcessor") => {
-                Intrinsic::ScopedObjectExport("urllib.request.HTTPCookieProcessor")
+                Intrinsic::Named("urllib.request.HTTPCookieProcessor")
             }
             (Self::UrllibRequest, "ProxyHandler") => {
-                Intrinsic::ScopedObjectExport("urllib.request.ProxyHandler")
+                Intrinsic::Named("urllib.request.ProxyHandler")
             }
             (Self::UrllibRequest, "ProxyDigestAuthHandler") => {
-                Intrinsic::ScopedObjectExport("urllib.request.ProxyDigestAuthHandler")
+                Intrinsic::Named("urllib.request.ProxyDigestAuthHandler")
             }
             (Self::UrllibRequest, "HTTPDigestAuthHandler") => {
-                Intrinsic::ScopedObjectExport("urllib.request.HTTPDigestAuthHandler")
+                Intrinsic::Named("urllib.request.HTTPDigestAuthHandler")
             }
-            (Self::UrllibRequest, "Request") => {
-                Intrinsic::ScopedObjectExport("urllib.request.Request")
-            }
+            (Self::UrllibRequest, "Request") => Intrinsic::Named("urllib.request.Request"),
             (Self::UrllibRequest, "pathname2url") => {
-                Intrinsic::ScopedObjectExport("urllib.request.pathname2url")
+                Intrinsic::Named("urllib.request.pathname2url")
             }
-            (Self::UrllibRequest, "urlopen") => {
-                Intrinsic::ScopedObjectExport("urllib.request.urlopen")
-            }
-            (Self::UrllibRequest, "urlretrieve") => {
-                Intrinsic::ScopedObjectExport("urllib.request.urlretrieve")
-            }
-            (Self::UrllibRequest, "urlcleanup") => {
-                Intrinsic::ScopedObjectExport("urllib.request.urlcleanup")
-            }
+            (Self::UrllibRequest, "urlopen") => Intrinsic::Named("urllib.request.urlopen"),
+            (Self::UrllibRequest, "urlretrieve") => Intrinsic::Named("urllib.request.urlretrieve"),
+            (Self::UrllibRequest, "urlcleanup") => Intrinsic::Named("urllib.request.urlcleanup"),
             (Self::UrllibRequest, "build_opener") => {
-                Intrinsic::ScopedObjectExport("urllib.request.build_opener")
+                Intrinsic::Named("urllib.request.build_opener")
             }
             (Self::UrllibRequest, "_parse_proxy") => {
-                Intrinsic::ScopedObjectExport("urllib.request._parse_proxy")
+                Intrinsic::Named("urllib.request._parse_proxy")
             }
             (Self::UrllibRequest, "_proxy_bypass_macosx_sysconf") => {
-                Intrinsic::ScopedObjectExport("urllib.request._proxy_bypass_macosx_sysconf")
+                Intrinsic::Named("urllib.request._proxy_bypass_macosx_sysconf")
             }
             (Self::UrllibRequest, "_proxy_bypass_winreg_override") => {
-                Intrinsic::ScopedObjectExport("urllib.request._proxy_bypass_winreg_override")
+                Intrinsic::Named("urllib.request._proxy_bypass_winreg_override")
             }
             (Self::UrllibRequest, "install_opener") => {
-                Intrinsic::ScopedObjectExport("urllib.request.install_opener")
+                Intrinsic::Named("urllib.request.install_opener")
             }
             (Self::UrllibParse, "quote") => Intrinsic::Quote,
             (Self::UrllibParse, "quote_from_bytes") => Intrinsic::QuoteFromBytes,
@@ -2717,22 +2180,16 @@ impl IntrinsicModule {
             (Self::UrllibParse, "unquote") => Intrinsic::Unquote,
             (Self::EmailUtils, "parsedate_to_datetime") => Intrinsic::EmailParseDate,
             (Self::EmailUtils, "format_datetime") => Intrinsic::EmailFormatDateTime,
-            (Self::Email, "message_from_bytes") => {
-                Intrinsic::ScopedObjectExport("email.message_from_bytes")
-            }
-            (Self::Email, "message_from_string") => {
-                Intrinsic::ScopedObjectExport("email.message_from_string")
-            }
+            (Self::Email, "message_from_bytes") => Intrinsic::Named("email.message_from_bytes"),
+            (Self::Email, "message_from_string") => Intrinsic::Named("email.message_from_string"),
             (Self::Email, "message_from_binary_file") => {
-                Intrinsic::ScopedObjectExport("email.message_from_binary_file")
+                Intrinsic::Named("email.message_from_binary_file")
             }
             (Self::EmailFeedParser, "FeedParser") => {
-                Intrinsic::ScopedObjectExport("email.feedparser.FeedParser")
+                Intrinsic::Named("email.feedparser.FeedParser")
             }
-            (Self::EmailParser, "FeedParser") => {
-                Intrinsic::ScopedObjectExport("email.parser.FeedParser")
-            }
-            (Self::EmailParser, "Parser") => Intrinsic::ScopedObjectExport("email.parser.Parser"),
+            (Self::EmailParser, "FeedParser") => Intrinsic::Named("email.parser.FeedParser"),
+            (Self::EmailParser, "Parser") => Intrinsic::Named("email.parser.Parser"),
             (Self::EmailUtils, "formatdate") => Intrinsic::EmailFormatDate,
             (Self::UrllibParse, "urljoin") => Intrinsic::UrlJoin,
             (Self::UrllibParse, "parse_qsl") => Intrinsic::ParseQsl,
@@ -2741,8 +2198,7 @@ impl IntrinsicModule {
             (Self::UrllibParse, "SplitResult") => Intrinsic::SplitResult { bytes: false },
             (Self::UrllibParse, "SplitResultBytes") => Intrinsic::SplitResult { bytes: true },
             _ => {
-                return boxed_exports::symbol(self, name)
-                    .or_else(|| declarations::symbol(self, name));
+                return None.or_else(|| declarations::symbol(self, name));
             }
         };
         Some(Binding::Intrinsic(symbol))
@@ -2778,20 +2234,11 @@ pub(crate) struct SourceModule {
     pub(crate) path: PathBuf,
     pub(crate) name: String,
     pub(crate) source: String,
-    /// Physical text when newline normalization changed the source for analysis.
-    original_source: Option<Box<str>>,
-    pub(crate) raw_digest: Option<[u8; 32]>,
     doctest_documents: std::sync::OnceLock<Vec<doctest::Docstring>>,
-    registered_values: std::sync::OnceLock<Box<crate::frontend::RegisteredModuleSource>>,
-    pub(crate) doctest_prompts: Vec<doctest::Prompt>,
     pub(crate) bundled: bool,
-    /// The registered source initializer publishes this module's live attributes.
-    pub(crate) registered_namespace: bool,
     /// The entry imports this source only for its initialization effects.
     pub(crate) initializer_only: bool,
     pub(crate) unread_imports: HashSet<TextRange>,
-    /// The fixed interface can use one declaration from a complete shipped module.
-    checked_declaration: Option<usize>,
     pub(crate) parsed: ParsedModuleRef,
     pub(crate) bindings: HashMap<String, Binding>,
     type_bindings: HashMap<String, Binding>,
@@ -2806,70 +2253,27 @@ pub(crate) struct SourceModule {
     pub(crate) type_guards: Vec<usize>,
     /// Entry bindings and guards that run during initialization, before later definitions.
     pub(crate) entry_globals: Vec<usize>,
-    /// Names that may be bound by each optional import when the object importer executes it.
-    pub(crate) optional_imports: HashMap<TextRange, Vec<String>>,
     /// First physical binding of each mutable module value.
     pub(crate) rebound_values: HashSet<usize>,
-    /// The real initializer must bind these imports even if the callable is never read.
-    pub(crate) registered_imports: HashMap<usize, TextRange>,
     /// Mutable exports read at the source from-import, keyed by statement.
     pub(crate) snapshots: HashMap<usize, ImportSnapshot>,
     /// Executable entry statements, or inactive main guards that still require checking.
     pub(crate) executable: Vec<usize>,
     pub(crate) is_package: bool,
     search_roots: SearchRoots,
-    entry_ownership: Option<EntryOwnership>,
     /// A rebuilt module is declared by a .pyi beside its platform-specific archive.
     pub(crate) archive: Option<NativeArchive>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum EntryOwnership {
-    Provider,
-    Program,
-    CheckedProgram,
-}
-
 impl SourceModule {
-    fn checked_statements(&self) -> Range<usize> {
-        self.checked_declaration
-            .map_or(0..self.parsed.suite().len(), |index| index..index + 1)
-    }
-
-    /// Share the module's import names, string escapes, and template tokens across its function bodies.
-    pub(crate) fn registered_values(&self) -> &crate::frontend::RegisteredModuleSource {
-        self.registered_values
-            .get_or_init(|| Box::new(crate::frontend::RegisteredModuleSource::new(self)))
-    }
-
-    pub(crate) fn cached_registered_values(
-        &self,
-    ) -> Option<&crate::frontend::RegisteredModuleSource> {
-        self.registered_values.get().map(Box::as_ref)
-    }
-
-    pub(crate) fn original_source(&self) -> &str {
-        self.original_source.as_deref().unwrap_or(&self.source)
-    }
-
     pub(crate) fn is_program_source(&self) -> bool {
         !self.bundled
             && self.archive.is_none()
-            && self.entry_ownership.map_or(
-                matches!(self.search_roots, SearchRoots::Single(0)),
-                |owner| owner != EntryOwnership::Provider,
-            )
+            && matches!(self.search_roots, SearchRoots::Single(0))
     }
 
-    /// Check launch-directory sources and individually admitted saved-entry sources.
     pub(crate) fn checks_source_contracts(&self) -> bool {
         self.is_program_source()
-            && (matches!(self.search_roots, SearchRoots::Single(0)) || self.saved_source_contract())
-    }
-
-    /// A resolved physical source admitted by the saved named-entry ownership policy.
-    pub(crate) fn saved_source_contract(&self) -> bool {
-        self.entry_ownership == Some(EntryOwnership::CheckedProgram)
     }
 }
 
@@ -2892,69 +2296,7 @@ impl SearchRoots {
     }
 }
 
-/// The boxed provider supplies public Decimal names absent from the scalar module.
-static BOXED_DECIMAL_EXPORTS: LazyLock<HashSet<String>> = LazyLock::new(|| {
-    let (_, source) =
-        crate::dynamic::bundled_module_source("_pydecimal", true).expect("bundled _pydecimal.py");
-    let provider = ruff_python_parser::parse_module(source).expect("valid bundled _pydecimal.py");
-    let exports = provider
-        .syntax()
-        .body
-        .iter()
-        .find(|stmt| value_name(stmt) == Some("__all__"))
-        .and_then(module_value)
-        .and_then(ast::Expr::as_list_expr)
-        .expect("_pydecimal.__all__ must be a list literal");
-    exports
-        .elts
-        .iter()
-        .map(|item| {
-            item.as_string_literal_expr()
-                .expect("_pydecimal.__all__ must contain only string literals")
-                .value
-                .to_str()
-                .to_owned()
-        })
-        .collect()
-});
-
-/// These public names are supplied by the boxed unittest.mock module.
-pub(crate) fn boxed_mock_export(name: &str) -> bool {
-    matches!(
-        name,
-        "sentinel"
-            | "DEFAULT"
-            | "ANY"
-            | "MagicMock"
-            | "AsyncMock"
-            | "CallableMixin"
-            | "NonCallableMock"
-            | "NonCallableMagicMock"
-            | "PropertyMock"
-            | "_callable"
-            | "_patch"
-            | "_get_target"
-            | "create_autospec"
-            | "InvalidSpecError"
-            | "mock_open"
-            | "seal"
-            | "call"
-            | "_Call"
-            | "_CallList"
-    )
-}
-
 impl SourceModule {
-    /// Declarations preceding one contiguous executable tail in this source.
-    pub(crate) fn executable_suffix(&self) -> Option<(&[ast::Stmt], &[ast::Stmt])> {
-        let (prefix, tail) = self
-            .parsed
-            .syntax()
-            .body
-            .split_at(*self.executable.first()?);
-        (tail.len() == self.executable.len()).then_some((prefix, tail))
-    }
-
     /// Consecutive executable statements can borrow their original parsed body.
     pub(crate) fn executable_statements(&self) -> std::borrow::Cow<'_, [ast::Stmt]> {
         use std::borrow::Cow;
@@ -2968,16 +2310,6 @@ impl SourceModule {
         } else {
             Cow::Owned(self.executable.iter().map(|&i| source[i].clone()).collect())
         }
-    }
-
-    /// Entry guards and standalone initializer calls precede the remaining declarations.
-    pub(crate) fn has_entry_guard(&self) -> bool {
-        self.entry_globals.iter().any(|&index| {
-            matches!(
-                self.parsed.syntax().body[index],
-                ast::Stmt::If(_) | ast::Stmt::Expr(_)
-            ) && self.value_name_at(index).is_none()
-        })
     }
 
     pub(crate) fn function_binding(
@@ -3094,49 +2426,30 @@ impl SourceModule {
         &self,
         source: &SourceModule,
         attr: &ast::ExprAttribute,
-        session: Option<&Session>,
     ) -> Option<Binding> {
         let name = attr.attr.as_str();
-        source
-            .export(name)
-            .or_else(|| {
-                if !source.bundled || !source.is_package {
+        source.export(name).or_else(|| {
+            if !source.bundled || !source.is_package {
+                return None;
+            }
+            let root = IntrinsicModule::named(&source.name)?;
+            let child = if root == IntrinsicModule::Importlib {
+                importlib_child(name)?
+            } else {
+                let Binding::IntrinsicModule(child) = root.symbol(name)? else {
                     return None;
-                }
-                let root = IntrinsicModule::named(&source.name)?;
-                let child = if root == IntrinsicModule::Importlib {
-                    importlib_child(name)?
-                } else {
-                    let Binding::IntrinsicModule(child) = root.symbol(name)? else {
-                        return None;
-                    };
-                    child
                 };
-                self.imported_child(child, attr.start())
-            })
-            .or_else(|| source.runtime_export(session?, name))
-    }
-
-    fn runtime_export(&self, session: &Session, name: &str) -> Option<Binding> {
-        if !self.bundled || self.bindings.contains_key(name) {
-            return None;
-        }
-        let (filename, source) = if self.initializer_only {
-            crate::dynamic::bundled_module_source(&self.name, false)?
-        } else {
-            let source = shipped_interface(&self.name)?;
-            (source.filename, source.runtime)
-        };
-        session.shipped_runtime_export(filename, source, name)
+                child
+            };
+            self.imported_child(child, attr.start())
+        })
     }
 
     /// A type-only import in a native stub does not add a member to the C module.
     fn export(&self, name: &str) -> Option<Binding> {
         if self.is_bundled("dataclasses") && name == "MISSING" {
             // The module initializer constructs the object captured by field defaults.
-            return Some(Binding::Intrinsic(Intrinsic::ScopedObjectExport(
-                "dataclasses.MISSING",
-            )));
+            return Some(Binding::Intrinsic(Intrinsic::Named("dataclasses.MISSING")));
         }
         if self.is_bundled("uuid") {
             let export = match name {
@@ -3154,7 +2467,7 @@ impl SourceModule {
                 _ => None,
             };
             if let Some(export) = export {
-                return Some(Binding::Intrinsic(Intrinsic::ScopedObjectExport(export)));
+                return Some(Binding::Intrinsic(Intrinsic::Named(export)));
             }
         }
         if self.is_bundled("pkgutil") {
@@ -3164,11 +2477,11 @@ impl SourceModule {
                 _ => None,
             };
             if let Some(export) = export {
-                return Some(Binding::Intrinsic(Intrinsic::ScopedObjectExport(export)));
+                return Some(Binding::Intrinsic(Intrinsic::Named(export)));
             }
         }
         if self.is_bundled("platform") && name == "win32_is_iot" {
-            return Some(Binding::Intrinsic(Intrinsic::ScopedObjectExport(
+            return Some(Binding::Intrinsic(Intrinsic::Named(
                 "platform.win32_is_iot",
             )));
         }
@@ -3180,12 +2493,12 @@ impl SourceModule {
                 _ => None,
             };
             if let Some(export) = export {
-                return Some(Binding::Intrinsic(Intrinsic::ScopedObjectExport(export)));
+                return Some(Binding::Intrinsic(Intrinsic::Named(export)));
             }
         }
         if self.is_bundled("unittest") {
             if name == "IsolatedAsyncioTestCase" {
-                return Some(Binding::Intrinsic(Intrinsic::ScopedObjectExport(
+                return Some(Binding::Intrinsic(Intrinsic::Named(
                     "unittest.IsolatedAsyncioTestCase",
                 )));
             }
@@ -3197,24 +2510,10 @@ impl SourceModule {
                 _ => None,
             };
             if let Some(export) = export {
-                return Some(Binding::Intrinsic(Intrinsic::ObjectRuntimeExport(export)));
+                return Some(Binding::Intrinsic(Intrinsic::Named(export)));
             }
         }
-        if self.is_bundled("unittest.mock") && name == "ThreadingMock" {
-            return Some(Binding::Intrinsic(Intrinsic::RuntimeImport(
-                "unittest.mock",
-            )));
-        }
-        if self.is_bundled("unittest.mock") && boxed_mock_export(name) {
-            return Some(Binding::Intrinsic(Intrinsic::ObjectRuntimeExport(
-                "unittest.mock objects",
-            )));
-        }
-        let Some(&binding) = self.bindings.get(name) else {
-            return (self.is_bundled("decimal") && BOXED_DECIMAL_EXPORTS.contains(name)).then_some(
-                Binding::Intrinsic(Intrinsic::ScopedObjectExport("boxed decimal")),
-            );
-        };
+        let binding = *self.bindings.get(name)?;
         if binding == Binding::Intrinsic(Intrinsic::ZipImportIndex) {
             return None;
         }
@@ -3234,62 +2533,19 @@ impl SourceModule {
     }
 }
 
-pub(crate) type CheckedInitializers = HashMap<ModuleId, Box<crate::frontend::RegisteredFunction>>;
-
-#[derive(Default)]
-struct RegisteredFunctions {
-    admitted: HashMap<ModuleId, crate::dynamic::CheckedFunctions>,
-    /// Completed solved bodies which cannot establish graph admission. Lexical
-    /// placement may use them after the selected source passes its own checks.
-    lexical: Vec<(ModuleId, TextSize, crate::frontend::RegisteredFunction)>,
-    initializers: CheckedInitializers,
-}
-
-pub(crate) type RegisteredSourceErrors =
-    HashMap<ModuleId, Vec<crate::analysis::RegisteredSourceError>>;
-
 pub(crate) struct SourceGraph {
     /// Fixed at graph construction, in the checked resolver's search order.
     pub(crate) filesystem_roots: Box<[PathBuf]>,
-    /// The launcher has already selected a registered module initializer.
-    pub(crate) registered_startup: bool,
-    registered_functions: std::cell::RefCell<RegisteredFunctions>,
-    /// Operands available to place after the selected source passes its own checks.
-    pub(crate) registered_call_operands:
-        std::cell::RefCell<HashMap<ModuleId, crate::dynamic::FunctionCallOperands>>,
-    /// Default-rule error ranges for the physical sources in this graph.
-    pub(crate) registered_source_errors: std::cell::RefCell<RegisteredSourceErrors>,
-    /// Contract of the original graph, valid only while its declarations still win.
-    pub(crate) source_contract: Option<crate::analysis::SourceContract>,
-    /// The original entry's reached call check when it consulted no import bindings.
-    pub(crate) closed_initializer: Option<crate::analysis::InitializerCheck>,
     pub(crate) command_startup: Option<(crate::CommandFlags, String)>,
     pub(crate) virtual_command: bool,
-    pub(crate) handled_tracebacks: bool,
-    pub(crate) traceback_objects: bool,
     pub(crate) empty_keywords: empty_keywords::EmptyKeywords,
     /// Import proofs belong to source resolution and survive representation changes.
     checked_builtin_imports: Vec<(ModuleId, TextRange)>,
     checked_diagnostics: std::cell::RefCell<Vec<Vec<CheckedDiagnostic>>>,
-    /// Execute import effects in Python once the application passes admission.
-    pub(crate) register_import_effects: std::cell::Cell<bool>,
-    pub(crate) needs_object_runtime: std::cell::Cell<bool>,
-    /// A reachable native constructor can use its object implementation if typed lowering fails.
-    pub(crate) has_object_constructor_fallback: std::cell::Cell<bool>,
-    pub(crate) check_fallback_calls: std::cell::Cell<FallbackCalls>,
-    pub(crate) imports_runtime_class: bool,
-    pub(crate) check_method_factories: std::cell::Cell<bool>,
-    pub(crate) class_layout_error: std::cell::RefCell<Option<Diagnostic>>,
-    pub(crate) runtime_initializer: Option<String>,
-    /// Object discovery must establish its own entry when an import was admitted only
-    /// for checked lowering.
-    pub(crate) has_checked_only_import: bool,
-    pub(crate) deferred_object_error: std::cell::RefCell<Option<Diagnostic>>,
     pub(crate) entry_profile: entry_profile::Profile,
     pub(crate) mutable_builtin_len: bool,
     reachable: Option<Arc<reachability::Reachable>>,
     pub(crate) inputs: crate::SourceInputs,
-    zip_files: Vec<(PathBuf, PathBuf, String)>,
     pub(crate) session: Session,
     pub(crate) modules: Vec<SourceModule>,
     by_name: HashMap<String, ModuleId>,
@@ -3301,195 +2557,12 @@ pub(crate) struct SourceGraph {
     /// available to the child at the original point in Python's initialization.
     initialization: Vec<(ModuleId, Range<usize>)>,
     pub(crate) errno_names: Vec<String>,
-    pub(crate) doctest_imports: Vec<String>,
-    pub(crate) bundled_doctest_prompts: HashMap<String, Vec<doctest::Prompt>>,
 }
 
 pub(crate) const MEMORY_SOURCE_PATH: &str = "/input.py";
 
 impl SourceGraph {
-    /// A representation trial must neither discard a Python operation nor change the
-    /// admission or diagnostics of the enclosing registered program.
-    pub(crate) fn try_registered_body<T>(
-        &self,
-        module: ModuleId,
-        lower: impl FnOnce() -> Option<T>,
-    ) -> Option<T> {
-        let diagnostics = self.checked_diagnostic_count(module);
-        let (result, deferred, requested) = self.isolate_object_requests(lower);
-        self.checked_diagnostics.borrow_mut()[module].truncate(diagnostics);
-        result.filter(|_| deferred.is_none() && !requested)
-    }
-
-    /// Import initializers and speculative bodies cannot grant object
-    /// admission to another operation in the enclosing program.
-    pub(crate) fn isolate_object_requests<T>(
-        &self,
-        lower: impl FnOnce() -> T,
-    ) -> (T, Option<Diagnostic>, bool) {
-        let deferred = self.deferred_object_error.take();
-        let needs_object = self.needs_object_runtime.replace(false);
-        let calls = self.check_fallback_calls.get();
-        let constructor = self.has_object_constructor_fallback.replace(false);
-        let result = lower();
-        let deferred_here = self.deferred_object_error.replace(deferred);
-        let needed_here = self.needs_object_runtime.replace(needs_object);
-        let used_constructor = self.has_object_constructor_fallback.replace(constructor);
-        self.check_fallback_calls.set(calls);
-        (result, deferred_here, needed_here || used_constructor)
-    }
-
-    pub(crate) fn clear_registered_functions(&self) {
-        let mut functions = self.registered_functions.borrow_mut();
-        self.registered_call_operands.borrow_mut().clear();
-        functions.admitted.clear();
-        functions.lexical.clear();
-        functions.initializers.clear();
-    }
-
-    pub(crate) fn register_initializer(
-        &self,
-        module: ModuleId,
-        body: crate::frontend::RegisteredFunction,
-    ) {
-        self.registered_functions
-            .borrow_mut()
-            .initializers
-            .insert(module, Box::new(body));
-    }
-
-    pub(crate) fn register_function(
-        &self,
-        module: ModuleId,
-        start: TextSize,
-        body: crate::frontend::RegisteredFunction,
-    ) {
-        self.registered_functions
-            .borrow_mut()
-            .admitted
-            .entry(module)
-            .or_default()
-            .insert(start, body);
-    }
-
-    pub(crate) fn retain_lexical_function(
-        &self,
-        module: ModuleId,
-        start: TextSize,
-        body: crate::frontend::RegisteredFunction,
-    ) {
-        self.registered_functions
-            .borrow_mut()
-            .lexical
-            .push((module, start, body));
-    }
-
-    pub(crate) fn retain_lexical_operands(
-        &self,
-        module: ModuleId,
-        start: TextSize,
-        operands: crate::dynamic::CallOperands,
-    ) {
-        self.registered_call_operands
-            .borrow_mut()
-            .entry(module)
-            .or_default()
-            .insert(start, operands.into());
-    }
-
-    pub(crate) fn has_registered_function(&self, module: ModuleId, start: TextSize) -> bool {
-        self.registered_functions()
-            .get(&module)
-            .is_some_and(|functions| functions.contains_key(&start))
-    }
-
-    pub(crate) fn registered_functions(
-        &self,
-    ) -> std::cell::Ref<'_, HashMap<ModuleId, crate::dynamic::CheckedFunctions>> {
-        std::cell::Ref::map(self.registered_functions.borrow(), |functions| {
-            &functions.admitted
-        })
-    }
-
-    /// The selected source contract has succeeded. A solved body's checked
-    /// parameter convention must still be valid with live Python arguments.
-    pub(crate) fn take_registered_functions(
-        &self,
-    ) -> (
-        HashMap<ModuleId, crate::dynamic::CheckedFunctions>,
-        CheckedInitializers,
-    ) {
-        let RegisteredFunctions {
-            mut admitted,
-            lexical,
-            initializers,
-        } = self.registered_functions.take();
-        for (module, start, mut body) in lexical {
-            // A subsequent registration can replace the provisional body at this site.
-            if !body.bind_python_arguments() {
-                continue;
-            }
-            admitted
-                .entry(module)
-                .or_default()
-                .entry(start)
-                .or_insert(body);
-        }
-        (admitted, initializers)
-    }
-
-    /// The fixed adapter displaced when this source supplies the import.
-    pub(crate) fn replaced_adapter(&self, name: &str, body: &str) -> Option<ModuleId> {
-        self.bundled_module(name)
-            .filter(|&id| self.modules[id].original_source() != body)
-    }
-
-    pub(crate) fn bundled_module(&self, name: &str) -> Option<ModuleId> {
-        let id = *self.by_name.get(name)?;
-        let module = &self.modules[id];
-        (module.bundled && !module.source.is_empty()).then_some(id)
-    }
-
-    /// A concrete Python file registered by the checked resolver, before object lowering.
-    pub(crate) fn python_file(&self, name: &str) -> Option<ModuleId> {
-        let id = *self.by_name.get(name)?;
-        let module = &self.modules[id];
-        (!module.bundled
-            && !module.is_namespace()
-            && module.archive.is_none()
-            && !(id == self.entry && self.virtual_command))
-            .then_some(id)
-    }
-
-    /// Match a registered import against the file chosen under its checked search root.
-    pub(crate) fn registration_at(
-        &self,
-        id: ModuleId,
-        root: &Path,
-        file: &Path,
-        init: &Path,
-    ) -> Option<bool> {
-        let module = &self.modules[id];
-        let path = if module.is_package { init } else { file };
-        let matches = same_source_path(&module.path, path)
-            || self.inputs.directories.iter().any(|(spelling, identity)| {
-                spelling == root
-                    && module
-                        .path
-                        .strip_prefix(identity)
-                        .is_ok_and(|relative| path.strip_prefix(root).ok() == Some(relative))
-            });
-        matches.then_some(module.is_package)
-    }
-
-    /// Request checked-file diagnostics without replacing checks requested by a Python entry.
-    pub(crate) fn require_fallback_calls(&self) {
-        if matches!(self.check_fallback_calls.get(), FallbackCalls::None) {
-            self.check_fallback_calls.set(FallbackCalls::All);
-        }
-    }
-
-    pub(crate) fn boxed_pattern_method(
+    pub(crate) fn regex_pattern_method(
         &self,
         module: usize,
         expr: &ast::Expr,
@@ -3504,26 +2577,6 @@ impl SourceGraph {
         self.session
             .is_regex_pattern(module, &attr.value)
             .then_some(method)
-    }
-
-    /// A first-party loader can select object execution before a typed call in another module.
-    pub(crate) fn uses_source_loader(&self) -> bool {
-        self.modules.iter().enumerate().any(|(id, module)| {
-            !module.bundled
-                && (module.bindings.values().any(|binding| {
-                    *binding
-                        == Binding::Intrinsic(Intrinsic::ScopedObjectExport(
-                            "importlib.abc.SourceLoader",
-                        ))
-                }) || ast::helpers::any_over_body(&module.parsed.syntax().body, |expr| {
-                    expr.as_attribute_expr().is_some_and(|attr| {
-                        attr.attr.as_str() == "SourceLoader"
-                            && self
-                                .session
-                                .is_stdlib_module(id, &attr.value, "importlib.abc")
-                    })
-                }))
-        })
     }
 
     /// Resolve an implicit call or class reference in its selected bundled module.
@@ -3564,17 +2617,10 @@ impl SourceGraph {
     ) -> (crate::SourceInputs, Vec<PathBuf>) {
         let mut inputs = std::mem::take(&mut self.inputs);
         let mut modules = self.modules.iter().enumerate();
-        inputs.files.retain(|(path, _, _)| {
+        inputs.files.retain(|_| {
             let (id, module) = modules.next().expect("one input per module");
-            !module.bundled
-                && !module.is_namespace()
-                && !(id == self.entry && self.virtual_command)
-                && !self
-                    .zip_files
-                    .iter()
-                    .any(|(archive, _, _)| path.starts_with(archive))
+            !(module.bundled || module.is_namespace() || id == self.entry && self.virtual_command)
         });
-        inputs.files.append(&mut self.zip_files);
         let paths = inputs.protected_paths(profile);
         // The linker receives physical archive paths. A hit must also validate the
         // import spelling in case a wheel symlink was retargeted or removed.
@@ -3649,46 +2695,27 @@ impl SourceGraph {
         self.reachable = Some(Arc::new(reachability::Reachable::collect_with_reprs(
             self, owners,
         )));
-        self.refresh_traceback_objects();
-    }
-
-    fn refresh_traceback_objects(&mut self) {
-        if self.handled_tracebacks {
-            self.traceback_objects = self.reachable.as_ref().map_or_else(
-                || reachability::Reachable::collect(self).traceback_objects,
-                |roots| roots.traceback_objects,
-            );
-        }
     }
 
     pub(crate) fn reachable_only(&self) -> bool {
         self.reachable.is_some()
     }
 
-    /// Object namespaces can publish a function even when the fixed entry has no reference to it.
     pub(crate) fn entry_may_call(&self) -> impl Fn(&DefinitionId) -> bool + '_ {
         let entry = std::cell::LazyCell::new(|| reachability::Reachable::collect(self));
         move |id| {
-            self.needs_object_runtime.get()
-                || self.modules[id.module].registered_namespace
-                || self
-                    .reachable
-                    .as_deref()
-                    .unwrap_or_else(|| &entry)
-                    .definitions
-                    .contains(id)
+            self.reachable
+                .as_deref()
+                .unwrap_or_else(|| &entry)
+                .definitions
+                .contains(id)
         }
     }
 
     pub(crate) fn includes(&self, definition: DefinitionId) -> bool {
-        !self.modules[definition.module].registered_namespace
-            && self.modules[definition.module]
-                .checked_declaration
-                .is_none_or(|selected| selected == definition.statement)
-            && self
-                .reachable
-                .as_deref()
-                .is_none_or(|r| r.definitions.contains(&definition))
+        self.reachable
+            .as_deref()
+            .is_none_or(|r| r.definitions.contains(&definition))
     }
 
     pub(crate) fn inherits_class_method(&self, class: DefinitionId, name: &str) -> bool {
@@ -3727,57 +2754,6 @@ impl SourceGraph {
     /// their own diagnostics, including calls with the same method name.
     pub(crate) fn checked_overload(&self, module: ModuleId, call: TextRange) {
         self.checked_diagnostics.borrow_mut()[module].push(CheckedDiagnostic::Call(call));
-    }
-
-    /// The selected Python callable binds its own arguments. A fixed Callable
-    /// still supplies positional types, so its operand type diagnostics survive.
-    pub(crate) fn checked_live_call(
-        &self,
-        module: ModuleId,
-        call: &ast::ExprCall,
-        target: crate::ir::Type,
-    ) {
-        let checked = &mut self.checked_diagnostics.borrow_mut()[module];
-        let dynamic = target == crate::ir::Type::PythonObject;
-        let selected = matches!(target, crate::ir::Type::Callable(_))
-            && call.func.is_subscript_expr()
-            && !call.arguments.keywords.is_empty()
-            && self
-                .session
-                .operand_types(module)
-                .accepts_selected_call(call);
-        if dynamic {
-            checked.extend([
-                CheckedDiagnostic::NonCallable(call.range()),
-                CheckedDiagnostic::Call(call.range()),
-            ]);
-        }
-        checked.push(CheckedDiagnostic::MissingArgument(call.range()));
-        for arg in &call.arguments.args {
-            checked.push(CheckedDiagnostic::ExcessArgument(arg.range()));
-            if dynamic || selected {
-                checked.push(CheckedDiagnostic::ArgumentType(arg.range()));
-            }
-        }
-        let mut names = HashSet::new();
-        for keyword in &call.arguments.keywords {
-            checked.extend([
-                CheckedDiagnostic::Keyword(keyword.range()),
-                CheckedDiagnostic::PositionalKeyword(keyword.range()),
-            ]);
-            if dynamic || selected {
-                checked.extend([
-                    CheckedDiagnostic::ArgumentType(keyword.range()),
-                    CheckedDiagnostic::ArgumentType(keyword.value.range()),
-                ]);
-            }
-            // An explicitly repeated name is invalid regardless of the callable.
-            if let Some(name) = &keyword.arg
-                && names.insert(name.as_str())
-            {
-                checked.push(CheckedDiagnostic::RepeatedKeyword(keyword.range()));
-            }
-        }
     }
 
     /// Native evaluation of this exact call raises for a known noncallable object.
@@ -3907,7 +2883,7 @@ impl SourceGraph {
         self.checked_diagnostics.borrow_mut()[module].push(CheckedDiagnostic::CallableKey(call));
     }
 
-    /// The native table is an actual dict, including errno.errorcode (a Mapping in typeshed).
+    /// The native table is a concrete dict, even for errno.errorcode (a Mapping in typeshed).
     pub(crate) fn checked_dict_deletion(&self, module: ModuleId, target: TextRange) {
         self.checked_diagnostics.borrow_mut()[module].push(CheckedDiagnostic::DictDeletion(target));
     }
@@ -3916,12 +2892,6 @@ impl SourceGraph {
     pub(crate) fn checked_unbound_local_read(&self, module: ModuleId, read: TextRange) {
         self.checked_diagnostics.borrow_mut()[module]
             .push(CheckedDiagnostic::UnboundLocalRead(read));
-    }
-
-    /// The frontend bound this scalar store to a checked reaching frame-local write.
-    pub(crate) fn checked_frame_scalar_store(&self, module: ModuleId, value: TextRange) {
-        self.checked_diagnostics.borrow_mut()[module]
-            .push(CheckedDiagnostic::FrameScalarStore(value));
     }
 
     /// Native construction raises TypeError at this abstract class call.
@@ -3943,16 +2913,6 @@ impl SourceGraph {
             diagnostics.sort_unstable_by_key(|note| note.sort_key());
             diagnostics.dedup();
             let module = &self.modules[id];
-            if let Some(selected) = module.checked_declaration {
-                let suite = module.parsed.suite();
-                let ranges =
-                    &mut skipped.get_or_insert_with(|| vec![Vec::new(); self.modules.len()])[id];
-                for side in [&suite[..selected], &suite[selected + 1..]] {
-                    if let (Some(first), Some(last)) = (side.first(), side.last()) {
-                        ranges.push(TextRange::new(first.start(), last.end()));
-                    }
-                }
-            }
             let decorators = module
                 .parsed
                 .syntax()
@@ -4043,7 +3003,6 @@ impl SourceGraph {
                 let module = &self.modules[*id];
                 *id != self.entry
                     || !module.snapshots.is_empty()
-                    || !module.registered_imports.is_empty()
                     || entry_declarations
                     || !module.entry_globals.is_empty()
                     || !module.overloads.is_empty()
@@ -4062,7 +3021,7 @@ impl SourceGraph {
     }
 
     pub(crate) fn single_with_mode(source: &str, reachable_only: bool) -> Result<Self, String> {
-        let mut loader = Loader::new(PathBuf::from("/"), &[], &[], None, FileSystem::default())?;
+        let mut loader = Loader::new(PathBuf::from("/"), &[], None, FileSystem::default())?;
         loader.allow_imports = false;
         loader.reachable_only = reachable_only;
         let filename = PathBuf::from(MEMORY_SOURCE_PATH);
@@ -4082,14 +3041,12 @@ impl SourceGraph {
         command: &crate::PythonCommand,
         options: &crate::CompileOptions,
         fs: FileSystem<'_>,
-        import_failure: &mut Option<EntryImportFailure>,
         site_probes: &mut SiteProbes,
     ) -> Result<Self, String> {
         let root = std::env::current_dir().map_err(|e| e.to_string())?;
         let mut loader = Loader::new(
             root.clone(),
             &options.extension_paths,
-            &options.python_archive_indices,
             Some((options, site_probes)),
             fs,
         )?;
@@ -4104,7 +3061,7 @@ impl SourceGraph {
             false,
             ModuleText::Text(command.source.as_str().into(), crate::SourceKind::Command),
         )?;
-        loader.scan_python_entry(entry, import_failure)?;
+        loader.scan(entry)?;
         let reachable_only = loader.reachable_only;
         let mut graph = loader.finish(
             entry,
@@ -4117,152 +3074,6 @@ impl SourceGraph {
         Ok(graph)
     }
 
-    /// Resolve a Python module operand through the same ordered loader used for imports.
-    /// The runtime launcher still executes runpy and the selected package initializers.
-    /// A non-project provider, or a launcher whose selection requires Python execution,
-    /// leaves the authoritative source set to that launcher's manifest.
-    pub(crate) fn module_entry(
-        path: &Path,
-        name: &str,
-        options: &crate::CompileOptions,
-        mut fs: FileSystem<'_>,
-        site_probes: &mut SiteProbes,
-    ) -> Result<Option<Self>, String> {
-        if !valid_module_operand(name)
-            || !options.path_entry && name.split('.').next() == Some("__main__")
-            || options.sitecustomize
-            || options.stdlib_sitecustomize
-            || options.user_site_pth.is_some()
-        {
-            return Ok(None);
-        }
-        let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-        let spelling = if options.path_entry {
-            cwd.join(path)
-        } else {
-            cwd
-        };
-        let archive_entry = options.path_entry && !fs.is_dir(&spelling);
-        let root = if archive_entry {
-            spelling.clone()
-        } else {
-            fs.canonicalize(&spelling).map_err(|e| e.to_string())?
-        };
-        let mut loader = Loader::new(
-            root.clone(),
-            &options.extension_paths,
-            &options.python_archive_indices,
-            Some((options, site_probes)),
-            fs.reborrow(),
-        )?;
-        let startup = options.python_startup();
-        loader.skip_current_root =
-            !options.path_entry && startup.is_some_and(|(flags, _)| flags.safe_path);
-        loader.frozen_modules = startup.is_none_or(|(flags, _)| flags.frozen_modules);
-        loader.reachable_only = options.reachable_only || options.entry_profile.is_some();
-        if archive_entry {
-            let Some(archive) = crate::zip_entry::ZipSources::discover(
-                &spelling,
-                &mut loader.inputs,
-                &mut loader.fs,
-            )?
-            else {
-                return Ok(None);
-            };
-            loader.zip_files.append(&mut loader.inputs.files);
-            loader.zip_sources.insert(root, archive);
-        } else if !loader.skip_current_root {
-            loader.inputs.directories.push((spelling, root));
-        }
-        loader.module_operand = Some(name.to_owned());
-        if loader.project_provider("runpy")?.is_some() {
-            return Ok(None);
-        }
-        let entry = match loader.load_module_entry(name) {
-            Ok(Some(id)) => id,
-            Ok(None) => return Ok(None),
-            Err(_) if loader.import_failure.is_some() => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        let filename = loader.modules[entry].path.clone();
-        let skipped = usize::from(loader.skip_current_root);
-        let reachable_only = loader.reachable_only;
-        let mut graph = loader.finish(
-            entry,
-            filename,
-            reachable_only,
-            options.entry_profile.as_deref(),
-        )?;
-        if options.require_checked_module_entry {
-            let roots = crate::installed_wheels::ModuleEntryRoots::new(options, &mut fs);
-            let mut by_root = BTreeMap::<usize, Vec<ModuleId>>::new();
-            for id in 0..graph.modules.len() {
-                let module = &graph.modules[id];
-                if graph.python_file(&module.name) == Some(id)
-                    && let SearchRoots::Single(index) = module.search_roots
-                {
-                    by_root.entry(index).or_default().push(id);
-                }
-            }
-            for (index, ids) in by_root {
-                let root = index
-                    .checked_sub(skipped)
-                    .and_then(|i| graph.filesystem_roots.get(i));
-                let owner = root.and_then(|root| {
-                    crate::installed_wheels::ModuleEntryRoot::select_root(
-                        root,
-                        (skipped == 0).then(|| graph.filesystem_roots[0].as_path()),
-                        &roots,
-                        &mut site_probes.wheel_records,
-                        &mut graph.inputs,
-                        &mut fs,
-                    )
-                });
-                for id in ids {
-                    let module = &mut graph.modules[id];
-                    module.entry_ownership = Some(
-                        if root
-                            .zip(owner.as_ref())
-                            .and_then(|(root, owner)| owner.is_program(root, &module.path))
-                            == Some(true)
-                        {
-                            EntryOwnership::CheckedProgram
-                        } else {
-                            EntryOwnership::Provider
-                        },
-                    );
-                }
-            }
-        } else if let SearchRoots::Single(index) = graph.modules[entry].search_roots {
-            let root = &graph.filesystem_roots[index - skipped];
-            if let Some(owner) = crate::installed_wheels::ModuleEntryRoot::select(
-                Some((root, &graph.modules[entry].path)),
-                (index == 0).then_some(root),
-                &mut site_probes.wheel_records,
-                options,
-                &mut graph.inputs,
-                &mut fs,
-            ) {
-                for module in &mut graph.modules {
-                    if matches!(module.search_roots, SearchRoots::Single(i) if i == index) {
-                        module.entry_ownership =
-                            owner.is_program(root, &module.path).map(|program| {
-                                if program {
-                                    EntryOwnership::Program
-                                } else {
-                                    EntryOwnership::Provider
-                                }
-                            });
-                    }
-                }
-            }
-        }
-        if let Some((flags, executable)) = startup {
-            graph.command_startup = Some((flags.clone(), executable.to_owned()));
-        }
-        Ok(Some(graph))
-    }
-
     /// A directly invoked file is __main__; its enclosing package is not imported.
     pub(crate) fn script(
         path: &Path,
@@ -4270,7 +3081,6 @@ impl SourceGraph {
         executable: &str,
         options: &crate::CompileOptions,
         mut fs: FileSystem<'_>,
-        import_failure: &mut Option<EntryImportFailure>,
         site_probes: &mut SiteProbes,
     ) -> Result<Self, String> {
         let filename = std::env::current_dir()
@@ -4279,15 +3089,12 @@ impl SourceGraph {
         let entry = fs
             .canonicalize(path)
             .map_err(|err| format!("{}: {err}", path.display()))?;
-        let bytes = if crate::named_bytecode(path) {
-            std::fs::File::open(&entry).and_then(crate::read_bytecode_prefix)
-        } else {
-            fs.read_source(&entry)
+        if filename.extension().is_some_and(|ext| ext == "pyc") {
+            return Err("Python bytecode is unsupported; compile the .py source instead".into());
         }
-        .map_err(|err| format!("{}: {err}", path.display()))?;
-        if let Some(error) = crate::bytecode_script_error(path, &bytes) {
-            return Err(error.into());
-        }
+        let bytes = fs
+            .read_source(&entry)
+            .map_err(|err| format!("{}: {err}", path.display()))?;
         let source = ModuleText::disk(&filename, bytes)?;
         let root = entry
             .parent()
@@ -4296,7 +3103,6 @@ impl SourceGraph {
         let mut loader = Loader::new(
             root,
             &options.extension_paths,
-            &options.python_archive_indices,
             Some((options, site_probes)),
             fs,
         )?;
@@ -4305,7 +3111,7 @@ impl SourceGraph {
         let reachable = options.reachable_only || options.entry_profile.is_some();
         loader.reachable_only = reachable;
         let id = loader.add_source(entry.clone(), entry, "__main__".into(), false, source)?;
-        loader.scan_python_entry(id, import_failure)?;
+        loader.scan(id)?;
         let mut graph = loader.finish(id, filename, reachable, options.entry_profile.as_deref())?;
         graph.command_startup = Some((flags.clone(), executable.to_owned()));
         Ok(graph)
@@ -4325,7 +3131,6 @@ impl SourceGraph {
                 ..Default::default()
             },
             FileSystem::default(),
-            &mut None,
             &mut SiteProbes::default(),
         )
     }
@@ -4335,7 +3140,6 @@ impl SourceGraph {
         module_root: Option<&Path>,
         options: &crate::CompileOptions,
         mut fs: FileSystem<'_>,
-        import_failure: &mut Option<EntryImportFailure>,
         site_probes: &mut SiteProbes,
     ) -> Result<Self, String> {
         let profile = options.entry_profile.as_deref();
@@ -4381,7 +3185,6 @@ impl SourceGraph {
                     .ok_or("package has no module root")?
                     .to_path_buf();
             }
-            site_probes.package_root = Some(root.clone());
             root
         };
         if !fs.is_dir(&root) {
@@ -4406,20 +3209,8 @@ impl SourceGraph {
         } else {
             parts.join(".")
         };
-        // Keep the physical FILE's import identity even if scanning its imports
-        // selects the registered runtime. A literal dot in a filename is not a
-        // package separator.
-        if extension.is_some() && parts.len() > 1 && parts.iter().all(|part| !part.contains('.')) {
-            site_probes.packaged_file_module = Some(name.clone());
-        }
         let source = ModuleText::disk(&entry, bytes)?;
-        let mut loader = Loader::new(
-            root,
-            &options.extension_paths,
-            &options.python_archive_indices,
-            None,
-            fs,
-        )?;
+        let mut loader = Loader::new(root, &options.extension_paths, None, fs)?;
         loader.reachable_only = reachable_only;
         if inferred {
             loader.inputs.missing.push(loader.root.join("__init__.py"));
@@ -4435,11 +3226,7 @@ impl SourceGraph {
                 );
             }
         }
-        if options.python_archive_indices.is_empty() {
-            loader.scan(id)?;
-        } else {
-            loader.scan_python_entry(id, import_failure)?;
-        }
+        loader.scan(id)?;
         loader.finish(id, filename, reachable_only, profile)
     }
 
@@ -4533,7 +3320,7 @@ impl SourceGraph {
         if let Some(import) = self.local_static_binding(module, expression) {
             return self.local_import_value(module, expression, import);
         }
-        let binding = resolve_binding_in(&self.modules, module, expression, Some(&self.session))?;
+        let binding = resolve_binding(&self.modules, module, expression)?;
         if let Binding::Definition(id) = binding
             && self.builtin_before_function(module, expression, id)
         {
@@ -4678,25 +3465,11 @@ impl SourceGraph {
                 .copied()
                 .or_else(|| self.resolve(module, expression)),
             ast::Expr::Attribute(attribute) => match self.resolve_type(module, &attribute.value)? {
-                Binding::Module(target) => self.modules[module].source_attribute(
-                    &self.modules[target],
-                    attribute,
-                    Some(&self.session),
-                ),
+                Binding::Module(target) => {
+                    self.modules[module].source_attribute(&self.modules[target], attribute)
+                }
                 Binding::IntrinsicModule(target) => {
-                    match stdlib_attribute(&self.modules, module, target, attribute) {
-                        Ok(binding) => Some(binding),
-                        Err(StdlibMiss::Sealed) => None,
-                        Err(StdlibMiss::Unclaimed) => {
-                            let owner = self.session.module_name_at(module, &attribute.value)?;
-                            (IntrinsicModule::named(owner) == Some(target))
-                                .then(|| {
-                                    self.session
-                                        .shipped_declaration(owner, attribute.attr.as_str())
-                                })
-                                .flatten()
-                        }
-                    }
+                    stdlib_attribute(&self.modules, module, target, attribute).ok()
                 }
                 _ => None,
             },
@@ -4824,39 +3597,17 @@ fn resolve_binding(
     module: ModuleId,
     expression: &ast::Expr,
 ) -> Option<Binding> {
-    resolve_binding_in(modules, module, expression, None)
-}
-
-fn resolve_binding_in(
-    modules: &[SourceModule],
-    module: ModuleId,
-    expression: &ast::Expr,
-    session: Option<&Session>,
-) -> Option<Binding> {
     match expression {
         ast::Expr::Name(name) => modules[module].bindings.get(name.id.as_str()).copied(),
         ast::Expr::Attribute(attribute) => {
             match resolve_binding(modules, module, &attribute.value)? {
                 Binding::Module(target) => {
-                    modules[module].source_attribute(&modules[target], attribute, session)
+                    modules[module].source_attribute(&modules[target], attribute)
                 }
                 Binding::IntrinsicModule(target) => {
-                    match stdlib_attribute(modules, module, target, attribute) {
-                        Ok(binding) => Some(binding),
-                        Err(StdlibMiss::Sealed) => None,
-                        Err(StdlibMiss::Unclaimed) => {
-                            let session = session?;
-                            let owner = session.module_name_at(module, &attribute.value)?;
-                            if IntrinsicModule::named(owner) != Some(target) {
-                                return None;
-                            }
-                            session.shipped_declaration(owner, attribute.attr.as_str())
-                        }
-                    }
+                    stdlib_attribute(modules, module, target, attribute).ok()
                 }
                 Binding::Definition(_)
-                | Binding::RegisteredClass(_)
-                | Binding::RegisteredValue(_)
                 | Binding::ConditionalValue
                 | Binding::RuntimeClass
                 | Binding::Value(_)
@@ -4894,7 +3645,6 @@ enum StdlibMiss {
 
 fn checked_stdlib_owner(module: IntrinsicModule, name: &str) -> Option<&'static str> {
     match (module, name) {
-        (IntrinsicModule::Dataclasses, "MISSING" | "_MISSING_TYPE") => Some("dataclasses"),
         (IntrinsicModule::Inspect, "cleandoc") => Some("inspect"),
         _ => None,
     }
@@ -4956,26 +3706,10 @@ fn stdlib_symbol(
         }).ok_or(StdlibMiss::Sealed)
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub(crate) enum EntryImportFailure {
-    /// The Python entry itself needs the narrow ordered-import fallback.
-    AfterStatement,
-    /// A project dependency requires registered execution of its ordered imports.
-    DependencyAfterStatement,
-    MissingModule,
-    ZipImport,
-    RuntimeProvider,
-}
-
-/// File probes that affect checked admission, even when the program later uses object imports.
+/// Record package and native archive lookup dependencies for cached builds.
 #[derive(Default)]
 pub(crate) struct SiteProbes {
-    pub(crate) wheel_records: crate::installed_wheels::WheelRecords,
-    /// Canonical import root inferred for a file build, including when its checked scan fails.
-    pub(super) package_root: Option<PathBuf>,
-    pub(super) packaged_file_module: Option<String>,
     missing: Vec<PathBuf>,
-    selected: bool,
     file_checks: BTreeMap<PathBuf, bool>,
 }
 
@@ -4994,14 +3728,12 @@ impl SiteProbes {
                 return false;
             }
         }
-        self.selected = true;
         true
     }
 
     pub(crate) fn record(&self, inputs: &mut crate::SourceInputs) {
         inputs.missing.extend_from_slice(&self.missing);
         inputs.file_checks.extend(self.file_checks.clone());
-        inputs.relink_site_wheel = self.selected && inputs.boxed_imports;
     }
 }
 
@@ -5018,13 +3750,7 @@ enum ImportUse {
     Initialization,
 }
 
-enum ProjectProvider {
-    File(ModuleFile),
-    Zip(usize),
-}
-
 enum ModuleText<'a> {
-    ShippedDeclaration(&'a str, ruff_db::files::FileRange),
     Text(std::borrow::Cow<'a, str>, crate::SourceKind),
     Disk(crate::DiskSource, String),
 }
@@ -5038,19 +3764,11 @@ impl ModuleText<'_> {
 
 struct Loader<'a> {
     local_declarations: BTreeSet<String>,
-    options: Option<&'a crate::CompileOptions>,
-    module_operand: Option<String>,
     fs: FileSystem<'a>,
     /// ty only searches typeshed for builtins; record sealed imports missing from its inventory.
     checked_builtin_imports: Vec<(ModuleId, TextRange)>,
-    needs_object_imports: bool,
-    runtime_initializer: Option<String>,
     has_checked_only_import: bool,
-    imports_runtime_class: bool,
-    wildcard_import: Option<String>,
     inputs: crate::SourceInputs,
-    zip_files: Vec<(PathBuf, PathBuf, String)>,
-    zip_sources: HashMap<PathBuf, crate::zip_entry::ZipSources>,
     root: PathBuf,
     search_roots: Vec<PathBuf>,
     archive_roots: usize,
@@ -5065,7 +3783,6 @@ struct Loader<'a> {
     /// A from-import of a still-initializing module observes the value at that point.
     partial_value_imports: HashSet<DefinitionId>,
     ordered_imports: bool,
-    import_failure: Option<EntryImportFailure>,
     import_depth: usize,
     allow_imports: bool,
     skip_current_root: bool,
@@ -5079,26 +3796,13 @@ impl<'a> Loader<'a> {
     fn new(
         root: PathBuf,
         extension_paths: &[PathBuf],
-        python_archive_indices: &[usize],
         python: Option<(&'a crate::CompileOptions, &'a mut SiteProbes)>,
         mut fs: FileSystem<'a>,
     ) -> Result<Self, String> {
         let mut search_roots = Vec::new();
-        let mut zip_sources = HashMap::new();
-        let mut zip_inputs = crate::SourceInputs::default();
         let mut inputs = crate::SourceInputs::default();
-        for (index, path) in extension_paths.iter().enumerate() {
+        for path in extension_paths {
             let logical = std::path::absolute(path).map_err(|e| e.to_string())?;
-            if python_archive_indices.contains(&index) {
-                if let std::collections::hash_map::Entry::Vacant(entry) = zip_sources.entry(logical)
-                {
-                    let archive =
-                        crate::zip_entry::ZipSources::open(entry.key(), &mut zip_inputs, &mut fs)?;
-                    search_roots.push(entry.key().clone());
-                    entry.insert(archive);
-                }
-                continue;
-            }
             let directory = fs
                 .canonicalize(path)
                 .map_err(|e| format!("invalid extension path {}: {e}", path.display()))?;
@@ -5129,8 +3833,6 @@ impl<'a> Loader<'a> {
             }
         }
         Ok(Self {
-            options,
-            module_operand: None,
             fs,
             local_declarations: BTreeSet::new(),
             archive_roots,
@@ -5138,14 +3840,8 @@ impl<'a> Loader<'a> {
             session: Session::new(&root, &search_roots)?,
             search_roots,
             inputs,
-            zip_sources,
-            zip_files: zip_inputs.files,
             checked_builtin_imports: Vec::new(),
-            needs_object_imports: false,
-            runtime_initializer: None,
             has_checked_only_import: false,
-            imports_runtime_class: false,
-            wildcard_import: None,
             root,
             modules: Vec::new(),
             by_name: HashMap::new(),
@@ -5154,7 +3850,6 @@ impl<'a> Loader<'a> {
             pending_reexports: Vec::new(),
             partial_value_imports: HashSet::new(),
             ordered_imports: false,
-            import_failure: None,
             import_depth: 0,
             allow_imports: true,
             skip_current_root: false,
@@ -5190,37 +3885,39 @@ impl<'a> Loader<'a> {
         is_package: bool,
         input: ModuleText<'_>,
     ) -> Result<ModuleId, String> {
-        let (text, kind, disk_hash, raw_digest, site) = match input {
-            ModuleText::Text(text, kind) => (text, kind, None, None, None),
-            ModuleText::ShippedDeclaration(text, site) => {
-                (text.into(), crate::SourceKind::File, None, None, Some(site))
+        let (text, kind, disk_hash) = match input {
+            ModuleText::Text(text, kind) => (text, kind, None),
+            ModuleText::Disk(source, hash) => {
+                (source.text.into(), crate::SourceKind::DiskFile, Some(hash))
             }
-            ModuleText::Disk(source, hash) => (
-                source.text.into(),
-                crate::SourceKind::DiskFile,
-                Some(hash),
-                source.raw_digest,
-                None,
-            ),
         };
         let hash = disk_hash.unwrap_or_else(|| blake3::hash(text.as_bytes()).to_hex().to_string());
         self.inputs
             .files
             .push((path.clone(), identity.clone(), hash));
-        let (source, original_source) = match crate::normalize_source(&text, kind)
+        let source = match crate::normalize_source(&text, kind)
             .map_err(|error| format!("{}: {error}", path.display()))?
         {
-            std::borrow::Cow::Borrowed(_) => (text.into_owned(), None),
-            std::borrow::Cow::Owned(normalized) => {
-                (normalized, Some(text.into_owned().into_boxed_str()))
-            }
+            std::borrow::Cow::Borrowed(_) => text.into_owned(),
+            std::borrow::Cow::Owned(normalized) => normalized,
         };
-        let (parsed, checked_declaration) = if let Some(site) = site {
-            let (parsed, index) = self.session.add_shipped_declaration(site, &path, &source)?;
-            (parsed, Some(index))
-        } else {
-            (self.session.add(&path, &source, kind)?, None)
-        };
+        let parsed = self.session.add(&path, &source, kind)?;
+        let errors = imre_ast::executable::BindingErrors::check(parsed.suite(), &source);
+        if let Some((site, message)) = errors
+            .first_symbol()
+            .or_else(|| errors.handler.map(|e| (e.range, e.message)))
+        {
+            return Err(Diagnostic::at(&source, &site, message.to_owned())
+                .with_path(&path)
+                .to_string());
+        }
+        if let Some((site, message)) = errors.pattern {
+            return Err(
+                Diagnostic::at(&source, &site, message.checked().into_owned())
+                    .with_path(&path)
+                    .to_string(),
+            );
+        }
         let id = self.modules.len();
         self.by_name.insert(name.clone(), id);
         self.by_path.insert(identity, id);
@@ -5229,20 +3926,13 @@ impl<'a> Loader<'a> {
             path,
             name,
             source,
-            original_source,
-            raw_digest,
             doctest_documents: Default::default(),
-            registered_values: Default::default(),
-            doctest_prompts: Vec::new(),
             bundled: false,
-            registered_namespace: false,
             initializer_only: false,
             unread_imports: HashSet::new(),
-            checked_declaration,
             parsed,
             is_package,
             search_roots: SearchRoots::Single(0),
-            entry_ownership: None,
             archive: None,
             bindings: HashMap::new(),
             type_bindings: HashMap::new(),
@@ -5253,9 +3943,7 @@ impl<'a> Loader<'a> {
             value_structs: HashSet::new(),
             type_guards: Vec::new(),
             entry_globals: Vec::new(),
-            optional_imports: HashMap::new(),
             rebound_values: HashSet::new(),
-            registered_imports: HashMap::new(),
             snapshots: HashMap::new(),
             executable: Vec::new(),
         });
@@ -5339,8 +4027,7 @@ impl<'a> Loader<'a> {
                 }
             }
         }
-        let mut bundled_doctest_prompts = HashMap::new();
-        let doctest_imports = self.doctest_program(&mut bundled_doctest_prompts)?;
+        self.doctest_program()?;
         let guard_search = self.inputs.missing.len();
         for name in declarations {
             if !self.by_name.contains_key(&name) {
@@ -5358,47 +4045,11 @@ impl<'a> Loader<'a> {
                 .skip(usize::from(self.skip_current_root))
                 .chain(self.search_roots)
                 .collect(),
-            doctest_imports,
-            bundled_doctest_prompts,
             command_startup: None,
             virtual_command: false,
-            traceback_objects: false,
-            handled_tracebacks: self.modules.iter().any(|module| {
-                module.bindings.values().any(|binding| {
-                    matches!(
-                        binding,
-                        Binding::IntrinsicModule(IntrinsicModule::Traceback)
-                            | Binding::Intrinsic(
-                                Intrinsic::TracebackPrintExc | Intrinsic::TracebackFormatter(_)
-                            )
-                    )
-                })
-            }),
             empty_keywords: empty_keywords::EmptyKeywords::default(),
             checked_builtin_imports: self.checked_builtin_imports,
             checked_diagnostics: std::cell::RefCell::new(vec![Vec::new(); self.modules.len()]),
-            register_import_effects: std::cell::Cell::new(
-                self.modules.iter().any(|m| m.initializer_only && m.bundled),
-            ),
-            // An import that cannot be initialized here must not turn an unused
-            // object-capable namespace into a reason to box the caller.
-            needs_object_runtime: std::cell::Cell::new(
-                self.needs_object_imports && self.runtime_initializer.is_none(),
-            ),
-            has_object_constructor_fallback: Default::default(),
-            registered_functions: Default::default(),
-            registered_call_operands: Default::default(),
-            registered_source_errors: Default::default(),
-            registered_startup: false,
-            source_contract: None,
-            closed_initializer: None,
-            check_fallback_calls: Default::default(),
-            imports_runtime_class: self.imports_runtime_class,
-            check_method_factories: Default::default(),
-            class_layout_error: Default::default(),
-            runtime_initializer: self.runtime_initializer,
-            has_checked_only_import: self.has_checked_only_import,
-            deferred_object_error: self.wildcard_import.map(Into::into).into(),
             entry_profile: profile
                 .map(|p| entry_profile::Profile::load(p, &self.modules, &mut self.fs))
                 .transpose()?
@@ -5407,7 +4058,6 @@ impl<'a> Loader<'a> {
             reachable: None,
             entry_filename,
             inputs: self.inputs,
-            zip_files: self.zip_files,
             session: self.session,
             ordered_bindings: self
                 .ordered_imports
@@ -5426,55 +4076,16 @@ impl<'a> Loader<'a> {
             graph.reachable = Some(Arc::new(reachability::Reachable::collect(&graph)));
         }
         graph.empty_keywords = empty_keywords::EmptyKeywords::collect(&graph);
-        graph.refresh_traceback_objects();
         graph.mutable_builtin_len = graph.writes_builtin_len();
         Ok(graph)
     }
 
-    /// A valid Python entry may resolve certain failed imports when it executes.
-    fn scan_python_entry(
-        &mut self,
-        id: ModuleId,
-        failure: &mut Option<EntryImportFailure>,
-    ) -> Result<(), String> {
-        self.scan(id).inspect_err(|_| {
-            if !self.has_checked_only_import
-                && self.import_failure.is_some()
-                && self.modules[id].parsed.has_no_syntax_errors()
-                && self.session.has_valid_semantic_syntax(id)
-            {
-                *failure = self.import_failure;
-            }
-        })
-    }
-
     fn scan(&mut self, id: ModuleId) -> Result<(), String> {
-        if self.modules[id].bundled {
-            // Activate adapter requests when their fixed definitions are first needed.
-            // token initializes its tables and quopri selects a codec from live module globals.
-            self.needs_object_imports |= matches!(
-                self.modules[id].name.as_str(),
-                "token"
-                    | "codeop"
-                    | "pyexpat"
-                    | "xml.parsers.expat"
-                    | "unittest.signals"
-                    | "html"
-                    | "wave"
-                    | "http.client"
-                    | "fractions"
-                    | "quopri"
-                    | "xml"
-                    | "zoneinfo"
-                    | "compression._common._streams"
-            );
-        }
         let is_entry = self.is_entry(id);
         let parsed = self.modules[id].parsed.clone();
-        let selected = self.modules[id].checked_statements();
-        let suite = &parsed.suite()[selected.clone()];
+        let suite = parsed.suite();
         // An import-only entry still needs to check each initializer independently.
-        if self.module_operand.is_none() && (self.modules[id].initializer_only || is_entry) {
+        if self.modules[id].initializer_only || is_entry {
             self.modules[id].unread_imports = self.session.unread_imports(id, suite, is_entry);
         }
         let global_writes = self.session.nested_global_writes(id, parsed.tokens());
@@ -5516,18 +4127,18 @@ impl<'a> Loader<'a> {
             );
             self.modules[id].local_static_imports = imports;
         }
-        let last_definition = selected.clone().rfind(|&index| {
+        let last_definition = suite.iter().rposition(|statement| {
             matches!(
-                parsed.suite()[index],
+                statement,
                 ast::Stmt::FunctionDef(_) | ast::Stmt::ClassDef(_)
             )
         });
         let mut executable = false;
-        let mut segment = selected.start;
+        let mut segment = 0;
         let mut definition_prefix = false;
         let mut field_separators = Vec::new();
         let mut runtime_classes = Vec::new();
-        for (index, statement) in selected.clone().zip(suite) {
+        for (index, statement) in suite.iter().enumerate() {
             if self.modules[id].archive.is_some() && !native_declaration(statement) {
                 return Err(self.modules[id].error(statement,
                     "native stubs allow type-only imports and fully annotated, required positional-only methods with an ellipsis body"));
@@ -5558,21 +4169,13 @@ impl<'a> Loader<'a> {
                     }
                 }
                 ast::Stmt::Try(guard)
-                    if (is_entry || self.partial_source(id))
-                        && !executable
-                        && self.modules[id].entry_globals.is_empty()
-                        && let Some((module, names)) =
-                            optional_stdlib_import(&self.modules, id, guard) =>
+                    if guard.body.iter().any(|stmt| {
+                        matches!(stmt, ast::Stmt::Import(_) | ast::Stmt::ImportFrom(_))
+                    }) =>
                 {
-                    self.reject_stdlib_shadow(module)?;
-                    for name in &names {
-                        self.bind(id, name, Binding::ConditionalValue, statement)?;
-                    }
-                    self.modules[id].optional_imports.insert(
-                        statement.range(),
-                        names.into_iter().map(str::to_owned).collect(),
+                    return Err(
+                        self.modules[id].error(guard, "optional imports have no native lowering")
                     );
-                    self.modules[id].executable.push(index);
                 }
                 _ if self.alias_declaration(id, statement)? => {
                     self.modules[id].type_guards.push(index);
@@ -5672,26 +4275,13 @@ impl<'a> Loader<'a> {
                                     || self.partial_source(id) && matches!(stmt, ast::Stmt::Expr(_))
                             });
                         if is_entry || !simple && !ordered {
-                            self.import_failure = if is_entry {
-                                Some(EntryImportFailure::AfterStatement)
-                            } else if module.is_program_source()
-                                && parsed.has_no_syntax_errors()
-                                && self.session.has_valid_semantic_syntax(id)
-                            {
-                                Some(EntryImportFailure::DependencyAfterStatement)
-                            } else {
-                                None
-                            };
                             return Err(self.modules[id].error(
                                 statement,
                                 "imports must precede executable module statements",
                             ));
                         }
                         if module.is_package && !simple {
-                            // A live package can observe the fromlist and its partially populated namespace.
-                            self.modules[id]
-                                .registered_imports
-                                .insert(index, statement.range());
+                            return Err(module.error(statement, "reading a partially initialized package requires runtime import ordering. Move this import before executable statements"));
                         }
                         self.ordered_imports |= !simple;
                         self.initialization.push((id, segment..index));
@@ -5763,7 +4353,6 @@ impl<'a> Loader<'a> {
                                 self.bind(id, name, Binding::ConditionalValue, statement)?;
                             }
                         }
-                        self.needs_object_imports = true;
                     }
                     if let ast::Stmt::If(guard) = statement
                         && resolve_binding(&self.modules, id, &guard.test)
@@ -5804,7 +4393,6 @@ impl<'a> Loader<'a> {
                                     .any(|other| conditional_export_name(other) == Some(name))
                             }) {
                                 self.bind(id, name, Binding::ConditionalValue, statement)?;
-                                self.needs_object_imports = true;
                             }
                         }
                     }
@@ -5826,7 +4414,6 @@ impl<'a> Loader<'a> {
                             Binding::ConditionalValue,
                             statement,
                         )?;
-                        self.needs_object_imports = true;
                         self.modules[id].entry_globals.push(index);
                         continue;
                     }
@@ -5910,7 +4497,7 @@ impl<'a> Loader<'a> {
             module.parsed = self.session.replace_source(id, source)?;
         }
         self.loading.remove(&id);
-        self.initialization.push((id, segment..selected.end));
+        self.initialization.push((id, segment..suite.len()));
         Ok(())
     }
 
@@ -5967,18 +4554,6 @@ impl<'a> Loader<'a> {
         binding: Binding,
         node: &impl Ranged,
     ) -> Result<(), String> {
-        // Resolve names for the checked graph, but never erase a provider's initializer.
-        // An independently selected object entry will execute the normal Python import.
-        if let Binding::IntrinsicModule(IntrinsicModule::RuntimeSource(owner))
-        | Binding::Intrinsic(Intrinsic::RuntimeImport(owner)) = binding
-        {
-            self.runtime_initializer.get_or_insert_with(|| {
-                self.modules[module].error(
-                    node,
-                    &format!("{owner} requires runtime import initialization"),
-                )
-            });
-        }
         if self.modules[module].bindings.get(name) == Some(&Binding::ConditionalValue) {
             self.modules[module].bindings.insert(name.into(), binding);
             return Ok(());
@@ -5992,15 +4567,6 @@ impl<'a> Loader<'a> {
                 && self.modules[package].is_package
                 && IntrinsicModule::named(&self.modules[package].name) == Some(intrinsic)
             {
-                // The concrete source package owns its children's Python import paths in ty.
-                for (child, _) in self.modules[module].imported_children.values() {
-                    if child
-                        .rsplit_once('.')
-                        .is_some_and(|(parent, _)| parent == self.modules[package].name)
-                    {
-                        self.session.project_shipped_child(&self.root, child)?;
-                    }
-                }
                 self.modules[module]
                     .bindings
                     .insert(name.into(), Binding::Module(package));
@@ -6034,35 +4600,6 @@ impl<'a> Loader<'a> {
             .ok_or_else(|| format!("cannot resolve {part:?} in dotted import {name:?}"))?;
         }
         Ok(binding)
-    }
-
-    /// A resolved import still needs its initializer when the module was prepared earlier.
-    fn import_namespace(&mut self, importer: ModuleId, origin: TextRange, target: ModuleId) {
-        let module = &self.modules[target];
-        if module.registered_namespace {
-            self.runtime_initializer.get_or_insert_with(|| {
-                self.modules[importer].error(
-                    &origin,
-                    &format!("{} requires runtime import initialization", module.name),
-                )
-            });
-        }
-    }
-
-    /// A regular import of a Python-owned namespace must execute even when unused.
-    fn register_namespace_import(
-        &mut self,
-        importer: ModuleId,
-        index: usize,
-        site: TextRange,
-        target: ModuleId,
-    ) {
-        if self.modules[target].registered_namespace {
-            self.modules[importer]
-                .registered_imports
-                .entry(index)
-                .or_insert(site);
-        }
     }
 
     fn package_child(
@@ -6101,17 +4638,7 @@ impl<'a> Loader<'a> {
                 for alias in &import.names {
                     let name = alias.name.as_str();
                     let unread = self.modules[id].unread_imports.contains(&alias.range());
-                    let prior = self.needs_object_imports;
                     if let Some(module) = self.intrinsic_module(name, None)? {
-                        if unread && self.is_entry(id) {
-                            self.needs_object_imports = prior;
-                        }
-                        if module == IntrinsicModule::Dataclasses {
-                            self.modules[id]
-                                .registered_imports
-                                .entry(index)
-                                .or_insert(alias.range());
-                        }
                         self.modules[id].import_child(alias.name.id(), module, statement.end());
                         // Resolution here proves this module exists even if
                         // ty's bundled typeshed has no corresponding stub.
@@ -6129,10 +4656,7 @@ impl<'a> Loader<'a> {
                     }
                     let usage = if unread {
                         ImportUse::Initialization
-                    } else if self.is_entry(id)
-                        && self.module_operand.is_none()
-                        && !name.contains('.')
-                    {
+                    } else if self.is_entry(id) && !name.contains('.') {
                         ImportUse::Named
                     } else {
                         ImportUse::Definitions
@@ -6143,9 +4667,6 @@ impl<'a> Loader<'a> {
                         && self.reads_namespace(id, alias, target)
                     {
                         self.activate_definitions(target)?;
-                    }
-                    if !self.modules[target].initializer_only {
-                        self.register_namespace_import(id, index, alias.range(), target);
                     }
                     let (local, binding) = if let Some(local) = &alias.asname {
                         (local.as_str(), self.aliased_import(name)?)
@@ -6162,30 +4683,7 @@ impl<'a> Loader<'a> {
                 }
                 let name = self.import_name(id, import)?;
                 if import.names.iter().any(|alias| alias.name.as_str() == "*") {
-                    // The module initializer chooses its exports. Still resolve the
-                    // dependency so checked files retain their ordinary diagnostics.
-                    let module = if import.level == 0 {
-                        self.intrinsic_module(&name, None)?
-                    } else {
-                        None
-                    };
-                    if module.is_none() {
-                        self.load_module(&name)?;
-                    }
-                    if let Some(IntrinsicModule::RuntimeSource(owner)) = module {
-                        self.runtime_initializer.get_or_insert_with(|| {
-                            self.modules[id].error(
-                                import,
-                                &format!("{owner} requires runtime import initialization"),
-                            )
-                        });
-                        return Ok(());
-                    }
-                    self.needs_object_imports = true;
-                    self.wildcard_import.get_or_insert_with(|| {
-                        self.modules[id].error(import, "wildcard imports require runtime binding")
-                    });
-                    return Ok(());
+                    return Err("wildcard imports require runtime binding".into());
                 }
                 if import.level == 0
                     && name == "imre._calendar"
@@ -6203,9 +4701,7 @@ impl<'a> Loader<'a> {
                     return self.bind(
                         id,
                         local.as_str(),
-                        Binding::Intrinsic(Intrinsic::ScopedObjectExport(
-                            "imre._calendar.month_grid",
-                        )),
+                        Binding::Intrinsic(Intrinsic::Named("imre._calendar.month_grid")),
                         alias,
                     );
                 }
@@ -6255,7 +4751,6 @@ impl<'a> Loader<'a> {
                     return Ok(());
                 }
                 let unread = self.modules[id].unread_imports.contains(&import.range());
-                let prior = self.needs_object_imports;
                 if import.level == 0
                     && let Some(module) = self.intrinsic_module(&name, Some(&import.names))?
                 {
@@ -6288,25 +4783,13 @@ impl<'a> Loader<'a> {
                                         Some(binding) => binding,
                                         None => self.package_child(parent, member, true)?,
                                     };
-                                    if let Binding::Module(child) = binding {
-                                        self.import_namespace(id, statement.range(), child);
-                                    }
                                     Some(binding)
                                 }
                                 Err(_) if sealed_package_child(&name) && bundled_runtime_source(&name).is_some() => {
                                     let provider = self.load_source(&name, ImportUse::SourceExports)?;
-                                    self.import_namespace(id, statement.range(), provider);
                                     self.modules[provider].export(member)
                                 }
-                                // Isolated sources have only the selected checked interface.
-                                Err(StdlibMiss::Unclaimed)
-                                    if module == IntrinsicModule::Dataclasses
-                                        && !self.allow_imports
-                                        && self.by_name.contains_key(&name) => None,
-                                Err(StdlibMiss::Unclaimed) => {
-                                    self.session.demanded_shipped_declaration(&name, member)?
-                                }
-                                Err(StdlibMiss::Sealed) => None,
+                                Err(_) => None,
                             }
                         }
                         .filter(|binding| {
@@ -6323,24 +4806,8 @@ impl<'a> Loader<'a> {
                                 alias.name
                             )
                         })?;
-                        if let Binding::IntrinsicModule(child) = binding {
-                            let child_name = format!("{name}.{}", alias.name);
-                            if IntrinsicModule::named(&child_name) == Some(child) {
-                                self.session.prepare_shipped_source(&child_name)?;
-                            }
-                        }
-                        if matches!(binding, Binding::RegisteredValue(_))
-                            || checked_stdlib_owner(module, alias.name.as_str())
-                                == Some("dataclasses")
-                        {
-                            self.modules[id]
-                                .registered_imports
-                                .entry(index)
-                                .or_insert(alias.range());
-                        }
                         if binding
                             == Binding::Intrinsic(Intrinsic::Fnmatch(FnmatchOperation::Parts))
-                            || binding.is_registered_object()
                             || binding == Binding::IntrinsicModule(IntrinsicModule::ReConstants)
                             || module == IntrinsicModule::EmailHeaderValueParser
                             || matches!(
@@ -6377,23 +4844,6 @@ impl<'a> Loader<'a> {
                         };
                         let local = alias.asname.as_ref().unwrap_or(&alias.name);
                         let binding = self.named_import(binding, alias.name.as_str());
-                        // A Sequence annotation keeps its typed list contract; value uses request boxing.
-                        self.needs_object_imports |= !matches!(
-                            module,
-                            IntrinsicModule::EmailHeaderValueParser
-                                | IntrinsicModule::Marshal
-                                | IntrinsicModule::Pickle
-                                | IntrinsicModule::Struct
-                                | IntrinsicModule::Warnings
-                                | IntrinsicModule::ImportlibReaders
-                                | IntrinsicModule::ImportlibResourceReaders
-                                | IntrinsicModule::ImportlibResources
-                        ) && matches!(
-                            binding,
-                            Binding::Intrinsic(
-                                export @ (Intrinsic::ObjectRuntimeExport(_) | Intrinsic::Awaitable)
-                            ) if export != Intrinsic::TYPING_SEQUENCE
-                        );
                         if matches!(
                             (module, alias.name.as_str()),
                             (IntrinsicModule::Collections, "_count_elements")
@@ -6405,9 +4855,6 @@ impl<'a> Loader<'a> {
                     }
                     if let Some(name) = &import.module {
                         self.checked_builtin_imports.push((id, name.range()));
-                    }
-                    if unread {
-                        self.needs_object_imports = prior;
                     }
                     return Ok(());
                 }
@@ -6428,7 +4875,6 @@ impl<'a> Loader<'a> {
                     _ if unread => self.load_source(&name, ImportUse::Initialization)?,
                     _ => self.load_source(&name, ImportUse::Named)?,
                 };
-                self.register_namespace_import(id, index, statement.range(), target);
                 for (member, alias) in import.names.iter().enumerate() {
                     let binding = if let Some(binding) =
                         self.modules[target].export(alias.name.as_str())
@@ -6493,40 +4939,8 @@ impl<'a> Loader<'a> {
                             }
                         }
                         binding
-                    } else if let Some(binding) =
-                        self.modules[target].runtime_export(&self.session, alias.name.as_str())
-                    {
-                        if matches!(binding, Binding::RegisteredClass(_)) {
-                            self.checked_builtin_imports.push((id, alias.range()));
-                        }
-                        // IMPORT_FROM reads the live attribute even when the alias is unused.
-                        self.modules[id]
-                            .registered_imports
-                            .entry(index)
-                            .or_insert(alias.range());
-                        binding
-                    } else if self.modules[target].is_bundled("zoneinfo")
-                        || self.modules[target].is_bundled("pyexpat")
-                        || self.modules[target].is_bundled("xml.parsers.expat")
-                        || self.modules[target].is_bundled("unittest.signals")
-                    {
-                        Binding::ConditionalValue
                     } else if self.modules[target].is_package {
                         self.package_child(target, alias.name.as_str(), false)?
-                    } else if self.modules[target].is_bundled("http.client")
-                        || self.modules[target].is_bundled("dis")
-                        || self.modules[target].is_bundled("xml.etree.ElementTree")
-                        || self.modules[target].is_bundled("xml.etree.ElementPath")
-                    {
-                        // These source providers resolve additional exports at runtime.
-                        Binding::ConditionalValue
-                    } else if self.modules[target].bundled
-                        && !self.loading.contains(&target)
-                        && let Some(binding @ Binding::RegisteredClass(_)) = self
-                            .session
-                            .demanded_shipped_declaration(&name, alias.name.as_str())?
-                    {
-                        binding
                     } else if !self.loading.contains(&target)
                         && self.modules[target].archive.is_none()
                         // A stored binding rejected by export() is deliberately private.
@@ -6569,8 +4983,6 @@ impl<'a> Loader<'a> {
                     } else {
                         binding
                     };
-                    self.needs_object_imports |= !unread && binding == Binding::ConditionalValue;
-                    self.imports_runtime_class |= binding == Binding::RuntimeClass;
                     let local = alias.asname.as_ref().unwrap_or(&alias.name);
                     // IMPORT_NAME resolves the whole fromlist before Python stores its aliases.
                     if self.modules[id].is_package
@@ -6606,13 +5018,16 @@ impl<'a> Loader<'a> {
         if self.native_project_provider(name)?.is_some() {
             return Ok(None);
         }
+        if matches!(name, "concurrent" | "concurrent.futures") {
+            return Err(format!("{name} requires runtime import initialization"));
+        }
         let module = IntrinsicModule::named(name).filter(|module| {
             self.reachable_only || !matches!(module, IntrinsicModule::Declaration(_))
         });
         if let Some(module) = module {
             self.reject_stdlib_shadow(name)?;
-            if imports.is_none() {
-                self.session.prepare_shipped_source(name)?;
+            if module == IntrinsicModule::Bisect {
+                self.reject_stdlib_shadow("_bisect")?;
             }
             if module == IntrinsicModule::Fractions {
                 // The checked representation has the same import shadowing rules as fractions.py.
@@ -6620,39 +5035,8 @@ impl<'a> Loader<'a> {
                     self.reject_stdlib_shadow(dependency)?;
                 }
             }
-            self.needs_object_imports |= matches!(
-                module,
-                IntrinsicModule::Calendar
-                    | IntrinsicModule::Bisect
-                    | IntrinsicModule::Fractions
-                    | IntrinsicModule::Ast
-                    | IntrinsicModule::NtPath
-                    | IntrinsicModule::Blake2
-                    | IntrinsicModule::OperatorNative
-                    | IntrinsicModule::Sha3
-                    | IntrinsicModule::Md5
-                    | IntrinsicModule::Atexit
-                    | IntrinsicModule::Imp
-                    | IntrinsicModule::ImportlibLoaderAbc
-                    | IntrinsicModule::ImportlibBootstrapExternal
-                    | IntrinsicModule::ImportlibResourcesAbc
-            ) || matches!(
-                module,
-                IntrinsicModule::SocketNative | IntrinsicModule::ImportlibAbc
-            ) && imports.is_none_or(|names| {
-                names.iter().any(|alias| {
-                    !matches!(
-                        module.symbol(alias.name.as_str()),
-                        Some(Binding::Intrinsic(
-                            Intrinsic::IntConstant(_)
-                                | Intrinsic::SocketControlSize { .. }
-                                | Intrinsic::ScopedObjectExport(_)
-                        ))
-                    )
-                })
-            });
         }
-        if let Some(owner @ (IntrinsicModule::Dataclasses | IntrinsicModule::Inspect)) = module
+        if let Some(owner @ IntrinsicModule::Inspect) = module
             && imports.is_none_or(|names| {
                 names
                     .iter()
@@ -6759,7 +5143,7 @@ impl<'a> Loader<'a> {
     }
 
     /// Application paths precede these native providers. A package owns its dotted imports.
-    fn native_project_provider(&mut self, name: &str) -> Result<Option<ProjectProvider>, String> {
+    fn native_project_provider(&mut self, name: &str) -> Result<Option<ModuleFile>, String> {
         let root = name.split('.').next().unwrap_or(name);
         if self.allow_imports
             && (imre_ast::providers::is_native_fallback(name)
@@ -6773,17 +5157,13 @@ impl<'a> Loader<'a> {
     }
 
     /// Resolve earlier search roots before selecting a bundled fallback.
-    fn project_provider(&mut self, name: &str) -> Result<Option<ProjectProvider>, String> {
+    fn project_provider(&mut self, name: &str) -> Result<Option<ModuleFile>, String> {
         for index in usize::from(self.skip_current_root)..=self.archive_roots {
             let root = Self::root_at(&self.root, &self.search_roots, index);
-            if let Some(archive) = self.zip_sources.get(root) {
-                if archive.package(name).is_some() {
-                    return Ok(Some(ProjectProvider::Zip(index)));
-                }
-            } else {
+            {
                 let base = root.join(name);
                 if let Some(file) = self.module_file(name, index, &base, false)? {
-                    return Ok(Some(ProjectProvider::File(file)));
+                    return Ok(Some(file));
                 }
             }
         }
@@ -6832,32 +5212,7 @@ impl<'a> Loader<'a> {
     }
 
     fn is_entry(&self, id: ModuleId) -> bool {
-        let Some(name) = &self.module_operand else {
-            return id == 0;
-        };
-        let module = &self.modules[id];
-        !module.is_package
-            && (module.name == *name
-                || module.name.strip_suffix(".__main__") == Some(name.as_str()))
-    }
-
-    fn load_module_entry(&mut self, name: &str) -> Result<Option<ModuleId>, String> {
-        let mut id = self.load_module(name)?;
-        if self.modules[id].bundled || self.modules[id].archive.is_some() {
-            return Ok(None);
-        }
-        if self.modules[id].is_package {
-            if name == "__main__" || name.ends_with(".__main__") {
-                return Ok(None);
-            }
-            id = self.load_module(&format!("{name}.__main__"))?;
-        }
-        let module = &self.modules[id];
-        let project_source = !module.is_package
-            && !module.bundled
-            && module.archive.is_none()
-            && matches!(module.search_roots, SearchRoots::Single(index) if index <= self.archive_roots);
-        Ok(project_source.then_some(id))
+        id == 0
     }
 
     fn load_module(&mut self, name: &str) -> Result<ModuleId, String> {
@@ -6912,11 +5267,7 @@ impl<'a> Loader<'a> {
     /// Activate those bindings without scanning a first-party initializer twice.
     fn activate_definitions(&mut self, id: ModuleId) -> Result<(), String> {
         let module = &mut self.modules[id];
-        if std::mem::take(&mut module.initializer_only) && module.bundled {
-            module.registered_namespace = false;
-            self.loading.insert(id);
-            return self.scan(id);
-        }
+        module.initializer_only = false;
         if !module.unread_imports.is_empty() {
             let unread = std::mem::take(&mut module.unread_imports);
             let parsed = module.parsed.clone();
@@ -6973,9 +5324,6 @@ impl<'a> Loader<'a> {
             }
             return Ok(id);
         }
-        let mut path_first = false;
-        let mut checked_declaration = None;
-        let mut registered_namespace = false;
         let project = self.native_project_provider(name)?;
         let bundled = match name {
             _ if project.is_some() => None,
@@ -6985,44 +5333,13 @@ impl<'a> Loader<'a> {
             {
                 None
             }
-            _ if self.allow_imports
-                && matches!(name, "_pyio" | "quopri")
-                && self.project_provider(name)?.is_some() =>
-            {
-                None
-            }
-            // Interpreter startup supplies cmd from its installed ZIP at its real path position.
-            "cmd" if self.allow_imports && self.site_probes.is_none() => {
-                path_first = true;
-                bundled_source!("cmd.py")
-            }
             "stat" => stat_mode_source().map(|source| ("stat.py", source)),
-            // Keep these checked definitions behind the complete public typeshed interfaces.
             "inspect" => {
-                // Preserve the typed function's filename and its reserved-name diagnostic.
-                let path = self.private_implementation_path(INSPECT_FUNCTIONS)?;
-                let export = "cleandoc";
-                let (source, site) = self.session.checked_shipped_function(name, export, &path)?;
-                checked_declaration = Some((export, site));
-                Some(("__imre_inspect_functions__.py", source))
-            }
-            "dataclasses" => {
-                let filename = "<imre stdlib>/dataclasses.py";
-                let fallback = self.root.join("<imre checked>/dataclasses.py");
-                let (source, file) = self.session.checked_shipped_file(name, Some(&fallback))?;
-                let export = "_MISSING_TYPE";
-                if let Some(Binding::RegisteredClass(site)) =
-                    self.session.shipped_declaration_at(file, name, export)
-                    && site.file() == file
-                {
-                    checked_declaration = Some((export, site));
-                } else {
-                    registered_namespace = true;
-                }
-                Some((filename, source))
-            }
-            name if let Some(source) = shipped_interface(name) => {
-                Some((source.filename, source.fixed))
+                self.private_implementation_path(INSPECT_FUNCTIONS)?;
+                Some((
+                    "__imre_inspect_functions__.py",
+                    include_str!("../stdlib/inspect.py"),
+                ))
             }
             "_imre_socketserver_reader" => Some((
                 "_imre_socketserver_reader.py",
@@ -7039,10 +5356,6 @@ impl<'a> Loader<'a> {
                     include_str!("../stdlib/doctest_typed.py"),
                 ),
             )),
-            // The object runtime owns these exports, including the live unittest result registry.
-            "pyexpat" | "xml.parsers.expat" | "unittest.signals" => {
-                bundled_runtime_source(name).map(|(path, _)| (path, ""))
-            }
             "pkgutil" => Some((
                 "pkgutil.py",
                 concat!(
@@ -7074,14 +5387,6 @@ impl<'a> Loader<'a> {
                 "string/__init__.py",
                 include_str!("../stdlib/string/__init__.py"),
             )),
-            // The Python evaluator resolves ElementTree's optional C accelerator and the
-            // globals that ElementPath initializes from its tokenizer.
-            "xml.etree.ElementTree" | "xml.etree.ElementPath" => {
-                bundled_runtime_source(name).map(|(filename, _)| (filename, ""))
-            }
-            // ZoneInfo exports belong to the boxed provider. Loading the package's children
-            // while scanning this typed namespace would recursively enter its initializer.
-            "zoneinfo" => Some(("zoneinfo/__init__.py", "")),
             "email.message" => Some((
                 "email/message.py",
                 include_str!("../stdlib/email/message.py"),
@@ -7090,14 +5395,9 @@ impl<'a> Loader<'a> {
                 "unittest/__init__.py",
                 include_str!("../stdlib/unittest/__init__.py"),
             )),
-            _ => {
-                path_first = name == "ssl" && self.allow_imports;
-                registered_namespace = usage == ImportUse::SourceExports
-                    || matches!(name, "_tokenize" | "bisect" | "email" | "ssl" | "tokenize");
-                bundled_runtime_source(name)
-            }
+            _ => bundled_runtime_source(name),
         };
-        if bundled.is_none() || path_first {
+        if bundled.is_none() {
             if !self.allow_imports {
                 return Err("imports require a source file and a first-party module root".into());
             }
@@ -7110,16 +5410,14 @@ impl<'a> Loader<'a> {
             // Only a top-level match selects this file. Dotted children search the
             // initialized parent's path, which may contain multiple namespace portions.
             let selected = project.filter(|_| !name.contains('.'));
-            let result = self.load_new_module(name, path_first, selected, usage);
+            let result = self.load_new_module(name, selected, usage);
             self.import_depth -= 1;
             if let Some(id) = result? {
                 return Ok(id);
             }
         }
         if let Some((filename, source)) = bundled {
-            if !path_first {
-                self.reject_stdlib_shadow(name)?;
-            }
+            self.reject_stdlib_shadow(name)?;
             let parent = self.package_parent(name, unread)?;
             // Initializing the package may already have imported this child.
             if let Some(&id) = self.by_name.get(name) {
@@ -7128,53 +5426,15 @@ impl<'a> Loader<'a> {
             // ty resolves this immutable source at its Python import path in the
             // in-memory project. It is part of the compiler, not a disk input.
             let path = self.root.join(filename);
-            let input = match checked_declaration {
-                Some((_, site)) => ModuleText::ShippedDeclaration(source, site),
-                None => ModuleText::Text(source.into(), crate::SourceKind::File),
-            };
             let id = self.add_source(
                 path.clone(),
                 path,
                 name.into(),
                 filename.ends_with("/__init__.py"),
-                input,
+                ModuleText::Text(source.into(), crate::SourceKind::File),
             )?;
             self.modules[id].bundled = true;
-            if unread
-                && !registered_namespace
-                && checked_declaration.is_none()
-                && crate::dynamic::bundled_module_source(name, false).is_some()
-            {
-                self.modules[id].initializer_only = true;
-                self.modules[id].registered_namespace = true;
-                self.loading.remove(&id);
-            } else if registered_namespace {
-                let binding = Binding::Intrinsic(Intrinsic::ScopedObjectExport(filename));
-                self.modules[id].registered_namespace = true;
-                self.loading.remove(&id);
-                // Query the checked source namespace. Its dependencies and initialization
-                // effects belong to the ordinary registered import at the caller's site.
-                self.modules[id].bindings.extend(
-                    self.session
-                        .bound_module_names(id)
-                        .into_iter()
-                        .map(|name| (name, binding)),
-                );
-            } else {
-                self.scan(id)?;
-                if let Some((export, _)) = checked_declaration
-                    && let Some(statement) = self.modules[id].checked_declaration
-                {
-                    let module = &mut self.modules[id];
-                    let declared = declaration_name(&module.parsed.suite()[statement])
-                        .expect("checked declaration")
-                        .as_str();
-                    if declared != export {
-                        let binding = module.bindings[declared];
-                        module.bindings.insert(export.to_owned(), binding);
-                    }
-                }
-            }
+            self.scan(id)?;
             self.bind_child(name, id, parent)?;
             return Ok(id);
         }
@@ -7234,14 +5494,13 @@ impl<'a> Loader<'a> {
             Some(file)
         };
         if self.native_project_provider(first)?.is_some()
-            || (first == "quopri"
-                || (!self.frozen_modules && imre_ast::providers::is_optional_frozen(first)))
-                && self.project_provider(first)?.is_some()
+            || (!self.frozen_modules
+                && imre_ast::providers::is_optional_frozen(first)
+                && self.project_provider(first)?.is_some())
         {
             return Ok(None);
         }
-        if IntrinsicModule::named(first).is_none() && imre_ast::providers::provider(first).is_none()
-        {
+        if IntrinsicModule::named(first).is_none() {
             if self.has_installed_source(first) {
                 return Ok(None);
             }
@@ -7252,9 +5511,6 @@ impl<'a> Loader<'a> {
             {
                 return Ok(declaration);
             }
-        }
-        if self.module_operand.is_some() {
-            self.import_failure = Some(EntryImportFailure::RuntimeProvider);
         }
         Err(format!(
             "standard-library imports and shadowing are unsupported: {first:?}"
@@ -7286,7 +5542,7 @@ impl<'a> Loader<'a> {
             0
         };
         let root = Self::root_at(&self.root, &self.search_roots, index);
-        if self.zip_sources.contains_key(root) || (index == 0 && self.skip_current_root) {
+        if index == 0 && self.skip_current_root {
             return Ok(());
         }
         let base = root.join(name.replace('.', "/"));
@@ -7429,20 +5685,16 @@ impl<'a> Loader<'a> {
         Ok(Some((path, identity, is_package, root_index, archive)))
     }
 
-    /// A missing path provider lets the caller select its shipped source. A selected
-    /// source, namespace, or importer owns its result, including its errors.
+    /// Look for source, a native archive or a namespace on the checked import paths.
     fn load_new_module(
         &mut self,
         name: &str,
-        path_fallback: bool,
-        selected: Option<ProjectProvider>,
+        selected: Option<ModuleFile>,
         usage: ImportUse,
     ) -> Result<Option<ModuleId>, String> {
         let unread = usage == ImportUse::Initialization;
         let first = name.split('.').next().unwrap_or("");
-        let directory_main = name == "__main__" && self.module_operand.as_deref() == Some(name);
-        let declaration = if directory_main || path_fallback || selected.is_some() {
-            // A path entry or an available source fallback supplies its own declaration.
+        let declaration = if selected.is_some() {
             None
         } else {
             self.checked_import_declaration(first)?
@@ -7458,14 +5710,10 @@ impl<'a> Loader<'a> {
         // A regular package owns its subtree. A namespace searches its portions in path order.
         let relative = name.replace('.', "/");
         let (mut resolved, roots) = match selected {
-            Some(ProjectProvider::File(file)) => (Some(file), 0..0),
-            Some(ProjectProvider::Zip(root)) => (None, root..root + 1),
+            Some(file) => (Some(file), 0..0),
             None => (None, 0..self.search_roots.len() + 1),
         };
         let mut filesystem_roots = Vec::new();
-        let mut zip_member = false;
-        let mut zip_namespace = false;
-        let mut member_source = None;
         for root_index in roots {
             if (root_index == 0 && self.skip_current_root)
                 || parent.is_some_and(|(id, _)| !self.modules[id].search_roots.contains(root_index))
@@ -7473,30 +5721,6 @@ impl<'a> Loader<'a> {
                 continue;
             }
             let root = Self::root_at(&self.root, &self.search_roots, root_index);
-            if let Some(archive) = self.zip_sources.get_mut(root) {
-                // The path-entry finder supplies the physical member used as __main__
-                // and the source of imports from this same first-party archive.
-                if root_index == 0
-                    && self.module_operand.is_some()
-                    && let Some(member) = archive.module(name)
-                {
-                    member_source = Some(member.source);
-                    resolved = Some((
-                        member.path.clone(),
-                        member.path,
-                        member.package,
-                        root_index,
-                        None,
-                    ));
-                    break;
-                }
-                if archive.package(name).is_some() {
-                    zip_member = true;
-                    break;
-                }
-                zip_namespace |= archive.contains_namespace(name);
-                continue;
-            }
             let base = root.join(&relative);
             resolved = self.module_file(name, root_index, &base, true)?;
             if resolved.is_some() {
@@ -7512,9 +5736,8 @@ impl<'a> Loader<'a> {
             .iter()
             .filter_map(|&(index, directory)| directory.then_some(index))
             .peekable();
-        let zip_import = zip_member || zip_namespace;
         if let Some(declaration) = declaration {
-            if resolved.is_some() || (!zip_import && portions.peek().is_some()) {
+            if resolved.is_some() || portions.peek().is_some() {
                 self.has_checked_only_import = true;
             } else if let Some(file) = if name == first {
                 Some(declaration)
@@ -7527,12 +5750,9 @@ impl<'a> Loader<'a> {
             }
         }
         let Some((path, identity, is_package, root_index, archive)) = resolved else {
-            let has_namespace = zip_namespace || portions.peek().is_some();
-            if !zip_member && !has_namespace && !path_fallback {
-                self.import_failure = Some(EntryImportFailure::MissingModule);
-            }
+            let has_namespace = portions.peek().is_some();
             #[cfg(target_os = "linux")]
-            if !zip_member {
+            {
                 let [tagged, abi3, _, _, shared, _, _] = imre_ast::module_suffixes();
                 // Only a failed AOT lookup needs native filenames. Reuse its eligible
                 // filesystem roots and package-directory observations, in search order.
@@ -7544,7 +5764,7 @@ impl<'a> Loader<'a> {
                         for suffix in [&tagged, &abi3, &shared] {
                             let path = stem.with_added_extension(&suffix[1..]);
                             if !self.fs.is_file(&path) {
-                                if has_namespace || path_fallback {
+                                if has_namespace {
                                     self.inputs.file_checks.insert(path, false);
                                 }
                                 continue;
@@ -7574,13 +5794,6 @@ impl<'a> Loader<'a> {
                         }
                     }
                 }
-            }
-            if zip_import {
-                if path_fallback {
-                    self.checked_import_declaration(first)?;
-                }
-                self.import_failure = Some(EntryImportFailure::ZipImport);
-                return Err(format!("module {name:?} requires the ZIP importer"));
             }
             let indices: Vec<_> = portions.collect();
             let Some(&first) = indices.first() else {
@@ -7628,9 +5841,7 @@ impl<'a> Loader<'a> {
                 self.modules[previous].name
             ));
         }
-        let input = if let Some(source) = member_source {
-            ModuleText::Text(source.into(), crate::SourceKind::DecodedFile)
-        } else {
+        let input = {
             let bytes = self
                 .fs
                 .read_source(&identity)
@@ -7649,10 +5860,7 @@ impl<'a> Loader<'a> {
             && !self.ordered_imports
         {
             self.modules[id].initializer_only = unread;
-            if self.modules[id].is_program_source()
-                && usage == ImportUse::Named
-                && self.module_operand.is_none()
-            {
+            if self.modules[id].is_program_source() && usage == ImportUse::Named {
                 self.modules[id].unread_imports =
                     self.session
                         .unread_imports(id, self.modules[id].parsed.suite(), false);
@@ -7704,10 +5912,6 @@ pub(crate) fn errno_import(statement: &ast::Stmt) -> Option<&ast::StmtImportFrom
     .then_some(import)
 }
 
-fn stdlib_top_level(name: &str) -> bool {
-    INTRINSIC_MODULES.contains(&name) || vendored_stdlib_declaration(name).is_some()
-}
-
 fn vendored_stdlib_declaration(name: &str) -> Option<String> {
     let vendored = ty_vendored::file_system();
     [".pyi", "/__init__.pyi"]
@@ -7716,152 +5920,12 @@ fn vendored_stdlib_declaration(name: &str) -> Option<String> {
         .find(|path| vendored.is_file(path.as_str()))
 }
 
-/// Recognize an optional import and any bindings initialized by its probe.
-/// The object importer executes the original try, including partial bindings on failure.
-fn optional_stdlib_import<'a>(
-    modules: &[SourceModule],
-    module: ModuleId,
-    guard: &'a ast::StmtTry,
-) -> Option<(&'a str, Vec<&'a str>)> {
-    let (first, rest) = guard.body.split_first()?;
-    let module_name = match first {
-        ast::Stmt::Import(import) if rest.is_empty() || !import.is_lazy => {
-            let [alias] = import.names.as_slice() else {
-                return None;
-            };
-            if alias.name.contains('.') {
-                return None;
-            }
-            alias.name.as_str()
-        }
-        ast::Stmt::ImportFrom(import) if import.level == 0 && rest.is_empty() => {
-            import.module.as_ref()?.as_str()
-        }
-        _ => return None,
-    };
-    let primary = single_import_binding(first)?;
-    let fallback = import_error_fallback(modules, module, guard, !rest.is_empty())?;
-    let top = module_name.split('.').next()?;
-    if rest.is_empty() {
-        let [assignment] = fallback else { return None };
-        return (stdlib_top_level(top)
-            && matches!(assignment, ast::Stmt::Assign(_))
-            && value_name(assignment) == Some(primary)
-            && matches!(module_value(assignment), Some(ast::Expr::NoneLiteral(_))))
-        .then_some((module_name, vec![primary]));
-    }
-    // Optional extension modules can belong to the standard library without a typeshed stub.
-    if !stdlib_top_level(top)
-        && !ruff_python_stdlib::sys::is_known_standard_library(crate::version::LANGUAGE.minor, top)
-    {
-        return None;
-    }
-    let mut names = vec![primary];
-    match rest {
-        [assignment @ ast::Stmt::Assign(probe)] => {
-            let result = value_name(assignment)?;
-            if !crate::narrowing::expression_assignments(&probe.value).is_empty() {
-                return None;
-            }
-            let [otherwise] = fallback else { return None };
-            if !matches!(otherwise, ast::Stmt::Assign(_))
-                || value_name(otherwise) != Some(result)
-                || !module_value(otherwise).is_some_and(literal_export)
-            {
-                return None;
-            }
-            names.push(result);
-        }
-        [ast::Stmt::ImportFrom(import)]
-            if !import.is_lazy
-                && import.level == 0
-                && import.module.as_ref()?.as_str() == module_name =>
-        {
-            for alias in &import.names {
-                if alias.name.as_str() == "*" {
-                    return None;
-                }
-                names.push(alias.asname.as_ref().unwrap_or(&alias.name).as_str());
-            }
-            for stmt in fallback {
-                let ast::Stmt::Assign(assignment) = stmt else {
-                    return None;
-                };
-                for target in &assignment.targets {
-                    if !names.contains(&target.as_name_expr()?.id.as_str()) {
-                        return None;
-                    }
-                }
-                let value = &*assignment.value;
-                if !literal_export(value)
-                    && !value.is_name_expr()
-                    && !matches!(value, ast::Expr::Attribute(attr) if attr.value.is_name_expr())
-                {
-                    return None;
-                }
-            }
-        }
-        _ => return None,
-    }
-    Some((module_name, names))
-}
-
-fn import_error_fallback<'a>(
-    modules: &[SourceModule],
-    module: ModuleId,
-    guard: &'a ast::StmtTry,
-    allow_attribute_error: bool,
-) -> Option<&'a [ast::Stmt]> {
-    let [ast::ExceptHandler::ExceptHandler(handler)] = guard.handlers.as_slice() else {
-        return None;
-    };
-    let exception = handler.type_.as_deref()?;
-    let builtin = |expr: &ast::Expr, name: &str| {
-        matches!(expr, ast::Expr::Name(n) if n.id.as_str() == name)
-            && resolve_binding(modules, module, expr).is_none()
-    };
-    let catches_import = match exception {
-        ast::Expr::Tuple(tuple) if allow_attribute_error && tuple.elts.len() == 2 => {
-            ["ImportError", "AttributeError"]
-                .iter()
-                .all(|name| tuple.elts.iter().any(|expr| builtin(expr, name)))
-        }
-        _ => builtin(exception, "ImportError"),
-    };
-    (!guard.is_star
-        && guard.orelse.is_empty()
-        && guard.finalbody.is_empty()
-        && handler.name.is_none()
-        && catches_import)
-        .then_some(&handler.body)
-}
-
-/// Names supplied on both normal exits. The initializer executes the imports
-/// and the handler in source order, including after a partially successful import.
+/// Names supplied on both branches of a platform guard.
 fn conditional_imports<'a>(
     modules: &[SourceModule],
     module: ModuleId,
     statement: &'a ast::Stmt,
 ) -> Option<Vec<(&'a str, &'a ast::Stmt)>> {
-    if let ast::Stmt::Try(guard) = statement {
-        let fallback = import_error_fallback(modules, module, guard, false)?;
-        let imports = guard
-            .body
-            .iter()
-            .map(single_import_binding)
-            .collect::<Option<Vec<_>>>()?;
-        let mut names = Vec::new();
-        for stmt in fallback {
-            let name = single_import_binding(stmt).or_else(|| {
-                module_value(stmt).filter(|value| literal_export(value))?;
-                value_name(stmt)
-            })?;
-            if imports.contains(&name) {
-                names.push((name, stmt));
-            }
-        }
-        return (!names.is_empty()).then_some(names);
-    }
     let guard = statement.as_if_stmt()?;
     let test = guard.test.as_compare_expr()?;
     let [left, right] = test.operands.as_ref() else {
@@ -7899,23 +5963,6 @@ fn conditional_imports<'a>(
         && value_name(fallback) == Some(name)
         && module_value(fallback).is_some_and(literal_export))
     .then(|| vec![(name, &guard.body[0])])
-}
-
-fn single_import_binding(stmt: &ast::Stmt) -> Option<&str> {
-    let aliases = match stmt {
-        ast::Stmt::Import(import) => &import.names,
-        ast::Stmt::ImportFrom(import) => &import.names,
-        _ => return None,
-    };
-    let [alias] = aliases.as_slice() else {
-        return None;
-    };
-    if let Some(name) = &alias.asname {
-        return Some(name.as_str());
-    }
-    // An unaliased dotted import binds only the first component.
-    let name = alias.name.as_str().split('.').next()?;
-    (name != "*").then_some(name)
 }
 
 /// Allow an identity check with a closed builtin raise before importing a dependency.
@@ -8018,14 +6065,6 @@ fn signature_declaration(function: &ast::StmtFunctionDef) -> bool {
             if matches!(&*statement.value, ast::Expr::EllipsisLiteral(_)))
 }
 
-pub(crate) fn declaration_name(statement: &ast::Stmt) -> Option<&ast::Identifier> {
-    match statement {
-        ast::Stmt::FunctionDef(f) => Some(&f.name),
-        ast::Stmt::ClassDef(c) => Some(&c.name),
-        _ => None,
-    }
-}
-
 /// A single named assignment can initialize or replace a module value.
 pub(crate) fn value_name(statement: &ast::Stmt) -> Option<&str> {
     Some(value_target(statement)?.as_name_expr()?.id.as_str())
@@ -8061,43 +6100,7 @@ mod native_tests {
     use std::fs;
 
     #[test]
-    fn ordinary_dotted_import_keeps_its_checked_source() {
-        let mut loader = super::Loader::new(
-            std::path::PathBuf::from("/"),
-            &[],
-            &[],
-            None,
-            super::FileSystem::default(),
-        )
-        .unwrap();
-        let child = loader.load_module("email.encoders").unwrap();
-        assert!(!loader.modules[child].registered_namespace);
-        let package = &loader.modules[loader.by_name["email"]];
-        let (_, source) = super::bundled_runtime_source("email").unwrap();
-        assert_eq!(package.original_source(), source);
-        assert!(package.registered_namespace);
-    }
-
-    #[test]
-    fn checked_source_fallback_keeps_the_selected_module() {
-        let directory = tempfile::tempdir().unwrap();
-        let root = directory.path();
-        let entry = root.join("main.py");
-        fs::write(&entry, "import cmd\nimport ssl\n").unwrap();
-        for physical in [false, true] {
-            if physical {
-                fs::write(root.join("ssl.py"), "marker = 37\n").unwrap();
-            }
-            let graph = SourceGraph::load(&entry, Some(root), &[]).unwrap();
-            let ssl = graph.modules.iter().find(|m| m.name == "ssl").unwrap();
-            assert_eq!(ssl.bundled, !physical);
-            assert_eq!(ssl.registered_namespace, !physical);
-            assert!(graph.modules.iter().any(|m| m.name == "cmd" && m.bundled));
-        }
-    }
-
-    #[test]
-    fn installed_archive_precedes_a_native_fallback_without_a_competing_source() {
+    fn installed_archive_precedes_an_intrinsic_without_a_competing_source() {
         let directory = tempfile::tempdir().unwrap();
         let site = directory.path().join("site");
         fs::create_dir(&site).unwrap();
@@ -8137,7 +6140,7 @@ mod native_tests {
     }
 
     #[test]
-    fn adding_source_beside_a_lone_stub_invalidates_the_fallback() {
+    fn adding_source_beside_a_lone_stub_invalidates_the_intrinsic_import() {
         let directory = tempfile::tempdir().unwrap();
         let site = directory.path().join("site");
         fs::create_dir(&site).unwrap();
@@ -8158,136 +6161,39 @@ mod native_tests {
     }
 
     #[test]
-    fn guarded_from_imports_bind_the_names_available_on_both_exits() {
-        let directory = tempfile::tempdir().unwrap();
-        let package = directory.path().join("settings");
-        fs::create_dir(&package).unwrap();
-        fs::write(
-            package.join("values.py"),
-            "label = 'ready'\nparts = (1,)\nextra = 2\n",
-        )
-        .unwrap();
-        fs::write(
-            package.join("__init__.py"),
-            r#"__all__ = ["missing"]
-previous = 0
-try:
-    from .values import label as _label
-    from .values import parts
-    from .values import extra
-    from .values import extra as previous
-except ImportError:
-    _label = "fallback"
-    parts = ()
-    previous = 1
-"#,
-        )
-        .unwrap();
-
-        let entry = directory.path().join("main.py");
-        fs::write(&entry, "from settings import _label, parts, previous\n").unwrap();
-        let graph = SourceGraph::load(&entry, Some(directory.path()), &[]).unwrap();
-        let module = graph
-            .modules
-            .iter()
-            .find(|module| module.name == "settings")
-            .unwrap();
-        assert!(
-            matches!(module.export("previous"), Some(super::Binding::Value(def))
-            if module.rebound_values.contains(&def.statement))
-        );
-        assert_eq!(
-            module.export("_label"),
-            Some(super::Binding::ConditionalValue)
-        );
-        assert_eq!(
-            module.export("parts"),
-            Some(super::Binding::ConditionalValue)
-        );
-        assert_eq!(module.export("extra"), None);
-        assert_eq!(module.export("missing"), None);
-    }
-
-    #[test]
-    fn from_import_uses_names_bound_on_every_module_exit() {
+    fn optional_imports_in_dependencies_fail_even_when_the_module_exists() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
-        fs::write(root.join("primary.py"), "value = 1\n").unwrap();
-        fs::write(root.join("fallback.py"), "value = 2\n").unwrap();
-        fs::write(
-            root.join("provider.py"),
-            r#"try:
-    import primary as selected
-except ImportError:
-    import fallback as selected
-else:
-    from primary import value as success_only
-
-if __name__ == "alternate":
-    from primary import value as choice
-    import primary as one_side
-else:
-    from fallback import value as choice
-"#,
-        )
-        .unwrap();
         let entry = root.join("main.py");
-        fs::write(&entry, "from provider import selected, choice\n").unwrap();
-        let graph = SourceGraph::load(&entry, Some(root), &[]).unwrap();
-        for name in ["selected", "choice"] {
-            assert_eq!(
-                graph.modules[graph.entry].export(name),
-                Some(super::Binding::ConditionalValue)
-            );
-        }
-        for name in ["success_only", "one_side"] {
-            fs::write(&entry, format!("from provider import {name}\n")).unwrap();
-            let error = SourceGraph::load(&entry, Some(root), &[]).err().unwrap();
-            assert!(
-                error.contains(&format!("no static binding {name:?}")),
-                "{error}"
-            );
-        }
-    }
-
-    #[test]
-    fn only_the_importing_initializer_needs_the_registered_namespace() {
-        use super::{FileSystem, Loader, MEMORY_SOURCE_PATH, PathBuf};
-
-        for (prefix, imported) in [("", false), ("from email import errors\n", true)] {
-            let filename = PathBuf::from(MEMORY_SOURCE_PATH);
-            let mut loader =
-                Loader::new(PathBuf::from("/"), &[], &[], None, FileSystem::default()).unwrap();
-            loader.allow_imports = false;
-            let source =
-                format!("{prefix}def score(x: int) -> int: return x * 3\nprint(score(14))\n");
-            let entry = loader
-                .add(
-                    filename.clone(),
-                    filename.clone(),
-                    "__main__".into(),
-                    false,
-                    &source,
-                )
-                .unwrap();
-            // Both graphs contain the same prepared child. Only one initializer imports it.
-            let child = loader
-                .load_source("email.errors", super::ImportUse::SourceExports)
-                .unwrap();
-            assert!(loader.modules[child].registered_namespace);
-            loader.scan(entry).unwrap();
-            let mut graph = loader.finish(entry, filename, false, None).unwrap();
-            let program = crate::frontend::lower_with_caller_cache(&mut graph, None).unwrap();
-            assert!(match program {
-                crate::CheckedProgram::Registered(Some(reason)) => {
-                    imported
-                        && reason
-                            .to_string()
-                            .contains("email.errors requires runtime import initialization")
-                }
-                crate::CheckedProgram::Native(_) => !imported,
-                _ => false,
-            });
+        fs::write(&entry, "import settings\nprint(42)\n").unwrap();
+        fs::write(root.join("primary.py"), "value = 1\n").unwrap();
+        for import in [
+            "import primary",
+            "from primary import value",
+            "import missing",
+        ] {
+            fs::write(
+                root.join("settings.py"),
+                format!("try:\n    {import}\nexcept ImportError:\n    pass\n"),
+            )
+            .unwrap();
+            for reachable_only in [false, true] {
+                let options = crate::CompileOptions {
+                    reachable_only,
+                    ..Default::default()
+                };
+                let diagnostic =
+                    crate::check_file_with_options(&entry, None, &options).unwrap_err();
+                assert!(
+                    diagnostic.contains("settings.py:1:1:")
+                        && diagnostic.contains("optional imports"),
+                    "{diagnostic}"
+                );
+                assert_eq!(
+                    crate::compile_file(&entry, None, &options).err().unwrap(),
+                    diagnostic
+                );
+            }
         }
     }
 
@@ -8295,27 +6201,40 @@ else:
     fn mixed_dotted_imports_retain_the_checked_package_and_selected_children() {
         let workspace = tempfile::tempdir().unwrap();
         let entry = workspace.path().join("main.py");
+        let package = workspace.path().join("scores");
+        fs::create_dir(&package).unwrap();
+        fs::write(package.join("__init__.py"), "bonus = 2\n").unwrap();
+        fs::write(package.join("games.py"), "won = 20\n").unwrap();
+        fs::write(
+            package.join("points.py"),
+            "def double(n: int) -> int: return n * 2\n",
+        )
+        .unwrap();
         for imports in [
-            "import email.parser\nimport email.utils\nimport email.message",
-            "import email.message\nimport email.parser\nimport email.utils",
+            "import scores.games\nimport scores.points",
+            "import scores.points\nimport scores.games",
         ] {
-            let program = format!(
-                "{imports}\n\
-                 def count() -> int:\n    message = email.message.Message()\n    message.set_raw('Date', email.utils.formatdate(0, usegmt=True))\n    return len(message.items())\n\
-                 print(count())\n"
-            );
-            fs::write(&entry, program).unwrap();
+            fs::write(
+                &entry,
+                format!(
+                    "{imports}\nprint(scores.points.double(scores.games.won) + scores.bonus)\n"
+                ),
+            )
+            .unwrap();
             let compilation = crate::compile_file(
                 &entry,
                 Some(workspace.path()),
                 &crate::CompileOptions::default(),
             )
             .unwrap();
-            assert!(compilation.llvm_ir.contains("define internal i64 @fn_"));
+            assert!(compilation.llvm_ir.contains("call i64 @fn_"));
         }
-        fs::write(&entry, "import sys as email\nimport email.message\n").unwrap();
+        fs::write(&entry, "import sys as scores\nimport scores.games\n").unwrap();
         let error = crate::check_file(&entry, Some(workspace.path())).unwrap_err();
-        assert!(error.contains("static binding \"email\" cannot be rebound"));
+        assert!(
+            error.contains("static binding \"scores\" cannot be rebound"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -8631,11 +6550,7 @@ else:
                     .iter()
                     .find(|module| module.is_bundled(name))
                     .unwrap();
-                assert_eq!(
-                    module.original_source(),
-                    source,
-                    "physical source for {name}"
-                );
+                assert_eq!(module.source.as_str(), source, "physical source for {name}");
                 assert_eq!(
                     module.source,
                     crate::normalize_source(source, crate::SourceKind::File).unwrap(),

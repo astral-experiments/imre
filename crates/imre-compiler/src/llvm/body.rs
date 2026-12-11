@@ -33,11 +33,7 @@ impl IntegerFunctions {
         self.arithmetic |= other.arithmetic;
     }
 
-    pub(super) fn is_empty(self) -> bool {
-        self.arithmetic == 0
-    }
-
-    pub(super) fn write(self, output: &mut String, declare_overflow: bool) {
+    pub(super) fn write(self, output: &mut String) {
         let uses = |op: Binary| self.arithmetic & (1 << op as u32) != 0;
         for op in [Binary::FloorDivide, Binary::Modulo] {
             if uses(op) {
@@ -49,7 +45,7 @@ impl IntegerFunctions {
         }
         for op in [Binary::Add, Binary::Subtract, Binary::Multiply] {
             if uses(op) {
-                super::write_integer_arithmetic(output, op, declare_overflow);
+                super::write_integer_arithmetic(output, op);
             }
         }
     }
@@ -62,8 +58,8 @@ pub(super) fn begin_main(output: &mut String, argv: bool, attrs: &str) {
 }
 
 /// Finish the executable entry with the runtime's exit status.
-pub(super) fn end_main(output: &mut String, finish: &str) {
-    writeln!(output, "  %status = call i32 {finish}").unwrap();
+pub(super) fn end_main(output: &mut String) {
+    output.push_str("  %status = call i32 @imre_finish_stdio()\n");
     output.push_str("  ret i32 %status\n}\n");
 }
 
@@ -179,7 +175,6 @@ impl FunctionBody {
         }
     }
 
-    /// Both ABIs call the same tagged arithmetic helper after obtaining exact integers.
     /// A bounded operation has immediate operands and an immediate result.
     pub(crate) fn integer_arithmetic(
         &mut self,

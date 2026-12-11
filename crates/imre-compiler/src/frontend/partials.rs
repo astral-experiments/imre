@@ -308,7 +308,7 @@ impl Checker<'_> {
                         {
                             // This region can no longer emit. Follow the value through
                             // ordinary assignments without treating capture as invocation.
-                            self.require_registered_operation(call)?;
+                            self.defer_layout_error(call);
                             let error = error.expected_from(Some(declaration), arg.range());
                             let remaining = self
                                 .types

@@ -21,35 +21,11 @@ class Item:
 """
 
 # Projection-only tuple locals may be scalarized. These cases protect snapshot
-# ownership, evaluation order, control-flow rebinding, and boxed escape paths.
+# ownership, evaluation order, control-flow rebinding, and object views.
 ACCEPTED = {
-    "mixed_elements": 'values = ["text", 1]\nprint(values)\n',
-    "deque_ordering": (
-        "from collections import deque\n"
-        "a, b = deque([2]), deque([2, 3])\n"
-        "print(a < b, a <= b, b > a, b >= a)\n"
-    ),
-    "saved_deque_comparison": (
-        "from collections import deque\n"
-        "less = deque.__lt__\n"
-        "a, b = deque([1]), deque([2])\n"
-        "print(less(a, b), a.__ge__(b))\n"
-    ),
     "dict_copy_constructor": 'original = {"one": 1}\nvalues: dict[str, int] = dict(original)\n',
-    "set_empty_without_context": "values = set()\nprint(type(values) is set, len(values))\n",
-    "set_iterable_constructor": "values: set[int] = set([1, 2])\nprint(type(values) is set, sorted(values))\n",
     "set_literal_expansion": "values = {1}\nexpanded = {*values}\nexpanded.add(2)\nprint(len(values))\nprint(1 in expanded)\nprint(2 in expanded)\n",
     "dict_literal_expansion": 'values = {"one": 1}\ncopy = {**values}\ncopy["one"] = 2\nprint(values["one"])\nprint(copy["one"])\n',
-    "dict_keys_view_escape": 'values = {"one": 1}\nview = values.keys()\nvalues["one"] = 2\nprint(view.mapping["one"])\n',
-    "dict_items_escapes": 'values = {"one": 1}\nproxy = values.items().mapping\nvalues["one"] = 2\nprint(proxy["one"])\n',
-    "dict_values_view_escape": 'values = {"one": 1}\nview = values.values()\nvalues["one"] = 2\nprint(view.mapping["one"])\n',
-    "dict_keys_view": 'values = {"one": 1}\nfor key in values.keys():\n    pass\n',
-    "saved_dict_view_method": """
-owner = {"one": 1}
-items = owner.items
-owner = {"two": 2}
-print(items().mapping["one"])
-""",
     "dict_keys_list": """
 class Custom:
     def keys(self) -> list[str]:
@@ -73,28 +49,12 @@ assert len(d["a"]) == 2 and d["a"][1] == 4
 assert list(Custom().keys())[0] == "custom"
 print("views verified")
 """,
-    "dict_getitem_callback": """
-import unittest
-case = unittest.TestCase()
-d = {"a": 4}
-print(d.__getitem__("a"))
-case.assertRaises(KeyError, d.__getitem__, "absent")
-case.assertRaises(TypeError, d.__getitem__)
-case.assertRaises(TypeError, d.__getitem__, "a", "b")
-""",
     "dict_values_iteration": """
 rows = {"first": [1], "second": [2]}
 for row in rows.values():
     rows["second"] = [3]
     print(row[0])
 """,
-    "tuple_membership_with_an_optional_object": """
-def selected(data: dict[str, object]) -> bool:
-    return data.get("tool") in ("Write", "Edit")
-
-print(selected({"tool": "Edit"}), selected({"tool": 17}), selected({}))
-""",
-    "iteration_heterogeneous_tuple": 'for value in (1, "two"):\n    print(value)\n    print(type(value).__name__)\n',
     "iteration_list_unpacking": "first, second = [1, 2]\nprint(first)\nprint(second)\n",
     "iteration_starred_unpacking": "first, *rest = (1, 2, 3)\nprint(first)\nprint(rest[0])\nprint(rest[1])\n",
     "iteration_mutable_unpacking_leaf": "values = [0]\nvalues[0], other = (1, 2)\nprint(values[0])\nprint(other)\n",
@@ -288,7 +248,7 @@ def exercise(flag: bool) -> None:
 exercise(True)
 exercise(False)
 """,
-    "tuple_scalar_boxed_boundaries": """
+    "tuple_scalar_object_boundaries": """
 class Holder:
     pair: tuple[list[int], str]
 
@@ -355,6 +315,46 @@ main()
 # Every rejected program must reach the checker. Cycle cases additionally require
 # the ownership-graph diagnostic, rather than an unsupported-annotation rejection.
 REJECTED = {
+    "mixed_elements": 'values = ["text", 1]\nprint(values)\n',
+    "deque_ordering": (
+        "from collections import deque\n"
+        "a, b = deque([2]), deque([2, 3])\n"
+        "print(a < b, a <= b, b > a, b >= a)\n"
+    ),
+    "saved_deque_comparison": (
+        "from collections import deque\n"
+        "less = deque.__lt__\n"
+        "a, b = deque([1]), deque([2])\n"
+        "print(less(a, b), a.__ge__(b))\n"
+    ),
+    "set_empty_without_context": "values = set()\nprint(type(values) is set, len(values))\n",
+    "set_iterable_constructor": "values: set[int] = set([1, 2])\nprint(type(values) is set, sorted(values))\n",
+    "dict_keys_view_escape": 'values = {"one": 1}\nview = values.keys()\nvalues["one"] = 2\nprint(view.mapping["one"])\n',
+    "dict_items_escapes": 'values = {"one": 1}\nproxy = values.items().mapping\nvalues["one"] = 2\nprint(proxy["one"])\n',
+    "dict_values_view_escape": 'values = {"one": 1}\nview = values.values()\nvalues["one"] = 2\nprint(view.mapping["one"])\n',
+    "dict_keys_view": 'values = {"one": 1}\nfor key in values.keys():\n    pass\n',
+    "saved_dict_view_method": """
+owner = {"one": 1}
+items = owner.items
+owner = {"two": 2}
+print(items().mapping["one"])
+""",
+    "dict_getitem_callback": """
+import unittest
+case = unittest.TestCase()
+d = {"a": 4}
+print(d.__getitem__("a"))
+case.assertRaises(KeyError, d.__getitem__, "absent")
+case.assertRaises(TypeError, d.__getitem__)
+case.assertRaises(TypeError, d.__getitem__, "a", "b")
+""",
+    "tuple_membership_with_an_optional_object": """
+def selected(data: dict[str, object]) -> bool:
+    return data.get("tool") in ("Write", "Edit")
+
+print(selected({"tool": "Edit"}), selected({"tool": 17}), selected({}))
+""",
+    "iteration_heterogeneous_tuple": 'for value in (1, "two"):\n    print(value)\n    print(type(value).__name__)\n',
     "deepcopy_explicit_memo": "from copy import deepcopy\nx = [1]\nmemo: dict[int, list[int]] = {}\ny = deepcopy(x, memo)\n",
     "deepcopy_live_resource": "from copy import deepcopy\nwith open('input.txt') as f:\n    x = deepcopy([f])\n",
     "deepcopy_declared_cycle": "from copy import deepcopy\nx: list[int] = []\nx.append(x)\ny = deepcopy(x)\n",
@@ -1107,7 +1107,7 @@ def main() -> None:
             path = temporary / f"{name}.py"
             path.write_text(dedent(source), encoding="utf-8")
             checked = run([compiler, "check", str(path)])
-            assert checked.returncode > 0 and checked.stderr, (name, checked)
+            assert checked.returncode == 1 and checked.stderr, (name, checked)
             if name.endswith("class_cycle"):
                 assert "cyclic heap types" in checked.stderr, (name, checked.stderr)
             if name == "counter_schema":
@@ -1164,7 +1164,7 @@ def main() -> None:
                 )
                 if expected_error:
                     assert (
-                        actual.returncode > 0 and exception_name(actual.stderr) == expected_error
+                        actual.returncode == 1 and exception_name(actual.stderr) == expected_error
                     ), (name, level, actual)
                 else:
                     assert actual.returncode == 0 and not actual.stderr, (

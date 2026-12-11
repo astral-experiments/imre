@@ -35,6 +35,7 @@ def integer_input() -> str:
 
 
 REJECTED = {
+    "rebound_global": 'def f() -> int:\n    return x\n\n\nx = 1\nprint(f())\nx = 2\nprint(f())\n',
     "wrong_return": 'def f() -> int:\n    return "wrong"\nf()\n',
     "wrong_argument": 'def f(x: int) -> None:\n    pass\nf("wrong")\n',
     "wrong_list_write": 'def f(x: list[int]) -> None:\n    x[0] = "wrong"\nf([0])\n',
@@ -146,7 +147,7 @@ def main() -> None:
             path = temporary / f"{name}.py"
             path.write_text(source)
             checked = run([compiler, "check", str(path)])
-            assert checked.returncode > 0 and checked.stderr, (name, checked)
+            assert checked.returncode == 1 and checked.stderr, (name, checked)
             passed += 1
         cases = [(path.stem, path.read_text(), integer_input() if path.stem == "integer_matrix" else "", None)
                  for path in sorted((ROOT / "programs").glob("*.py"))]
@@ -177,6 +178,7 @@ def main() -> None:
                     assert reference.returncode == actual.returncode == 0, (name, reference.stderr, actual.stderr)
                     assert not actual.stderr, (name, actual.stderr)
                 assert "AddressSanitizer" not in actual.stderr, (name, actual.stderr)
+                binary.unlink()
                 passed += 1
     print(f"Passed {passed} checks ({len(REJECTED)} rejected programs; 260 integer pairs; optimization levels {args.opt_levels}; ASan={args.sanitize})")
 

@@ -165,18 +165,6 @@ fn encode_domain(points: &[u32]) -> LabelResult<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Encode boxed strings that may contain surrogate code points.
-pub(crate) fn encode_points(
-    points: &[u32],
-) -> std::result::Result<Vec<u8>, (Range<usize>, String)> {
-    encode_domain(points).map_err(|err| match err {
-        LabelError::Invalid { bounds, reason, .. } => (bounds, reason),
-        LabelError::Overflow => {
-            unreachable!("encoding positions are bounded by the input allocation")
-        }
-    })
-}
-
 pub(super) fn encode(
     text: &str,
     errors: Option<&str>,

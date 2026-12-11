@@ -1,4 +1,3 @@
-use super::operations::CheckedBody;
 use super::{Cleanup, Completion, Emitter, Statement, Type, Value, body::FunctionBody};
 
 /// The LLVM predecessors of one lexical finalbody. The pending action and its
@@ -198,8 +197,7 @@ impl Emitter<'_, '_> {
         self.block(statements);
         self.cleanups.truncate(depth);
         if !self.body.terminated {
-            CheckedBody::native(self).resume_completions(&targets, &tag, |body, target| {
-                let code = body.fixed();
+            self.resume_completions(&targets, &tag, |code, target| {
                 if matches!(target, Completion::Error) {
                     let (error, previous) = exception.as_ref().unwrap();
                     code.restore_active(previous, None);

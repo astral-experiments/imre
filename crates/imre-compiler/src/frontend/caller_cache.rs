@@ -378,7 +378,7 @@ mod tests {
     }
 
     #[test]
-    fn sendfile_preserves_the_checked_result_after_a_caller_edit() {
+    fn adding_an_import_rejects_its_unsupported_body_after_a_caller_edit() {
         let dir = tempdir().unwrap();
         let entry = dir.path().join("main.py");
         let sockets = dir.path().join("transfers.py");
@@ -388,17 +388,18 @@ mod tests {
         )
         .unwrap();
         let mut compiler = IncrementalCompiler::default();
-        for (value, diagnostic) in [
-            ("True", "expected int, got bool"),
+        for (import, value, diagnostic) in [
+            ("", "True", "expected int, got bool"),
             (
+                "import transfers\n",
                 "1",
-                "socket.sendfile requires native Python object operations",
+                "socket.sendfile has no fixed native implementation",
             ),
-            ("True", "expected int, got bool"),
+            ("", "True", "expected int, got bool"),
         ] {
             fs::write(
                 &entry,
-                format!("import transfers\nvalues: list[int] = [1]\nvalues.append({value})\n"),
+                format!("{import}values: list[int] = [1]\nvalues.append({value})\n"),
             )
             .unwrap();
             let error = compiler.check_file(&entry, Some(dir.path())).unwrap_err();

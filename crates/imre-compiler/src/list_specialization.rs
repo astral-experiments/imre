@@ -190,7 +190,7 @@ fn rewrite_loop(statement: &mut Statement, locals: &mut Vec<Type>, private_curso
     } else {
         fast_body.push(fast);
     }
-    let fallback = std::mem::replace(statement, Statement::Break(None));
+    let fallback = std::mem::replace(statement, Statement::Break);
     *statement = Statement::If(
         Expr {
             ty: Type::Bool,
@@ -344,11 +344,7 @@ impl Plan<'_> {
                         return false;
                     }
                 }
-                Statement::Match(..) => return false,
-                Statement::Position(..)
-                | Statement::Break(_)
-                | Statement::Continue(_)
-                | Statement::Exhaust => {}
+                Statement::Break | Statement::Continue | Statement::Exhaust => {}
                 // An exact string cursor cannot call Python or resize a list.
                 Statement::IterNext {
                     kind: crate::ir::IterNextKind::CodePoint,
@@ -358,11 +354,9 @@ impl Plan<'_> {
                 | Statement::AugmentItem(..)
                 | Statement::SetField(..)
                 | Statement::AugmentField(..)
-                | Statement::ContainerFor(_)
                 | Statement::While(..)
                 | Statement::For { .. }
                 | Statement::IterNext { .. }
-                | Statement::With { .. }
                 | Statement::Try { .. } => return false,
             }
         }
@@ -372,9 +366,6 @@ impl Plan<'_> {
     /// Appends are the only permitted mutation. Capturing their receiver's root
     /// before later operands preserves the source language's evaluation order.
     fn expression(&mut self, expression: &mut Expr, aliases: &mut [Option<usize>]) -> bool {
-        if expression.uses_python_unary_protocol() {
-            return false;
-        }
         match &mut expression.kind {
             ExprKind::Builtin(operation, args) => {
                 let receiver = args.first().and_then(|value| alias(value, aliases));
@@ -423,9 +414,7 @@ impl Plan<'_> {
                     return false;
                 }
             }
-            ExprKind::Compare(_, ops)
-                if crate::ir::Compare::uses_python_protocol(expression.ty, ops) =>
-            {
+            ExprKind::Compare(_, ops) if crate::ir::Compare::has_identity_or_membership(ops) => {
                 return false;
             }
             ExprKind::Compare(values, _) | ExprKind::Boolean(_, values) => {
@@ -448,15 +437,13 @@ impl Plan<'_> {
                 }
             }
             ExprKind::Dict(entries) => {
-                if expression.ty == Type::PythonObject
-                    || !entries.iter_mut().all(|entry| {
-                        entry
-                            .key
-                            .as_mut()
-                            .is_some_and(|key| self.expression(key, aliases))
-                            && self.expression(&mut entry.value, aliases)
-                    })
-                {
+                if !entries.iter_mut().all(|entry| {
+                    entry
+                        .key
+                        .as_mut()
+                        .is_some_and(|key| self.expression(key, aliases))
+                        && self.expression(&mut entry.value, aliases)
+                }) {
                     return false;
                 }
             }

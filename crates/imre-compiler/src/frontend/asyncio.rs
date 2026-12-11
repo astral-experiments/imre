@@ -152,11 +152,9 @@ impl Checker<'_> {
         // Initialized native locals already own their arguments. Otherwise capture
         // every written operand before forming the private frame in parameter order.
         let mut scope = calls::ArgumentScope::default();
-        if self.registered.is_some()
-            || !args.values.iter().all(|value| {
-                matches!(value.kind, ExprKind::Local(slot) if self.assigned.contains(&slot))
-            })
-        {
+        if !args.values.iter().all(
+            |value| matches!(value.kind, ExprKind::Local(slot) if self.assigned.contains(&slot)),
+        ) {
             let values = args.values.into_iter();
             args.values = values.map(|arg| scope.hold(self, arg)).collect();
         }
@@ -169,15 +167,8 @@ impl Checker<'_> {
         run: bool,
         site: &impl Ranged,
     ) -> Result<Expr, String> {
-        let python_frame = !run && self.registered_local_start.is_some();
-        let operand = if python_frame {
-            value.checked_operand_type()
-        } else {
-            value.ty
-        };
-        let result = if python_frame && operand == Type::PythonObject {
-            Type::PythonObject
-        } else {
+        let operand = value.ty;
+        let result = {
             self.types.awaited(operand).ok_or_else(|| {
                 error(
                     self.source,
@@ -186,13 +177,6 @@ impl Checker<'_> {
                 )
             })?
         };
-        if python_frame {
-            return Ok(registered::suspend(
-                ir::SuspendValue::Await,
-                site.range(),
-                value,
-            ));
-        }
         Ok(operation(
             if run { Op::RunLoop } else { Op::Await },
             result,
@@ -309,11 +293,7 @@ impl Checker<'_> {
         let Some((item, remaining)) = items.split_first() else {
             return self.block(suite);
         };
-        if let ast::Expr::Call(call) = &item.context_expr
-            && matches!(self.resolve(&call.func), Some(Binding::RegisteredClass(_)))
-        {
-            return Err(self.scoped_builtin_error("asynchronous registered context manager", item));
-        }
+
         let value = self.expr(&item.context_expr)?;
         let ty = value.ty;
         if !matches!(ty, Type::TaskGroup | Type::Semaphore) {

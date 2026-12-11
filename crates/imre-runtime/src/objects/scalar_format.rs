@@ -1,4 +1,4 @@
-//! Shared scalar formatting for native words and registered Python format methods.
+//! Scalar formatting for native words.
 use super::{brace_float_field, brace_integer_field, words::WordKind};
 use crate::{Error, Int, Kind, Result, Str, StrOwner, format_grammar::FormatPrefix};
 

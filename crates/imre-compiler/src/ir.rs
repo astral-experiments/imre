@@ -100,8 +100,8 @@ pub(crate) enum Type {
     NamedException(usize),
     /// An owned view of a concrete Python scalar, tuple, or native module attribute.
     ObjectValue,
-    /// A live Python value rooted by the registered activation and identified in its heap.
-    PythonObject,
+    /// Temporary inference marker. A module containing it cannot be emitted.
+    Unrepresented,
     ReadOnlyObjectMapping,
     /// A builtin ImportError (including its ModuleNotFoundError and marker subclasses).
     ImportException,
@@ -404,7 +404,7 @@ impl std::fmt::Display for Type {
             Self::Iterator => "iterator",
             Self::Exception | Self::NamedException(_) => "Exception",
             Self::ObjectValue => "object value",
-            Self::PythonObject => "Python object",
+            Self::Unrepresented => "unrepresented value",
             Self::WeakProxy(_) => "weakref.proxy",
             Self::ReadOnlyObjectMapping => "Mapping[str, object]",
             Self::ImportException => "ImportError",
@@ -507,36 +507,15 @@ impl std::fmt::Display for Type {
     }
 }
 
-/// The information an actual Python call must keep until it returns or unwinds.
+/// Metadata retained across a native call for recursion limits and error reporting.
 pub(crate) enum SourceFrame {
     Depth,
     Module(String),
 }
 
-pub(crate) enum ModuleLoader<'a> {
-    Source {
-        builtin: bool,
-        text: Option<&'a [u8]>,
-    },
-    Physical {
-        kind: PhysicalModuleKind<'a>,
-        digest: [u8; 32],
-        future_flags: u32,
-    },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PhysicalModuleKind<'a> {
-    File,
-    DeclaredFile(&'a std::path::Path),
-    Zip,
-}
-
 pub(crate) struct Module {
-    /// Interpreter settings already selected by the Python-style launcher.
+    /// Runtime settings selected by the launcher.
     pub command_flags: Option<crate::CommandFlags>,
-    /// NUL-separated source registrations that mask native providers in this image.
-    pub builtin_module_sources: Option<String>,
     /// Exact storage shapes survive checking so lowering need not erase them to
     /// generic tagged slots. Class identities index `class_fields`; container
     /// identities refer to this compilation's interned type universe.
@@ -662,6 +641,13 @@ pub(crate) struct Expr {
 }
 
 impl Expr {
+    pub(crate) fn spread_operand(&self) -> Option<&Self> {
+        match &self.kind {
+            ExprKind::Builtin(Builtin::ListSpread, operands) => Some(&operands[0]),
+            _ => None,
+        }
+    }
+
     /// Store an already checked fixed value with its concrete word kind and owner.
     pub(crate) fn into_object_value(self) -> Self {
         if self.ty == Type::ObjectValue {
@@ -701,82 +687,6 @@ impl Expr {
         }
     }
 
-    pub(crate) fn written_range(&self) -> Option<ruff_text_size::TextRange> {
-        self.source_position().map(|(range, _, _)| range)
-    }
-
-    /// The source range and traceback anchor at this use, with its checked result type.
-    pub(crate) fn source_position(
-        &self,
-    ) -> Option<(
-        ruff_text_size::TextRange,
-        ruff_text_size::TextSize,
-        Option<Type>,
-    )> {
-        match &self.kind {
-            ExprKind::Builtin(
-                Builtin::RegisteredAttribute {
-                    action: AttributeAction::Load,
-                    name,
-                    range,
-                    hint,
-                },
-                _,
-            ) => Some((*range, name.range.start(), *hint)),
-            ExprKind::Builtin(Builtin::RegisteredLocation(range, anchor, hint), _) => {
-                Some((*range, *anchor, *hint))
-            }
-            ExprKind::Invoke { args, .. } => {
-                let site = args.site.python()?;
-                let (anchor, hint) = site.call.position?;
-                Some((site.call.range, anchor, hint))
-            }
-            _ => None,
-        }
-    }
-
-    /// A source check can refine the value without changing its Python handle.
-    pub(crate) fn source_hint_mut(
-        &mut self,
-    ) -> Option<(ruff_text_size::TextRange, &mut Option<Type>)> {
-        match &mut self.kind {
-            ExprKind::Builtin(
-                Builtin::RegisteredAttribute {
-                    action: AttributeAction::Load,
-                    range,
-                    hint,
-                    ..
-                },
-                _,
-            ) => Some((*range, hint)),
-            ExprKind::Builtin(Builtin::RegisteredLocation(range, _, hint), _) => {
-                Some((*range, hint))
-            }
-            ExprKind::Invoke { args, .. } => {
-                let CallSite::Python(site) = &mut args.site else {
-                    return None;
-                };
-                Some((site.call.range, &mut site.call.position.as_mut()?.1))
-            }
-            _ => None,
-        }
-    }
-
-    /// A starred display or insertion evaluates the iterable inside its spread marker.
-    pub(crate) fn spread_operand(&self) -> Option<&Self> {
-        match &self.kind {
-            ExprKind::Builtin(Builtin::RegisteredSpread, operands) => Some(&operands[0]),
-            _ => None,
-        }
-    }
-
-    /// The checker's type at this use can refine a live Python handle.
-    pub(crate) fn checked_operand_type(&self) -> Type {
-        self.source_position()
-            .and_then(|(_, _, hint)| hint)
-            .unwrap_or(self.ty)
-    }
-
     /// The source target of a freshly constructed unbound function or its singleton.
     pub(crate) fn unbound_function(&self) -> Option<usize> {
         match self.kind {
@@ -789,133 +699,9 @@ impl Expr {
         }
     }
 
-    /// A direct coroutine captures its bound arguments in a private tuple.
-    pub(crate) fn coroutine_arguments(&self) -> Option<&[Expr]> {
-        let ExprKind::Builtin(Builtin::Process(ProcessOperation::Coroutine { .. }, _), args) =
-            &self.kind
-        else {
-            return None;
-        };
-        let [frame] = args.as_slice() else {
-            return None;
-        };
-        match &frame.kind {
-            ExprKind::Tuple(fields) => Some(fields),
-            _ => None,
-        }
-    }
-
-    /// Written operands available to a direct named call. A module read has no call site.
-    pub(crate) fn named_call_arguments(&self) -> Option<&[Expr]> {
-        match &self.kind {
-            ExprKind::Call(_, args) | ExprKind::Construct { args, .. } => Some(&args.values),
-            ExprKind::Exception { message, .. } => {
-                Some(message.as_deref().map_or(&[], std::slice::from_ref))
-            }
-            ExprKind::Builtin(Builtin::GlobalGet(_), _) => None,
-            ExprKind::Builtin(op, _) if !op.takes_call_frame() => self.attribute_operands(),
-            _ => None,
-        }
-    }
-
-    /// A placed attribute uses the same field or builtin operands in either calling convention.
-    pub(crate) fn attribute_operands(&self) -> Option<&[Expr]> {
-        match &self.kind {
-            ExprKind::Field(receiver, _) => Some(std::slice::from_ref(receiver)),
-            ExprKind::Builtin(op, operands) => operands.get(..op.written_operands(operands)?),
-            _ => None,
-        }
-    }
-
-    /// The checked call supplies its physical target and source-ordered arguments.
-    pub(crate) fn python_call(&self) -> Option<&RegisteredCall> {
-        match &self.kind {
-            ExprKind::Invoke { args, .. } => Some(&args.site.python()?.call),
-            _ => None,
-        }
-    }
-
-    /// The fixed positional binder already holds the callable and the written operands in order.
-    pub(crate) fn fixed_positional_invoke_operands(&self) -> Option<(&Expr, &[Expr])> {
-        let ExprKind::Invoke { callable, args } = &self.kind else {
-            return None;
-        };
-        (matches!(callable.ty, Type::Callable(_))
-            && args.site.python().is_none()
-            && args.order.iter().copied().eq(0..args.values.len()))
-        .then_some((callable, &args.values))
-    }
-
-    pub(crate) fn is_registered_invoke(&self) -> bool {
-        let ExprKind::Invoke { callable, args } = &self.kind else {
-            return false;
-        };
-        let Some(site) = args.site.python() else {
-            return false;
-        };
-        let call = &site.call;
-        let written = if let RegisteredCallTarget::Method {
-            attribute,
-            name_start,
-            ..
-        } = &call.target
-        {
-            if !attribute.contains(*name_start) {
-                return false;
-            }
-            Some(*attribute)
-        } else {
-            let name = call.target.suspended_name();
-            if !callable.registered_invoke_target(name) {
-                return false;
-            }
-            name
-        };
-        let valid_layout = match &call.arguments {
-            RegisteredArguments::Positional => true,
-            RegisteredArguments::Keywords { positional, names } => {
-                !names.is_empty() && positional.checked_add(names.len()) == Some(args.values.len())
-            }
-            RegisteredArguments::Packed(pack) => {
-                pack.starred.len() + pack.keywords.len() == args.values.len()
-            }
-        };
-        let valid_projection = call.partition_field.is_none_or(|(field, range)| {
-            field <= 2
-                && range.contains_range(call.range)
-                && matches!(call.target, RegisteredCallTarget::Method { .. })
-                && matches!(call.arguments, RegisteredArguments::Positional)
-                && args.values.len() == 1
-        });
-        valid_layout
-            && valid_projection
-            && call.contains_target(written)
-            && site
-                .scope
-                .as_ref()
-                .is_none_or(|scope| scope.ty == Type::PythonObject)
-            && args.order.is_empty()
-    }
-
-    fn registered_invoke_target(&self, suspended_name: Option<ruff_text_size::TextRange>) -> bool {
-        if self.ty == Type::PythonObject {
-            return true;
-        }
-        let ExprKind::Builtin(Builtin::RegisteredLocation(range, ..), parts) = &self.kind else {
-            return false;
-        };
-        let [local] = parts.as_slice() else {
-            return false;
-        };
-        matches!(self.ty, Type::Callable(_))
-            && local.ty == self.ty
-            && matches!(local.kind, ExprKind::Local(_))
-            && suspended_name == Some(*range)
-    }
-
     pub(crate) fn unrepresented() -> Self {
         Self {
-            ty: Type::PythonObject,
+            ty: Type::Unrepresented,
             kind: ExprKind::Builtin(Builtin::Unrepresented, vec![]),
         }
     }
@@ -932,14 +718,6 @@ impl Expr {
         }
     }
 
-    /// Read an operand at its original evaluation point in a prepared statement or region.
-    pub(crate) fn registered_input(index: usize, ty: Type) -> Self {
-        Self {
-            ty,
-            kind: ExprKind::Builtin(Builtin::RegisteredInput(index), Vec::new()),
-        }
-    }
-
     pub(crate) fn unary(op: UnaryOp, operand: Self, ty: Type) -> Self {
         Self {
             ty,
@@ -950,12 +728,6 @@ impl Expr {
     /// Negate an already checked condition.
     pub(crate) fn not(operand: Self) -> Self {
         Self::unary(UnaryOp::Not, operand, Type::Bool)
-    }
-
-    /// A unary operation on an object can run Python and mutate aliased storage.
-    pub(crate) fn uses_python_unary_protocol(&self) -> bool {
-        matches!(&self.kind, ExprKind::Unary(_, operand)
-            if self.ty == Type::PythonObject || operand.ty == Type::PythonObject)
     }
 
     pub(crate) fn none() -> Self {
@@ -1003,30 +775,10 @@ impl Expr {
         matches!(&self.kind, ExprKind::List(items) if items.iter().any(|item| item.spread_operand().is_none()))
     }
 
-    /// Read the operation beneath its diagnostic source positions.
-    pub(crate) fn without_location(&self) -> &Self {
-        let mut value = self;
-        while let ExprKind::Builtin(Builtin::RegisteredLocation(..), args) = &value.kind {
-            let [inner] = args.as_slice() else { break };
-            value = inner;
-        }
-        value
-    }
-
-    /// Read the local through its source position and representation-preserving string view.
-    pub(crate) fn viewed_local(&self) -> Option<usize> {
-        match &self.without_location().kind {
-            ExprKind::Local(slot) => Some(*slot),
-            ExprKind::Builtin(Builtin::LiteralStringView, args) => args[0].viewed_local(),
-            _ => None,
-        }
-    }
-
     /// Return a literal integer that fits the native tagged representation.
     pub(crate) fn tagged_integer_literal(&self) -> Option<i64> {
         let value = match &self.kind {
             ExprKind::Int(value) => value.parse::<i64>().ok()?,
-            ExprKind::Unary(..) if self.uses_python_unary_protocol() => return None,
             ExprKind::Unary(UnaryOp::USub, value) => {
                 value.tagged_integer_literal()?.checked_neg()?
             }
@@ -1126,53 +878,6 @@ fn negative_component(value: &Expr) -> Option<i64> {
     (-(1_i64 << 62)..0).contains(&value).then_some(value)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DisplayKind {
-    List,
-    Tuple,
-    Set,
-}
-
-/// The Python call position and, for an inline comprehension, its lexical namespace.
-#[derive(Clone)]
-pub(crate) struct InvokeSite {
-    pub call: Box<RegisteredCall>,
-    pub scope: Option<Box<Expr>>,
-}
-
-/// Arguments supplied by the native ABI after the original Python arguments were checked.
-#[derive(Clone)]
-pub(crate) struct NativeArguments {
-    pub(crate) origin: FixedOrigin,
-    pub(crate) range: ruff_text_size::TextRange,
-    pub(crate) order: Vec<usize>,
-    /// Supplied values precede omitted defaults in the checked argument array.
-    pub(crate) written: usize,
-}
-
-#[derive(Clone)]
-pub(crate) enum ProcessSite {
-    Fixed(Option<FixedOrigin>),
-    Written(Box<NativeArguments>),
-}
-
-impl ProcessSite {
-    /// Read a bound formal without disturbing its written evaluation position.
-    pub(crate) fn formal<'a>(&self, values: &'a [Expr], formal: usize) -> &'a Expr {
-        &values[match self {
-            Self::Written(binding) => binding.order[formal],
-            Self::Fixed(_) => formal,
-        }]
-    }
-
-    pub(crate) fn origin(&self) -> Option<&FixedOrigin> {
-        match self {
-            Self::Fixed(origin) => origin.as_ref(),
-            Self::Written(binding) => Some(&binding.origin),
-        }
-    }
-}
-
 /// Immutable code identity shared by the positioned operations in one fixed activation.
 pub(crate) struct FixedFrame {
     pub filename: String,
@@ -1200,7 +905,7 @@ pub(crate) struct SplitFieldOrigins {
     pub conversion: Option<Box<FixedOrigin>>,
 }
 
-/// The checked position belongs to the call's fixed or Python invocation path.
+/// Traceback position of a checked call.
 #[derive(Clone)]
 pub(crate) enum CallSite {
     None,
@@ -1209,20 +914,12 @@ pub(crate) enum CallSite {
     Fixed(FixedOrigin),
     /// A retained local carries its loaded function identity into this invocation.
     SavedFunction(FixedOrigin, usize),
-    Python(InvokeSite),
 }
 
 impl CallSite {
     pub(crate) fn fixed(&self) -> Option<&FixedOrigin> {
         match self {
             Self::Fixed(site) | Self::SavedFunction(site, _) => Some(site),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn python(&self) -> Option<&InvokeSite> {
-        match self {
-            Self::Python(site) => Some(site),
             _ => None,
         }
     }
@@ -1238,7 +935,7 @@ pub(crate) struct CallArgs {
     /// The callee's nominal tag feeds a complete member dispatch at this site.
     pub exhaustive_enum_match: bool,
     pub values: Vec<Expr>,
-    /// Native formal order. Python binds the source-ordered values itself.
+    /// Native formal order.
     pub order: Vec<usize>,
 }
 
@@ -1270,11 +967,7 @@ impl CallArgs {
     }
 
     pub(crate) fn positional_at(values: Vec<Expr>, site: CallSite) -> Self {
-        let order = if site.python().is_some() {
-            Vec::new()
-        } else {
-            (0..values.len()).collect()
-        };
+        let order = (0..values.len()).collect();
         Self {
             site,
             exhaustive_enum_match: false,
@@ -1388,24 +1081,6 @@ impl Binary {
     pub(crate) fn is_plain_arithmetic(self) -> bool {
         matches!(self, Self::Add | Self::Subtract | Self::Multiply)
     }
-
-    pub(crate) fn protocol(self) -> &'static str {
-        match self {
-            Self::Add => "+",
-            Self::Subtract => "-",
-            Self::Multiply => "*",
-            Self::Divide => "/",
-            Self::FloorDivide => "//",
-            Self::Modulo => "%",
-            Self::BitAnd => "&",
-            Self::BitOr => "|",
-            Self::BitXor => "^",
-            Self::LeftShift => "<<",
-            Self::RightShift => ">>",
-            Self::Power => "**",
-            Self::MatrixMultiply => "@",
-        }
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -1419,6 +1094,11 @@ pub(crate) enum Compare {
 }
 
 impl Compare {
+    pub(crate) fn has_identity_or_membership(ops: &[CmpOp]) -> bool {
+        ops.iter()
+            .any(|op| matches!(op, CmpOp::Is | CmpOp::IsNot | CmpOp::In | CmpOp::NotIn))
+    }
+
     /// Return the written operands of a single fixed-width tuple test.
     pub(crate) fn tuple_membership<'a>(
         values: &'a [Expr],
@@ -1428,19 +1108,6 @@ impl Compare {
             return None;
         };
         matches!(tuple.ty, Type::Tuple(_)).then_some((needle, tuple, *op == CmpOp::In))
-    }
-
-    pub(crate) fn integer_pair(values: &[Expr]) -> bool {
-        matches!(values, [a, b]
-            if a.checked_operand_type() == Type::Int && b.checked_operand_type() == Type::Int)
-    }
-
-    /// Object results, identity, and membership preserve Python operand semantics.
-    pub(crate) fn uses_python_protocol(ty: Type, ops: &[CmpOp]) -> bool {
-        ty == Type::PythonObject
-            || ops
-                .iter()
-                .any(|op| matches!(op, CmpOp::Is | CmpOp::IsNot | CmpOp::In | CmpOp::NotIn))
     }
 
     pub(crate) fn operator(self) -> CmpOp {
@@ -1620,26 +1287,6 @@ impl CharacterFilter {
     }
 }
 
-/// Operations that need a registered Python frame after the complete graph has
-/// been checked. Field formatting can share a frame required by executable
-/// text or a socket sendfile call.
-#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
-pub(crate) enum ObjectCall {
-    ExecText,
-    SocketSendfile,
-    FormatField,
-    PkgutilGetData,
-}
-
-/// Python descriptor operation on a named attribute in the live frame.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum AttributeAction {
-    Load,
-    Store,
-    Delete,
-    InPlace(&'static str),
-}
-
 /// An omitted key expands the value as a mapping at this point in the display.
 #[derive(Clone)]
 pub(crate) struct DictEntry {
@@ -1653,7 +1300,7 @@ impl ExprKind {
         Some(match self {
             Self::Int(_) => Type::Int,
             Self::Float(_) => Type::Float,
-            Self::Str(_) | Self::Builtin(Builtin::RegisteredString(_), _) => Type::Str,
+            Self::Str(_) => Type::Str,
             Self::Bytes(_) => Type::Bytes,
             Self::Bool(_) => Type::Bool,
             Self::None => Type::None,
@@ -1674,368 +1321,6 @@ impl ExprKind {
     }
 }
 
-/// A type parameter owns its binding and its lazy fields in declaration order.
-#[derive(Clone, Debug)]
-pub(crate) struct RegisteredTypeParameter<F> {
-    pub(crate) binding: String,
-    pub(crate) name: String,
-    pub(crate) kind: TypeParameterKind,
-    pub(crate) fields: Vec<(imre_ast::TypeParameterField, F)>,
-}
-
-impl<F> RegisteredTypeParameter<F> {
-    pub(crate) fn try_map_fields<T, E>(
-        &self,
-        mut map: impl FnMut(&F) -> Result<T, E>,
-    ) -> Result<RegisteredTypeParameter<T>, E> {
-        let mut fields = Vec::with_capacity(self.fields.len());
-        for (field, value) in &self.fields {
-            fields.push((*field, map(value)?));
-        }
-        Ok(RegisteredTypeParameter {
-            binding: self.binding.clone(),
-            name: self.name.clone(),
-            kind: self.kind,
-            fields,
-        })
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum TypeParameterKind {
-    TypeVar,
-    TypeVarTuple,
-    ParamSpec,
-}
-
-/// The name, location, and guard of a checked annotation value.
-#[derive(Clone)]
-pub(crate) struct AnnotationField {
-    pub(crate) name: String,
-    pub(crate) range: ruff_text_size::TextRange,
-    pub(crate) index: Option<usize>,
-}
-
-#[derive(Clone)]
-pub(crate) enum NamespaceAnnotation {
-    Module { index: usize },
-    Class { index: Option<usize>, name: String },
-    String { name: String },
-}
-
-/// Acquisition and adaptation are separate when a generator stores its Python iterator in `.0`.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum IteratorOp {
-    Loop(ruff_text_size::TextRange),
-    Async(ruff_text_size::TextRange),
-    Get(ruff_text_size::TextRange),
-    LoopCursor,
-}
-
-impl IteratorOp {
-    pub(crate) fn runtime_op(self) -> &'static str {
-        match self {
-            Self::Loop(_) => "iter",
-            Self::Async(_) => "async_iter",
-            Self::Get(_) => "get_iter",
-            Self::LoopCursor => "loop_cursor",
-        }
-    }
-}
-
-/// Borrow the operands consumed by registered iteration without changing their evaluation order.
-pub(crate) enum IterationOperands<'a> {
-    Iter(&'a Expr, IteratorOp),
-    Truth(&'a Expr),
-    Insert(&'a [Expr; 2]),
-    Unpack(
-        &'a Expr,
-        usize,
-        Option<usize>,
-        Option<ruff_text_size::TextRange>,
-    ),
-    Namespace(&'a [String], Option<&'a Expr>),
-}
-
-impl Builtin {
-    pub(crate) fn iteration_operands<'a>(
-        &'a self,
-        args: &'a [Expr],
-    ) -> Option<Result<IterationOperands<'a>, &'static str>> {
-        use IterationOperands::*;
-        let one = || match args {
-            [value] => Ok(value),
-            _ => Err("registered iteration operation needs one operand"),
-        };
-        let two = || {
-            args.try_into()
-                .map_err(|_| "registered iteration operation needs two operands")
-        };
-        Some(match self {
-            Self::RegisteredIter(op) => one().map(|value| Iter(value, *op)),
-            Self::Bool => one().map(Truth),
-            Self::Append | Self::SetAdd => two().map(Insert),
-            Self::RegisteredUnpack {
-                count,
-                star,
-                target,
-            } => one().map(|value| Unpack(value, *count, *star, *target)),
-            Self::RegisteredNamespace(names) => match args {
-                [] | [_] => Ok(Namespace(names, args.first())),
-                _ => Err("registered namespace takes at most one parent"),
-            },
-            _ => return None,
-        })
-    }
-}
-
-/// The generator site acquires its outer iterator in the defining scope.
-pub(crate) fn generator_operands(
-    scoped: bool,
-    args: &[Expr],
-) -> Result<(Option<&Expr>, &Expr), &'static str> {
-    match (scoped, args) {
-        (true, [scope, iterable]) => Ok((Some(scope), iterable)),
-        (false, [iterable]) => Ok((None, iterable)),
-        _ => Err("registered generator needs its outer iterable and any explicit scope"),
-    }
-}
-
-/// A call evaluates its callable or method receiver before the argument binder runs.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct RegisteredCall {
-    /// The native operation checks this optional receiver at the same written method lookup.
-    pub(crate) checked_nullable_receiver: bool,
-    /// The outer get position for an immediately indexed partition method call.
-    pub(crate) partition_field: Option<(u32, ruff_text_size::TextRange)>,
-    /// Enter the written expression before resolving the target or evaluating an argument.
-    pub(crate) position: Option<(ruff_text_size::TextSize, Option<Type>)>,
-    pub(crate) range: ruff_text_size::TextRange,
-    pub(crate) target: RegisteredCallTarget,
-    pub(crate) arguments: RegisteredArguments,
-}
-
-impl RegisteredCall {
-    pub(crate) fn new(
-        range: ruff_text_size::TextRange,
-        target: RegisteredCallTarget,
-        arguments: RegisteredArguments,
-    ) -> Box<Self> {
-        Box::new(Self {
-            range,
-            target,
-            arguments,
-            partition_field: None,
-            position: None,
-            checked_nullable_receiver: false,
-        })
-    }
-
-    /// The written target, when available, ends at the descriptor's interior call position.
-    pub(crate) fn contains_target(&self, written: Option<ruff_text_size::TextRange>) -> bool {
-        let end = self.target.end();
-        self.range.start() < end
-            && end < self.range.end()
-            && written.is_none_or(|range| self.range.start() <= range.start() && range.end() == end)
-    }
-
-    /// Python locates a method lookup at the attribute name in the written call.
-    pub(crate) fn method_name_start(&self) -> Option<ruff_text_size::TextSize> {
-        match &self.target {
-            RegisteredCallTarget::Method { name_start, .. } => Some(*name_start),
-            RegisteredCallTarget::Callable { .. } | RegisteredCallTarget::FixedExec { .. } => None,
-        }
-    }
-
-    pub(crate) fn invoke_site(self: Box<Self>) -> InvokeSite {
-        InvokeSite {
-            call: self,
-            scope: None,
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum RegisteredCallTarget {
-    Callable {
-        end: ruff_text_size::TextSize,
-        suspended_name: Option<ruff_text_size::TextRange>,
-        /// The direct source name survives a checked local or shadowed target.
-        direct_eval: bool,
-    },
-    /// The fixed checker resolved builtin exec and checked the written str operand.
-    FixedExec {
-        name: ruff_text_size::TextRange,
-        module: usize,
-        operand: ruff_text_size::TextRange,
-    },
-    Method {
-        name: ruff_python_ast::name::Name,
-        attribute: ruff_text_size::TextRange,
-        name_start: ruff_text_size::TextSize,
-    },
-}
-
-impl RegisteredCallTarget {
-    pub(crate) fn end(&self) -> ruff_text_size::TextSize {
-        match self {
-            Self::Callable { end, .. } => *end,
-            Self::FixedExec { name, .. } => name.end(),
-            Self::Method { attribute, .. } => attribute.end(),
-        }
-    }
-
-    pub(crate) fn suspended_name(&self) -> Option<ruff_text_size::TextRange> {
-        match *self {
-            Self::Callable { suspended_name, .. } => suspended_name,
-            Self::FixedExec { name, .. } => Some(name),
-            Self::Method { .. } => None,
-        }
-    }
-}
-
-/// Positional values precede keyword values in Python call evaluation order.
-/// Packed entries distinguish each `*` iterable and each `**` mapping.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum RegisteredArguments {
-    Positional,
-    Keywords {
-        positional: usize,
-        names: Vec<ruff_python_ast::name::Name>,
-    },
-    Packed(PackedArguments),
-}
-
-/// Source order of the positional items, starred iterables, named keywords and mappings.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct PackedArguments {
-    pub(crate) starred: Vec<bool>,
-    pub(crate) keywords: Vec<Option<String>>,
-}
-
-/// A physical declaration and the layout of its evaluated header operands.
-#[derive(Clone)]
-pub(crate) enum DefinitionSite {
-    Function {
-        start: ruff_text_size::TextSize,
-        decorators: usize,
-    },
-    Class {
-        start: ruff_text_size::TextSize,
-        /// The generic parameter frame owns its own base operands.
-        arguments: Option<PackedArguments>,
-    },
-}
-
-impl DefinitionSite {
-    pub(crate) fn start(&self) -> ruff_text_size::TextSize {
-        match self {
-            Self::Function { start, .. } | Self::Class { start, .. } => *start,
-        }
-    }
-}
-
-/// A statically named import that executes in a live Python namespace.
-#[derive(Clone)]
-pub(crate) enum NamespaceImport {
-    Modules(Vec<ModuleImport>),
-    From {
-        module: String,
-        level: u32,
-        names: Vec<(String, Option<String>)>,
-    },
-}
-
-#[derive(Clone)]
-pub(crate) struct ModuleImport {
-    pub(crate) name: ruff_python_ast::name::Name,
-    pub(crate) asname: Option<ruff_python_ast::name::Name>,
-    /// An explicit alias for a dotted name binds the leaf module.
-    pub(crate) bind_leaf: bool,
-}
-
-/// Suspends the current Python activation after evaluating one complete operand.
-#[derive(Clone, Copy)]
-pub(crate) enum SuspendValue {
-    Yield,
-    Delegate,
-    Await,
-}
-
-/// Identity of an immutable subscription operand within one compiled Python source.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub(crate) enum Constant {
-    None,
-    Ellipsis,
-    Bool(bool),
-    Int(String),
-    Float(u64),
-    Complex(u64, u64),
-    Text(Vec<u8>),
-    Bytes(Vec<u8>),
-    Tuple(Vec<Self>),
-    Slice(Box<[Self; 3]>),
-}
-
-impl Constant {
-    pub(crate) fn slice(bounds: [Self; 3]) -> Self {
-        Self::Slice(Box::new(bounds))
-    }
-
-    pub(crate) fn text(text: &str) -> Self {
-        Self::Text(
-            text.chars()
-                .flat_map(|c| u32::from(c).to_le_bytes())
-                .collect(),
-        )
-    }
-
-    /// A constant key contains only immutable literals and distinguishes Python types and float bits.
-    pub(crate) fn from_expr(value: &Expr) -> Option<Self> {
-        Self::read_expr::<true>(value)
-    }
-
-    /// Check whether the expression can supply a constant key without copying its value.
-    pub(crate) fn is_constant(value: &Expr) -> bool {
-        Self::read_expr::<false>(value).is_some()
-    }
-
-    fn read_expr<const OWNED: bool>(value: &Expr) -> Option<Self> {
-        // Recognition needs only the outer Option. Its successful value can be any constant.
-        fn retain<const OWNED: bool>(make: impl FnOnce() -> Constant) -> Constant {
-            if OWNED { make() } else { Constant::None }
-        }
-        Some(match &value.kind {
-            ExprKind::Builtin(Builtin::RegisteredLocation(..), args) => {
-                return Self::read_expr::<OWNED>(&args[0]);
-            }
-            ExprKind::Builtin(Builtin::RegisteredIndexConstant(key), _) => {
-                retain::<OWNED>(|| key.clone())
-            }
-            ExprKind::None => Constant::None,
-            ExprKind::Bool(b) => Constant::Bool(*b),
-            ExprKind::Int(n) => retain::<OWNED>(|| Constant::Int(n.clone())),
-            ExprKind::Float(n) => Constant::Float(n.to_bits()),
-            ExprKind::Bytes(b) => retain::<OWNED>(|| Constant::Bytes(b.clone())),
-            ExprKind::Str(text) => retain::<OWNED>(|| Constant::text(text)),
-            ExprKind::Builtin(Builtin::RegisteredString(points), _) => {
-                retain::<OWNED>(|| Constant::Text(points.clone()))
-            }
-            ExprKind::Builtin(Builtin::RegisteredComplex(r, i), _) => {
-                Constant::Complex(r.to_bits(), i.to_bits())
-            }
-            ExprKind::Builtin(Builtin::RegisteredEllipsis, _) => Constant::Ellipsis,
-            ExprKind::Tuple(items) => {
-                if !OWNED {
-                    return items.iter().all(Self::is_constant).then_some(Self::None);
-                }
-                Self::Tuple(items.iter().map(Self::from_expr).collect::<Option<_>>()?)
-            }
-            _ => return None,
-        })
-    }
-}
-
 /// Where a stable sort reads each comparison key.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SortKeys {
@@ -2050,8 +1335,8 @@ pub(crate) enum Builtin {
     /// An indeterminate operand during source checking. Its containing body retains
     /// the original representation failure and is ineligible for emission.
     Unrepresented,
-    /// A checked Python call in a discarded region still has an opaque result and effects.
-    UnrepresentedCall,
+    /// A starred source list in a native list display.
+    ListSpread,
     ByteArrayNew,
     ByteArrayAppend,
     ByteArrayExtend,
@@ -2252,7 +1537,6 @@ pub(crate) enum Builtin {
     LogRecord(LogRecordOperation),
     Formatter(FormatterOperation),
     Input,
-    ObjectCall(ObjectCall, usize, ruff_text_size::TextRange),
     InputSelectStdout,
     InputFinish,
     Chr,
@@ -2346,19 +1630,11 @@ pub(crate) enum Builtin {
     SortDetach,
     SortRestore,
     StringJoin,
-    /// The physical child consumes the written outer. A native consumer collects its items.
-    GeneratorInput {
-        range: ruff_text_size::TextRange,
-        acquire: IteratorOp,
-        slots: std::ops::Range<usize>,
-    },
     JoinBufferNew,
     JoinBufferAppend,
     JoinBufferFinish,
     /// Native field labels. The receiver and written values remain method operands.
-    StringFormat(RegisteredArguments),
-    /// Convert the field value before evaluating its nested format specification.
-    FormatConversion(char),
+    StringFormat(Vec<String>),
     /// Format an already converted value with its checked specification. The
     /// targets are native repr methods that displaying this value can call.
     FormatField(FieldFormat),
@@ -2596,98 +1872,6 @@ pub(crate) enum Builtin {
     SysGetFrameModuleName,
     SysGetRecursionLimit,
     SysContextAwareWarnings,
-    /// Native source metadata for a Python function or module, before its first statement.
-    FaultFrame {
-        file: String,
-        name: String,
-        line: u32,
-    },
-    FaultLine(u32),
-    /// Emit the ordered child suite bound at this index in a prepared control region.
-    RegisteredSuite(usize),
-    /// The owning checked statement or region supplies this deferred operand.
-    RegisteredInput(usize),
-    /// Evaluate each operand for its effects and release it before evaluating the next.
-    RegisteredDiscard,
-    /// Validate an annotated local without replacing the stored Python object.
-    RegisteredLocalScalar(&'static str),
-    /// Pass a completed interactive expression to the current sys.displayhook.
-    RegisteredDisplayHook,
-    /// The source position of this operand and its optional checked scalar type.
-    RegisteredLocation(
-        ruff_text_size::TextRange,
-        ruff_text_size::TextSize,
-        Option<Type>,
-    ),
-    /// Construct the native function at this physical definition site from its evaluated header.
-    RegisteredDefinition(DefinitionSite),
-    /// Evaluate packed bases in this generic header, then construct its prepared class namespace.
-    RegisteredClassNamespace(ruff_text_size::TextSize, PackedArguments),
-    /// Bind the prepared lambda at this site. An explicit lexical scope, when present,
-    /// precedes the default values in Python parameter order.
-    RegisteredLambda(ruff_text_size::TextSize, bool),
-    /// Evaluate the outer iterable after any explicit scope and acquire the child's cursor.
-    RegisteredGenerator(ruff_text_size::TextRange, bool, IteratorOp),
-    /// Construct a lazy alias whose value callable was checked at this declaration site.
-    RegisteredTypeAlias(ruff_text_size::TextSize),
-    RegisteredImport(NamespaceImport),
-    RegisteredSuspend(SuspendValue, ruff_text_size::TextRange),
-    /// Raise AssertionError at this site after evaluating its optional message.
-    RegisteredAssertionFailure {
-        statement: ruff_text_size::TextSize,
-        test: ruff_text_size::TextRange,
-    },
-    RegisteredNamespaceAnnotation(NamespaceAnnotation),
-    RegisteredAnnotationFormat,
-    /// The lazy provider's field metadata and its checked value operands share one order.
-    RegisteredAnnotations {
-        fields: Box<[AnnotationField]>,
-    },
-    /// Bind a runtime annotation string to its checked expression in the declaring module.
-    BindAnnotationExpression(usize),
-    /// Delete one current-scope binding, reporting a missing name at its source target.
-    RegisteredDeleteName(String, ruff_text_size::TextRange),
-    /// Resolve the code name in the live registered Python scope.
-    RegisteredName(ruff_python_ast::name::Name),
-    /// Apply Python's in-place protocol to the previously loaded target and the RHS.
-    RegisteredInPlace(&'static str),
-    /// Store evaluates the RHS before the receiver; in-place retains the receiver across the RHS.
-    RegisteredAttribute {
-        action: AttributeAction,
-        name: ruff_python_ast::Identifier,
-        range: ruff_text_size::TextRange,
-        hint: Option<Type>,
-    },
-    /// In source order, each pair consumes a key and value, and each unpack one mapping.
-    /// The registered frame owns these operands through dictionary construction.
-    /// A starred operand consumed by its enclosing registered list or tuple display.
-    RegisteredSpread,
-    /// Object and key operands, with the original subscript and end of its receiver.
-    RegisteredSubscript(ruff_text_size::TextRange, ruff_text_size::TextSize),
-    /// Two bounds represent a simple slice. A third operand is its explicit stride.
-    RegisteredSlice,
-    RegisteredIndexConstant(Constant),
-    RegisteredEllipsis,
-    RegisteredComplex(f64, f64),
-    /// Little-endian Python code points preserve non-scalar values and linked literal identity.
-    RegisteredString(Vec<u8>),
-    /// Construct a template from its literal strings tuple and its evaluated interpolations tuple.
-    RegisteredTemplate,
-    /// Capture the evaluated value and format spec without formatting the value.
-    RegisteredInterpolation {
-        expression: String,
-        conversion: Option<char>,
-    },
-    /// Acquire or adapt an iterator through its corresponding Python protocol.
-    RegisteredIter(IteratorOp),
-    /// Snapshot a sequence for ordered target stores, including the optional starred remainder.
-    RegisteredUnpack {
-        count: usize,
-        star: Option<usize>,
-        target: Option<ruff_text_size::TextRange>,
-    },
-    /// Allocate a child of the supplied Python namespace, declaring its private target names.
-    RegisteredNamespace(Vec<String>),
     GeneratorFrameEnter(String),
     GeneratorFrameLeave,
     SysSetRecursionLimit,
@@ -2779,7 +1963,7 @@ pub(crate) enum Builtin {
     Errno(ErrnoOperation),
     Fnmatch(FnmatchOperation),
     Patch(PatchOperation),
-    Process(ProcessOperation, ProcessSite),
+    Process(ProcessOperation, Option<FixedOrigin>),
     /// Zero reads, one truncates/writes; the frontend accepts literal modes only.
     TextOpen(u32),
     BinaryOpen(u32),
@@ -2943,53 +2127,8 @@ pub(crate) enum Builtin {
 }
 
 impl Builtin {
-    /// The defining frame passes the written iterable to this physical generator entry.
-    pub(crate) fn generator_site<'a>(
-        &self,
-        operands: &'a [Expr],
-    ) -> Option<(ruff_text_size::TextRange, bool, IteratorOp, &'a [Expr])> {
-        match self {
-            Self::RegisteredGenerator(range, scoped, acquire) => {
-                Some((*range, *scoped, *acquire, operands))
-            }
-            Self::GeneratorInput { range, acquire, .. } => {
-                let written = match operands {
-                    [outer, _native] => std::slice::from_ref(outer),
-                    _ => &[],
-                };
-                Some((*range, false, *acquire, written))
-            }
-            _ => None,
-        }
-    }
-
-    /// Omitted native defaults have no operand site in a Python call.
-    fn written_operands(&self, operands: &[Expr]) -> Option<usize> {
-        match self {
-            Self::Process(_, ProcessSite::Written(site)) => Some(site.written),
-            Self::Text(TextOperation::Split { written, .. }) => {
-                let count = usize::from((*written)?);
-                let [_, separator, limit] = operands else {
-                    return None;
-                };
-                match count {
-                    1 if !omitted(separator) => None,
-                    1 | 2
-                        if limit.ty == Type::Int
-                            && matches!(&limit.kind, ExprKind::Int(n) if n == "-1") =>
-                    {
-                        Some(count)
-                    }
-                    3 => Some(count),
-                    _ => None,
-                }
-            }
-            _ => Some(operands.len()),
-        }
-    }
-
     pub(crate) fn process(operation: ProcessOperation) -> Self {
-        Self::Process(operation, ProcessSite::Fixed(None))
+        Self::Process(operation, None)
     }
 
     /// Takes a private argument record, whose fields were bound at the source call.
@@ -3249,8 +2388,6 @@ pub(crate) enum TextOperation {
     },
     Split {
         reverse: bool,
-        /// Receiver and written arguments when they form a prefix of the native operands.
-        written: Option<u8>,
     },
     /// 0 strips both ends, 1 the leading end, and 2 the trailing end.
     Strip(u32),
@@ -3860,49 +2997,18 @@ pub(crate) struct ExceptHandler {
     pub body: Vec<Statement>,
 }
 
-/// The manager protocol and the context expression's traceback position.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ContextSite {
-    pub is_async: bool,
-    pub range: ruff_text_size::TextRange,
-    pub anchor: ruff_text_size::TextSize,
-}
-
-/// The enter result stays live through this protected assignment, before the suite.
-#[derive(Clone)]
-pub(crate) struct ContextBinding {
-    pub entered: usize,
-    pub body: Vec<Statement>,
-}
-
 #[derive(Clone)]
 pub(crate) enum ExceptionMatcher {
     /// A bare handler matches every pending exception.
     Any,
     /// An empty tuple matches none of the fixed builtin categories.
     Categories(Vec<u32>),
-    /// A fixed category whose written class can be looked up by the selected Python frame.
-    WrittenCategory(u32, ruff_text_size::TextRange, ruff_python_ast::name::Name),
-    /// Evaluate the Python class only when a pending exception reaches this handler.
-    Object(ruff_text_size::TextRange, Box<Expr>),
-    /// Split and detach a subgroup while leaving unmatched exceptions for the next arm.
-    Subgroup(ruff_text_size::TextRange, Box<Expr>),
-}
-
-/// The implicit await position and optional source statement to restore before each pull.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct AsyncPull {
-    pub(crate) range: ruff_text_size::TextRange,
-    pub(crate) header: Option<ruff_text_size::TextSize>,
 }
 
 /// Selects the pull ABI for a cursor created by the compiler.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum IterNextKind {
     Generic,
-    /// A Python row is unpacked at the written target after its cursor advances.
-    Pair(ruff_text_size::TextRange),
-    Async(AsyncPull),
     /// An owned field from a private single-byte split cursor.
     SplitField,
     String,
@@ -3938,14 +3044,6 @@ impl ItemOrder {
     }
 }
 
-/// A fixed-layout update has a checked arithmetic operation. A live Python item
-/// uses its in-place protocol, including the fallback to the binary operator.
-#[derive(Clone, Copy)]
-pub(crate) enum ItemUpdate {
-    Fixed(Binary),
-    Protocol(&'static str),
-}
-
 /// The bound on the number of items in a checked sequence pattern.
 pub(crate) struct PatternLength {
     pub(crate) required: usize,
@@ -3970,85 +3068,14 @@ pub(crate) fn pattern_length(items: usize, star: Option<usize>) -> Option<Patter
 }
 
 #[derive(Clone)]
-pub(crate) enum MatchTest {
-    Always,
-    Singleton(Option<bool>),
-    Equal(Expr),
-    Or(Vec<MatchTest>),
-    Capture(Box<MatchTest>, usize),
-    Sequence {
-        star: Option<usize>,
-        items: Vec<MatchTest>,
-    },
-    Mapping(Vec<(Expr, MatchTest)>, Option<usize>),
-    Class {
-        range: ruff_text_size::TextRange,
-        class: Expr,
-        positional: Vec<MatchTest>,
-        keywords: Vec<(String, MatchTest)>,
-    },
-}
-
-#[derive(Clone)]
-pub(crate) struct MatchPattern {
-    pub(crate) test: MatchTest,
-    pub(crate) names: Vec<String>,
-}
-
-#[derive(Clone)]
-pub(crate) struct MatchCase {
-    pub(crate) pattern: MatchPattern,
-    pub(crate) captures: Vec<usize>,
-    pub(crate) guard: Option<Expr>,
-    pub(crate) body: Vec<Statement>,
-}
-
-#[derive(Clone)]
 pub(crate) struct RaisedException {
     pub(crate) exception: Expr,
     pub(crate) cause: Option<Box<Expr>>,
     pub(crate) origin: Option<Box<FixedOrigin>>,
 }
 
-/// One field projection in a single checked source body.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct FieldUse {
-    pub slot: usize,
-    pub target: ruff_text_size::TextRange,
-}
-
-#[derive(Clone)]
-pub(crate) enum StoreField {
-    Native(usize),
-    Written(FieldUse, ruff_python_ast::Identifier),
-}
-
-impl StoreField {
-    pub(crate) fn slot(&self) -> usize {
-        match self {
-            Self::Native(slot) => *slot,
-            Self::Written(field, _) => field.slot,
-        }
-    }
-}
-
-/// A checked target binding and suite. The calling convention selects native
-/// indexing or Python iteration over the written iterable.
-#[derive(Clone)]
-pub(crate) struct ContainerFor {
-    pub(crate) iterable: Expr,
-    pub(crate) range: ruff_text_size::TextRange,
-    pub(crate) target: usize,
-    pub(crate) slots: [usize; 2],
-    pub(crate) body: Vec<Statement>,
-    /// The actual typed right-hand side returned by the target binder.
-    pub(crate) item: Box<Expr>,
-}
-
 #[derive(Clone)]
 pub(crate) enum Statement {
-    /// An original statement checkpoint and its optional call without a separate highlight.
-    Position(ruff_text_size::TextRange, Option<ruff_text_size::TextRange>),
     Assign(usize, Expr),
     /// Transfers an owned local to another local, resetting its source.
     Move(usize, usize),
@@ -4060,13 +3087,11 @@ pub(crate) enum Statement {
         clear: Vec<usize>,
     },
     SetItem(ItemOrder, Expr, Expr, Expr),
-    AugmentItem(Expr, Expr, ItemUpdate, Expr),
-    SetField(Expr, StoreField, Expr),
-    AugmentField(Expr, StoreField, Binary, Expr),
+    AugmentItem(Expr, Expr, Binary, Expr),
+    SetField(Expr, usize, Expr),
+    AugmentField(Expr, usize, Binary, Expr),
     Expr(Expr),
     If(Expr, Vec<Statement>, Vec<Statement>),
-    /// The evaluated subject survives failed guards, with captures bound before the guard.
-    Match(Expr, Vec<MatchCase>),
     /// The final suite runs only on condition failure or iterator exhaustion.
     While(Expr, Vec<Statement>, Vec<Statement>),
     For {
@@ -4078,8 +3103,6 @@ pub(crate) enum Statement {
         body: Vec<Statement>,
         orelse: Vec<Statement>,
     },
-    /// A source for-loop whose frame has not yet selected its cursor.
-    ContainerFor(ContainerFor),
     /// Transfers iterator results into owned output locals only on success.
     /// `ready` is always written; exhausted cursors preserve both output locals.
     IterNext {
@@ -4090,18 +3113,10 @@ pub(crate) enum Statement {
         ready: usize,
     },
     Return(Expr),
-    /// Written loop jumps checkpoint their source before unwinding. Synthesized breaks have no site.
-    Break(Option<ruff_text_size::TextRange>),
-    Continue(ruff_text_size::TextRange),
+    Break,
+    Continue,
     /// A compiler-owned iterator reached its end; unlike break, this runs else.
     Exhaust,
-    /// A successfully acquired exit protects the target binding and suite.
-    With {
-        manager: Expr,
-        site: ContextSite,
-        binding: Option<ContextBinding>,
-        body: Vec<Statement>,
-    },
     /// Handlers protect only `body`; `finalbody` runs for every exit reason.
     Try {
         body: Vec<Statement>,
@@ -4111,41 +3126,6 @@ pub(crate) enum Statement {
     },
     /// None re-raises the dynamically active exception, including across calls.
     Raise(Option<RaisedException>),
-}
-
-// Visit value patterns in source order with either a shared or a mutable borrow.
-macro_rules! pattern_expressions {
-    ($test:expr, $visit:expr) => {{
-        let mut pending = vec![$test];
-        while let Some(test) = pending.pop() {
-            match test {
-                MatchTest::Equal(value) => ($visit)(value),
-                MatchTest::Or(tests) | MatchTest::Sequence { items: tests, .. } => {
-                    pending.extend(tests.into_iter().rev())
-                }
-                MatchTest::Capture(inner, _) => pending.push(inner),
-                MatchTest::Mapping(items, _) => {
-                    let mut children = Vec::with_capacity(items.len());
-                    for (key, child) in items {
-                        ($visit)(key);
-                        children.push(child);
-                    }
-                    pending.extend(children.into_iter().rev());
-                }
-                MatchTest::Class {
-                    class,
-                    positional,
-                    keywords,
-                    ..
-                } => {
-                    ($visit)(class);
-                    pending.extend(keywords.into_iter().rev().map(|(_, test)| test));
-                    pending.extend(positional.into_iter().rev());
-                }
-                MatchTest::Always | MatchTest::Singleton(_) => {}
-            }
-        }
-    }};
 }
 
 // Match ergonomics preserve the borrow of each operand and suite for inspection or rewriting.
@@ -4171,40 +3151,7 @@ macro_rules! statement_children {
                 ($expression)(a);
                 ($expression)(b);
             }
-            Statement::With {
-                manager,
-                binding,
-                body,
-                ..
-            } => {
-                ($expression)(manager);
-                if let Some(ContextBinding { body, .. }) = binding {
-                    ($suite)(body);
-                }
-                ($suite)(body);
-            }
             Statement::Scope { body, .. } => ($suite)(body),
-            Statement::Match(subject, cases) => {
-                ($expression)(subject);
-                for MatchCase {
-                    pattern,
-                    guard,
-                    body,
-                    ..
-                } in cases
-                {
-                    let MatchPattern { test, .. } = pattern;
-                    pattern_expressions!(test, $expression);
-                    if let Some(guard) = guard {
-                        ($expression)(guard);
-                    }
-                    ($suite)(body);
-                }
-            }
-            Statement::ContainerFor(ContainerFor { iterable, body, .. }) => {
-                ($expression)(iterable);
-                ($suite)(body);
-            }
             Statement::If(test, yes, no) | Statement::While(test, yes, no) => {
                 ($expression)(test);
                 ($suite)(yes);
@@ -4226,12 +3173,7 @@ macro_rules! statement_children {
                 finalbody,
             } => {
                 ($suite)(body);
-                for ExceptHandler { matcher, body, .. } in handlers {
-                    if let ExceptionMatcher::Object(_, class)
-                    | ExceptionMatcher::Subgroup(_, class) = matcher
-                    {
-                        ($expression)(class);
-                    }
+                for ExceptHandler { body, .. } in handlers {
                     ($suite)(body);
                 }
                 ($suite)(orelse);
@@ -4245,13 +3187,12 @@ macro_rules! statement_children {
                     ($expression)(cause);
                 }
             }
-            Statement::Position(..)
-            | Statement::Move(..)
+            Statement::Move(..)
             | Statement::Clear(_)
             | Statement::Raise(None)
             | Statement::IterNext { .. }
-            | Statement::Break(_)
-            | Statement::Continue(_)
+            | Statement::Break
+            | Statement::Continue
             | Statement::Exhaust => {}
         }
     };
@@ -4259,7 +3200,7 @@ macro_rules! statement_children {
 
 impl Statement {
     pub(crate) fn set_field(receiver: Expr, slot: usize, value: Expr) -> Self {
-        Self::SetField(receiver, StoreField::Native(slot), value)
+        Self::SetField(receiver, slot, value)
     }
 
     /// Returns the arms taken when the tested local is true and false, respectively.
@@ -4303,12 +3244,6 @@ impl Statement {
         }))
     }
 
-    /// Visit immediate operands, including the subject, value patterns and guards of a match.
-    pub(crate) fn operands<'a>(&'a self, visit: impl FnMut(&'a Expr)) {
-        let mut visit = visit;
-        statement_children!(self, &mut visit, |_| {});
-    }
-
     /// Visits nested suites in source order, excluding suites owned by expressions.
     pub(crate) fn suites<'a>(&'a self, mut visit: impl FnMut(&'a [Statement])) {
         statement_children!(self, |_| {}, visit);
@@ -4320,38 +3255,12 @@ pub(crate) enum Node<'a> {
     Expression(&'a Expr),
 }
 
-impl Node<'_> {
-    /// The coroutine writer consumes the tuple's fields without emitting the tuple itself.
-    pub(crate) fn has_fixed_site_in(&self, parent: Option<&Expr>) -> bool {
-        self.has_fixed_site() && !parent.is_some_and(|expr| expr.coroutine_arguments().is_some())
-    }
-
-    /// A Python handle already represents both a present value and None. A native
-    /// optional tag around the written operand has no source position of its own.
-    pub(crate) fn has_fixed_site(&self) -> bool {
-        match self {
-            Self::Expression(expr) => match &expr.kind {
-                ExprKind::Present(_) => false,
-                ExprKind::Absent(value) => value.ty != Type::None,
-                _ => true,
-            },
-            Self::Statement(_) => true,
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum NodeOperands {
-    Native,
-    Source,
-}
-
 /// Visits every IR node together with its immediate containing expression, when present.
 pub(crate) fn walk_nodes<'a>(
     body: &'a [Statement],
     visit: &mut impl FnMut(Node<'a>, Option<&'a Expr>),
 ) {
-    all_nodes(body, NodeOperands::Native, &mut |node, parent| {
+    all_nodes(body, &mut |node, parent| {
         visit(node, parent);
         true
     });
@@ -4360,7 +3269,6 @@ pub(crate) fn walk_nodes<'a>(
 /// Visit a suite until its caller rejects an operation.
 pub(crate) fn all_nodes<'a>(
     body: &'a [Statement],
-    operands: NodeOperands,
     visit: &mut impl FnMut(Node<'a>, Option<&'a Expr>) -> bool,
 ) -> bool {
     for statement in body {
@@ -4370,8 +3278,8 @@ pub(crate) fn all_nodes<'a>(
         let mut complete = true;
         statement_children!(
             statement,
-            |value| { complete = complete && all_operand_nodes(value, None, operands, visit) },
-            |suite| { complete = complete && all_nodes(suite, operands, visit) }
+            |value| { complete = complete && all_operand_nodes(value, None, visit) },
+            |suite| { complete = complete && all_nodes(suite, visit) }
         );
         if !complete {
             return false;
@@ -4384,27 +3292,17 @@ pub(crate) fn all_nodes<'a>(
 pub(crate) fn all_operand_nodes<'a>(
     expression: &'a Expr,
     parent: Option<&'a Expr>,
-    operands: NodeOperands,
     visit: &mut impl FnMut(Node<'a>, Option<&'a Expr>) -> bool,
 ) -> bool {
     if !visit(Node::Expression(expression), parent) {
         return false;
     }
     if let ExprKind::Scope { body, value, .. } = &expression.kind {
-        all_nodes(body, operands, visit)
-            && all_operand_nodes(value, Some(expression), operands, visit)
-    } else if operands == NodeOperands::Source
-        && let ExprKind::Builtin(op, args) = &expression.kind
-        && let Some((_, scoped, _, written)) = op.generator_site(args)
-    {
-        generator_operands(scoped, written).is_ok()
-            && written
-                .iter()
-                .all(|child| all_operand_nodes(child, Some(expression), operands, visit))
+        all_nodes(body, visit) && all_operand_nodes(value, Some(expression), visit)
     } else {
         let mut complete = true;
         children(expression, |child| {
-            complete = complete && all_operand_nodes(child, Some(expression), operands, visit);
+            complete = complete && all_operand_nodes(child, Some(expression), visit);
         });
         complete
     }
@@ -4421,12 +3319,10 @@ pub(crate) fn walk_statements<'a>(body: &'a [Statement], visit: &mut impl FnMut(
 
 /// Includes loops in eager expression scopes when deciding whether a suite can be cloned.
 pub(crate) fn contains_loop(body: &[Statement]) -> bool {
-    let loop_free = all_nodes(body, NodeOperands::Native, &mut |node, _| {
+    let loop_free = all_nodes(body, &mut |node, _| {
         !matches!(
             node,
-            Node::Statement(
-                Statement::For { .. } | Statement::While(..) | Statement::ContainerFor(_)
-            )
+            Node::Statement(Statement::For { .. } | Statement::While(..))
         )
     });
     !loop_free
@@ -4437,7 +3333,7 @@ pub(crate) fn walk_operand_nodes<'a>(
     value: &'a Expr,
     visit: &mut impl FnMut(Node<'a>, Option<&'a Expr>),
 ) {
-    all_operand_nodes(value, None, NodeOperands::Native, &mut |node, parent| {
+    all_operand_nodes(value, None, &mut |node, parent| {
         visit(node, parent);
         true
     });
@@ -4719,10 +3615,6 @@ fn node_writes(node: Node<'_>, visit: &mut impl FnMut(usize, Option<&Expr>)) {
                         visit(slot, None);
                     }
                 }
-                ExprKind::Builtin(Builtin::GeneratorInput { slots, .. }, inputs) => {
-                    visit(slots.start, inputs.first());
-                    visit(slots.start, None);
-                }
                 ExprKind::Bind(slot, _) => visit(*slot, None),
                 ExprKind::BooleanValue(_, left, _, Some(predicate)) => {
                     visit(predicate.receiver, Some(left));
@@ -4736,17 +3628,6 @@ fn node_writes(node: Node<'_>, visit: &mut impl FnMut(usize, Option<&Expr>)) {
     };
     match statement {
         Statement::Assign(slot, value) => visit(*slot, Some(value)),
-        Statement::ContainerFor(input) => {
-            visit(input.target, None);
-            for slot in input.slots {
-                visit(slot, None);
-            }
-        }
-        Statement::Match(_, cases) => {
-            for &slot in cases.iter().flat_map(|case| &case.captures) {
-                visit(slot, None);
-            }
-        }
         Statement::Clear(slot) => visit(*slot, None),
         Statement::Move(target, source) => {
             visit(*target, None);
@@ -4757,10 +3638,6 @@ fn node_writes(node: Node<'_>, visit: &mut impl FnMut(usize, Option<&Expr>)) {
                 visit(slot, None);
             }
         }
-        Statement::With {
-            binding: Some(binding),
-            ..
-        } => visit(binding.entered, None),
         Statement::For {
             target,
             cursor,
@@ -4807,13 +3684,8 @@ macro_rules! expression_children {
                     $visit(value);
                 }
             }
-            ExprKind::Builtin(op, values) => {
-                let written = op.written_operands(values).unwrap_or(values.len());
-                for value in values.into_iter().take(written) {
-                    $visit(value);
-                }
-            }
-            ExprKind::List(values)
+            ExprKind::Builtin(_, values)
+            | ExprKind::List(values)
             | ExprKind::Set { values, .. }
             | ExprKind::Tuple(values)
             | ExprKind::Compare(values, _)
@@ -4834,14 +3706,8 @@ macro_rules! expression_children {
             }
             ExprKind::Invoke {
                 callable,
-                args: CallArgs { site, values, .. },
+                args: CallArgs { values, .. },
             } => {
-                if let CallSite::Python(InvokeSite {
-                    scope: Some(scope), ..
-                }) = site
-                {
-                    $visit(scope);
-                }
                 $visit(callable);
                 for value in values {
                     $visit(value);

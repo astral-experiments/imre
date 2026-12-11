@@ -78,41 +78,6 @@ getter!(imre_os_geteuid, geteuid, libc::uid_t);
 getter!(imre_os_getgid, getgid, libc::gid_t);
 getter!(imre_os_getegid, getegid, libc::gid_t);
 
-/// Read the supplementary groups of the current process, preserving the kernel's order.
-pub(crate) fn getgroups() -> Result<Vec<Int>> {
-    // SAFETY: a zero-sized query accepts a null buffer.
-    let count = checked(unsafe { libc::getgroups(0, std::ptr::null_mut()) })?;
-    if count == 0 {
-        return Ok(Vec::new());
-    }
-    let mut groups = Vec::new();
-    groups
-        .try_reserve_exact(count as usize)
-        .map_err(|_| Error::memory_error())?;
-    groups.resize(count as usize, 0);
-    // SAFETY: the kernel can fill at most count gid_t entries in the live buffer.
-    let filled = checked(unsafe { libc::getgroups(count, groups.as_mut_ptr()) })?;
-    Ok(groups
-        .into_iter()
-        .take(filled as usize)
-        .map(|gid| result_id(gid as u64, libc::gid_t::MAX as u64))
-        .collect())
-}
-
-pub(crate) fn max_groups() -> usize {
-    unsafe extern "C" {
-        fn imre_platform_max_groups() -> usize;
-    }
-    // SAFETY: this function returns the limit from the target's C headers.
-    unsafe { imre_platform_max_groups() }
-}
-
-pub(crate) fn setgroups(groups: &[libc::gid_t]) -> Result<()> {
-    // SAFETY: groups provides the requested number of contiguous gid_t values.
-    checked(unsafe { libc::setgroups(groups.len() as _, groups.as_ptr()) })?;
-    Ok(())
-}
-
 macro_rules! setter {
     ($name:ident, $sys:ident, $id:ty, $($arg:ident),+) => {
         pub(crate) fn $sys($($arg: $id),+) -> Result<()> {
@@ -133,9 +98,6 @@ setter!(imre_os_setgid, setgid, libc::gid_t, id);
 setter!(imre_os_setegid, setegid, libc::gid_t, id);
 setter!(imre_os_setreuid, setreuid, libc::uid_t, real, effective);
 setter!(imre_os_setregid, setregid, libc::gid_t, real, effective);
-
-#[cfg(target_os = "linux")]
-pub(crate) use saved::{getresgid, getresuid, setresgid, setresuid};
 
 #[cfg(target_os = "linux")]
 mod saved {

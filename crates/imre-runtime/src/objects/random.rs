@@ -21,14 +21,6 @@ pub(crate) struct Generator {
 }
 
 impl Generator {
-    /// A newly allocated Random has zeroed state until its initializer seeds it.
-    pub(crate) fn unseeded() -> Self {
-        Self {
-            state: [0; N],
-            index: 0,
-        }
-    }
-
     fn from_key(key: &[u32]) -> Self {
         let key = if key.is_empty() { &[0] } else { key };
         let mut state = [0u32; N];
@@ -182,14 +174,6 @@ pub(crate) fn random_below(stop: &BigUint) -> Result<BigUint> {
 }
 
 static STATE: OnceLock<Mutex<Generator>> = OnceLock::new();
-
-/// Reseed the module generator in a fork child if it was used in the parent.
-#[cfg(target_os = "linux")]
-pub(crate) fn reseed_after_fork() {
-    if STATE.get().is_some() {
-        imre_random_seed_none();
-    }
-}
 
 fn shared() -> MutexGuard<'static, Generator> {
     STATE

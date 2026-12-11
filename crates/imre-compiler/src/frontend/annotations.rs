@@ -172,7 +172,7 @@ impl Checker<'_> {
         ) {
             ([arg], []) if !matches!(arg, ast::Expr::Starred(_)) => arg,
             ([], [kw]) if kw.arg.as_deref() == Some("value") => &kw.value,
-            _ => return Err(self.object_runtime_export("annotationlib.type_repr", call)),
+            _ => return Err(self.unsupported_builtin("annotationlib.type_repr", call)),
         };
         // Function names include the defining module; the spelling at the import site is irrelevant.
         if let Some(Binding::Definition(id)) = self.resolve(arg) {

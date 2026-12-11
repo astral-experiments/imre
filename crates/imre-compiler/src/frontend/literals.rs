@@ -11,36 +11,28 @@ pub(super) fn unsigned_scalar(
     if let ast::LiteralExpressionRef::StringLiteral(string) = literal {
         check_string(string, source)?;
     }
-    let kind = scalar(literal, None);
+    let Some(kind) = scalar(literal) else {
+        return Ok(None);
+    };
     Ok(kind.scalar_literal_type().map(|ty| Expr { ty, kind }))
 }
 
-pub(super) fn scalar(
-    literal: ast::LiteralExpressionRef<'_>,
-    registered: Option<RegisteredSource<'_>>,
-) -> ExprKind {
+pub(super) fn scalar(literal: ast::LiteralExpressionRef<'_>) -> Option<ExprKind> {
     use ast::LiteralExpressionRef as Literal;
-    match literal {
-        Literal::NumberLiteral(number) => number_literal(&number.value, false),
+    Some(match literal {
+        Literal::NumberLiteral(number) => number_literal(&number.value, false)?,
         Literal::BooleanLiteral(value) => ExprKind::Bool(value.value),
         Literal::StringLiteral(value) => {
-            if let Some(source) = registered
-                && !source.replacements.is_empty()
-            {
-                return source
-                    .string(value.value.iter().map(FStringLiteral::Adjacent))
-                    .kind;
-            }
             ExprKind::Str(value.value.iter().map(|part| part.as_str()).collect())
         }
         Literal::BytesLiteral(value) => ExprKind::Bytes(value.value.bytes().collect()),
         Literal::NoneLiteral(_) => ExprKind::None,
-        Literal::EllipsisLiteral(_) => ExprKind::Builtin(Builtin::RegisteredEllipsis, vec![]),
-    }
+        Literal::EllipsisLiteral(_) => return None,
+    })
 }
 
-fn number_literal(number: &ast::Number, minus: bool) -> ExprKind {
-    match number {
+fn number_literal(number: &ast::Number, minus: bool) -> Option<ExprKind> {
+    Some(match number {
         ast::Number::Int(n) => {
             let mut text = n.to_string();
             if minus && text != "0" {
@@ -49,15 +41,8 @@ fn number_literal(number: &ast::Number, minus: bool) -> ExprKind {
             ExprKind::Int(text)
         }
         ast::Number::Float(n) => ExprKind::Float(if minus { -*n } else { *n }),
-        ast::Number::Complex { real, imag } => {
-            let (real, imag) = if minus {
-                (-*real, -*imag)
-            } else {
-                (*real, *imag)
-            };
-            ExprKind::Builtin(Builtin::RegisteredComplex(real, imag), vec![])
-        }
-    }
+        ast::Number::Complex { .. } => return None,
+    })
 }
 
 /// A literal sign cannot dispatch to a Python override.
@@ -70,11 +55,14 @@ pub(super) fn signed_number(node: &ast::Expr, accepts: impl FnOnce(Type) -> bool
     let ty = match literal.value {
         ast::Number::Int(_) => Type::Int,
         ast::Number::Float(_) => Type::Float,
-        ast::Number::Complex { .. } => Type::PythonObject,
+        ast::Number::Complex { .. } => Type::Unrepresented,
     };
-    accepts(ty).then(|| Expr {
+    if !accepts(ty) {
+        return None;
+    }
+    Some(Expr {
         ty,
-        kind: number_literal(&literal.value, unary.op == ast::UnaryOp::USub),
+        kind: number_literal(&literal.value, unary.op == ast::UnaryOp::USub)?,
     })
 }
 

@@ -1,18 +1,13 @@
 //! Parse Python's command-string boundary before handing the body to the native compiler.
 
 use std::env;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 use imre_compiler::{CommandFlags, PythonCommand};
 
 pub(super) enum Invocation {
     Command(PythonCommand),
-    Module {
-        name: String,
-        flags: CommandFlags,
-        executable: String,
-    },
     Script {
         path: PathBuf,
         flags: CommandFlags,
@@ -20,28 +15,8 @@ pub(super) enum Invocation {
     },
 }
 
-pub(super) enum ParseError {
-    Usage(String),
-    ContextWarnings(&'static str),
-    FatalStartup(&'static str),
-    FatalCore(&'static str),
-}
-
-impl From<String> for ParseError {
-    fn from(message: String) -> Self {
-        Self::Usage(message)
-    }
-}
-
-impl From<&str> for ParseError {
-    fn from(message: &str) -> Self {
-        Self::Usage(message.into())
-    }
-}
-
 enum Input {
     Command(String),
-    Module(String),
     Script(PathBuf),
 }
 
@@ -49,8 +24,7 @@ enum Input {
 pub(super) fn parse(
     first: OsString,
     args: &mut impl Iterator<Item = OsString>,
-) -> Result<(Invocation, Vec<String>), ParseError> {
-    let mut include_modules = Vec::new();
+) -> Result<Invocation, String> {
     let mut args = std::iter::once(first).chain(args);
     let mut isolated = false;
     let mut safe_path = false;
@@ -58,22 +32,29 @@ pub(super) fn parse(
     let mut no_user_site = false;
     let mut ignore_environment = false;
     let mut context_option = None;
+    let mut frozen_option = None;
     let mut warn_default_encoding = false;
     let mut optimize: i32 = 0;
     let mut dont_write_bytecode = false;
     let mut unbuffered = false;
     let mut utf8 = None;
     let mut warnoptions = Vec::new();
-    let mut xoptions = Vec::new();
-    let mut faulthandler = false;
     let input = 'options: loop {
-        let arg = args.next().ok_or("expected -c and a command string")?;
+        let arg = args.next().ok_or("expected a script or -c CODE")?;
         if arg == "--include-module" {
-            include_modules.push(operand("", &mut args, "--include-module")?);
-            continue;
+            return Err(super::cli::DYNAMIC_IMPORT.into());
+        }
+        if arg == "-" {
+            return Err("Imre cannot compile standard input. Pass a script or -c CODE.".into());
         }
         if arg == "--" {
             break Input::Script(args.next().ok_or("expected a script after --")?.into());
+        }
+        if arg.as_encoded_bytes().starts_with(b"--") {
+            return Err(format!(
+                "unknown interpreter option: {}. See imre --help.",
+                arg.display()
+            ));
         }
         if !arg.as_encoded_bytes().starts_with(b"-") {
             break Input::Script(arg.into());
@@ -97,7 +78,7 @@ pub(super) fn parse(
                 'B' => dont_write_bytecode = true,
                 'u' => unbuffered = true,
                 'c' => break 'options Input::Command(operand(flags.as_str(), &mut args, "-c")?),
-                'm' => break 'options Input::Module(operand(flags.as_str(), &mut args, "-m")?),
+                'm' => return Err(super::cli::MODULE_LAUNCH.into()),
                 'W' => {
                     warnoptions.push(operand(flags.as_str(), &mut args, "-W")?);
                     break;
@@ -105,28 +86,40 @@ pub(super) fn parse(
                 'X' => {
                     let option = operand(flags.as_str(), &mut args, "-X")?;
                     match option.split_once('=').unwrap_or((&option, "")) {
-                        ("faulthandler", _) => faulthandler = true,
-                        ("tracemalloc" | "frozen_modules", _) => {}
-                        ("cpu_count", _) if cfg!(target_os = "linux") => {}
-                        ("context_aware_warnings", _) => {
-                            context_option.get_or_insert_with(|| option.clone());
+                        ("frozen_modules", value) => {
+                            frozen_option = Some(frozen_modules(value)?);
+                        }
+                        ("context_aware_warnings", value) => {
+                            let enabled = match value {
+                                "0" => false,
+                                "1" => true,
+                                _ => return Err("-X context_aware_warnings expects 0 or 1".into()),
+                            };
+                            context_option.get_or_insert(enabled);
                         }
                         ("warn_default_encoding", _) => warn_default_encoding = true,
                         ("utf8", _) => {
                             let value = match option.as_str() {
                                 "utf8" | "utf8=1" => true,
                                 "utf8=0" => false,
-                                _ => return Err(format!("unsupported -X option: {option}").into()),
+                                _ => {
+                                    return Err(format!(
+                                        "unsupported -X option: {option}. See imre --help."
+                                    ));
+                                }
                             };
                             // CPython's preconfiguration uses the first matching -X option.
                             utf8.get_or_insert(value);
                         }
-                        _ => return Err(format!("unsupported -X option: {option}").into()),
+                        _ => {
+                            return Err(format!(
+                                "unsupported -X option: {option}. See imre --help."
+                            ));
+                        }
                     }
-                    xoptions.push(option);
                     break;
                 }
-                _ => return Err(format!("unknown interpreter option: -{flag}").into()),
+                _ => return Err(format!("unknown interpreter option: -{flag}")),
             }
         }
     };
@@ -161,87 +154,40 @@ pub(super) fn parse(
                     .unwrap_or(1)
             })
     };
-    let tracemalloc = trace_depth(&xoptions, ignore_environment).map_err(|error| {
-        #[cfg(unix)]
-        if !ignore_environment && let Err(message) = imre_ast::startup::environment_hash_seed() {
-            return ParseError::FatalStartup(message);
-        }
-        error
-    })?;
-    // A launcher error must preserve the priority of settings validated earlier by CPython.
-    let startup_error = |error| {
-        #[cfg(target_os = "linux")]
-        if !ignore_environment {
-            if let Err(message) = imre_ast::startup::environment_hash_seed() {
-                return ParseError::FatalStartup(message);
-            }
-            if let Err(message) = imre_ast::startup::environment_digit_limit() {
-                return ParseError::FatalStartup(message);
-            }
-        }
-        error
-    };
-    // CPython validates the environment even when a command-line option overrides it.
-    #[cfg(target_os = "linux")]
-    let cpu_count = {
-        let invalid =
-            || startup_error(ParseError::FatalStartup(imre_ast::startup::CPU_COUNT_ERROR));
-        let mut cpu_count = if ignore_environment {
-            0
-        } else {
-            imre_ast::startup::environment_cpu_count().ok_or_else(invalid)?
-        };
-        if let Some(option) = xoptions
-            .iter()
-            .find(|s| s.split('=').next() == Some("cpu_count"))
-        {
-            let value = option.strip_prefix("cpu_count=").ok_or_else(invalid)?;
-            cpu_count = if value.is_ascii() {
-                imre_ast::startup::parse_cpu_count(OsStr::new(value))
-            } else {
-                linux_numeric_option(value, ignore_environment)
-                    .and_then(|s| s.parse::<i32>().ok())
-                    .filter(|n| *n > 0)
-            }
-            .ok_or_else(invalid)?;
-        }
-        cpu_count
-    };
-    #[cfg(not(target_os = "linux"))]
-    let cpu_count = 0;
-    let mut context_aware_warnings = false;
     if !ignore_environment
-        && let Some(value) = env::var_os("PYTHON_CONTEXT_AWARE_WARNINGS").filter(|s| !s.is_empty())
+        && env::var_os("PYTHONTRACEMALLOC").is_some_and(|s| !s.is_empty() && s != "0")
     {
-        context_aware_warnings =
-            imre_ast::startup::parse_context_flag(&value).ok_or_else(|| {
-                startup_error(ParseError::ContextWarnings(
-                    "PYTHON_CONTEXT_AWARE_WARNINGS=N: N is missing or invalid",
-                ))
-            })?;
+        return Err(
+            "native-only Imre cannot trace Python allocations. Unset PYTHONTRACEMALLOC or use -E."
+                .into(),
+        );
     }
-    if let Some(option) = context_option {
-        context_aware_warnings = option
-            .strip_prefix("context_aware_warnings=")
-            .and_then(|s| context_option_value(s, ignore_environment))
-            .ok_or_else(|| {
-                startup_error(ParseError::ContextWarnings(
-                    "-X context_aware_warnings=n: n is missing or invalid",
-                ))
-            })?;
+    let mut context_aware_warnings = false;
+    if !ignore_environment && let Some(value) = env::var_os("PYTHON_CONTEXT_AWARE_WARNINGS") {
+        context_aware_warnings = imre_ast::startup::parse_context_flag(&value)
+            .ok_or("PYTHON_CONTEXT_AWARE_WARNINGS must be 0 or 1")?;
+    }
+    let mut frozen = true;
+    if !ignore_environment && let Some(value) = env::var_os("PYTHON_FROZEN_MODULES") {
+        frozen = frozen_modules(
+            value
+                .to_str()
+                .ok_or("PYTHON_FROZEN_MODULES must be UTF-8")?,
+        )?;
     }
     let env_present =
         |key| !ignore_environment && env::var_os(key).is_some_and(|value| !value.is_empty());
-    let frozen_modules = frozen_modules(&xoptions, ignore_environment).map_err(startup_error)?;
-    let tracemalloc = u16::try_from(tracemalloc).map_err(|_| startup_error(ParseError::FatalCore(
-        "Fatal Python error: init_interp_main: can't start tracemalloc\nPython runtime state: core initialized\nValueError: the number of frames must be in range [1; 65535]\n",
-    )))?;
+    if env_present("PYTHONFAULTHANDLER") {
+        return Err(
+            "native-only Imre has no Python fault handler. Unset PYTHONFAULTHANDLER or use -E."
+                .into(),
+        );
+    }
     let flags = CommandFlags {
         isolated,
         ignore_environment,
-        context_aware_warnings,
-        frozen_modules,
-        cpu_count,
+        context_aware_warnings: context_option.unwrap_or(context_aware_warnings),
+        frozen_modules: frozen_option.unwrap_or(frozen),
         optimize: optimize.max(env_flag("PYTHONOPTIMIZE")),
         safe_path: safe_path || isolated || env_present("PYTHONSAFEPATH"),
         no_user_site: no_user_site || isolated || env_flag("PYTHONNOUSERSITE") != 0,
@@ -252,9 +198,6 @@ pub(super) fn parse(
         warn_default_encoding: warn_default_encoding || env_present("PYTHONWARNDEFAULTENCODING"),
         has_warning_options: !warnoptions.is_empty() || env_present("PYTHONWARNINGS"),
         warnoptions,
-        xoptions,
-        faulthandler: faulthandler || env_present("PYTHONFAULTHANDLER"),
-        tracemalloc,
     };
     let executable = env::current_exe().map_err(|e| e.to_string())?;
     let executable = venv_launcher(&executable)
@@ -268,18 +211,13 @@ pub(super) fn parse(
             flags,
             executable,
         }),
-        Input::Module(name) => Invocation::Module {
-            name,
-            flags,
-            executable,
-        },
         Input::Script(path) => Invocation::Script {
             path,
             flags,
             executable,
         },
     };
-    Ok((invocation, include_modules))
+    Ok(invocation)
 }
 
 /// Retain the invocation path when a virtual environment symlinks the public launcher.
@@ -316,136 +254,12 @@ fn executable_file(path: &std::path::Path) -> bool {
     })
 }
 
-/// CPython parses -X operands as wide characters, unlike its byte environment.
-fn context_option_value(value: &str, ignore_environment: bool) -> Option<bool> {
-    #[cfg(target_os = "linux")]
-    if !value.is_ascii() {
-        return linux_numeric_option(value, ignore_environment)
-            .and_then(|s| imre_ast::startup::parse_context_flag(OsStr::new(s)));
+fn frozen_modules(value: &str) -> Result<bool, String> {
+    match value {
+        "on" | "" => Ok(true),
+        "off" => Ok(false),
+        _ => Err("-X frozen_modules and PYTHON_FROZEN_MODULES expect on or off".into()),
     }
-    #[cfg(not(target_os = "linux"))]
-    let _ = ignore_environment;
-    imre_ast::startup::parse_context_flag(OsStr::new(value))
-}
-
-#[cfg(target_os = "linux")]
-fn linux_numeric_option(value: &str, ignore_environment: bool) -> Option<&str> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-
-    unsafe extern "C" {
-        fn iswspace_l(wc: libc::c_uint, locale: libc::locale_t) -> libc::c_int;
-    }
-
-    // Read LC_CTYPE without changing the process or another compiler thread's locale.
-    let name = ["LC_ALL", "LC_CTYPE", "LANG"]
-        .into_iter()
-        .find_map(|key| env::var_os(key).filter(|v| !v.is_empty()))
-        .unwrap_or_else(|| "C".into());
-    let cname = CString::new(name.as_bytes()).ok()?;
-    let open = |name: &std::ffi::CStr| {
-        // SAFETY: the name is NUL terminated and a null base creates a new locale.
-        unsafe { libc::newlocale(libc::LC_CTYPE_MASK, name.as_ptr(), std::ptr::null_mut()) }
-    };
-    let mut locale = open(&cname);
-    if (locale.is_null() || name == "C" || name == "POSIX")
-        && env::var_os("LC_ALL").is_none_or(|v| v.is_empty())
-        && (ignore_environment
-            || env::var_os("PYTHONCOERCECLOCALE").as_deref() != Some(OsStr::new("0")))
-        && let Some(coerced) = [c"C.UTF-8", c"C.utf8", c"UTF-8"]
-            .into_iter()
-            .map(open)
-            .find(|loc| !loc.is_null())
-    {
-        if !locale.is_null() {
-            // SAFETY: open returned this owned locale, which is no longer needed.
-            unsafe { libc::freelocale(locale) };
-        }
-        locale = coerced;
-    }
-    if locale.is_null() {
-        return None;
-    }
-    // SAFETY: Linux wint_t represents a Unicode scalar and the locale stays live throughout.
-    let rest = value.trim_start_matches(|c: char| unsafe { iswspace_l(c as u32, locale) != 0 });
-    // SAFETY: this call owns the non-null locale, and the trim above has finished using it.
-    unsafe { libc::freelocale(locale) };
-    (!rest.is_empty()).then_some(rest)
-}
-
-/// CPython reads the first command-line value before initializing the interpreter, then
-/// configures imports again from sys._xoptions, which retains the last value.
-fn frozen_modules(xoptions: &[String], ignore_environment: bool) -> Result<bool, ParseError> {
-    let parse = |s: &str| match s {
-        "on" | "" => Some(true),
-        "off" => Some(false),
-        _ => None,
-    };
-    let mut enabled = true;
-    if !ignore_environment
-        && let Some(value) = env::var_os("PYTHON_FROZEN_MODULES").filter(|s| !s.is_empty())
-    {
-        enabled = value.to_str().and_then(parse).ok_or(ParseError::FatalStartup(
-            "Fatal Python error: bad value for PYTHON_FROZEN_MODULES (expected \"on\" or \"off\")\nPython runtime state: preinitialized\n",
-        ))?;
-    }
-    let mut values = xoptions.iter().filter_map(|option| {
-        let (name, value) = option.split_once('=').unwrap_or((option, ""));
-        (name == "frozen_modules").then_some(value)
-    });
-    if let Some(first) = values.next() {
-        enabled = parse(first).ok_or(ParseError::FatalStartup(
-            "Fatal Python error: bad value for option -X frozen_modules (expected \"on\" or \"off\")\nPython runtime state: preinitialized\n",
-        ))?;
-    }
-    if let Some(last) = values.next_back() {
-        enabled = parse(last).ok_or(ParseError::FatalCore(
-            "Fatal Python error: bad value for option -X frozen_modules (expected \"on\" or \"off\")\nPython runtime state: core initialized\n",
-        ))?;
-    }
-    Ok(enabled)
-}
-
-/// CPython validates the environment first, then uses the first matching -X option.
-fn trace_depth(xoptions: &[String], ignore_environment: bool) -> Result<u32, ParseError> {
-    let number = |value: &str| {
-        value
-            .trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r'])
-            .parse::<i32>()
-            .ok()
-            .and_then(|n| u32::try_from(n).ok())
-    };
-    let mut depth = 0;
-    if !ignore_environment
-        && let Some(value) = env::var_os("PYTHONTRACEMALLOC").filter(|s| !s.is_empty())
-    {
-        depth = value.to_str().and_then(number).ok_or(ParseError::FatalStartup(
-            "Fatal Python error: config_init_tracemalloc: PYTHONTRACEMALLOC: invalid number of frames\nPython runtime state: preinitialized\n",
-        ))?;
-    }
-    if let Some(option) = xoptions
-        .iter()
-        .find(|s| s.split('=').next() == Some("tracemalloc"))
-    {
-        depth = match option.split_once('=') {
-            None => 1,
-            Some((_, "")) => 0,
-            Some((_, value)) => {
-                #[cfg(target_os = "linux")]
-                let parsed = if !value.is_ascii() {
-                    linux_numeric_option(value, ignore_environment).and_then(number)
-                } else {
-                    number(value)
-                };
-                #[cfg(not(target_os = "linux"))]
-                let parsed = number(value);
-                parsed.ok_or(ParseError::FatalStartup(
-                    "Fatal Python error: config_init_tracemalloc: -X tracemalloc=NFRAME: invalid number of frames\nPython runtime state: preinitialized\n",
-                ))?
-            }
-        };
-    }
-    Ok(depth)
 }
 
 fn operand(

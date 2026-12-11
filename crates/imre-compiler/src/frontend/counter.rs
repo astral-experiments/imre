@@ -402,7 +402,7 @@ impl Checker<'_> {
                     Ok(vec![Statement::AugmentItem(
                         checker.local(target),
                         element,
-                        ir::ItemUpdate::Fixed(operation),
+                        operation,
                         delta,
                     )])
                 })?,
@@ -417,7 +417,7 @@ impl Checker<'_> {
                     ty: Type::Str,
                     kind: ExprKind::Str(name),
                 },
-                ir::ItemUpdate::Fixed(operation),
+                operation,
                 self.local(slot),
             ));
         }

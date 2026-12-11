@@ -28,7 +28,7 @@ def runtime_functions(path):
     ))
 
 
-def check_compiler_search_path(compiler, root, tool_path):
+def check_compiler_search_path(compiler, root, tool_path, bundled):
     source = "import os, sys; assert sys.executable == sys.argv[1]; print(os.environ.copy())"
     command = [compiler, "-c", source, compiler]
     for env in ({}, {"PATH": tool_path}):
@@ -40,8 +40,11 @@ def check_compiler_search_path(compiler, root, tool_path):
     empty_bin = root / "empty-bin"
     empty_bin.mkdir()
     child = subprocess.run(command, cwd=root, env={"PATH": str(empty_bin)}, capture_output=True)
-    assert child.returncode == 1 and not child.stdout, child
-    assert b"Could not run clang-18 or clang" in child.stderr and b"--clang" in child.stderr, child
+    if bundled:
+        assert child.returncode == 0 and ast.literal_eval(child.stdout.decode())["PATH"] == str(empty_bin), child
+    else:
+        assert child.returncode == 1 and not child.stdout, child
+        assert b"Could not run clang-18 or clang" in child.stderr and b"--clang" in child.stderr, child
 
 
 def main():
@@ -52,7 +55,9 @@ def main():
         parser.error("run with assertions enabled")
     with tempfile.TemporaryDirectory(prefix="imre-link-cache-") as td:
         root = Path(td)
-        check_compiler_search_path(compiler, root, os.environ["PATH"])
+        driver = compiler.parent / "imre-toolchain/bin/clang"
+        bundled = driver.is_file()
+        check_compiler_search_path(compiler, root, os.environ["PATH"], bundled)
         environment = dict(os.environ, IMRE_CACHE_DIR=str(root / "cache"), IMRE_CACHE_TRACE="1")
         for key in ("IMREFLAGS", "IMRE_ENCODED_FLAGS"):
             environment.pop(key, None)
@@ -98,7 +103,8 @@ def main():
 
         # A fresh staging directory must produce an ELF and linker depfile to store the result.
         verbose = invoke("--verbose-link", events=["relink", "store"], objects="hit")
-        assert any("clang-18" in line and "-Wl,--gc-sections" in line and "-Wl,-z,relro,-z,now" in line
+        clang = str(driver) if bundled else "clang-18"
+        assert any(clang in line and "-Wl,--gc-sections" in line and "-Wl,-z,relro,-z,now" in line
                    for line in verbose), verbose
         assert subprocess.check_output([binary], text=True) == "17\n"
         invoke(events=["hit"])
@@ -112,7 +118,7 @@ def main():
                 f'__attribute__((constructor)) static void start(void) {{ '
                 f'write(1, "{marker}\\n", {len(marker) + 1}); }}\n'
             )
-            subprocess.run(["clang-18", "-x", "c", "-c", "-", "-o", external], input=program,
+            subprocess.run(["cc", "-x", "c", "-c", "-", "-o", external], input=program,
                            text=True, check=True)
             invoke(option, events=["bypass"])
             assert subprocess.check_output([binary], text=True) == f"{marker}\n17\n"

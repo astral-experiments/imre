@@ -326,25 +326,18 @@ impl Checker<'_> {
     /// annotations such as list[int] never become runtime class objects.
     fn instance_types(&self, expression: &ast::Expr) -> Result<Vec<InstanceType>, String> {
         use InstanceType::{Deque, Exact, List, Tuple};
-        if matches!(self.resolve(expression), Some(Binding::RegisteredClass(_))) {
-            return Err(self.scoped_builtin_error("isinstance with a Python class", expression));
-        }
+
         let classinfo = expression
             .as_subscript_expr()
             .map_or(expression, |item| item.value.as_ref());
         if self.collection_binding(classinfo)
             == Some(Binding::Intrinsic(Intrinsic::TYPING_SEQUENCE))
         {
-            return Err(self.object_runtime_export("typing.Sequence", expression));
+            return Err(self.unsupported_builtin("typing.Sequence", expression));
         }
         let numeric = self.collection_binding(expression);
         let number = numeric == Some(Binding::Intrinsic(Intrinsic::Number));
-        if number
-            || numeric
-                == Some(Binding::Intrinsic(Intrinsic::ScopedObjectExport(
-                    "numbers.Rational",
-                )))
-        {
+        if number || numeric == Some(Binding::Intrinsic(Intrinsic::Named("numbers.Rational"))) {
             // Int includes bool and IntEnum; Fraction inherits Rational and Number.
             let mut types = vec![Exact(Type::Int)];
             if number {
@@ -444,9 +437,7 @@ impl Checker<'_> {
             return Ok(classes);
         }
         if self.resolve(expression)
-            == Some(Binding::Intrinsic(Intrinsic::ObjectRuntimeExport(
-                "codecs.CodecInfo",
-            )))
+            == Some(Binding::Intrinsic(Intrinsic::Named("codecs.CodecInfo")))
         {
             return Ok(vec![InstanceType::Exact(Type::CodecInfo)]);
         }
@@ -527,10 +518,8 @@ impl Checker<'_> {
             };
             return Ok(vec![ty]);
         }
-        if let Some(Binding::Intrinsic(Intrinsic::ScopedObjectExport(name))) =
-            self.resolve(expression)
-        {
-            return Err(self.scoped_builtin_error(name, expression));
+        if let Some(Binding::Intrinsic(Intrinsic::Named(name))) = self.resolve(expression) {
+            return Err(self.unsupported_builtin(name, expression));
         }
         Err(error(
             self.source,
@@ -683,10 +672,8 @@ impl Checker<'_> {
         };
         // Either operand can require a runtime class before the other has a static value.
         for operand in [first, second] {
-            if let Some(Binding::Intrinsic(Intrinsic::ObjectRuntimeExport(name))) =
-                self.resolve(operand)
-            {
-                return Err(self.object_runtime_export(name, call));
+            if let Some(Binding::Intrinsic(Intrinsic::Named(name))) = self.resolve(operand) {
+                return Err(self.unsupported_builtin(name, call));
             }
         }
         let mut class_operand = |operand: &ast::Expr| {
@@ -709,8 +696,8 @@ impl Checker<'_> {
         at: &impl Ranged,
     ) -> Result<Expr, String> {
         match (first.ty, second.ty) {
-            (Type::PythonObject, _) | (_, Type::PythonObject) => {
-                self.require_registered_operation(at)?;
+            (Type::Unrepresented, _) | (_, Type::Unrepresented) => {
+                self.defer_layout_error(at);
                 Ok(Expr {
                     ty: Type::Bool,
                     ..Expr::unrepresented()

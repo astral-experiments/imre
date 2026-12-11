@@ -319,7 +319,7 @@ fn visit_successful_pulls(body: &[Statement], ready: usize, mut visit: impl FnMu
             after_success = produced.is_empty()
                 && matches!(
                     empty,
-                    [Statement::Exhaust | Statement::Break(_) | Statement::Continue(_)]
+                    [Statement::Exhaust | Statement::Break | Statement::Continue]
                 );
         }
     }

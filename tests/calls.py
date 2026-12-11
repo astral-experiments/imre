@@ -198,7 +198,7 @@ def main() -> None:
             case = temporary / "rejected" / name
             write_files(case, {"main.py": source})
             result = run([compiler, "check", str(case / "main.py")], temporary)
-            assert result.returncode > 0 and result.stderr, (name, result)
+            assert result.returncode == 1 and result.stderr, (name, result)
             assert (
                 "panicked" not in result.stderr
                 and "AddressSanitizer" not in result.stderr

@@ -69,9 +69,8 @@ fn block(body: &[Statement], functions: &[bool], targets: Context<'_>) -> bool {
         }
         Statement::Move(..)
         | Statement::Clear(_)
-        | Statement::Position(..)
-        | Statement::Break(_)
-        | Statement::Continue(_)
+        | Statement::Break
+        | Statement::Continue
         | Statement::Exhaust => false,
         Statement::Scope { body, .. } => block(body, functions, targets),
         Statement::SetItem(..) => true,
@@ -86,15 +85,13 @@ fn block(body: &[Statement], functions: &[bool], targets: Context<'_>) -> bool {
                 || expression(value, functions, targets)
         }
         // Matching an object can call arbitrary equality and truth hooks.
-        Statement::Match(..) => true,
         Statement::If(test, yes, no) => {
             expression(test, functions, targets)
                 || block(yes, functions, targets)
                 || block(no, functions, targets)
         }
         // Every native loop can propagate KeyboardInterrupt at its signal checkpoint.
-        Statement::ContainerFor(_) | Statement::While(..) | Statement::For { .. } => true,
-        Statement::With { .. } => true,
+        Statement::While(..) | Statement::For { .. } => true,
         Statement::IterNext { .. } | Statement::Raise(_) => true,
         Statement::Try {
             body,
@@ -123,7 +120,6 @@ fn expression(value: &Expr, functions: &[bool], targets: Context<'_>) -> bool {
         | ExprKind::Bytes(_)
         | ExprKind::None
         | ExprKind::Local(_) => false,
-        ExprKind::Unary(..) if value.uses_python_unary_protocol() => true,
         // Only the finalized native entry has established exact scalar equality. Its
         // writer can test a display without allocating the tuple. Checking a fragment
         // before placement must still allow the Python containment and truth hooks.
@@ -139,9 +135,7 @@ fn expression(value: &Expr, functions: &[bool], targets: Context<'_>) -> bool {
                     _ => raises(tuple),
                 }
         }
-        ExprKind::Compare(_, ops) if crate::ir::Compare::uses_python_protocol(value.ty, ops) => {
-            true
-        }
+        ExprKind::Compare(_, ops) if crate::ir::Compare::has_identity_or_membership(ops) => true,
         // Fixed-offset datetime ordering raises on a mix of naive and aware operands.
         // Preserve this effect across a direct call even when both operands are simple locals.
         ExprKind::Compare(values, ops)
@@ -185,7 +179,7 @@ fn expression(value: &Expr, functions: &[bool], targets: Context<'_>) -> bool {
         ExprKind::List(values) | ExprKind::Boolean(_, values) => values
             .iter()
             .any(|value| expression(value, functions, targets)),
-        ExprKind::Dict(entries) => value.ty == Type::PythonObject || !entries.is_empty(),
+        ExprKind::Dict(entries) => !entries.is_empty(),
         ExprKind::Set { values, .. } => !values.is_empty(),
         ExprKind::Scope { body, value, .. } => {
             block(body, functions, targets) || expression(value, functions, targets)
@@ -305,7 +299,6 @@ mod tests {
         }
         let module = Module {
             command_flags: None,
-            builtin_module_sources: None,
             types,
             functions,
             class_fields: Vec::new(),
@@ -359,7 +352,6 @@ mod tests {
             class_fields: Vec::new(),
             class_metadata: Vec::new(),
             command_flags: None,
-            builtin_module_sources: None,
             json_records: Vec::new(),
             globals: Vec::new(),
             source_frames: Vec::new(),
@@ -421,7 +413,6 @@ mod tests {
             class_fields: Vec::new(),
             class_metadata: Vec::new(),
             command_flags: None,
-            builtin_module_sources: None,
             json_records: Vec::new(),
             globals: Vec::new(),
             source_frames: Vec::new(),
@@ -484,7 +475,6 @@ def integers(values: list[int]) -> int:
             class_fields: Vec::new(),
             class_metadata: Vec::new(),
             command_flags: None,
-            builtin_module_sources: None,
             json_records: Vec::new(),
             globals: Vec::new(),
             source_frames: Vec::new(),

@@ -1,31 +1,4 @@
 #[test]
-fn builtin_function_values_preserve_checked_calls() {
-    let root = tempfile::tempdir().unwrap();
-    let path = root.path().join("main.py");
-    let caller = "\
-from typing import get_overloads, overload
-
-def takes_int(value: int) -> None: pass
-
-for function in (sum, print):
-    overload(function)
-    assert get_overloads(function) == []
-";
-    std::fs::write(&path, caller).unwrap();
-    imre_compiler::check_file(&path, None).unwrap();
-
-    std::fs::write(&path, format!("{caller}\ntakes_int('wrong')\n")).unwrap();
-    let error = imre_compiler::check_file(&path, None).unwrap_err();
-    assert_eq!(
-        error,
-        format!(
-            "{}:9:11: Imre: expected int, got str; annotations are enforced contracts",
-            path.canonicalize().unwrap().display()
-        )
-    );
-}
-
-#[test]
 fn iter_on_a_checked_deque_uses_its_native_cursor() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("main.py");
@@ -43,7 +16,6 @@ print(take(deque([41])))
     )
     .unwrap();
     let program = imre_compiler::compile_file(&path, None, &Default::default()).unwrap();
-    assert!(!program.source_inputs.boxed_imports);
     assert_eq!(
         program
             .llvm_ir
@@ -70,9 +42,7 @@ def unused():
     return math.perm(6, default_k())
 ";
     std::fs::write(&entry, format!("{source}\nprint(take(7))\n")).unwrap();
-    let program =
-        imre_compiler::compile_file(&entry, Some(root.path()), &Default::default()).unwrap();
-    assert!(!program.llvm_ir.contains("@imre_boxed_named_op"));
+    imre_compiler::compile_file(&entry, Some(root.path()), &Default::default()).unwrap();
 
     std::fs::write(&entry, format!("{source}\nprint(take('x'))\n")).unwrap();
     let error = imre_compiler::check_file(&entry, Some(root.path())).unwrap_err();

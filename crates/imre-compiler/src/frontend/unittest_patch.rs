@@ -113,7 +113,7 @@ impl Checker<'_> {
         let target =
             slots[0].ok_or_else(|| error(self.source, call, "patch.dict requires a mapping"))?;
         if self.locals[target] != dict {
-            return Err(self.object_runtime_export("unittest.mock.patch.dict", call));
+            return Err(self.unsupported_builtin("unittest.mock.patch.dict", call));
         }
         let values = if let Some(slot) = slots[1] {
             self.local(slot)

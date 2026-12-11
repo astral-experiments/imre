@@ -1,8 +1,8 @@
 //! Immutable Python calendar values. Civil dates keep their fields or local microseconds.
 //! Fixed zones own their offset, including the canonical UTC singleton.
 use super::*;
-pub(super) mod boxed;
 mod civil;
+pub(super) mod date;
 pub(crate) mod iso;
 mod month_grid;
 use civil::Civil;
@@ -392,7 +392,6 @@ fn write_named_repr(
             if *fold != 0 && matches!(v, Value::Date { .. }) {
                 out.write_str(", fold=1")?;
             }
-            // A boxed clock appends the actual Python tzinfo's repr to its civil fields.
             if name.is_none()
                 && let Some(z) = zone
             {

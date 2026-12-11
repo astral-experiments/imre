@@ -1,16 +1,15 @@
 """Build the same retained-list extension for CPython and a standalone Imre app."""
 
 import argparse
+import json
 import os
 import shutil
 import subprocess
 import sys
 import sysconfig
 import tempfile
-import zipfile
 from pathlib import Path
 
-import packaging
 from packaging.utils import parse_wheel_filename
 
 
@@ -165,15 +164,6 @@ def main() -> None:
             error = run(launcher, "-B", caller, extra_env=startup, success=False)
             assert os.fsencode(initializer) in error and b"CPython shared-extension ABI" in error
 
-            archive = root / "namespace.zip"
-            with zipfile.ZipFile(archive, "w") as zf:
-                zf.writestr("retainer/", b"")
-            error = run(
-                launcher, "-B", caller,
-                extra_env=startup | {"PYTHONPATH": str(archive)}, success=False,
-            )
-            assert os.fsencode(initializer) in error and b"CPython shared-extension ABI" in error
-
             # The suffix describes the filename, even when the file is empty.
             initializer.write_bytes(b"")
             error = run(launcher, "-B", caller, extra_env=startup, success=False)
@@ -191,14 +181,11 @@ def main() -> None:
         shutil.copyfile(site / "retainer.imre.a", installed / "retainer.imre.a")
         assert run(launcher, "-B", caller, extra_env=startup) == b"b'wheel'\n"
 
-        shutil.copytree(Path(packaging.__file__).parent, installed / "packaging")
-        probe = (
-            "from packaging.tags import generic_tags\n"
-            "from sysconfig import get_config_var\n"
-            f"assert {str(tag)!r} in {{str(t) for t in generic_tags(platforms=[{tag.platform!r}])}}\n"
-            "print(get_config_var('EXT_SUFFIX'))"
-        )
-        suffix = run(launcher, "-B", "-c", probe, extra_env=startup).decode().strip()
+        # Both static archive spellings advertised by the SDK must resolve.
+        target = json.loads(run(compiler, "build-target"))
+        assert target["wheel_tag"] == str(tag)
+        suffix, plain = target["archive_suffixes"]
+        assert plain == ".imre.a"
         (installed / "retainer.imre.a").rename(installed / ("retainer" + suffix))
         assert run(launcher, "-B", caller, extra_env=startup) == b"b'wheel'\n"
 

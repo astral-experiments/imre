@@ -162,8 +162,8 @@ impl Checker<'_> {
             }
             (Intrinsic::OsPathExists, [arg]) => {
                 let value = self.expr(arg)?;
-                if value.ty == Type::PythonObject {
-                    return self.call_import_with_operands(call, vec![value]);
+                if value.ty == Type::Unrepresented {
+                    return Err(self.unsupported_call(call));
                 }
                 Ok(operation(
                     PathOperation::OsExists,
@@ -232,9 +232,7 @@ impl Checker<'_> {
             }
         };
         let value = operation(kind, ty, vec![receiver]);
-        if let Some(sites) = &mut self.fixed_sites {
-            sites.field(attribute, &value);
-        }
+
         Ok(value)
     }
 
@@ -294,7 +292,7 @@ impl Checker<'_> {
     ) -> Result<Expr, String> {
         let name = attribute.attr.as_str();
         if receiver.ty == Type::Path && name == "touch" {
-            return self.registered_method_call(call, attribute, receiver, Type::None);
+            return Err(self.unsupported_call(call));
         }
         if receiver.ty == Type::Path && name == "samefile" {
             return self.path_samefile(receiver, call);
@@ -349,9 +347,7 @@ impl Checker<'_> {
                 }
                 self.reject_builtin_keywords(call)?;
                 let value = operation(kind, Type::Bool, vec![receiver]);
-                if let Some(sites) = &mut self.fixed_sites {
-                    sites.method(call, attribute, &value);
-                }
+
                 return Ok(value);
             }
             if info {
@@ -441,7 +437,7 @@ impl Checker<'_> {
                 && is_update_mode(mode.value.to_str())
             {
                 // The Python stream owns the shared read/write cursor and its context manager.
-                return self.registered_method_call(call, attribute, receiver, Type::PythonObject);
+                return Err(self.unsupported_call(call));
             }
             return self.path_open(receiver, call);
         }
@@ -573,11 +569,7 @@ impl Checker<'_> {
             // The native reader fills its trailing options. An override sees the written call.
             arguments.values.truncate(1 + call.arguments.len());
             let value = operation(kind, Type::Str, arguments.values);
-            if let Some(sites) = &mut self.fixed_sites
-                && sites.method(call, attribute, &value)
-            {
-                self.frame_arguments = FrameArguments::Python;
-            }
+
             return Ok(value);
         }
         Ok(self.ordered_path_operation(kind, if write { Type::Int } else { Type::Str }, arguments))
@@ -635,9 +627,7 @@ impl Checker<'_> {
             ),
             "resolve" if call.arguments.is_empty() => {
                 let value = operation(PathOperation::Resolve, Type::Path, vec![receiver]);
-                if let Some(sites) = &mut self.fixed_sites {
-                    sites.method(call, attribute, &value);
-                }
+
                 return Ok(value);
             }
             "resolve" => (
@@ -816,7 +806,7 @@ impl Checker<'_> {
                 )
             })
         {
-            return Err(self.scoped_builtin_error("tempfile.TemporaryFile", call));
+            return Err(self.unsupported_builtin("tempfile.TemporaryFile", call));
         }
         let directory = self.types.optional(Type::Str);
         let mut params = [
@@ -829,7 +819,7 @@ impl Checker<'_> {
                 return checker.optional_path_argument(value);
             }
             if !matches!(value, ast::Expr::StringLiteral(lit) if matches!(lit.value.to_str(), "w+b" | "wb+")) {
-                return Err(checker.scoped_builtin_error("tempfile.TemporaryFile", call));
+                return Err(checker.unsupported_builtin("tempfile.TemporaryFile", call));
             }
             checker.expr_expected(value, Type::Str)
         })?;
@@ -847,7 +837,7 @@ impl Checker<'_> {
                 )
             })
         {
-            return Err(self.scoped_builtin_error("tempfile.TemporaryDirectory", call));
+            return Err(self.unsupported_builtin("tempfile.TemporaryDirectory", call));
         }
         let directory = self.types.optional(Type::Str);
         let mut params = vec![
@@ -946,7 +936,7 @@ impl Checker<'_> {
                 return Err(error(
                     self.source,
                     at,
-                    "a custom path with with_segments requires boxed execution",
+                    "custom with_segments is unsupported. Use pathlib.Path without overriding with_segments",
                 ));
             }
             let ty = args[0].ty;
@@ -1062,30 +1052,4 @@ impl Checker<'_> {
 }
 
 #[cfg(test)]
-mod tests {
-    #[test]
-    fn exists_accepts_an_abspath_from_a_boxed_namespace() {
-        let source = concat!(
-            "import argparse, os.path\n",
-            "def main():\n",
-            "    parser = argparse.ArgumentParser()\n",
-            "    parser.add_argument('file', type=str)\n",
-            "    parser.add_argument('--benchmark', action='append')\n",
-            "    args = parser.parse_args()\n",
-            "    requirements_file = os.path.abspath(args.file)\n",
-            "    return os.path.exists(requirements_file)\n",
-            "main()\n",
-        );
-        crate::check(source).unwrap();
-        crate::check(&source.replace(
-            "    parser.add_argument('--benchmark', action='append')\n",
-            "",
-        ))
-        .unwrap();
-        assert!(
-            crate::check("import os.path\nos.path.exists([1])\n")
-                .unwrap_err()
-                .contains("a filesystem path requires str or pathlib.Path")
-        );
-    }
-}
+mod tests {}

@@ -23,11 +23,8 @@ pub(crate) mod phase;
 // Terminal-only validation and the graph driver use the standard Result.
 use phase::{Diagnostic, Failure, Kind, Result, TypeDeclaration};
 
-mod annotation_operands;
 mod annotations;
-pub(crate) use annotation_operands::AnnotationBody;
-pub(crate) use annotations::{parameter_annotations, spelling as annotation_spelling};
-pub(crate) use function_scope::ClassAnnotations;
+pub(crate) use annotations::parameter_annotations;
 mod argparse;
 mod ascii;
 mod assertion_syntax;
@@ -39,7 +36,6 @@ mod cache_paths;
 mod cached_properties;
 mod calendar;
 mod call_binding_errors;
-pub(crate) use call_binding_errors::bind_source;
 mod callables;
 mod caller_cache;
 mod calls;
@@ -68,16 +64,13 @@ mod errno;
 mod exception_forwarders;
 mod expandtabs;
 mod expansions;
-mod fixed_body_source;
-pub(crate) use fixed_body_source::{FixedAttribute, FixedBodySource};
 mod fixed_tuples;
 mod fnmatch;
 mod format_cursors;
 mod fractions;
 mod fromkeys;
-mod fstrings;
-use fstrings::FStringLiteral;
 mod fspath;
+mod fstrings;
 mod function_caches;
 pub(crate) mod function_scope;
 mod function_text;
@@ -104,7 +97,7 @@ mod logging_records;
 mod mapping_abc;
 mod mapping_choice;
 mod matching;
-pub(crate) mod module_source;
+
 mod module_specs;
 mod module_values;
 mod namedtuples;
@@ -126,29 +119,6 @@ mod readiness;
 mod record_inputs;
 mod records;
 mod regex;
-mod registered;
-mod required_sites;
-#[cfg(test)]
-pub(crate) use registered::booleans::{ExpressionInput, SourceOperand};
-pub(crate) use registered::booleans::{ExpressionSites, Selection as ExpressionSelection};
-#[cfg(test)]
-pub(crate) use registered::values::registered_value;
-pub(crate) use registered::values::{
-    ModuleSource as RegisteredModuleSource, RegisteredSource, exec_literal_text,
-    exec_source_operand, packed_arguments, push_codepoints, scan_literals,
-    validate_docstring_literals,
-};
-pub(crate) use registered::{
-    AnnotationExpression, AnnotationProvider, CheckedProvider, DeclarationSite, FixedFunctions,
-    FrameArguments, FrameInputs, FrameSite, FrameSlots, LexicalOperands, NamedBody, OperandRefusal,
-    ParameterAnnotations, ParameterEvaluator, PhysicalOperand, PreparedRefusal, RegisteredBody,
-    RegisteredFunction, RegisteredGenerator, RegisteredLambda, RegisteredScope, RegisteredSuite,
-    SuitePreparation, TypeParameterValues, annotation_expression, registered_sites,
-};
-pub(crate) use registered::{LocalBinding, RegisteredClass, RegisteredOperand, RegisteredRegion};
-#[cfg(test)]
-pub(crate) use registered::{StatementSites, booleans::OwnedExpression};
-pub(crate) use required_sites::RequiredSite;
 mod sequences;
 mod shutil;
 mod sign_parameters;
@@ -156,7 +126,6 @@ pub(crate) use sign_parameters::only_compares_zero;
 mod single_dispatch;
 mod socket;
 mod statements;
-use statements::StatementLowering;
 mod stdlib;
 pub(crate) use stdlib::literal_replace_mismatch;
 mod string_io;
@@ -188,11 +157,7 @@ mod zipfile;
 use assignments::{LocalState, ValueSource};
 pub(crate) use caller_cache::CallerCache;
 use calls::{Parameter, ParameterKind, parameter};
-pub(crate) use calls::{
-    bind_source_arguments, fixed_bound_call_arguments, fixed_call_arguments,
-    fixed_display_call_arguments, known_declared_argument, missing_required_argument,
-    scalar_literal,
-};
+pub(crate) use calls::{fixed_display_call_arguments, known_declared_argument, scalar_literal};
 use comprehensions::Helpers;
 pub(crate) use function_text::{docstring, docstring_literal};
 use module_values::{Initialization, ModuleValues};
@@ -217,7 +182,7 @@ enum ParameterOrigin {
 #[derive(Clone)]
 struct Signature {
     id: usize,
-    physical_frame: bool,
+    plain_source_signature: bool,
     asynchronous: bool,
     parameter_declarations: Arc<[ParameterOrigin]>,
     params: Vec<Parameter>,
@@ -242,34 +207,6 @@ impl Signature {
             Some(ParameterOrigin::Inferred | ParameterOrigin::ListWrite { .. })
         )
     }
-
-    /// An eager source frame reads its declared pack from the tuple bound by the Python caller.
-    fn takes_positional_tuple(
-        &self,
-        source: &ast::StmtFunctionDef,
-        session: &crate::analysis::Session,
-    ) -> bool {
-        !source.is_async
-            && matches!(self.params.as_slice(), [param] if param.kind == ParameterKind::Variadic)
-            && self.parameter_declaration(0).is_some_and(|declaration| {
-                !session.is_generator_definition(declaration.module, source)
-            })
-    }
-
-    fn registered_frame(&self) -> bool {
-        self.method.is_none()
-            && self
-                .params
-                .iter()
-                // An unrepresented default alone belongs to the header. An incoming
-                // Python argument with a written type also belongs to this frame.
-                .enumerate()
-                .any(|(index, param)| {
-                    param.ty == Type::PythonObject
-                        && (!param.has_python_default()
-                            || self.parameter_declaration(index).is_some())
-                })
-    }
 }
 
 type InitializerDefaults = HashMap<usize, Vec<(usize, Expr)>>;
@@ -292,7 +229,6 @@ struct ClassInfo<'a> {
     setup_fields: unittest_setup::Slots,
     generators: HashSet<usize>,
     producer_items: HashMap<usize, Type>,
-    caller_frame_stores: std::cell::RefCell<HashMap<usize, Box<assignments::Assigned>>>,
     contexts: HashSet<usize>,
 }
 
@@ -551,7 +487,6 @@ impl<'a> ClassInfo<'a> {
             setup_fields,
             generators: HashSet::new(),
             producer_items: HashMap::new(),
-            caller_frame_stores: Default::default(),
             contexts: HashSet::new(),
             declarations,
             fields,
@@ -645,12 +580,6 @@ const RESERVED: &[&str] = &[
     "__file__",
 ];
 
-/// Recognize a builtin name when no declaration in the module binds it.
-fn module_builtin_name(module: &crate::modules::SourceModule, name: &str) -> bool {
-    !module.bindings.contains_key(name)
-        && (reserved_builtin_function(name) || imre_ast::providers::BUILTIN_TYPES.contains(&name))
-}
-
 pub(crate) fn reserved_builtin_function(name: &str) -> bool {
     RESERVED.contains(&name) && imre_ast::providers::BUILTIN_FUNCTIONS.contains(&name)
 }
@@ -671,45 +600,24 @@ fn pattern_elements(target: &ast::Expr) -> Option<&[ast::Expr]> {
     }
 }
 
-fn fault_frame_statement(file: String, name: &str, line: u32) -> Statement {
-    let frame = Builtin::FaultFrame {
-        file,
-        name: name.to_owned(),
-        line,
-    };
-    Statement::Expr(Expr {
-        ty: Type::None,
-        kind: ExprKind::Builtin(frame, vec![]),
-    })
-}
-
 /// Resolves the project-wide call graph without changing source-level namespaces.
 #[cfg(test)]
 pub(crate) fn lower(graph: &SourceGraph) -> StdResult<ir::Module, String> {
-    lower_current(graph, None, None, false)
+    Ok(lower_current(graph, None, None)
         .map_err(|report| report.to_string())?
         .expect("a fixed set of methods cannot request another lowering")
-        .into_native(graph)
-        .map(|(module, _)| module)
-}
-
-#[cfg(test)]
-pub(crate) fn lower_with_owners(
-    graph: &mut SourceGraph,
-) -> StdResult<crate::CheckedIr, Diagnostic> {
-    lower_with_caller_cache(graph, None)?
-        .into_native(graph)
-        .map_err(Into::into)
+        .ir
+        .0)
 }
 
 pub(crate) fn lower_with_caller_cache(
     graph: &mut SourceGraph,
     mut cache: Option<&mut CallerCache>,
-) -> StdResult<crate::CheckedProgram, Diagnostic> {
+) -> StdResult<crate::FixedProgram, Diagnostic> {
     let mut key_reprs = HashSet::new();
     loop {
         let before = key_reprs.len();
-        let lowered = lower_current(graph, cache.take(), Some(&mut key_reprs), true);
+        let lowered = lower_current(graph, cache.take(), Some(&mut key_reprs));
         if let Err(reason) = &lowered
             && let Kind::MissingFormatter(owner) = reason.kind
         {
@@ -730,54 +638,13 @@ fn lower_current(
     graph: &SourceGraph,
     cache: Option<&mut CallerCache>,
     key_reprs: Option<&mut HashSet<DefinitionId>>,
-    pending_arguments: bool,
-) -> StdResult<Option<crate::CheckedProgram>, Diagnostic> {
+) -> StdResult<Option<crate::FixedProgram>, Diagnostic> {
     let mut inference = inference::Inference::default();
-    // Provisional source frames still bind their live Python arguments after admission.
-    inference.source_checks.pending_arguments =
-        pending_arguments && !graph.session.uses_registered_body_rules();
-    let mut layout_error = None;
-    let result = lower_graph(graph, cache, key_reprs, &mut inference, &mut layout_error);
-    let result = layout_error.map_or(result, Err);
-    match (inference.source_class_return.into_inner(), result) {
-        (Some(_), Err(error)) if error.kind.is_exact_contract() => Err(error),
-        (Some(guarded), _) => Err(guarded),
-        (None, result) => result,
-    }
-}
-
-/// A body without its native representation still has checked neighbors. Keep its
-/// original diagnostic for backend selection after their source contracts have run.
-fn checked_region<T>(
-    result: Result<T, String>,
-    graph: &SourceGraph,
-    module: ModuleId,
-    unavailable: &mut Option<Diagnostic>,
-    capture_on_object: impl FnOnce(&Failure),
-) -> StdResult<Option<T>, Diagnostic> {
-    let failure = match result {
-        Ok(body) => return Ok(Some(body)),
-        Err(failure) => failure,
-    };
-    capture_on_object(&failure);
-    // A selected Python class still executes in its imported module. Its layout
-    // cannot invalidate the constructor contracts of other declarations.
-    if graph.modules[module].is_program_source() && failure.is_representation()
-        || matches!(&failure, Failure::Diagnostic(d) if d.kind == Kind::RegisteredClassDefinition)
-    {
-        unavailable.get_or_insert_with(|| failure.terminal_in(graph, module));
-        Ok(None)
-    } else {
-        Err(failure.terminal_in(graph, module))
-    }
+    lower_graph(graph, cache, key_reprs, &mut inference)
 }
 
 pub(crate) fn fixed_frame_entry(function: &ast::StmtFunctionDef) -> bool {
-    !function.is_async && fixed_frame_header(function)
-}
-
-fn fixed_frame_header(function: &ast::StmtFunctionDef) -> bool {
-    function.decorator_list.is_empty() && fixed_frame_parameters(function)
+    !function.is_async && function.decorator_list.is_empty() && fixed_frame_parameters(function)
 }
 
 fn fixed_frame_parameters(function: &ast::StmtFunctionDef) -> bool {
@@ -786,58 +653,28 @@ fn fixed_frame_parameters(function: &ast::StmtFunctionDef) -> bool {
         && function.parameters.kwarg.is_none()
 }
 
-/// A fixed frame can retain a bundled definition or an original provider binding.
-fn fixed_frame_provider(
-    graph: &SourceGraph,
-    owner: DefinitionId,
-    function: &ast::StmtFunctionDef,
-) -> bool {
-    let module = &graph.modules[owner.module];
-    module.bundled
-        || module.is_program_source()
-            && module.bindings.get(function.name.as_str()) == Some(&Binding::Definition(owner))
-}
-
 /// A newly reachable key formatter changes the method table. Return no program until it is included.
 fn lower_graph(
     graph: &SourceGraph,
     mut cache: Option<&mut CallerCache>,
     key_reprs: Option<&mut HashSet<DefinitionId>>,
     inference: &mut inference::Inference,
-    layout_error: &mut Option<Diagnostic>,
-) -> StdResult<Option<crate::CheckedProgram>, Diagnostic> {
-    graph.clear_registered_functions();
+) -> StdResult<Option<crate::FixedProgram>, Diagnostic> {
     let types = Types::default();
     typing::collect_sites(graph, &types);
     namedtuples::collect(graph, &types)?;
-    let can_bind = graph.command_startup.is_some();
-    let mut declarations = Classes::collect_layouts(graph, can_bind.then_some(&mut *layout_error))?;
+    let mut declarations = Classes::collect(graph)?;
     let (mut classes, mut initializer_defaults) = ClassInfo::new(graph, &types, &mut declarations)?;
     dataclass_values::validate(&classes, graph, &types)?;
     let mut signatures = HashMap::new();
     let mut definitions = Vec::new();
-    let mut entry_has_live_default = false;
     let mut callable_definitions = Vec::new();
-    // A source method needs its original binder and operand sites if its
-    // callable layout requires a registered frame.
-    let entry_may_call = graph.entry_may_call();
-    let can_transfer_frames = classes
-        .declarations
-        .definitions
-        .iter()
-        .any(|class| entry_may_call(&class.definition))
-        || classes
-            .declarations
-            .registered_classes
-            .iter()
-            .any(entry_may_call);
     for (module_id, module) in graph.modules.iter().enumerate() {
         if !module.executable.is_empty() {
             inference.discover_list_elements(graph, module_id, None);
         }
         for (name, binding) in &module.bindings {
             if reserved(name)
-                && !module.registered_namespace
                 && graph.builtin_function_shadow(name, *binding).is_none()
                 && !matches!(
                     (name.as_str(), binding),
@@ -887,28 +724,8 @@ fn lower_graph(
                     if !graph.includes(owner) {
                         continue;
                     }
-                    if layout_error.is_some()
-                        && !(module.is_program_source()
-                            && fixed_frame_entry(function)
-                            && function
-                                .parameters
-                                .iter_non_variadic_params()
-                                .all(|p| p.default.is_none())
-                            && graph.session.function_uses_fixed_names(
-                                module_id,
-                                function,
-                                false,
-                                |_| false,
-                            ))
-                    {
-                        continue;
-                    }
                     let cached = function_caches::policy(graph, module_id, function)?;
-                    let physical_entry = (can_transfer_frames
-                        || graph.registered_startup
-                        || module_id == graph.entry)
-                        && module.is_program_source()
-                        && fixed_frame_entry(function);
+                    let plain_signature = module.is_program_source() && fixed_frame_entry(function);
                     let mut function = Cow::Borrowed(function);
                     if module.overloads.contains(&statement_id) {
                         graph.runtime_overload(module_id, function.name.range());
@@ -955,7 +772,6 @@ fn lower_graph(
                         inference,
                     ) {
                         Ok(signature) => signature,
-                        Err(_) if layout_error.is_some() => continue,
                         Err(error) => {
                             let error = error.with_path(&module.path);
                             return Err(
@@ -969,15 +785,14 @@ fn lower_graph(
                                     error.classified(Kind::GuardedSignature {
                                         owner,
                                         missing_layout,
-                                        class: None,
                                     })
                                 },
                             );
                         }
                     };
                     // Rewriting a top-level function takes ownership of its declaration.
-                    signature.physical_frame =
-                        physical_entry && matches!(function, Cow::Borrowed(_));
+                    signature.plain_source_signature =
+                        plain_signature && matches!(function, Cow::Borrowed(_));
                     if let Some(policy) = cached {
                         if signature.asynchronous
                             || function.returns.is_none()
@@ -998,12 +813,6 @@ fn lower_graph(
                     if let Some(element) = element {
                         classes.producer_items.insert(signature.id, element);
                     }
-                    if module_id == graph.entry {
-                        entry_has_live_default |= signature
-                            .params
-                            .iter()
-                            .any(calls::Parameter::has_python_default);
-                    }
                     signatures.insert(owner, signature.clone());
                     definitions.push((module_id, function, signature));
                     callable_definitions.push(owner);
@@ -1017,22 +826,6 @@ fn lower_graph(
                 _ => {}
             }
         }
-    }
-    if let Some(error) = layout_error.take() {
-        registered::capture(
-            graph,
-            &signatures,
-            &definitions,
-            &callable_definitions,
-            &classes,
-            &types,
-            inference,
-            registered::Capture::Declared,
-            definitions.iter().filter_map(|(_, _, signature)| {
-                signature.physical_frame.then_some((signature.id, None))
-            }),
-        );
-        return Err(error);
     }
     for (class_id, class) in classes.declarations.definitions.iter().enumerate() {
         let module_id = class.definition.module;
@@ -1109,9 +902,9 @@ fn lower_graph(
                 classes.declarations,
             );
             // A synthesized initializer has the class statement's range. Only declared
-            // methods have their own source site for a Python entry.
+            // methods have their own source site for inference.
             let declaration = &class.methods[index];
-            let physical_entry = match kind {
+            let plain_signature = match kind {
                 crate::classes::MethodKind::Instance => fixed_frame_entry(declaration),
                 crate::classes::MethodKind::Class | crate::classes::MethodKind::Property => {
                     !declaration.is_async && fixed_frame_parameters(declaration)
@@ -1199,7 +992,7 @@ fn lower_graph(
             if returns_iterator {
                 classes.generators.insert(signature.id);
             } else {
-                signature.physical_frame = physical_entry;
+                signature.plain_source_signature = plain_signature;
             }
             definitions.push((module_id, method, signature));
             callable_definitions.push(class.definition);
@@ -1219,7 +1012,7 @@ fn lower_graph(
     for (module, function, signature) in &mut definitions {
         let (dispatch, packed) = closed_calls::prepare(function, graph, *module);
         if dispatch || packed {
-            signature.physical_frame = false;
+            signature.plain_source_signature = false;
         }
         if packed {
             inference.discover_packed_arguments();
@@ -1234,14 +1027,7 @@ fn lower_graph(
         }
     }
     let entry_statements = graph.modules[graph.entry].executable_statements();
-    let inference::Solution {
-        registered_parameters,
-        method_returns,
-        mut checked_bodies,
-        suspended_bodies,
-        needs_registered_entry,
-        entry_needs_object,
-    } = inference.solve(
+    inference.solve(
         graph,
         &entry_statements,
         &callable_definitions,
@@ -1259,43 +1045,6 @@ fn lower_graph(
                 .diagnostic(class.node.as_ref(), "__bool__ must return bool"));
         }
     }
-    if needs_registered_entry {
-        checked_bodies.retain(|&id| {
-            let (module, definition, signature) = &definitions[id];
-            if signature.method.is_some() {
-                return registered::physical_method(signature, definition, &classes).is_some();
-            }
-            // Top-level functions borrow the parsed declaration until a transform edits it.
-            if matches!(definition, Cow::Borrowed(_)) {
-                return true;
-            }
-            graph.modules[*module].parsed.syntax().body[callable_definitions[id].statement]
-                .as_function_def_stmt()
-                == Some(definition)
-        });
-    }
-    // Fixed FILE compilations need no secondary body. A registered launch or an
-    // actual representation failure can still use functions whose signatures solved.
-    let pending_capture = std::cell::RefCell::new(Some(method_returns));
-    let capture_slots = |prepared: &mut HashMap<_, _>, ids: &mut dyn Iterator<Item = usize>| {
-        registered::capture(
-            graph,
-            &signatures,
-            &definitions,
-            &callable_definitions,
-            &classes,
-            &types,
-            inference,
-            registered::Capture::Solved(needs_registered_entry.then_some(&checked_bodies)),
-            ids.map(|id| (id, prepared.remove(&id))),
-        );
-    };
-    let slots = || definitions.iter().map(|(_, _, signature)| signature.id);
-    let capture = || {
-        if let Some(mut prepared) = pending_capture.take() {
-            capture_slots(&mut prepared, &mut slots());
-        }
-    };
     for (module, function, signature) in &definitions {
         types.bind_function_site(
             *module,
@@ -1306,14 +1055,14 @@ fn lower_graph(
             .parameters
             .iter_non_variadic_params()
             .zip(&signature.params)
-            .filter_map(|(p, inferred)| p.annotation().map(|value| (value, inferred.ty, false)))
+            .filter_map(|(p, inferred)| p.annotation().map(|value| (value, inferred.ty)))
             .chain(
                 function
                     .returns
                     .as_deref()
-                    .map(|value| (value, signature.returns, true)),
+                    .map(|value| (value, signature.returns)),
             );
-        for (annotation, ty, is_return) in annotated {
+        for (annotation, ty) in annotated {
             let mismatch = if let Some(definition) =
                 namedtuples::annotation(graph, *module, annotation, &types)
                 && types.namedtuple_definition(ty) != Some(definition)
@@ -1327,104 +1076,30 @@ fn lower_graph(
             } else {
                 continue;
             };
-            // The solved body already checked this return in its selected Python convention.
-            if is_return && ty == Type::PythonObject && suspended_bodies.contains(&signature.id) {
-                continue;
-            }
             let diagnostic = graph.modules[*module].diagnostic(annotation, mismatch);
-            if is_return && ty == Type::PythonObject && graph.modules[*module].is_program_source() {
-                capture();
-                return Err(
-                    diagnostic.classified(Kind::UnresolvedLayout(*module, function.start()))
-                );
-            }
             return Err(diagnostic);
         }
     }
-    let entry_declarations = entry_has_live_default || classes.declarations.has_class_values(graph.entry)
+    let entry_declarations = classes.declarations.has_class_values(graph.entry)
         || graph.modules[graph.entry].parsed.syntax().body.iter().any(|stmt| {
             matches!(stmt, ast::Stmt::FunctionDef(def) if inspect::marks_function(graph, graph.entry, def))
         });
     let helpers = Helpers::new(inference.len() + graph.initializers(entry_declarations).count());
-    let globals = ModuleValues::for_initializers(needs_registered_entry, inference);
-    let named = graph.registered_startup && !needs_registered_entry;
-    let recover_completed = std::cell::Cell::new(named);
-    let defer_capture = !named && !needs_registered_entry && cache.is_none();
-    let capture_on_object = |failure: &Failure| {
-        if !needs_registered_entry && failure.is_object() {
-            if defer_capture {
-                // A settled body needs no further contract check. Keep its existing
-                // recovery path while the remaining procedures finish validation.
-                if !recover_completed.replace(true)
-                    && let Some(prepared) = pending_capture.borrow_mut().as_mut()
-                {
-                    capture_slots(
-                        prepared,
-                        &mut slots().filter(|id| checked_bodies.contains(id)),
-                    );
-                }
-            } else {
-                capture();
-            }
-        }
-    };
-    if needs_registered_entry {
-        // A checked body or a real function-value read can establish the registered binding.
-        globals.missing_bindings.borrow_mut().extend(
-            registered_parameters
-                .iter()
-                .filter(|(_, original)| !original.kind.is_object())
-                .map(|(&id, original)| (id, original.clone())),
-        );
-    }
+    let globals = ModuleValues::default();
     let mut initializations = Vec::new();
-    let mut unavailable = None;
     let mut available = HashSet::new();
-    let guarded_owner = inference
-        .source_class_return
-        .borrow()
-        .as_ref()
-        .and_then(|report| match report.kind {
-            Kind::GuardedSignature {
-                owner,
-                class: Some(_),
-                ..
-            } => Some(owner.module),
-            _ => None,
-        });
-    for (module_id, range) in graph.initializers(entry_declarations) {
-        // The selected provider checks its initializer. Its fixed storage need not
-        // be available for the application's own declarations to be checked.
-        if guarded_owner == Some(module_id) && !graph.modules[module_id].checks_source_contracts() {
-            continue;
-        }
+    for (module, range) in graph.initializers(entry_declarations) {
         let checker = Checker::new(
             graph,
-            module_id,
+            module,
             &signatures,
             &classes,
             &types,
             &helpers,
             &globals,
         );
-        let result = Initialization::lower(
-            checker,
-            &mut available,
-            range,
-            (!needs_registered_entry).then_some(&mut initializations),
-        );
-        checked_region(
-            result,
-            graph,
-            module_id,
-            &mut unavailable,
-            capture_on_object,
-        )
-        .inspect_err(|_| {
-            if needs_registered_entry || defer_capture && recover_completed.get() {
-                capture();
-            }
-        })?;
+        Initialization::lower(checker, &mut available, range, Some(&mut initializations))
+            .map_err(|error| error.terminal_in(graph, module))?;
     }
     let checker_for = |module| {
         Checker::new(
@@ -1438,577 +1113,41 @@ fn lower_graph(
         )
     };
     let mut startup = Vec::new();
-    let mut entry_source = None;
-    let mut python_entry = false;
-    let entry_refusal_calls = std::cell::Cell::new(None);
-    let mut lower_entry = |nonreturning: &HashSet<usize>, placement_only: bool| {
-        startup.clear();
-        entry_source = None;
-        python_entry = false;
-        let module_id = graph.entry;
-        let mut checker = checker_for(module_id);
-        checker.module_scope = true;
-        checker.nonreturning_functions = nonreturning;
-        checker.record_entry_refusal = Some(&entry_refusal_calls);
-        checker.placement_only = placement_only;
-        let mut fixed_entry =
-            if let Some((prefix, tail)) = graph.modules[module_id].executable_suffix() {
-                // The Python frame must read its live module name. Keep a tail that
-                // binds locals with the checker that owns their layout and contracts.
-                if named
-                    && let Some(guard) = tail.first()
-                    && module_values::main_guard(guard)
-                    && !graph
-                        .session
-                        .binds_module_name_from(module_id, guard.start())
-                {
-                    checker.registered = Some(graph.modules[module_id].registered_values());
-                    checker.registered_local_start = Some(0);
-                    checker.checked_call_contracts = true;
-                    checker.frame_arguments = FrameArguments::Python;
-                    python_entry = true;
-                } else {
-                    checker.fixed_sites = Some(fixed_body_source::SourceSites::default());
-                }
-                // Leave room for the declarations and their Python statement checkpoints.
-                Some(Vec::with_capacity(tail.len() + 2 * prefix.len()))
-            } else {
-                (!checker.placement_only).then(Vec::new)
-            };
-        let result = checker.lower_block(&entry_statements, fixed_entry.as_mut());
-        checker.finish_region(result)?;
-        Ok(fixed_entry.map(|body| {
-            entry_source = checker.fixed_sites.take().and_then(|sites| {
-                sites.finish(
-                    entry_statements.len(),
-                    &body,
-                    std::mem::take(&mut checker.names),
-                    &checker.locals,
-                    None,
-                    FrameArguments::Python,
-                )
-            });
-            checker.fault_frame(&mut startup, "<module>", TextSize::default());
-            ir::Function {
-                params: Vec::new(),
-                returns: Type::None,
-                locals: checker.locals,
-                body,
-            }
-        }))
-    };
-
-    // A declaration that can still prove a call never returns can change which
-    // module operations are reachable. Check the entry once that set is settled.
-    let may_return_implicitly = |(module, def, _): &FunctionDefinition<'_>| {
-        graph.session.call_may_return_implicitly(*module, def)
-    };
-    let after_nonreturning = std::cell::LazyCell::new(|| {
-        graph.modules[graph.entry].executable_suffix()?;
-        Some(
-            definitions
-                .iter()
-                .rposition(|definition| !may_return_implicitly(definition))
-                .map_or(0, |last| last + 1),
-        )
-    });
-    // An entry checked at the final layout revision can schedule the ordinary check.
-    // Its own reached call prefix decides whether fixed IR can be released.
-    let guarded = guarded_owner.is_some();
-    let mut early_entry =
-        (!guarded && defer_capture && unavailable.is_none() && entry_needs_object)
-            .then(|| lower_entry(&classes.nonreturning_functions, false));
-    let discard_unplaced = matches!(&early_entry, Some(Err(reason)) if Failure::is_object(reason))
-        && entry_refusal_calls.take().is_some_and(|calls| {
-            // An implicitly returning callee cannot later make the refusal unreachable.
-            calls
-                .into_iter()
-                .all(|id| definitions.get(id).is_some_and(may_return_implicitly))
-        });
-    // The ordinary checker supplies the unfinished physical definitions below.
-    // Capture the other definitions from inference's settled results now.
-    let place_live = |slot: usize| {
-        let (module, _, signature) = &definitions[slot];
-        needs_registered_entry
-            && signature.physical_frame
-            && !checked_bodies.contains(&slot)
-            && graph.modules[*module].is_program_source()
-            && !graph.modules[*module].bundled
-    };
-    if needs_registered_entry && let Some(prepared) = pending_capture.borrow_mut().as_mut() {
-        capture_slots(prepared, &mut slots().filter(|&slot| !place_live(slot)));
-    }
     if let Some(cache) = cache.as_deref_mut() {
         cache.validate_abi(&definitions, &globals);
     }
-    let mut completed = FixedFunctions::default();
-    let register = |completed: FixedFunctions, owners: &[ModuleId]| {
-        completed.register(graph, owners, |module, range| {
-            inference.source_checks.accepts(graph, module, range)
-        });
-    };
-    let place_completed = |completed: &mut FixedFunctions, owners: &[ModuleId]| {
-        if recover_completed.get() {
-            register(std::mem::take(completed), owners);
-            capture();
-        } else {
-            std::mem::take(completed).retain_lexical(graph, owners, defer_capture);
-        }
-    };
-    // Other fixed definitions can still complete after a body requests an object
-    // frame. Place those operations before recovery selects a second body.
-    let request_recovery = |failure: &Failure| {
-        if !needs_registered_entry && failure.is_object() {
-            recover_completed.set(true);
-        }
-    };
-    let mut has_wrapper_link = false;
+    let mut completed = Vec::new();
     let mut completed_calls = classes.nonreturning_functions.clone();
-    let mut body_checks = Some(&checked_bodies);
     let mut zip_sums = Vec::new();
     let mut owners = Vec::new();
     let mut call_graph = Vec::new();
     let mut class_reads = Vec::new();
     let mut body_reports = Vec::new();
-    for (slot, (module_id, source, signature)) in definitions.iter().enumerate() {
-        let prior_report = !body_reports.is_empty();
+    for (module_id, source, signature) in &definitions {
         let definition = source.as_ref();
-        let module = &graph.modules[*module_id];
         let mut checker = checker_for(*module_id);
         checker.nonreturning_functions = &completed_calls;
-        // A refusal in a named body leaves other definitions available to the launcher.
-        let mut refused = |mut report: Diagnostic| {
-            if signature.method.is_none() {
-                report.in_function(
-                    graph,
-                    callable_definitions[signature.id],
-                    phase::BodyCheck::Lowering,
-                );
-            }
-            let check_siblings = !body_reports.is_empty() || report.function_site().is_some();
-            body_reports.push(report);
-            check_siblings
+        let result = match cache.as_deref_mut().filter(|_| signature.method.is_none()) {
+            Some(cache) => cache.body(checker, definition, signature),
+            None => lower_body(checker, definition, signature),
         };
-        let original = registered_parameters.get(&signature.id);
-        if suspended_bodies.contains(&signature.id) {
-            continue;
-        }
-        let accepted = signature.registered_frame()
-            && inference
-                .source_checks
-                .accepts(graph, *module_id, definition.range());
-        if accepted || original.is_some() {
-            // A checked Python frame binds its imports when the function runs. A
-            // callable read also establishes this namespace for a recovered signature.
-            checker.bound_function_imports =
-                accepted || signature.registered_frame() && inference.used_as_value(signature.id);
-            match registered::lower_definition(checker, definition, signature) {
-                Ok(body) if accepted => {
-                    graph.register_function(*module_id, definition.start(), body);
-                    globals.missing_bindings.borrow_mut().remove(&signature.id);
-                }
-                Ok(_) => {
-                    if let Some(original) = original {
-                        globals
-                            .missing_bindings
-                            .borrow_mut()
-                            .insert(signature.id, original.clone());
-                    }
-                }
-                Err(error) if error.is_object() => {}
-                Err(error) => {
-                    if !refused(error.terminal_in(graph, *module_id)) {
-                        break;
-                    }
-                }
-            }
-            continue;
-        }
-        // This graph will emit registered frames. Inference already checked this exact
-        // definition with the settled signature; recovery owns its executable checked body.
-        let registered_body = (needs_registered_entry || unavailable.is_some())
-            && graph.has_registered_function(*module_id, definition.start());
-        if registered_body && body_checks.is_some_and(|ids| ids.contains(&signature.id)) {
-            continue;
-        }
-        // A registered caller, a wrapper or a prior refusal can place an unchanged
-        // method in a Python frame. Keep its checked operand sites for that binder.
-        let python_method = graph.registered_startup || has_wrapper_link || unavailable.is_some();
-        let live = place_live(signature.id);
-        let prepare_sites = live
-            || !needs_registered_entry
-                && (signature.method.is_none() || python_method)
-                && signature.physical_frame;
-        let source_function = cache.is_none() && signature.method.is_none();
-        let physical_function = source_function && signature.physical_frame;
-        // A later entry refusal can still place the provider's original definition.
-        let provider_frame = !needs_registered_entry
-            && source_function
-            && matches!(source, Cow::Borrowed(_))
-            && {
-                let fixed_header = fixed_frame_header(definition);
-                (fixed_header
-                    || definition.decorator_list.is_empty()
-                        && definition.type_params.is_none()
-                        && signature.takes_positional_tuple(definition, &graph.session))
-                    && (fixed_frame_provider(graph, callable_definitions[signature.id], definition)
-                        || fixed_header
-                            && graph.python_file(&module.name) == Some(*module_id)
-                            && module.bindings.get(definition.name.as_str())
-                                == Some(&Binding::Definition(callable_definitions[signature.id])))
-            }
-            && (!definition.is_async
-                || graph
-                    .session
-                    .returns_fixed_operand(*module_id, definition, |_| false));
-        let collect_sites = prepare_sites || provider_frame;
-        let prepared = pending_capture.borrow_mut().as_mut().and_then(|prepared| {
-            use std::collections::hash_map::Entry;
-            let Entry::Occupied(mut entry) = prepared.entry(signature.id) else {
-                return None;
-            };
-            match entry.get_mut() {
-                PreparedBody::Fixed((body, _)) if collect_sites || body.facts.source.is_none() => {}
-                PreparedBody::Fixed((body, _))
-                    if !signature.physical_frame
-                        || signature.method.is_some_and(|method| {
-                            let fields = std::cell::LazyCell::new(|| {
-                                checker.checked_receiver_fields(method.class, &body.function)
-                            });
-                            graph.session.function_reads_only(
-                                *module_id,
-                                definition,
-                                crate::analysis::EagerDisplays::Excluded,
-                                |_| true,
-                                |_| false,
-                                |field| field.is_some_and(|name| fields.contains(name)),
-                            )
-                        }) =>
-                {
-                    // A later Python placement can bind this same store to a live receiver.
-                    if !body
-                        .facts
-                        .source
-                        .as_ref()
-                        .is_some_and(FixedBodySource::has_method_store)
-                    {
-                        body.facts.source = None;
-                    }
-                }
-                PreparedBody::Attributes(_) if named && physical_function => {}
-                _ => return None,
-            }
-            Some(entry.remove())
-        });
-        let (inferred, mut callable_inputs) = match prepared {
-            Some(PreparedBody::Fixed(body)) => (Some(body), None),
-            Some(PreparedBody::Attributes(inputs)) => (None, Some(inputs)),
-            _ => (None, None),
-        };
-        checker.fixed_sites = (collect_sites && inferred.is_none())
-            .then(|| fixed_body_source::SourceSites::new(python_method || live));
-        checker.placement_only = (named || unavailable.is_some()) && cache.is_none();
-        checker.discard_unplaced = discard_unplaced;
-        checker.python_method_frame =
-            checker.placement_only && signature.method.is_some() && signature.physical_frame;
-        let mut attributes = ((signature.method.is_none() || checker.python_method_frame)
-            && prepare_sites
-            && checker.fixed_sites.is_some()
-            && cache.is_none()
-            && pending_capture.borrow().is_some())
-        .then(HashMap::new);
-        checker.settled_attributes = attributes.as_mut();
-        let named_scalar = named
-            && source_function
-            && definition.returns.is_some()
-            && signature.returns.builtin_scalar_name().is_some();
-        let implicit_return = std::cell::LazyCell::new(|| {
-            graph
-                .session
-                .call_may_return_implicitly(*module_id, definition)
-        });
-        let live_return = live && unavailable.is_some() && !*implicit_return;
-        let procedure = inferred.is_none()
-            && physical_function
-            && signature
-                .params
-                .iter()
-                .all(|p| !p.sign_only && (p.default.is_none() || live_return))
-            && ((named_scalar
-                && unavailable.is_none()
-                // The indexed comprehension and its caller must use only these bindings.
-                && graph.session.function_reads_only(
-                    *module_id,
-                    definition,
-                    crate::analysis::EagerDisplays::Required,
-                    |_| true,
-                    |name| module_builtin_name(module, name),
-                    |_| false,
-                ))
-                || ((signature.returns == Type::None || live_return)
-                    && definition.returns.is_some()
-                    && !signature.params.is_empty()
-                    && signature.parameter_declarations.len() == signature.params.len()
-                    && signature
-                        .parameter_declarations
-                        .iter()
-                        .all(|origin| matches!(origin, ParameterOrigin::Source { .. })))
-                || (named
-                    && definition.returns.is_none()
-                    && (callable_inputs.is_some()
-                        || inference.has_inferred_protocol_argument(signature, &types)
-                            && (unavailable.is_none()
-                                || registered::SourceChecks::cached(
-                                    graph,
-                                    *module_id,
-                                    definition.range(),
-                                ) == Some(true)))));
-        if procedure
-            && !guarded
-            && !recover_completed.get()
-            && defer_capture
-            && !prior_report
-            && unavailable.is_none()
-            && early_entry.is_none()
-            && after_nonreturning.is_some_and(|first| slot >= first)
-        {
-            let entry = lower_entry(&completed_calls, false);
-            if entry.as_ref().is_err_and(Failure::is_object) {
-                recover_completed.set(true);
-            }
-            early_entry = Some(entry);
-        }
-        // Once this entry has lost its fixed layout, the selected Python frame can
-        // enforce a settled function's declared result as it lowers the body.
-        if live
-            && physical_function
-            && inferred.is_none()
-            && !prior_report
-            && matches!(source, Cow::Borrowed(_))
-            && fixed_frame_entry(definition)
-            && definition.returns.is_some()
-            && registered::SourceChecks::cached(graph, *module_id, definition.range()) == Some(true)
-            && (live_return && procedure
-                || !procedure
-                    && signature.returns.builtin_scalar_name().is_some()
-                    && *implicit_return)
-        {
-            match registered::prepare_checked_definition(
-                &checker,
-                definition,
-                signature,
-                inference,
-                None,
-                registered::ReturnCheck::Live {
-                    check_calls: procedure,
-                },
-            ) {
-                Ok(Some((_, placement))) => {
-                    placement.place(graph);
-                    continue;
-                }
-                Err(failure) if !failure.is_representation() => {
-                    if let Some(pending) = pending_capture.borrow_mut().as_mut() {
-                        pending.insert(signature.id, PreparedBody::Rejected);
-                    }
-                    if !refused(failure.terminal_in(graph, *module_id)) {
-                        break;
-                    }
-                    continue;
-                }
-                _ => {}
-            }
-        }
-        let result = if let Some(body) = inferred {
-            Ok(body)
-        } else if recover_completed.get() && procedure
-            || named_scalar
-                && matches!(source, Cow::Borrowed(def) if signature.takes_positional_tuple(def, &graph.session))
-        {
-            registered::place_checked_definition(
-                &checker,
-                definition,
-                signature,
-                inference,
-                callable_inputs.as_mut(),
-                registered::ReturnCheck::Declared,
-            )
-            .unwrap_or_else(|| lower_body(checker, definition, signature))
-        } else if physical_function
-            && (live_return && procedure
-                || named
-                    && unavailable.is_none()
-                    && (named_scalar || types.element(signature.returns).is_some())
-                || (defer_capture && unavailable.is_none()
-                    || named && recover_completed.get() && unavailable.is_some())
-                    && definition.returns.is_some())
-        {
-            lower_function(checker, definition, signature, None, Some(inference))
-        } else if let Some(cache) = cache.as_deref_mut().filter(|_| signature.method.is_none()) {
-            cache.body(checker, definition, signature)
-        } else {
-            if registered_body {
-                checker.fixed_sites = None;
-            }
-            lower_body(checker, definition, signature)
-        };
-        // Recovery can reuse a method's checked operands when its body lost native
-        // placement under the same call facts, without a Python fallback.
-        if let Some(attributes) = attributes.filter(|attributes| {
-            if signature.method.is_none() {
-                return !attributes.is_empty();
-            }
-            result
-                .as_ref()
-                .is_ok_and(|(body, _)| body.facts.source.is_none())
-                && completed_calls.len() == classes.nonreturning_functions.len()
-                && !graph.needs_object_runtime.get()
-                && !graph.has_object_constructor_fallback.get()
-                && graph.deferred_object_error.borrow().is_none()
-        }) && let Some(prepared) = pending_capture.borrow_mut().as_mut()
-        {
-            prepared.insert(signature.id, PreparedBody::Attributes(attributes));
-        }
-        let cannot_return = match &result {
-            Ok((body, _)) => body.facts.cannot_return,
-            Err(refusal) => refusal.cannot_return,
-        };
-        let placed = match checked_region(
-            result.map_err(|refusal| {
-                if let Some(body) = refusal.prepared
-                    && let Some(prepared) = pending_capture.borrow_mut().as_mut()
-                {
-                    prepared.insert(signature.id, *body);
-                }
-                refusal.failure
-            }),
-            graph,
-            *module_id,
-            &mut unavailable,
-            request_recovery,
-        ) {
+        let (body, sums) = match result {
             Ok(body) => body,
-            Err(report) => {
-                // Capture will bind any operands this definition already checked.
-                let recovering = recover_completed.get();
-                if defer_capture
-                    && *module_id == graph.entry
-                    && (!recovering
-                        || pending_capture
-                            .borrow()
-                            .as_ref()
-                            .is_some_and(|pending| !pending.contains_key(&signature.id)))
-                {
-                    let launch = |slot: usize,
-                                  mut inputs: Option<&mut HashMap<_, _>>,
-                                  collect_calls: bool,
-                                  independent: bool| {
-                        let (module, def, sig) = definitions.get(slot)?;
-                        if !sig.physical_frame
-                            || sig.method.is_some()
-                            || !matches!(def, Cow::Borrowed(_))
-                        {
-                            return None;
-                        }
-                        if let Some(inputs) = inputs.as_deref_mut()
-                            && inputs.values().all(|value| match value {
-                                FixedAttribute::UnhighlightedCall(call) => inputs
-                                    .get(call)
-                                    .is_some_and(FixedAttribute::is_standalone_call),
-                                site => site.is_standalone_call(),
-                            })
-                        {
-                            graph.retain_lexical_operands(
-                                *module,
-                                def.start(),
-                                std::mem::take(inputs),
-                            );
-                            return None;
-                        }
-                        let mut checker = checker_for(*module);
-                        checker.nonreturning_functions = &completed_calls;
-                        checker.frame_arguments = FrameArguments::Pending;
-                        checker.boxed_calls = collect_calls.then(HashSet::new);
-                        let (facts, frame) = registered::prepare_checked_definition(
-                            &checker,
-                            def,
-                            sig,
-                            inference,
-                            inputs,
-                            registered::ReturnCheck::Declared,
-                        )
-                        .ok()??;
-                        frame.retain_for_launch(graph, independent && !facts.needs_fixed_callee);
-                        Some(facts.calls)
-                    };
-                    let collect_calls = recovering
-                        && !graph.has_registered_function(*module_id, definition.start());
-                    if let Some(calls) = launch(signature.id, None, collect_calls, true)
-                        && let Some(prior) = pending_capture.borrow_mut().as_mut()
-                    {
-                        for id in calls {
-                            if let Some(PreparedBody::Attributes(inputs)) = prior.get_mut(&id)
-                                && !inputs.is_empty()
-                            {
-                                launch(id, Some(inputs), false, id != signature.id);
-                            }
-                        }
-                    }
-                }
-                if refused(report) {
-                    continue;
-                }
-                break;
+            Err(refusal) => {
+                let report = refusal.terminal_in(graph, *module_id);
+                body_reports.push(report);
+                continue;
             }
         };
-        let after_refusal = !body_reports.is_empty();
-        if (!after_refusal || guarded)
-            && cannot_return
-            && completed_calls.insert(signature.id)
-            && !needs_registered_entry
-        {
-            body_checks = None;
-            if entry_needs_object {
-                // Later calls can change the diagnostic from the rest of the initializer.
-                early_entry = None;
-            }
-        }
-        let Some((mut body, sums)) = placed else {
-            continue;
-        };
-        has_wrapper_link |= !after_refusal && body.facts.wrapper_link;
-        if live || after_refusal {
-            // A prior refusal skips native placement, but the checked sibling still
-            // belongs to its original signature slot when the Python frame takes it.
-            if signature.physical_frame
-                && let Some(source) = &mut body.facts.source
-                && let Some(prepared) = pending_capture.borrow_mut().as_mut()
-            {
-                source.arguments = FrameArguments::Python;
-                prepared.insert(signature.id, PreparedBody::Fixed((body, sums)));
-            }
-            continue;
-        }
-        if needs_registered_entry
-            || (discard_unplaced || unavailable.is_some()) && body.facts.source.is_none()
-        {
-            // After a fixed layout fails, only bodies with a source frame can be placed.
-            // Later definitions still receive the checked transfer and wrapper facts above.
-            continue;
+        if body.facts.cannot_return {
+            completed_calls.insert(signature.id);
         }
         let LoweredBody { function, facts } = body;
         let FunctionFacts {
             calls,
             class_reads: mut reads,
-            source,
             ..
         } = facts;
-        if let Some(source) = source
-            && (signature.physical_frame || provider_frame)
-        {
-            let slot = completed.functions.len();
-            completed.frames.push((slot, definition.range(), source));
-        }
         graph.ordered_reads(*module_id, &definition.body, true, &mut reads);
         let (function, calls, reads) = if let Some(&policy) = classes.cached.get(&signature.id) {
             let raw = helpers.reserve();
@@ -2029,94 +1168,41 @@ fn lower_graph(
             (function, calls, reads)
         };
         if sums.len() >= 2 && !classes.cached.contains_key(&signature.id) {
-            zip_sums.push((completed.functions.len(), sums));
+            zip_sums.push((completed.len(), sums));
         }
         owners.push(*module_id);
-        completed.functions.push(function);
+        completed.push(function);
         call_graph.push(calls);
         class_reads.push(reads);
     }
-    if needs_registered_entry {
-        capture();
-    }
-    if guarded {
-        let entry = lower_entry(&completed_calls, false);
-        if let Err(Failure::Diagnostic(error)) = &entry
-            && error.kind.is_exact_contract()
-        {
-            return Err((**error)
-                .clone()
-                .with_path(&graph.modules[graph.entry].path));
-        }
-        early_entry = Some(entry);
-    }
     let mut reports = body_reports.into_iter();
     if let Some(primary) = reports.next() {
-        place_completed(&mut completed, &owners);
         return Err(primary.with_following(reports));
     }
     let mut factories = Vec::with_capacity(record_factories.len());
     for class in record_factories {
         let module = classes.declarations.definitions[class].definition.module;
-        let checker = checker_for(module);
-        let body = checked_region(
-            checker.record_factory_body(class),
-            graph,
-            module,
-            &mut unavailable,
-            request_recovery,
-        )
-        .inspect_err(|_| place_completed(&mut completed, &owners))?;
-        if let Some(helper) = body {
-            factories.push(helper);
-        }
+        factories.push(
+            checker_for(module)
+                .record_factory_body(class)
+                .map_err(|error| error.terminal_in(graph, module))?,
+        );
     }
-    let result = early_entry
-        .filter(|_| guarded || unavailable.is_none())
-        .unwrap_or_else(|| {
-            lower_entry(
-                &completed_calls,
-                needs_registered_entry || unavailable.is_some(),
-            )
-        });
-    let entry = checked_region(result, graph, graph.entry, &mut unavailable, |failure| {
-        if pending_capture.borrow().is_some() {
-            request_recovery(failure);
-        }
-    })
-    .inspect_err(|_| place_completed(&mut completed, &owners))?
-    .flatten();
-    let reason = unavailable.or_else(|| {
-        globals
-            .missing_bindings
-            .borrow_mut()
-            .pop_first()
-            .map(|(_, reason)| reason)
-    });
-    if reason.is_some() || needs_registered_entry {
-        if let (Some(source), Some(entry)) = (entry_source, entry)
-            && let Ok(frame) = source.place_in(entry, graph, graph.entry)
-        {
-            graph.register_initializer(graph.entry, frame);
-        }
-        if let Some(reason) = reason {
-            place_completed(&mut completed, &owners);
-            return Err(reason);
-        }
-        return Ok(Some(crate::CheckedProgram::Registered(None)));
-    }
-    if let Some(error) = graph.deferred_object_error.take() {
-        register(completed, &owners);
-        if named || error.kind.is_object() {
-            capture();
-        }
-        return Err(error);
-    }
-    let functions = &mut completed.functions;
-    let fault_enabled = graph
-        .command_startup
-        .as_ref()
-        .is_some_and(|(flags, _)| flags.faulthandler);
+    let mut checker = checker_for(graph.entry);
+    checker.module_scope = true;
+    checker.nonreturning_functions = &completed_calls;
+    let mut body = Vec::new();
+    let result = checker.lower_block(&entry_statements, Some(&mut body));
+    checker
+        .finish_region(result)
+        .map_err(|error| error.terminal_in(graph, graph.entry))?;
+    let mut entry = ir::Function {
+        params: Vec::new(),
+        returns: Type::None,
+        locals: checker.locals,
+        body,
+    };
+    let functions = &mut completed;
     let first_initializer = functions.len() + factories.len();
     let initializer_ids = first_initializer..first_initializer + initializations.len();
     let mut initialization_order = Vec::with_capacity(initializations.len());
@@ -2149,11 +1235,9 @@ fn lower_graph(
         call_graph.push(helper.calls);
         class_reads.push(helper.class_reads);
     }
-    let mut entry = entry.expect("source graph has an entry module");
     let mut entry_operations = EntryOperations::default();
     let mut callable_targets = crate::callables::TargetCollector::default();
     let mut names = false;
-    let mut uses_builtin_module_names = false;
     let mut generator_sites = 0;
     let mut count = false;
     let mut missing_key_types = HashSet::new();
@@ -2171,7 +1255,6 @@ fn lower_graph(
             }
         }
         ExprKind::Builtin(Builtin::SysGetFrameModuleName, _) => names = true,
-        ExprKind::Builtin(Builtin::SysBuiltinModuleNames, _) => uses_builtin_module_names = true,
         ExprKind::Builtin(Builtin::SysSetRecursionLimit, _) => count = true,
         ExprKind::Builtin(Builtin::GeneratorFrameEnter(_), _) => generator_sites += 1,
         _ => {}
@@ -2197,23 +1280,12 @@ fn lower_graph(
                     .then_some(id)
             })
             .collect::<HashSet<_>>();
-        let mut keyword_handler = false;
         for (slot, function) in functions.iter().chain([&entry]).enumerate() {
-            let checked = callables::validate_storage(
-                function,
-                &types,
-                &mut dictionaries,
-                |value| {
+            let checked =
+                callables::validate_storage(function, &types, &mut dictionaries, |value| {
                     match &value.kind {
                         ExprKind::Call(id, _) if !uncalled.is_empty() => {
                             uncalled.remove(id);
-                        }
-                        ExprKind::Invoke { callable, args }
-                            if args.site.python().is_some()
-                                && matches!(&callable.kind, ExprKind::Builtin(Builtin::DictGet, values)
-                            if callables::handler_signature(values[0].ty, &types).is_some()) =>
-                        {
-                            keyword_handler = true;
                         }
                         _ => {}
                     }
@@ -2227,8 +1299,7 @@ fn lower_graph(
                             indirect.push((slot, signature));
                         }
                     }
-                },
-            );
+                });
             storage = storage.and(checked);
         }
         // An invalid coroutine adapter precedes a storage error anywhere in the program.
@@ -2265,27 +1336,15 @@ fn lower_graph(
             &callable_definitions,
             &callable_targets.constructed,
         )?;
-        if keyword_handler {
-            return Err(Diagnostic::from(
-                "the selected dictionary callable needs its Python frame",
-            )
-            .classified(Kind::ScopedObject));
-        }
         Ok(())
     };
-    validate_calls(functions).inspect_err(|reason| {
-        if reason.kind.is_object() {
-            capture_on_object(&Failure::from(reason.clone()));
-        }
-        place_completed(&mut completed, &owners);
-    })?;
-    let functions = &mut completed.functions;
+    validate_calls(functions)?;
+    let functions = &mut completed;
     python_frames.push(true); // The program entry runs a Python module body.
     let source_functions = python_frames.iter().filter(|&&frame| frame).count();
     // Even a small call graph can exceed the recursion limit when it contains a cycle.
     let recursive_functions = recursive_call_entries(&call_graph);
-    let track_frames = fault_enabled
-        || names
+    let track_frames = names
         || count
         || source_functions + generator_sites > 1000
         || !recursive_functions.is_empty();
@@ -2313,9 +1372,8 @@ fn lower_graph(
             return Ok(None);
         }
     }
-    let json_records = json::schemas(graph, &classes, &types, &decoded, &encoded)
-        .inspect_err(|_| place_completed(&mut completed, &owners))?;
-    let functions = &mut completed.functions;
+    let json_records = json::schemas(graph, &classes, &types, &decoded, &encoded)?;
+    let functions = &mut completed;
     // Fusing adjacent sums also inlines their generator bodies and scalar calls.
     if !track_frames && !zip_sums.is_empty() {
         for (id, sums) in zip_sums {
@@ -2334,84 +1392,21 @@ fn lower_graph(
     if let Some(cache) = cache {
         cache.finish(&types);
     }
-    let selected = registered_entry(graph, functions, &entry, entry_operations)
-        .inspect_err(|_| place_completed(&mut completed, &owners))?;
-    if let Some(registered) = selected {
-        for (order, function) in initialization_order
-            .into_iter()
-            .zip(completed.functions.drain(initializer_ids))
-        {
-            if let Some(source) = order.source
-                && let Ok(frame) = source.place_in(function, graph, order.module)
-            {
-                graph.register_initializer(order.module, frame);
-            }
-        }
-        let frame = if python_entry && entry.locals.is_empty() {
-            RegisteredFunction::from_checked_body(entry, HashMap::new(), FrameArguments::Python)
-        } else {
-            entry_source.and_then(|source| source.place_in(entry, graph, graph.entry).ok())
-        };
-        if let Some(frame) = frame {
-            graph.register_initializer(graph.entry, frame);
-        }
-        register(completed, &owners);
-        if recover_completed.get() {
-            capture();
-        }
-        return Ok(Some(registered));
-    }
-    if !can_transfer_frames && !graph.has_object_constructor_fallback.get() {
-        // An uncalled class can still place its module's original checked bodies.
-        // Keep those sites without retaining frames in unrelated imported modules.
-        let frame_modules: HashSet<_> = classes
-            .declarations
-            .definitions
-            .iter()
-            .map(|class| class.definition.module)
-            .chain(
-                classes
-                    .declarations
-                    .registered_classes
-                    .iter()
-                    .map(|class| class.module),
-            )
-            .collect();
-        if frame_modules.is_empty() {
-            completed.frames = Vec::new();
-        } else {
-            completed
-                .frames
-                .retain(|(slot, _, _)| frame_modules.contains(&owners[*slot]));
-        }
-    }
-    let mut functions = completed.functions;
+    check_entry(graph, functions, &entry, entry_operations)?;
+    let mut functions = completed;
     // Checkpoints above refer to the source operations. Insert native startup
     // bookkeeping into these same bodies only after their source order is checked.
     for id in initializer_ids {
         let module_id = owners[id];
         let module = &graph.modules[module_id];
-        let prefix = if module.archive.is_some() {
-            Some(Statement::Expr(Expr {
+        if module.archive.is_some() {
+            let prefix = Statement::Expr(Expr {
                 ty: Type::None,
                 kind: ExprKind::Builtin(
                     Builtin::ExtensionImport(module.name.rsplit('.').next().unwrap().to_owned()),
                     vec![],
                 ),
-            }))
-        } else if fault_enabled && module_id != graph.entry {
-            Some(fault_frame_statement(
-                graph
-                    .module_filename(module_id)
-                    .to_string_lossy()
-                    .into_owned(),
-                "<module>",
-                1,
-            ))
-        } else {
-            None
-        };
-        if let Some(prefix) = prefix {
+            });
             functions[id].body.insert(0, prefix);
         }
         startup.push(Statement::Expr(Expr {
@@ -2451,7 +1446,6 @@ fn lower_graph(
     callable_targets.keep_source_frames(python_frames);
     let lowered = (
         ir::Module {
-            builtin_module_sources: None,
             command_flags: graph
                 .command_startup
                 .as_ref()
@@ -2468,44 +1462,21 @@ fn lower_graph(
         },
         owners,
     );
-    Ok(Some(crate::CheckedProgram::Native(Box::new(
-        crate::FixedProgram {
-            ir: lowered,
-            callables: callable_targets,
-            frame_sources: completed.frames,
-            uses_builtin_module_names,
-        },
-    ))))
+    Ok(Some(crate::FixedProgram {
+        ir: lowered,
+        callables: callable_targets,
+    }))
 }
 
 #[derive(Default)]
 struct EntryOperations {
-    first_object: Option<(ir::ObjectCall, usize, TextRange)>,
     orders_strings: bool,
     creates_character: bool,
 }
 
 impl EntryOperations {
-    fn object_call(&mut self, call: ir::ObjectCall, module: ModuleId, span: TextRange) {
-        if self.first_object.is_none_or(|(kind, id, range)| {
-            (call, module, span.start()) < (kind, id, range.start())
-        }) {
-            self.first_object = Some((call, module, span));
-        }
-    }
-
     fn record(&mut self, expr: &Expr) {
         match &expr.kind {
-            ExprKind::Builtin(Builtin::ObjectCall(call, module, span), _) => {
-                self.object_call(*call, *module, *span);
-            }
-            ExprKind::Invoke { .. }
-                if let Some(ir::RegisteredCallTarget::FixedExec {
-                    module, operand, ..
-                }) = expr.python_call().map(|call| &call.target) =>
-            {
-                self.object_call(ir::ObjectCall::ExecText, *module, *operand);
-            }
             ExprKind::Builtin(Builtin::Chr, _) => self.creates_character = true,
             ExprKind::Compare(values, operators) => {
                 self.orders_strings |= values.iter().zip(operators).any(|(value, op)| {
@@ -2519,14 +1490,12 @@ impl EntryOperations {
 }
 
 /// Decide startup from the checked operations before inserting native instructions.
-fn registered_entry(
+fn check_entry(
     graph: &SourceGraph,
     functions: &[ir::Function],
     entry: &ir::Function,
     operations: EntryOperations,
-) -> StdResult<Option<crate::CheckedProgram>, Diagnostic> {
-    // Native text is UTF-8. A possible lone surrogate has priority over a
-    // registered initializer or another operation in this graph.
+) -> StdResult<(), Diagnostic> {
     if operations.orders_strings && operations.creates_character {
         let mut code_points = Vec::new();
         for function in functions.iter().chain([entry]) {
@@ -2542,47 +1511,14 @@ fn registered_entry(
                 .integer(value)
                 .is_none_or(|range| range.min <= 0xdfff && range.max >= 0xd800)
         }) {
-            graph.needs_object_runtime.set(true);
             return Err(Diagnostic::plain(
-                " Imre: ordering strings from chr() with possible surrogate values requires native Python object operations".to_owned(),
+                " Imre: cannot order strings from chr() with possible surrogate values. Exclude code points U+D800 through U+DFFF".to_owned(),
             )
             .with_path(&graph.modules[graph.entry].path)
-            .classified(Kind::ScopedObject));
+            .classified(Kind::UnsupportedRepresentation));
         }
     }
-    if graph.registered_startup
-        || graph.runtime_initializer.is_none()
-            && matches!(
-                operations.first_object,
-                Some((ir::ObjectCall::PkgutilGetData, _, _))
-            )
-    {
-        return Ok(Some(crate::CheckedProgram::Registered(None)));
-    }
-    let reason = graph
-        .runtime_initializer
-        .clone()
-        .map(Into::into)
-        .or_else(|| {
-            let (call, id, operand) = operations.first_object?;
-            let (name, kind) = match call {
-                ir::ObjectCall::ExecText => ("exec", Kind::ScopedObject),
-                ir::ObjectCall::FormatField => ("this f-string field", Kind::Ordinary),
-                ir::ObjectCall::SocketSendfile => ("socket.sendfile", Kind::Object),
-                ir::ObjectCall::PkgutilGetData => ("pkgutil.get_data", Kind::ScopedObject),
-            };
-            let source = &graph.modules[id];
-            Some(
-                Diagnostic::at(
-                    &source.source,
-                    &operand,
-                    format!("{name} requires native Python object operations"),
-                )
-                .with_path(&source.path)
-                .classified(kind),
-            )
-        });
-    Ok(reason.map(|reason| crate::CheckedProgram::Registered(Some(reason))))
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -2593,67 +1529,21 @@ struct LoweredBody {
 
 #[derive(Clone)]
 struct FunctionFacts {
-    needs_fixed_callee: bool,
-    python_call_result: bool,
     cannot_return: bool,
-    frame_arguments: FrameArguments,
-    wrapper_link: bool,
-    source: Option<FixedBodySource>,
     calls: HashSet<usize>,
     class_reads: HashSet<DefinitionId>,
     default_reads: Option<Vec<caller_cache::DefaultId>>,
 }
 
 type CompletedBody = (LoweredBody, HashMap<usize, zip_sums::Sum>);
-struct BodyRefusal {
-    /// A complete source frame can survive a refusal of the native calling convention.
-    prepared: Option<Box<PreparedBody>>,
-    failure: Failure,
-    cannot_return: bool,
-}
-
-impl From<Failure> for BodyRefusal {
-    fn from(failure: Failure) -> Self {
-        Self {
-            failure,
-            prepared: None,
-            cannot_return: false,
-        }
-    }
-}
-
-type BodyResult = StdResult<CompletedBody, BodyRefusal>;
-
-#[expect(
-    clippy::large_enum_variant,
-    reason = "The inference and placement maps keep fixed bodies inline to avoid a heap allocation for each one."
-)]
-enum PreparedBody {
-    Fixed(CompletedBody),
-    Attributes(HashMap<TextRange, FixedAttribute>),
-    Python(registered::CheckedPlacement),
-    /// This definition already reported its checked source error.
-    Rejected,
-}
-
+type BodyResult = StdResult<CompletedBody, Failure>;
 type FunctionDefinition<'a> = (ModuleId, Cow<'a, ast::StmtFunctionDef>, Signature);
 
 fn lower_body(
-    checker: Checker<'_>,
-    definition: &ast::StmtFunctionDef,
-    signature: &Signature,
-) -> BodyResult {
-    lower_function(checker, definition, signature, None, None)
-}
-
-fn lower_function(
     mut checker: Checker<'_>,
     definition: &ast::StmtFunctionDef,
     signature: &Signature,
-    registered_locals: Option<&mut HashMap<usize, registered::LocalBinding>>,
-    placement: Option<&inference::Inference>,
 ) -> BodyResult {
-    debug_assert_eq!(checker.registered.is_some(), registered_locals.is_some());
     #[cfg(test)]
     caller_cache::record_lowering(definition.name.as_str());
     let module = &checker.graph.modules[checker.module];
@@ -2663,20 +1553,12 @@ fn lower_function(
     checker.interactive_names = module.is_doctest_case() && definition.name.as_str() == "_run_case";
     let mut params = Vec::new();
     checker.bind_function_signature(definition, signature, |slot| params.push(slot))?;
-    if checker.checked_call_contracts && definition.returns.is_none() {
-        // The Python frame returns the caller's live result. Inference keeps the fixed result type.
-        checker.returns = Type::PythonObject;
-    }
-    // A live Python frame calls the original string methods and iterates the original list.
-    if checker.registered_local_start.is_none() {
-        checker.joined_lines = joined_lines::find(&definition.body);
-        checker.consuming_lists = consuming_lists::find(&definition.body, |func| {
-            checker.unshadowed_builtin(func, "sorted")
-        });
-    }
+    checker.joined_lines = joined_lines::find(&definition.body);
+    checker.consuming_lists = consuming_lists::find(&definition.body, |func| {
+        checker.unshadowed_builtin(func, "sorted")
+    });
     let statements = checker.function_statements(definition);
     let mut cannot_return = false;
-    let mut after_fixed = None;
     let (mut body, falls_through) = if module.archive.is_some() {
         let args = params.iter().map(|&slot| checker.local(slot)).collect();
         let kind = |ty| match ty {
@@ -2718,71 +1600,22 @@ fn lower_function(
         )?;
         (vec![Statement::Return(value)], false)
     } else if signature.method.is_some_and(|m| {
-        checker.registered.is_none()
-            && definition.name.as_str() == "__post_init__"
+        definition.name.as_str() == "__post_init__"
             && checker.normalized_record_input(m.class).is_some()
     }) {
         // The generated initializer stores the normalized field on all input paths.
         (vec![], true)
     } else {
         let mut body = Vec::new();
-        let mut placed = None;
-        let result = if let Some(inference) = placement {
-            let helpers = checker.helpers.len();
-            checker.function_body(
-                definition,
-                statements,
-                Some(&mut body),
-                Some(&mut |cx| {
-                    let lost = cx.unrepresented.borrow();
-                    if !cx
-                        .helpers
-                        .only_direct_locals_since(helpers, &cx.local_functions)
-                        || lost.as_ref().is_some_and(|reason| {
-                            !reason.is_object()
-                                || !inference.source_checks.accepts(
-                                    cx.graph,
-                                    cx.module,
-                                    definition.range(),
-                                )
-                        })
-                        || signature.returns == Type::None
-                            && cx
-                                .settled_attributes
-                                .as_ref()
-                                .is_some_and(|inputs| !inputs.is_empty())
-                    {
-                        return false;
-                    }
-                    drop(lost);
-                    let mut inputs = cx.settled_attributes.take();
-                    placed = registered::place_checked_definition(
-                        cx,
-                        definition,
-                        signature,
-                        inference,
-                        inputs.as_deref_mut(),
-                        registered::ReturnCheck::AfterFixed(&mut after_fixed),
-                    );
-                    cx.settled_attributes = inputs;
-                    placed.is_some()
-                }),
-            )
-        } else {
-            checker.function_body(definition, statements, Some(&mut body), None)
-        };
-        if let Some(result) = placed {
-            return result;
-        }
+        let result = checker.function_body(definition, statements, Some(&mut body));
         match result {
             Ok(falls) => {
                 cannot_return = checker.checked_call_cannot_return(definition, falls);
                 (body, falls)
             }
-            Err(failure) => return checker.finish_region(Err(failure)).map_err(Into::into),
+            Err(failure) => return checker.finish_region(Err(failure)),
         }
     };
-    checker.finish_caller_frame_stores(signature, falls_through);
     if let Some(context) = signature.method
         && context.generated_initializer(classes.declarations)
         && let Some(post) = classes.methods[context.class].get("__post_init__")
@@ -2796,109 +1629,25 @@ fn lower_function(
             ),
         }));
     }
+    checker.finish_region(Ok(()))?;
     if falls_through {
         match checker.returns {
             Type::None => {}
-            // A registered frame returns the None handle on fallthrough.
-            Type::PythonObject
-                if checker.registered.is_some()
-                    && (checker.registered_result_contract.is_none()
-                        || checker.assigned.suppressed_exit) => {}
-            Type::PythonObject
-                if definition.returns.as_deref().is_some_and(|value| {
-                    checker
-                        .graph
-                        .session
-                        .bottom_return_annotation(checker.module, value)
-                }) =>
-            {
-                return Err(checker
-                    .classified_error(
-                        Kind::ScopedObject,
-                        definition,
-                        "the return needs its checked Python frame",
-                    )
-                    .into());
-            }
             ty @ Type::Optional(_) => body.push(Statement::Return(Expr::absent(ty))),
             _ => {
                 return Err(error(
                     &module.source,
                     definition,
                     "not every path returns the declared type",
-                )
-                .into());
+                ));
             }
         }
     }
-    if checker.python_result_tail.is_some() && falls_through {
-        return Err(checker
-            .classified_error(
-                Kind::ScopedObject,
-                definition,
-                "the function can fall through without a call result",
-            )
-            .into());
-    }
+
     if classes.generators.contains(&signature.id) {
         body = checker.generator_body(body);
     }
-    // Placement can require a Python frame after the entire suite has been checked.
-    let failure = match checker.finish_region(Ok(())) {
-        Ok(()) => None,
-        Err(failure)
-            if failure.is_representation()
-                && checker.fixed_sites.is_some()
-                && registered_locals.is_none() =>
-        {
-            checker.frame_arguments = FrameArguments::Python;
-            Some(failure)
-        }
-        Err(failure) => {
-            return Err(BodyRefusal {
-                failure,
-                cannot_return,
-                prepared: None,
-            });
-        }
-    };
-    if failure.is_none()
-        && let Some(frame) = after_fixed
-    {
-        frame.retain_for_launch(checker.graph, true);
-    }
-    let mut source = None;
-    if let Some(names) = registered_locals {
-        names.extend(checker.namespace_bindings.drain());
-        names.extend(checker.names.drain().map(|(name, slot)| {
-            (
-                slot,
-                registered::LocalBinding {
-                    name,
-                    namespace: None,
-                },
-            )
-        }));
-        // The Python binder installs the public name even when the fixed checker renamed a local.
-        for (slot, parameter) in params.iter().zip(&signature.params) {
-            if let Some(binding) = names.get_mut(slot) {
-                binding.name.clone_from(&parameter.name);
-            }
-        }
-    } else if module.archive.is_none() {
-        checker.fault_frame(&mut body, definition.name.as_str(), definition.start());
-        source = checker.fixed_body_source(definition, signature, &params, statements.len(), &body);
-    }
-    let reusable = source.is_some();
-    let finish = || checker.completed_body(params, body, source, cannot_return);
-    match failure {
-        Some(failure) => Err(BodyRefusal {
-            failure,
-            cannot_return,
-            prepared: reusable.then(|| Box::new(PreparedBody::Fixed(finish()))),
-        }),
-        None => Ok(finish()),
-    }
+    Ok(checker.completed_body(params, body, cannot_return))
 }
 
 fn signature(
@@ -2925,26 +1674,8 @@ fn signature(
             )
         })
         .map(|context| classes.instance(context.class));
-    if method.is_none() && function.type_params.is_some() {
-        let postponed = imre_ast::future_annotations(&graph.modules[module].parsed.syntax().body);
-        if function_scope::type_parameter_scope(function, postponed, false, None)
-            == Some(function_scope::TypeParameterScope::Function)
-        {
-            graph.needs_object_runtime.set(true);
-        }
-    }
     // The class collector has already resolved method decorators to their descriptor kinds.
     if function.type_params.is_some() || (method.is_none() && !decorators.is_empty()) {
-        if decorators.iter().any(|decorator| {
-            decorator.expression.as_call_expr().is_some_and(|call| {
-                graph.resolve(module, &call.func) == Some(Binding::Intrinsic(Intrinsic::Wraps))
-                    && graph
-                        .session
-                        .is_stdlib_function(module, &call.func, "functools", "wraps")
-            })
-        }) {
-            graph.needs_object_runtime.set(true);
-        }
         return Err(Diagnostic::at(
             source,
             function,
@@ -2957,19 +1688,17 @@ fn signature(
     let mut declare = |index: usize,
                        module: ModuleId,
                        annotation: Option<&ast::Expr>,
-                       implicit: Option<ParameterOrigin>,
-                       python_parameter: bool| {
+                       implicit: Option<ParameterOrigin>| {
         let origin = if let Some(annotation) = annotation
-            && (python_parameter || graph.modules[module].is_program_source())
+            && (graph.modules[module].is_program_source())
         {
             // A selected application on PYTHONPATH owns its written parameters.
-            // Its live call sites still use the launcher's existing contract policy.
             ParameterOrigin::Source {
                 declaration: TypeDeclaration {
                     module,
                     annotation: annotation.range(),
                 },
-                checks_calls: python_parameter || graph.modules[module].checks_source_contracts(),
+                checks_calls: graph.modules[module].checks_source_contracts(),
             }
         } else if let Some(origin) = implicit {
             origin
@@ -2987,7 +1716,6 @@ fn signature(
     let mut sequence_parameters = Vec::new();
     let mut document_parameters = Vec::new();
     for (index, parameter) in function.parameters.iter_non_variadic_params().enumerate() {
-        let mut python_parameter = false;
         let origin = defaults
             .forwarded
             .filter(|(first, _)| index >= *first)
@@ -3052,14 +1780,8 @@ fn signature(
             Some(Binding::Intrinsic(Intrinsic::WrapperAttributes(fields))) => {
                 Some(functools::wrapper_attributes(fields, types))
             }
-            // A lambda object belongs to the function's executed header. A fixed
-            // call must not construct it again when the argument is omitted.
-            _ if method.is_none()
-                && origin.is_none()
-                && parameter.annotation().is_none()
-                && default.is_some_and(ast::Expr::is_lambda_expr) =>
-            {
-                Some(Expr::unrepresented())
+            _ if default.is_some_and(ast::Expr::is_lambda_expr) => {
+                return Err(Diagnostic::at(source, default.unwrap(), "a lambda cannot be stored as a function default. Pass a named function explicitly".to_owned()));
             }
             _ => capture,
         };
@@ -3122,19 +1844,7 @@ fn signature(
                             Type::ObjectValue
                         })
                     } else {
-                        annotation_in_class(value, graph, module, classes, types, owner).or_else(|error| {
-                            if method.is_some() || origin.is_some() || !crate::analysis::ClosedSource::supplies_declarations(&graph.modules[module])
-                                || !graph.session.has_union_parameter(module, parameter)
-                                || !inference.source_checks.accepts(graph, module, parameter.range())
-                            {
-                                return Err(error);
-                            }
-                            python_parameter = true;
-                            if default.is_some() {
-                                fixed_default = Some(Expr::unrepresented());
-                            }
-                            Ok(Type::PythonObject)
-                        })
+annotation_in_class(value, graph,module,classes,types,owner)
                     }
                 })
                 .or_else(|| stub.map(Ok))
@@ -3242,7 +1952,6 @@ fn signature(
             } else {
                 None
             },
-            python_parameter,
         );
         params.push(Parameter {
             name: parameter.name().to_string(),
@@ -3276,7 +1985,7 @@ fn signature(
             None
         };
         parameter_types.push(ty);
-        declare(params.len(), module, pack.annotation(), None, false);
+        declare(params.len(), module, pack.annotation(), None);
         params.push(Parameter {
             name: pack.name.to_string(),
             ty: ty.unwrap_or(Type::None),
@@ -3295,7 +2004,7 @@ fn signature(
         })?;
         let element = pack_element(element)?;
         let ty = types.dict(Type::Str, element);
-        declare(params.len(), module, keyword.annotation(), None, false);
+        declare(params.len(), module, keyword.annotation(), None);
         params.push(Parameter {
             name: keyword.name.to_string(),
             ty,
@@ -3331,7 +2040,7 @@ fn signature(
                 && namedtuples::annotation(graph, module, value, types).is_none()
         })
         .map(|value| {
-            let layout = if let ast::Expr::Subscript(subscript) = value
+            if let ast::Expr::Subscript(subscript) = value
                 && annotations::sequence_annotation(graph.resolve(module, &subscript.value))
             {
                 annotation_in_class(&subscript.slice, graph, module, classes, types, owner)
@@ -3340,53 +2049,7 @@ fn signature(
                 Ok(Type::ObjectValue)
             } else {
                 annotation_in_class(value, graph, module, classes, types, owner)
-            };
-            layout.or_else(|error| {
-                let source = &graph.modules[module];
-                if method.is_none()
-                    && error.kind == Kind::UnsupportedRepresentation
-                    && error.operand_range() == Some(value.range())
-                    && let Some(crate::analysis::AnnotationClass::Declaration {
-                        source: Some(class),
-                        ..
-                    }) = graph.session.annotation_class(module, value)
-                {
-                    let statements = source.parsed.suite();
-                    let statement =
-                        statements.partition_point(|stmt| stmt.end() <= function.start());
-                    if source
-                        .type_guards
-                        .iter()
-                        .any(|&guard| guard < statement && statements[guard].is_if_stmt())
-                    {
-                        let owner = DefinitionId { module, statement };
-                        inference
-                            .source_class_return
-                            .borrow_mut()
-                            .get_or_insert_with(|| {
-                                error
-                                    .classified(Kind::GuardedSignature {
-                                        owner,
-                                        missing_layout: true,
-                                        class: Some(class),
-                                    })
-                                    .with_path(&source.path)
-                            });
-                        return Ok(Type::PythonObject);
-                    }
-                }
-                if graph.modules[module].archive.is_some()
-                    || !graph.session.bottom_return_annotation(module, value)
-                    || !inference
-                        .source_checks
-                        .accepts_return(graph, module, function, value)
-                {
-                    return Err(error);
-                }
-                // A later Python replacement can return a value. The written
-                // contract does not prove a native call is unreachable.
-                Ok(Type::PythonObject)
-            })
+            }
         })
         .transpose()?
         .or(inert.then_some(Type::None))
@@ -3411,7 +2074,7 @@ fn signature(
     }
     Ok(Signature {
         id,
-        physical_frame: false,
+        plain_source_signature: false,
         asynchronous: function.is_async,
         parameter_declarations: parameter_declarations.into(),
         params,
@@ -3567,7 +2230,7 @@ fn declaration_annotation(
     types: &Types,
 ) -> Option<Type> {
     // The integer-fd selector keeps its immutable key in both the mapping
-    // and the ready list. The data field contains a boxed Python value.
+    // and the ready list. Its data field uses ObjectValue.
     let owner = &graph.modules[definition.module];
     if owner.is_bundled("selectors")
         && types
@@ -3600,9 +2263,7 @@ fn declaration_annotation(
                 .map_or(Type::Exception, Type::NamedException),
         );
     }
-    if classes.registered_classes.contains(&definition) {
-        return Some(Type::PythonObject);
-    }
+
     classes.ids.get(&definition).map(|&id| classes.instance(id))
 }
 
@@ -3767,12 +2428,7 @@ fn annotation_with_aliases(
                 return Ok(ty);
             }
         }
-        Some(Binding::RegisteredClass(_)) => {
-            return Err(
-                invalid("registered class requires its compiled object representation")
-                    .classified(Kind::ScopedObject),
-            );
-        }
+
         Some(Binding::Intrinsic(Intrinsic::SelfType)) => {
             return owner
                 .map(|id| classes.instance(id))
@@ -3817,12 +2473,11 @@ fn annotation_with_aliases(
         Some(Binding::Intrinsic(Intrinsic::SplitResult { bytes })) => {
             return Ok(types.url_split_result(bytes));
         }
-        Some(Binding::Intrinsic(Intrinsic::ObjectRuntimeExport(
+        Some(Binding::Intrinsic(Intrinsic::Named(
             name @ ("urllib.parse.DefragResult" | "urllib.parse.DefragResultBytes"),
         ))) => {
-            graph.needs_object_runtime.set(true);
             return Err(invalid(&format!(
-                "{name} requires native Python object operations"
+                "{name} has no native annotation layout. Store the URL and fragment as separate values"
             )));
         }
         Some(Binding::Intrinsic(Intrinsic::PurePath(flavor))) => return Ok(Type::PurePath(flavor)),
@@ -3849,14 +2504,7 @@ fn annotation_with_aliases(
         ast::Expr::Name(name) => builtin_annotation(name.id.as_str())
             .ok_or_else(|| invalid("unsupported exact type annotation")),
         ast::Expr::NoneLiteral(_) => Ok(Type::None),
-        ast::Expr::Subscript(value)
-            if matches!(
-                graph.resolve_type(module, &value.value),
-                Some(Binding::RegisteredClass(_))
-            ) =>
-        {
-            nested(&value.value)
-        }
+
         ast::Expr::Subscript(value)
             if matches!(&*value.value, ast::Expr::Name(name) if name.id.as_str() == "type")
                 && graph.resolve_type(module, &value.value).is_none() =>
@@ -4193,64 +2841,19 @@ struct CaughtException {
     fields: processes::CapturedFields,
 }
 
-/// The immediate consumer of a registered call. Recursive operands start with their own use.
-enum ResultUse<'a> {
-    Fixed,
-    Python,
-    Store(&'a str),
-}
-
 struct Checker<'a> {
-    // During capture, keep boxed-only dependencies out of the fixed-layout requirements.
-    boxed_calls: Option<HashSet<usize>>,
     frame: LexicalFrame,
     unhighlighted_call: Option<TextRange>,
     wrapper_link: std::cell::Cell<bool>,
-    fixed_sites: Option<fixed_body_source::SourceSites>,
-    /// After a layout refusal the outer fixed body can only be used with its source sites.
-    placement_only: bool,
-    // Keep checking the fixed ABI after a confirmed initializer refusal releases its IR.
-    discard_unplaced: bool,
     // These reads exist only while validating a statically impossible isinstance arm.
     unevaluated_views: Vec<(usize, Type)>,
-    /// A physical method checked for Python placement can bind its written operands.
-    python_method_frame: bool,
-    /// The graph keeps this physical function's declaration and first-party call edges.
-    checked_call_contracts: bool,
-    /// The explicit return operand contract of a function whose execution uses a Python result.
-    registered_result_contract: Option<Type>,
     checking_declared_operand: bool,
-    /// A live invocation can have a nonreturning declared target. Only an eager
-    /// parent uses this fact when checking its next operand.
-    last_nonreturning_frame_call: Option<TextRange>,
-    /// An enclosing fixed checker will validate the final source statement before using this frame.
-    fixed_checks_tail: bool,
-    /// A result trial can finish its last statement even when the native result
-    /// still needs inference. An earlier refusal must stop before checking siblings.
-    python_result_tail: Option<TextSize>,
-    /// Resolved operations from a fixed source that the live frame can still use.
-    settled_attributes: Option<&'a mut HashMap<TextRange, FixedAttribute>>,
     nonreturning_functions: &'a HashSet<usize>,
-    /// Locals in this body are bound in an existing Python activation.
-    registered: Option<&'a registered::values::ModuleSource>,
-    bound_function_imports: bool,
-    checked_callback_effects: bool,
-    /// First non-parameter slot of a solved-signature registered body, when being tried.
-    registered_local_start: Option<usize>,
-    /// An operation on a live parameter can require the Python binder during lowering.
-    frame_arguments: FrameArguments,
     /// The first operation whose execution requires a different representation. All
     /// later source operations still see the facts from the ordinary checker.
     unrepresented: std::cell::RefCell<Option<Failure>>,
-    // Native callees reached before the ordinary entry first needs a Python operation.
-    record_entry_refusal: Option<&'a std::cell::Cell<Option<HashSet<usize>>>>,
-    namespace_calls: HashSet<ruff_text_size::TextRange>,
     /// Stored short circuits whose selected value has immutable builtin truth.
     stable_selections: HashSet<TextRange>,
-    module_namespace: assignments::ModuleNamespace,
-    /// The actual namespace supplied to Python calls in the current lexical region.
-    namespace: Option<usize>,
-    namespace_bindings: HashMap<usize, registered::LocalBinding>,
     /// Doctest prompts share an exec-style namespace until the case ends.
     interactive_names: bool,
     positional_pack: Option<(String, usize)>,
@@ -4290,7 +2893,6 @@ struct Checker<'a> {
     present_fields: Vec<(usize, usize)>,
     caught_exceptions: Vec<CaughtException>,
     returns: Type,
-    caller_frame_returns: Option<Box<assignments::Assigned>>,
     /// Inferred containers can acquire a new storage layout at an outermost plain assignment.
     inferred_containers: HashSet<usize>,
     /// Annotations constrain later assignments to the same lexical slot.
@@ -4302,8 +2904,7 @@ struct Checker<'a> {
     /// Fresh annotated lists whose inner lists may come from a document.
     document_list_sites: HashMap<usize, u32>,
     nullable_assignments: HashMap<String, Type>,
-    /// Guarded locals use a flag in a fixed frame and the binding itself in a Python frame.
-    bound_flags: HashMap<String, Option<usize>>,
+    bound_flags: HashMap<String, usize>,
     omitted_assert_locals: HashMap<String, unbound_locals::Binding>,
     omitted_assert_free: HashMap<String, unbound_locals::Binding>,
     names: HashMap<String, usize>,
@@ -4335,16 +2936,12 @@ struct Checker<'a> {
 impl<'a> Checker<'a> {
     /// Move the function and the dependencies established while checking its operations together.
     fn completed_body(
-        mut self,
+        self,
         params: Vec<usize>,
-        body: Vec<Statement>,
-        source: Option<FixedBodySource>,
+        mut body: Vec<Statement>,
         cannot_return: bool,
     ) -> CompletedBody {
-        let needs_fixed_callee = !self.calls.is_empty();
-        if let Some(boxed) = self.boxed_calls {
-            self.calls.extend(boxed);
-        }
+        unbound_locals::remove_unread_flags(&mut body, &self.bound_flags);
         (
             LoweredBody {
                 function: ir::Function {
@@ -4354,12 +2951,7 @@ impl<'a> Checker<'a> {
                     body,
                 },
                 facts: FunctionFacts {
-                    needs_fixed_callee,
-                    python_call_result: self.python_result_tail.is_some(),
                     cannot_return,
-                    frame_arguments: self.frame_arguments,
-                    wrapper_link: self.wrapper_link.get(),
-                    source,
                     calls: self.calls,
                     class_reads: self.class_reads.into_inner(),
                     default_reads: self.default_reads,
@@ -4382,32 +2974,11 @@ impl<'a> Checker<'a> {
             frame: LexicalFrame::Named(ast::name::Name::new_static("<module>")),
             unhighlighted_call: None,
             wrapper_link: Default::default(),
-            fixed_sites: None,
-            placement_only: false,
-            discard_unplaced: false,
             unevaluated_views: Vec::new(),
-            python_method_frame: false,
-            checked_call_contracts: false,
-            registered_result_contract: None,
             checking_declared_operand: false,
-            last_nonreturning_frame_call: None,
-            boxed_calls: None,
-            fixed_checks_tail: false,
-            python_result_tail: None,
-            settled_attributes: None,
             nonreturning_functions: &classes.nonreturning_functions,
-            registered: None,
-            bound_function_imports: false,
-            checked_callback_effects: false,
-            registered_local_start: None,
-            frame_arguments: FrameArguments::Checked,
             unrepresented: Default::default(),
-            record_entry_refusal: None,
-            namespace_calls: HashSet::new(),
             stable_selections: HashSet::new(),
-            module_namespace: Default::default(),
-            namespace: None,
-            namespace_bindings: HashMap::new(),
             interactive_names: false,
             positional_pack: None,
             zip_sum_rhs: None,
@@ -4442,7 +3013,6 @@ impl<'a> Checker<'a> {
             present_fields: Vec::new(),
             caught_exceptions: Vec::new(),
             returns: Type::None,
-            caller_frame_returns: None,
             inferred_containers: HashSet::new(),
             declared_slots: HashMap::new(),
             fixed_formals: Vec::new(),
@@ -4479,7 +3049,7 @@ impl<'a> Checker<'a> {
     }
 
     fn parameter_shadows_binding(&self, name: &str, ty: Type, bound: bool) -> bool {
-        bound && ty == Type::PythonObject && !self.module_scope && self.names.contains_key(name)
+        bound && ty == Type::Unrepresented && !self.module_scope && self.names.contains_key(name)
             || self.mapping_class_import(name)
             || match self.graph.modules[self.module].bindings.get(name) {
                 Some(Binding::Value(definition))
@@ -4500,44 +3070,9 @@ impl<'a> Checker<'a> {
     }
 
     fn function_statements<'s>(&self, definition: &'s ast::StmtFunctionDef) -> &'s [ast::Stmt] {
-        let header_owns_doc =
-            self.registered.is_some() || self.fixed_sites.is_some() && !self.fault_enabled();
         function_text::executable_body(
             &definition.body,
-            header_owns_doc && docstring_literal(&definition.body).is_some(),
-        )
-    }
-
-    fn fixed_body_source(
-        &mut self,
-        definition: &ast::StmtFunctionDef,
-        signature: &Signature,
-        params: &[usize],
-        source_statements: usize,
-        body: &[Statement],
-    ) -> Option<FixedBodySource> {
-        let sites = self.fixed_sites.take()?;
-        let method = match signature.method {
-            Some(_) => Some(registered::physical_method(
-                signature,
-                definition,
-                self.classes,
-            )?),
-            None => None,
-        };
-        let mut names = std::mem::take(&mut self.names);
-        if let Some(receiver) = &self.class_receiver {
-            // The native adapter passes the class in the first formal slot.
-            // The Python binder owns the same formal under its written name.
-            names.insert(receiver.clone(), *params.first()?);
-        }
-        sites.finish(
-            source_statements,
-            body,
-            names,
-            &self.locals,
-            method,
-            self.frame_arguments,
+            docstring_literal(&definition.body).is_some(),
         )
     }
 
@@ -4642,16 +3177,6 @@ impl<'a> Checker<'a> {
         Ok(slot)
     }
 
-    fn bind_local_definition(
-        &mut self,
-        name: &ast::Identifier,
-        value: Expr,
-    ) -> Result<Statement, String> {
-        let slot = self.declare(name.as_str(), Type::PythonObject, name)?;
-        self.assigned_value(slot, &value);
-        Ok(Statement::Assign(slot, value))
-    }
-
     /// Reuses a slot only at its original type and prevents rebinding fixed call targets.
     fn declare(&mut self, name: &str, ty: Type, node: &impl Ranged) -> Result<usize, String> {
         self.declare_binding(name, ty, node, self.names.contains_key(name), None)
@@ -4675,7 +3200,7 @@ impl<'a> Checker<'a> {
             && self.graph.modules[self.module].bindings.get(name)
                 == Some(&Binding::ConditionalValue)
         {
-            return Err(self.scoped_builtin_error("conditional module binding", node));
+            return Err(self.unsupported_builtin("conditional module binding", node));
         }
         if reserved(name) && !local
             || (self.graph.modules[self.module].bindings.get(name).is_some_and(|binding| {
@@ -4695,9 +3220,9 @@ impl<'a> Checker<'a> {
             );
             if self.module_scope
                 && let Some(Binding::Definition(owner)) = self.graph.modules[self.module].bindings.get(name)
-                && self.functions.get(owner).is_some_and(|signature| signature.returns == Type::PythonObject)
+                && self.functions.get(owner).is_some_and(|signature| signature.returns == Type::Unrepresented)
             {
-                return Err(failure.classify(Kind::ScopedObject));
+                return Err(failure.classify(Kind::UnsupportedRepresentation));
             }
             return Err(failure);
         }
@@ -4709,17 +3234,6 @@ impl<'a> Checker<'a> {
         }
         let slot = self.hidden(ty);
         self.names.insert(name.to_owned(), slot);
-        if let Some(namespace) = self.namespace
-            && self.comprehension_targets.contains(name)
-        {
-            self.namespace_bindings.insert(
-                slot,
-                registered::LocalBinding {
-                    name: name.to_owned(),
-                    namespace: Some(namespace),
-                },
-            );
-        }
         Ok(slot)
     }
 
@@ -4739,11 +3253,11 @@ impl<'a> Checker<'a> {
     }
 
     fn expect(&self, expected: Type, actual: Type, node: &impl Ranged) -> Result<(), String> {
-        if expected == actual || expected == Type::PythonObject {
+        if expected == actual || expected == Type::Unrepresented {
             Ok(())
-        } else if actual == Type::PythonObject {
+        } else if actual == Type::Unrepresented {
             Err(self.classified_error(
-                Kind::ScopedObject,
+                Kind::UnsupportedRepresentation,
                 node,
                 "operand needs a runtime type check",
             ))
@@ -4794,7 +3308,7 @@ impl<'a> Checker<'a> {
         if let Type::Class(class) = receiver.ty {
             if self.native_mock(class) && attribute.attr.as_str() == "return_value" {
                 return Err(
-                    self.object_runtime_export("unittest.mock return value assignment", attribute)
+                    self.unsupported_builtin("unittest.mock return value assignment", attribute)
                 );
             }
             let declaration = &self.classes.declarations.definitions[class];
@@ -4849,7 +3363,7 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn boxed_set_method(
+    fn unsupported_set_method(
         &self,
         attribute: &ast::ExprAttribute,
         receiver: Option<Type>,
@@ -4912,7 +3426,7 @@ impl<'a> Checker<'a> {
         None
     }
 
-    fn boxed_float_attribute(
+    fn unsupported_float_attribute(
         &self,
         attribute: &ast::ExprAttribute,
         receiver: Type,
@@ -4933,8 +3447,8 @@ impl<'a> Checker<'a> {
         attribute: &ast::ExprAttribute,
         receiver: Expr,
     ) -> Result<(Expr, usize, Type), String> {
-        if let Some(method) = self.boxed_set_method(attribute, Some(receiver.ty)) {
-            return Err(self.object_builtin_error(method, attribute));
+        if let Some(method) = self.unsupported_set_method(attribute, Some(receiver.ty)) {
+            return Err(self.unsupported_builtin(method, attribute));
         }
         if receiver.ty == Type::CodecInfo
             && matches!(
@@ -4942,27 +3456,27 @@ impl<'a> Checker<'a> {
                 "_is_text_encoding" | "incrementaldecoder" | "incrementalencoder"
             )
         {
-            return Err(self.object_builtin_error(attribute.attr.as_str(), attribute));
+            return Err(self.unsupported_builtin(attribute.attr.as_str(), attribute));
         }
         if matches!(receiver.ty, Type::Coroutine(_)) && attribute.attr.as_str() == "cr_origin" {
-            return Err(self.object_builtin_error("coroutine.cr_origin", attribute));
+            return Err(self.unsupported_builtin("coroutine.cr_origin", attribute));
         }
-        if let Some(name) = self.boxed_float_attribute(attribute, receiver.ty) {
-            return Err(self.scoped_builtin_error(name, attribute));
+        if let Some(name) = self.unsupported_float_attribute(attribute, receiver.ty) {
+            return Err(self.unsupported_builtin(name, attribute));
         }
         if receiver.ty == Type::BinaryIO && matches!(attribute.attr.as_str(), "name" | "mode") {
-            return Err(self.object_builtin_error("binary file metadata", attribute));
+            return Err(self.unsupported_builtin("binary file metadata", attribute));
         }
         if attribute.attr.as_str() == "readinto"
             && matches!(receiver.ty, Type::BinaryIO | Type::BytesIO)
         {
-            return Err(self.object_builtin_error("binary readinto", attribute));
+            return Err(self.unsupported_builtin("binary readinto", attribute));
         }
         if receiver.ty == Type::BytesIO && attribute.attr.as_str() == "getbuffer" {
-            return Err(self.object_builtin_error("BytesIO.getbuffer", attribute));
+            return Err(self.unsupported_builtin("BytesIO.getbuffer", attribute));
         }
         if receiver.ty == Type::BinaryIO && attribute.attr.as_str() == "writelines" {
-            return Err(self.object_builtin_error("binary writelines", attribute));
+            return Err(self.unsupported_builtin("binary writelines", attribute));
         }
         if let Type::Class(class) = receiver.ty
             && self.native_mock(class)
@@ -4992,7 +3506,7 @@ impl<'a> Checker<'a> {
                 && self.graph.modules[owner].is_program_source()
             {
                 // All importers must observe the write to the same live namespace.
-                return Err(self.scoped_builtin_error("a module attribute write", attribute));
+                return Err(self.unsupported_builtin("a module attribute write", attribute));
             }
             return Err(error(
                 self.source,
@@ -5010,7 +3524,7 @@ impl<'a> Checker<'a> {
                     && record.node.decorator_list.is_empty()
                     && self.graph.modules[record.definition.module].is_program_source()
                 {
-                    return self.scoped_builtin_error("an instance dictionary write", attribute);
+                    return self.unsupported_builtin("an instance dictionary write", attribute);
                 }
                 self.missing_class_member(
                     class,
@@ -5055,9 +3569,7 @@ impl<'a> Checker<'a> {
                 ..value
             });
         }
-        // PythonObject describes the selected binder's storage, never an annotation.
-        // The operand retains its checked type while the registered call supplies a handle.
-        if expected == Type::PythonObject || value.ty == Type::PythonObject {
+        if expected == Type::Unrepresented || value.ty == Type::Unrepresented {
             return match self.expect(expected, value.ty, node) {
                 Ok(()) => Ok(value),
                 Err(failure) if self.missing_operation(&failure) => Ok(Expr {
@@ -5201,9 +3713,9 @@ impl<'a> Checker<'a> {
             }
             // Every value satisfies object, even when the fixed view cannot carry it.
             return Err(self.classified_error(
-                Kind::ScopedObject,
+                Kind::UnsupportedRepresentation,
                 node,
-                "operand requires a Python object",
+                "operand has no fixed native type. Use a concrete type",
             ));
         }
         if (expected == Type::ReadOnlyObjectMapping
@@ -5244,7 +3756,7 @@ impl<'a> Checker<'a> {
         }
         let target = self.types.payload(expected).unwrap_or(expected);
         if value.ty == Type::JsonRoot && expected == Type::JsonValue {
-            return Err(self.scoped_builtin_error("JSON document insertion", node));
+            return Err(self.unsupported_builtin("JSON document insertion", node));
         }
         if matches!(value.ty, Type::JsonValue | Type::JsonRoot)
             && (target == value.ty
@@ -5417,7 +3929,7 @@ impl<'a> Checker<'a> {
         self.inference.is_none()
             && !value.is_unrepresented()
             && self.unrepresented.borrow().is_none()
-            && !matches!(expected, Type::PythonObject | Type::ObjectValue)
+            && !matches!(expected, Type::Unrepresented | Type::ObjectValue)
             && value.ty == expected
     }
 
@@ -5437,69 +3949,19 @@ impl<'a> Checker<'a> {
         source: &ast::Expr,
         expected: Type,
         declaration: TypeDeclaration,
-        annotation: &ast::Expr,
-        new_frame_local: bool,
     ) -> Result<Expr, String> {
-        if self.assigned.has_frame_writes
-            && let ast::Expr::If(choice) = source
-        {
-            return self.conditional_with(choice, false, |checker, arm| {
-                checker.annotated_local_value(
-                    arm,
-                    expected,
-                    declaration,
-                    annotation,
-                    new_frame_local,
-                )
-            });
-        }
         let checked = self.with_declared_operand(|checker| {
             checker.expr_in_context(
                 source,
                 expected,
-                |_, actual| new_frame_local && actual == Type::PythonObject,
+                |_, _| false,
                 |checker, value, expected, site| {
-                    if let Some(ValueSource::FrameBinding(written)) = checker.value_source(&value)
-                        && (value.ty == expected
-                            || written
-                                .iter()
-                                .any(|&(_, ty)| ty == expected || ty == Type::PythonObject))
-                        && expected.builtin_scalar_name().is_some()
-                        && checker
-                            .graph
-                            .session
-                            .operand_types(checker.module)
-                            .local_scalar_annotation(annotation)
-                            == Some(expected)
-                    {
-                        let checked = registered::checked_local_scalar(Some(expected), value);
-                        checker
-                            .graph
-                            .checked_frame_scalar_store(checker.module, site.range());
-                        return Ok(Expr {
-                            ty: expected,
-                            ..checked
-                        });
-                    }
                     checker.coerce_supplied_result(value, expected, site)
                 },
                 Some(declaration),
             )
         });
-        if self.registered_result_contract.is_some()
-            && self.types.is_display_container(expected)
-            && match &checked {
-                Ok(value) => value.checked_operand_type() == Type::PythonObject,
-                Err(Failure::Diagnostic(diagnostic)) => diagnostic.kind == Kind::ExactType,
-                Err(_) => false,
-            }
-        {
-            return Err(self.classified_error(
-                Kind::ScopedObject,
-                source,
-                "the annotated collection requires its fixed source layout",
-            ));
-        }
+
         if let Ok(value) = &checked
             && self.native_type_proof(value, expected)
         {
@@ -5544,7 +4006,6 @@ impl<'a> Checker<'a> {
             alternative,
             |checker, value, ty, site| coerce(checker, value, ty, site),
             declaration,
-            ResultUse::Fixed,
         )
     }
 
@@ -5555,39 +4016,12 @@ impl<'a> Checker<'a> {
         alternative: impl Fn(&Self, Type) -> bool,
         coerce: impl Fn(&mut Self, Expr, Type, &ast::Expr) -> Result<Expr, String>,
         declaration: Option<TypeDeclaration>,
-        result: ResultUse<'_>,
     ) -> Result<Expr, String> {
         let coerce = |checker: &mut Self, value, ty, site: &ast::Expr| {
             coerce(checker, value, ty, site).map_err(|e| e.expected_from(declaration, site.range()))
         };
         let mut concrete = self.types.payload(expected).unwrap_or(expected);
-        // A Python frame can use a declared collection type to check its operands
-        // while keeping the resulting container in Python storage.
-        let declared_collection = (self.checking_declared_operand
-            && self.registered_result_contract.is_some())
-            && self.types.is_display_container(expected);
-        if self.registered.is_some()
-            && !declared_collection
-            && !(matches!(expression, ast::Expr::List(list) if list.elts.is_empty() || self.checked_call_contracts)
-                && self.types.element(concrete).is_some())
-        {
-            let concrete_display = match expression {
-                ast::Expr::List(_) => self.types.element(concrete).is_some(),
-                ast::Expr::Tuple(_) => self.types.fields(concrete).is_some(),
-                ast::Expr::Set(_) => self.types.set_element(concrete).is_some(),
-                _ => false,
-            };
-            let value = if concrete_display {
-                self.fixed_expr(expression)?
-            } else {
-                self.expr_for(expression, result)?
-            };
-            return if alternative(self, value.ty) {
-                Ok(value)
-            } else {
-                coerce(self, value, expected, expression)
-            };
-        }
+
         if matches!(expected, Type::ContextVar(_))
             && let ast::Expr::Call(call) = expression
             && self.resolve(&call.func) == Some(Binding::Intrinsic(Intrinsic::ContextVar))
@@ -5661,8 +4095,7 @@ impl<'a> Checker<'a> {
         if self.types.constructor_base(concrete).is_none() {
             self.reject_class_receiver_value(expression)?;
         }
-        if self.registered.is_none()
-            && self.types.element(expected) == Some(Type::Str)
+        if self.types.element(expected) == Some(Type::Str)
             && let Some(separator) = self.joined_lines.start_buffer(expression.range())
         {
             return Ok(Expr {
@@ -5745,19 +4178,6 @@ impl<'a> Checker<'a> {
             {
                 let value = self.callable_value(signature, None, Some(concrete), expression)?;
                 let value = coerce(self, value, expected, expression)?;
-                if let Some(sites) = self
-                    .fixed_sites
-                    .as_mut()
-                    .map(|sites| &mut sites.attributes)
-                    .or(self.settled_attributes.as_deref_mut())
-                    && let Some(name) = expression.as_name_expr()
-                    && self.namespace.is_none()
-                    && !self.names.contains_key(name.id.as_str())
-                {
-                    // The native callable carries a definition ID. The Python frame
-                    // loads the written name after evaluating the preceding arguments.
-                    sites.insert(name.range(), FixedAttribute::ModuleName(name.id.clone()));
-                }
                 return Ok(value);
             }
             if let ast::Expr::Attribute(attribute) = expression
@@ -5800,15 +4220,15 @@ impl<'a> Checker<'a> {
             }
         }
         let value = match expression {
-            ast::Expr::Dict(dict) if concrete == Type::PythonObject && dict.items.is_empty() => {
-                self.require_registered_operation(expression)?;
+            ast::Expr::Dict(dict) if concrete == Type::Unrepresented && dict.items.is_empty() => {
+                self.defer_layout_error(expression);
                 Expr::unrepresented()
             }
             ast::Expr::Dict(dict) if concrete == Type::ReadOnlyObjectMapping => {
                 let value = self.dictionary(dict, Some((Type::Str, Type::ObjectValue)), None)?;
                 self.coerce(value, concrete, expression)?
             }
-            ast::Expr::Lambda(lambda) if concrete == Type::PythonObject => {
+            ast::Expr::Lambda(lambda) if concrete == Type::Unrepresented => {
                 self.lambda_value(lambda, None, None)?
             }
             ast::Expr::Lambda(lambda) => {
@@ -5821,9 +4241,7 @@ impl<'a> Checker<'a> {
                 })?;
                 self.lambda_value(lambda, Some(params), Some(returns))?
             }
-            ast::Expr::Named(named) => self.with_expression_site(expression, |checker| {
-                checker.named_expression(named, Some(expected))
-            })?,
+            ast::Expr::Named(named) => { self.named_expression(named, Some(expected)) }?,
             ast::Expr::If(value) => self.conditional(value, Some(expected), declaration)?,
             ast::Expr::BoolOp(value) => self.boolean_value(value, Some(expected))?,
             ast::Expr::Subscript(subscript)
@@ -5831,19 +4249,18 @@ impl<'a> Checker<'a> {
                     && (matches!(concrete, Type::Str | Type::Bytes)
                         || self.types.element(concrete).is_some()) =>
             {
-                self.with_expression_site(expression, |checker| {
-                    let receiver = checker.expr_expected(&subscript.value, concrete)?;
+                {
+                    let receiver = self.expr_expected(&subscript.value, concrete)?;
                     let slice = subscript.slice.as_slice_expr().expect("checked slice");
-                    checker.slice(receiver, slice, subscript.range())
-                })?
+                    self.slice(receiver, slice)
+                }?
             }
             ast::Expr::ListComp(_) | ast::Expr::DictComp(_) | ast::Expr::SetComp(_) => {
                 self.comprehension(expression, Some(concrete))?
             }
-            ast::Expr::Dict(dict) if self.types.mapping(concrete).is_some() => self
-                .with_expression_site(expression, |checker| {
-                    checker.dictionary(dict, checker.types.mapping(concrete), declaration)
-                })?,
+            ast::Expr::Dict(dict) if self.types.mapping(concrete).is_some() => {
+                { self.dictionary(dict, self.types.mapping(concrete), declaration) }?
+            }
             ast::Expr::Set(set) if self.types.set_element(concrete).is_some() => {
                 self.set_literal(set, self.types.set_element(concrete), declaration)?
             }
@@ -5931,7 +4348,6 @@ impl<'a> Checker<'a> {
                         .and_then(|value| coerce(self, value, expected, expression));
                 }
                 self.contextual_display(
-                    expression,
                     concrete,
                     &list.elts,
                     std::iter::repeat(element),
@@ -5956,28 +4372,25 @@ impl<'a> Checker<'a> {
                     ));
                 }
                 let value = self.contextual_display(
-                    expression,
                     concrete,
                     &tuple.elts,
                     fields.into_iter(),
                     declaration,
                     ExprKind::Tuple,
                 )?;
-                if self.registered_local_start.is_none()
-                    && callables::invalid_aggregate(value.ty, self.types)
-                {
-                    self.require_registered_operation(tuple)?;
+                if callables::invalid_aggregate(value.ty, self.types) {
+                    self.defer_layout_error(tuple);
                 }
                 value
             }
             ast::Expr::BinOp(binary)
                 if binary.op == ast::Operator::Add && self.types.element(concrete).is_some() =>
             {
-                self.with_expression_site(expression, |checker| {
-                    let left = checker.expr_expected(&binary.left, concrete)?;
-                    let right = checker.expr_expected(&binary.right, concrete)?;
-                    checker.binary_expr(binary.op, left, right, binary)
-                })?
+                {
+                    let left = self.expr_expected(&binary.left, concrete)?;
+                    let right = self.expr_expected(&binary.right, concrete)?;
+                    self.binary_expr(binary.op, left, right, binary)
+                }?
             }
             ast::Expr::BinOp(binary)
                 if binary.op == ast::Operator::Mult && self.types.element(concrete).is_some() =>
@@ -6075,7 +4488,7 @@ impl<'a> Checker<'a> {
             && owner.layout.get() != value.ty
             && !self.unreachable_storage(site)
         {
-            self.require_registered_operation(site)?;
+            self.defer_layout_error(site);
             value.ty = owner.layout.get();
         }
         Ok(value)
@@ -6101,8 +4514,7 @@ impl<'a> Checker<'a> {
     }
 
     /// Only the final conversion into an inferred allocation constrains storage.
-    /// Keep checking with the boxed layout through all aliases. The region's
-    /// Python lowering owns the allocation and every write, without a copy.
+    /// Track changes across aliases during inference.
     fn container_store(
         &self,
         owner: Option<&assignments::Container>,
@@ -6131,7 +4543,7 @@ impl<'a> Checker<'a> {
             && error.exact_operand() == Some(site.range())
             && owner.declaration.get().is_none()
         {
-            self.require_registered_operation(site)?;
+            self.defer_layout_error(site);
             if !self.unreachable_storage(site) {
                 let current = owner.layout.get();
                 let item = if first {
@@ -6139,7 +4551,7 @@ impl<'a> Checker<'a> {
                 } else if self.types.element(current).is_some() {
                     Type::ObjectValue
                 } else {
-                    Type::PythonObject
+                    Type::Unrepresented
                 };
                 let layout = match self.types.mapping(current) {
                     Some((_, v)) if key => self.types.dict(item, v),
@@ -6157,70 +4569,28 @@ impl<'a> Checker<'a> {
         converted
     }
 
-    /// A Python container stores the original handle when its source satisfies the item type.
-    fn coerce_python_item(
-        &self,
-        mut value: Expr,
-        expected: Type,
-        site: &ast::Expr,
-    ) -> Result<Expr, String> {
-        if value.ty == Type::PythonObject {
-            let types = self.graph.session.operand_types(self.module);
-            if site.is_name_expr() {
-                registered::values::refine_operand(types, site, &mut value);
-            }
-            if value.checked_operand_type() == expected
-                || (self.checking_declared_operand
-                    && self.registered_result_contract.is_some()
-                    && value.checked_operand_type() == Type::PythonObject
-                    && types.dynamic_operand(site))
-            {
-                return Ok(value);
-            }
-            if let Type::Class(id) = expected
-                && types.matches_instance(
-                    site,
-                    &value,
-                    self.classes.declarations.definitions[id].definition,
-                )
-            {
-                return Ok(value);
-            }
-        }
-        self.coerce(value, expected, site)
-    }
-
-    /// The display and its elements use the same source positions in either frame.
     fn contextual_display(
         &mut self,
-        expression: &ast::Expr,
         ty: Type,
         items: &[ast::Expr],
         fields: impl Iterator<Item = Type>,
         declaration: Option<TypeDeclaration>,
         build: fn(Vec<Expr>) -> ExprKind,
     ) -> Result<Expr, String> {
-        let coerce_item = if (self.checked_call_contracts
-            || (self.checking_declared_operand && self.registered_result_contract.is_some()))
-            && self.registered.is_some()
+        let coerce_item = Self::coerce;
         {
-            Self::coerce_python_item
-        } else {
-            Self::coerce
-        };
-        self.with_expression_site(expression, |checker| {
             let values = items
                 .iter()
                 .zip(fields)
                 .map(|(value, ty)| {
-                    checker.expr_in_context(value, ty, |_, _| false, coerce_item, declaration)
+                    self.expr_in_context(value, ty, |_, _| false, coerce_item, declaration)
                 })
                 .collect::<StdResult<Vec<_>, _>>()?;
             Ok(Expr {
                 ty,
                 kind: build(values),
             })
-        })
+        }
     }
 
     /// Checks both arms under their own narrowing facts, while contextual types
@@ -6300,7 +4670,7 @@ impl<'a> Checker<'a> {
         let ty = self
             .types
             .join_results(yes.ty, no.ty)
-            .ok_or_else(|| self.scoped_builtin_error("conditional result storage", value))?;
+            .ok_or_else(|| self.unsupported_builtin("conditional result storage", value))?;
         let yes = self.coerce(yes, ty, &*value.body)?;
         let no = self.coerce(no, ty, &*value.orelse)?;
         Ok(Expr {
@@ -6348,12 +4718,7 @@ impl<'a> Checker<'a> {
 
     /// Captures the receiver before ordered bounds. Nullable integer operands
     /// preserve omitted bounds without allocating a general slice object.
-    fn slice(
-        &mut self,
-        receiver: Expr,
-        slice: &ast::ExprSlice,
-        range: TextRange,
-    ) -> Result<Expr, String> {
+    fn slice(&mut self, receiver: Expr, slice: &ast::ExprSlice) -> Result<Expr, String> {
         if let Some(fields) = self.types.fields(receiver.ty) {
             return self.fixed_tuple_slice(receiver, &fields, slice);
         }
@@ -6370,29 +4735,19 @@ impl<'a> Checker<'a> {
         let mut args = vec![receiver];
         // A full slice of a general list has only one source operand. The fixed
         // ABI supplies its omitted bounds when the receiver is emitted.
-        let bounds = registered::values::slice_bounds(slice);
+        let bounds = slice_bounds(slice);
         if matches!(ty, Type::List(_)) && bounds.iter().all(Option::is_none) {
             let value = Expr {
                 ty,
                 kind: ExprKind::Builtin(Builtin::Slice, args),
             };
-            return Ok(self.expression_at(range, value));
+            return Ok(value);
         }
         let index_type = self.types.optional(Type::Int);
-        // Literal slice keys can be shared by repeated evaluations. Leave those
-        // with the writer that retained their identity.
-        let live = slice.step.is_none()
-            && bounds
-                .iter()
-                .flatten()
-                .any(|bound| !bound.is_literal_expr());
         for bound in bounds {
             args.push(if let Some(bound) = bound {
                 self.expr_expected(bound, index_type)?
             } else {
-                if live && let Some(sites) = &mut self.fixed_sites {
-                    sites.leaf(slice.range(), &Expr::none());
-                }
                 Expr::absent(index_type)
             });
         }
@@ -6400,17 +4755,7 @@ impl<'a> Checker<'a> {
             ty,
             kind: ExprKind::Builtin(Builtin::Slice, args),
         };
-        Ok(if live {
-            self.expression_at(range, value)
-        } else {
-            value
-        })
-    }
-
-    fn registered_in_place_local(&self, name: &str) -> Option<usize> {
-        let slot = *self.names.get(name)?;
-        (slot >= self.registered_local_start? && !self.declared_slots.contains_key(&slot))
-            .then_some(slot)
+        Ok(value)
     }
 
     /// Loop backedges can observe stores from a previous iteration.
@@ -6420,12 +4765,6 @@ impl<'a> Checker<'a> {
         source: Option<(&pipelines::Prepared, &ast::Expr)>,
     ) -> Result<(), String> {
         let may_delete = narrowing::visit_assignments(body, &mut |name, in_place| {
-            // The next iteration can receive the replacement returned by __iadd__ and its peers.
-            if in_place.is_some()
-                && let Some(slot) = self.registered_in_place_local(name)
-            {
-                self.locals[slot] = Type::PythonObject;
-            }
             if let Some(slot) = self.names.get(name) {
                 self.narrowed.remove_mut(slot);
                 // Exact list += retains the allocation on every backedge.
@@ -6464,17 +4803,6 @@ impl<'a> Checker<'a> {
     }
 
     fn value_source(&self, value: &Expr) -> Option<ValueSource> {
-        let value = if self.python_result_tail.is_some() {
-            let operand = value.without_location();
-            if let Some(call) = operand.python_call()
-                && !self.classes.parsers.has_fixed_call(self.module, call.range)
-            {
-                return Some(ValueSource::PythonCall);
-            }
-            operand
-        } else {
-            value
-        };
         match &value.kind {
             ExprKind::Local(slot) => self.assigned.value_source(*slot),
             ExprKind::Builtin(Builtin::StaticFunction(id), _) => Some(ValueSource::Function(*id)),
@@ -6517,10 +4845,7 @@ impl<'a> Checker<'a> {
             | ValueSource::CoroutineCallback(declaration, _) => Some(declaration),
             ValueSource::Container(owner) => owner.declaration.get(),
             ValueSource::CapturedArgument(_, declaration) => declaration,
-            ValueSource::FrameBinding(_)
-            | ValueSource::FrameLocals { .. }
-            | ValueSource::PythonCall
-            | ValueSource::LiteralStrings(_)
+            ValueSource::LiteralStrings(_)
             | ValueSource::InferredListReturn(_)
             | ValueSource::InferredListParameter { .. }
             | ValueSource::Function(_)
@@ -6549,9 +4874,6 @@ impl<'a> Checker<'a> {
             .or_else(|| self.value_source(value));
         let source = source.or_else(|| ValueSource::allocation(value));
         self.assigned.set_value_source(slot, source);
-        if self.module_scope {
-            self.namespace_assignment(slot, value);
-        }
         self.regex_locals.remove(&slot);
         self.regex_fields.remove(&slot);
         self.assigned.insert(slot);
@@ -6634,17 +4956,14 @@ impl<'a> Checker<'a> {
             } else {
                 let key_value = self.expr(key)?;
                 if !self.types.hashable_key(key_value.ty) {
-                    if key_value.ty == Type::PythonObject {
-                        return Err(self.object_builtin_error_with_checked_calls(
-                            "dictionary key hashing",
-                            key,
-                        ));
+                    if key_value.ty == Type::Unrepresented {
+                        return Err(self.unsupported_builtin("dictionary key hashing", key));
                     }
                     if matches!(
                         key_value.ty,
                         Type::Class(_) | Type::Bool | Type::Float | Type::None
                     ) {
-                        return Err(self.scoped_builtin_error("dictionary key hashing", key));
+                        return Err(self.unsupported_builtin("dictionary key hashing", key));
                     }
                     return Err(error(
                         self.source,
@@ -6727,17 +5046,6 @@ impl<'a> Checker<'a> {
         })
     }
 
-    /// An object can override the view method and return any iterable.
-    fn object_method_iteration(
-        &mut self,
-        call: &ast::ExprCall,
-        method: &ast::ExprAttribute,
-        receiver: Expr,
-    ) -> Result<Iteration, String> {
-        let value = self.call_object_method(call, method, receiver)?;
-        self.iteration_value(value, false, call)
-    }
-
     /// Raise a statically known range binding error after evaluating its operands.
     fn range_argument_error(
         &mut self,
@@ -6768,9 +5076,9 @@ impl<'a> Checker<'a> {
         &mut self,
         expression: &ast::Expr,
         split_needle: Option<&str>,
-        pull: Option<ir::AsyncPull>,
+        pull: bool,
     ) -> Result<Iteration, String> {
-        if pull.is_some() {
+        if pull {
             if !self.asynchronous {
                 return Err(error(
                     self.source,
@@ -6778,51 +5086,15 @@ impl<'a> Checker<'a> {
                     "asynchronous iteration outside an async function",
                 ));
             }
-            if self.registered.is_none() {
+            {
                 return Err(self.classified_error(
-                    Kind::FrameSuspension,
+                    Kind::UnsupportedRepresentation,
                     expression,
                     "asynchronous iteration requires a suspended frame",
                 ));
             }
         }
-        if self.registered.is_some() {
-            // The Python frame supplies the actual object, including subclass overrides.
-            // Prepare the same pull/bind/cleanup IR used by the fixed-layout iterators.
-            let value = self.expr(expression)?;
-            // A Python handle still carries any established element contract. Only an
-            // unknown object defers the validity of iteration to its live protocol.
-            let element = if pull.is_some() || value.ty == Type::PythonObject {
-                Type::PythonObject
-            } else {
-                self.types
-                    .iteration_element(value.ty, false)
-                    .or_else(|| self.types.cursor_element(value.ty))
-                    .or_else(|| {
-                        self.types.fields(value.ty).map(|fields| {
-                            self.types
-                                .tuple_iteration_element(&fields)
-                                .unwrap_or(Type::PythonObject)
-                        })
-                    })
-                    .ok_or_else(|| {
-                        error(
-                            self.source,
-                            expression,
-                            "iteration requires an iterable value",
-                        )
-                    })?
-            };
-            let input = registered::cursor_input(value, Some(expression.range()), pull, |ty, _| {
-                self.hidden(ty)
-            });
-            // The private item owns the Python handle returned by next(). Its
-            // checked element type belongs to the subsequent target binding.
-            if element != Type::PythonObject {
-                self.narrowed.insert_mut(input.value, element);
-            }
-            return Ok(Iteration::Prepared(input));
-        }
+
         if let Some(input) = self.pipeline_input(expression, None, split_needle)? {
             return Ok(input);
         }
@@ -6851,11 +5123,6 @@ impl<'a> Checker<'a> {
         self.iteration_source(expression)
     }
 
-    /// Acquire the live Python iterator and own each item until the next pull.
-    fn python_cursor(&mut self, value: Expr, range: TextRange) -> pipelines::Prepared {
-        registered::cursor_input(value, Some(range), None, |ty, _| self.hidden(ty))
-    }
-
     /// Prepare cursors and generators for pulling while preserving concrete container iteration.
     fn iteration_value(
         &mut self,
@@ -6863,12 +5130,9 @@ impl<'a> Checker<'a> {
         items: bool,
         node: &impl Ranged,
     ) -> Result<Iteration, String> {
-        if iterable.ty == Type::PythonObject && self.graph.modules[self.module].is_program_source()
+        if iterable.ty == Type::Unrepresented && self.graph.modules[self.module].is_program_source()
         {
-            self.require_registered_operation(node)?;
-            return Ok(Iteration::Prepared(
-                self.python_cursor(iterable, node.range()),
-            ));
+            return Err(self.unsupported_builtin("iteration over an unknown type", node));
         }
         if let Some(element) = self.types.cursor_element(iterable.ty) {
             return Ok(Iteration::Prepared(self.prepare_cursor(iterable, element)));
@@ -6883,8 +5147,8 @@ impl<'a> Checker<'a> {
     fn iteration(&mut self, loop_: &ast::StmtFor, emit: bool) -> Result<statements::Block, String> {
         let mut index = None;
         let mut target = loop_.target.as_ref();
-        let input = if loop_.is_async || self.registered.is_some() {
-            self.iteration_input(&loop_.iter, None, registered::for_pull(loop_))?
+        let input = if loop_.is_async {
+            self.iteration_input(&loop_.iter, None, true)?
         } else if let ast::Expr::Call(call) = loop_.iter.as_ref()
             && self.resolve(&call.func) == Some(Binding::Intrinsic(Intrinsic::GroupBy))
         {
@@ -6901,7 +5165,7 @@ impl<'a> Checker<'a> {
                 items: false,
             }
         } else {
-            let input = self.iteration_input(&loop_.iter, self.split_guard(loop_), None)?;
+            let input = self.iteration_input(&loop_.iter, self.split_guard(loop_), false)?;
             self.fuse_split(input)
         };
         let mut input = match input {
@@ -6944,28 +5208,7 @@ impl<'a> Checker<'a> {
             }
         }
         // Only the function's own statements retain a cursor until its calling convention is chosen.
-        let written = if !self.module_scope
-            && self.block_depth == 1
-            && !loop_.is_async
-            && !self.asynchronous
-            && loop_.orelse.is_empty()
-            && target.is_name_expr()
-            && index.is_none()
-            && let Iteration::Container {
-                iterable,
-                items: false,
-            } = &input
-            && (self.types.homogeneous_tuple_element(iterable.ty).is_some()
-                || self.types.element(iterable.ty).is_some())
-            && self
-                .fixed_sites
-                .as_ref()
-                .is_some_and(|s| s.first_operand(loop_.iter.range(), iterable).is_some())
-        {
-            Some(loop_.iter.range())
-        } else {
-            None
-        };
+        let written = None::<TextRange>;
         if written.is_none()
             && index.is_none()
             && matches!(&input, Iteration::Container { iterable, items: false }
@@ -7005,7 +5248,6 @@ impl<'a> Checker<'a> {
                 }
                 let keep = emit && !checker.discarded_function_body();
                 checker.lower_block(&loop_.body, keep.then_some(body))?;
-                // The loop body can select a Python frame while its source contracts are checked.
                 Ok(keep && !checker.discarded_function_body())
             },
         )
@@ -7119,7 +5361,7 @@ impl<'a> Checker<'a> {
                 .declare(name.id.as_str(), Type::Int, target)
                 .map_err(|failure| {
                     if self.inferred_store_conflict(target, target, &failure) {
-                        self.scoped_builtin_error("iteration target", target)
+                        self.unsupported_builtin("iteration target", target)
                     } else {
                         failure
                     }
@@ -7216,8 +5458,8 @@ impl<'a> Checker<'a> {
                     target,
                     "iteration requires a concrete list, dictionary, set, string, bytes, or range",
                 );
-                if iterable.ty == Type::PythonObject {
-                    reason.classify(Kind::ScopedObject)
+                if iterable.ty == Type::Unrepresented {
+                    reason.classify(Kind::UnsupportedRepresentation)
                 } else {
                     reason
                 }
@@ -7307,29 +5549,11 @@ impl<'a> Checker<'a> {
             cleanup.extend([key, value]);
             body.extend([key, value].map(Statement::Clear));
         }
-        let mut source = None;
         let test = if let Some((iterable, slots)) = step {
-            if let Some(range) = written
-                && matches!(body.as_slice(), [Statement::Assign(..)])
-            {
-                let Some(Statement::Assign(target, item)) = body.pop() else {
-                    unreachable!()
-                };
-                source = Some(ir::ContainerFor {
-                    iterable,
-                    slots,
-                    range,
-                    target,
-                    item: Box::new(item),
-                    body: Vec::new(),
-                });
-                None
-            } else {
-                cleanup.extend(slots);
-                let step = pipelines::IndexedPull::over(iterable, slots, &mut output);
-                body.push(step.advance);
-                Some(step.available)
-            }
+            cleanup.extend(slots);
+            let step = pipelines::IndexedPull::over(iterable, slots, &mut output);
+            body.push(step.advance);
+            Some(step.available)
         } else {
             None
         };
@@ -7341,15 +5565,6 @@ impl<'a> Checker<'a> {
         let (orelse, falls) = self.loop_else(orelse, breaks, true)?;
         if !emit {
             return Ok((Vec::new(), falls));
-        }
-        if let Some(mut input) = source {
-            input.body = body;
-            let operation = if let Some(sites) = &mut self.fixed_sites {
-                sites.container_loop(input)
-            } else {
-                input.fixed()
-            };
-            return Ok((vec![operation], falls));
         }
         output.extend(before_iteration);
         let output = pipelines::scoped_loop(output, cleanup, orelse, |orelse| {
@@ -7379,12 +5594,8 @@ impl<'a> Checker<'a> {
 
     fn discarded_function_body(&self) -> bool {
         self.block_depth == 1
-            && self.fixed_sites.is_none()
-            && (self.placement_only
-                || self.discard_unplaced
-                || self.registered.is_none()
-                    && matches!(self.frame, LexicalFrame::Named(_))
-                    && self.unrepresented.borrow().is_some())
+            && (matches!(self.frame, LexicalFrame::Named(_))
+                && self.unrepresented.borrow().is_some())
     }
 
     /// Control flow and bindings are still checked when this frame has lost its output.
@@ -7424,47 +5635,19 @@ impl<'a> Checker<'a> {
         Ok((body, falls_through))
     }
 
-    /// Keep binding, flow and diagnostic evidence for every statement. Only the
-    /// owner of an executable body collects instructions and frame checkpoints.
+    /// Check statements in both phases. Keep instructions only during lowering.
     fn lower_block(
         &mut self,
         statements: &[ast::Stmt],
         output: Option<&mut Vec<Statement>>,
     ) -> Result<bool, String> {
-        self.lower_block_with_placement(statements, output, None, None)
+        self.lower_function_block(statements, output, None)
     }
 
-    /// Let a complete Python body finish a function whose fixed positions no longer match.
-    fn lower_block_with_placement(
-        &mut self,
-        statements: &[ast::Stmt],
-        output: Option<&mut Vec<Statement>>,
-        place: Option<&mut dyn FnMut(&mut Self) -> bool>,
-        function: Option<&ast::StmtFunctionDef>,
-    ) -> Result<bool, String> {
-        let graph = self.graph;
-        if function.is_none() || !graph.modules[self.module].initializer_only {
-            return self.lower_placed_block(statements, output, place, function);
-        }
-        let (result, deferred, _) = graph.isolate_object_requests(|| {
-            self.lower_placed_block(statements, output, place, function)
-        });
-        // A helper called during initialization may require its own Python
-        // body, but cannot enable fallback for an unrelated caller error.
-        if let Some(error) = deferred {
-            graph
-                .deferred_object_error
-                .borrow_mut()
-                .get_or_insert(error);
-        }
-        result
-    }
-
-    fn lower_placed_block(
+    fn lower_function_block(
         &mut self,
         statements: &[ast::Stmt],
         mut output: Option<&mut Vec<Statement>>,
-        mut place: Option<&mut dyn FnMut(&mut Self) -> bool>,
         function: Option<&ast::StmtFunctionDef>,
     ) -> Result<bool, String> {
         if let Some(reason) = statements.first().and_then(|first| {
@@ -7514,8 +5697,7 @@ impl<'a> Checker<'a> {
                     continue;
                 }
                 // Interactive doctest names use NameError when their binding is missing.
-                let flag = (self.registered_local_start.is_none() || self.interactive_names)
-                    .then(|| self.hidden(Type::Bool));
+                let flag = self.hidden(Type::Bool);
                 self.bound_flags.insert(name, flag);
             }
         }
@@ -7529,7 +5711,6 @@ impl<'a> Checker<'a> {
         // Checking an unplaced body still needs the current statement for narrowing.
         let mut discarded = Vec::new();
         for (index, statement) in statements.iter().enumerate() {
-            self.assigned.enter_frame_statement(statement);
             let mut fresh = None;
             if let ast::Stmt::Assign(assignment) = statement
                 && let [ast::Expr::Name(name)] = assignment.targets.as_slice()
@@ -7541,9 +5722,7 @@ impl<'a> Checker<'a> {
                     matches!(&*assignment.value, ast::Expr::List(list) if list.elts.is_empty());
                 let empty_dict =
                     matches!(&*assignment.value, ast::Expr::Dict(dict) if dict.items.is_empty());
-                // A registered call constructs its set through the live Python binding.
-                let empty_set = self.registered.is_none()
-                    && matches!(&*assignment.value, ast::Expr::Call(call) if matches!(&*call.func, ast::Expr::Name(value) if value.id == "set" && !self.names.contains_key("set")) && self.resolve(&call.func).is_none() && call.arguments.args.is_empty() && call.arguments.keywords.is_empty());
+                let empty_set = matches!(&*assignment.value, ast::Expr::Call(call) if matches!(&*call.func, ast::Expr::Name(value) if value.id == "set" && !self.names.contains_key("set")) && self.resolve(&call.func).is_none() && call.arguments.args.is_empty() && call.arguments.keywords.is_empty());
                 let returned = || {
                     later.iter().any(|statement| matches!(statement, ast::Stmt::Return(ret) if matches!(ret.value.as_deref(), Some(ast::Expr::Name(value)) if value.id == name.id)))
                 };
@@ -7581,16 +5760,9 @@ impl<'a> Checker<'a> {
             previous_sum = sum.is_some();
             let tuple = length_guard.and_then(|guard| self.guarded_tuple(statement, guard));
             let enclosing_tuple = std::mem::replace(&mut self.fixed_tuple, tuple);
-            let parent = self
-                .fixed_sites
-                .as_mut()
-                .and_then(|sites| sites.enter(statement.range()));
             let emitting = output.is_some();
             let body = output.as_deref_mut().unwrap_or(&mut discarded);
-            let start = body.len();
-            if emitting && self.registered.is_some() && !statement.is_assert_stmt() {
-                registered::push_checkpoint(body, statement);
-            }
+
             let ops = body.len();
             let continues = if !self.module_scope
                 && self.block_depth == 1
@@ -7611,12 +5783,8 @@ impl<'a> Checker<'a> {
                         .is_some_and(|next| next.is_return_stmt() || length_guard.is_some()),
                     _ => true,
                 };
-                let output =
-                    (emitting || self.fixed_sites.is_some() || scratch).then_some(&mut *body);
-                // A source-owned function with no earlier instructions already has one writer.
-                let tail =
-                    function.filter(|_| emitting && start != 0 && index + 1 == statements.len());
-                let result = self.statement(statement, output, tail);
+                let output = (emitting || scratch).then_some(&mut *body);
+                let result = self.statement(statement, output);
                 self.present_fields.truncate(depth);
                 result?
             };
@@ -7632,37 +5800,14 @@ impl<'a> Checker<'a> {
                 .list_length_guard(statement)
                 .or_else(|| length_guard.filter(|guard| fixed_tuples::preserves(*guard, lowered)));
             self.remember_regex_assignment(statement, body, ops, &statements[index + 1..]);
-            if let Some(Some(flag)) =
+            if let Some(flag) =
                 unbound_locals::assigned(statement).and_then(|n| self.bound_flags.get(n))
             {
                 body.push(Statement::Assign(*flag, Expr::boolean(true)));
             }
-            if emitting && self.registered.is_none() && body.len() > ops && self.fault_enabled() {
-                body.insert(start, self.fault_line(statement));
-            }
-            self.leave_fixed_site(parent);
-            if self.discarded_function_body() {
-                // A non-list store can lose its sites before an operation needs Python.
-                if let Some(prepare) = place.take_if(|_| {
-                    if self.unrepresented.borrow().is_some() {
-                        return true;
-                    }
-                    emitting
-                        && match body[ops..].last() {
-                            Some(Statement::Assign(_, value)) => {
-                                self.types.element(self.returns).is_none()
-                                    || self.types.element(value.ty).is_some()
-                            }
-                            _ => true,
-                        }
-                }) && prepare(self)
-                {
-                    break;
-                }
-                if emitting {
-                    *body = Vec::new();
-                    output = None;
-                }
+            if self.discarded_function_body() && emitting {
+                *body = Vec::new();
+                output = None;
             }
             if !emitting {
                 discarded.clear();
@@ -7675,29 +5820,17 @@ impl<'a> Checker<'a> {
         Ok(falls_through)
     }
 
-    fn require_registered_operation(&self, site: &impl Ranged) -> Result<(), String> {
-        self.require_registered_representation(|| {
+    fn defer_layout_error(&self, site: &impl Ranged) {
+        self.unrepresented.borrow_mut().get_or_insert_with(|| {
             self.classified_error(
-                Kind::ScopedObject,
+                Kind::UnsupportedRepresentation,
                 site,
-                "operation requires its compiled object representation",
+                "this operation needs a fixed type. Use separate variables for different types",
             )
-        })
+        });
     }
 
-    fn require_registered_representation(
-        &self,
-        reason: impl FnOnce() -> Failure,
-    ) -> Result<(), String> {
-        let mut missing = self.unrepresented.borrow_mut();
-        let failure = missing.get_or_insert_with(reason);
-        if self.registered_local_start.is_some() {
-            return Err(failure.clone());
-        }
-        Ok(())
-    }
-
-    /// Keep Python's in-place update when the result can retain its operand's identity.
+    /// Refuse in-place updates unless the native representation preserves operand identity.
     fn defer_in_place_addition(
         &self,
         op: ast::Operator,
@@ -7706,11 +5839,11 @@ impl<'a> Checker<'a> {
         source: &impl Ranged,
     ) -> Result<bool, String> {
         if op == ast::Operator::Add
-            && (left == Type::PythonObject
-                || right == Type::PythonObject
+            && (left == Type::Unrepresented
+                || right == Type::Unrepresented
                 || (left == right && self.types.element(left).is_some()))
         {
-            let failure = self.scoped_builtin_error("in-place addition", source);
+            let failure = self.unsupported_builtin("in-place addition", source);
             if !self.missing_operation(&failure) {
                 return Err(failure);
             }
@@ -7723,13 +5856,10 @@ impl<'a> Checker<'a> {
         if !failure.is_representation() || !self.graph.modules[self.module].is_program_source() {
             return false;
         }
-        self.unrepresented.borrow_mut().get_or_insert_with(|| {
-            if let Some(prefix) = self.record_entry_refusal {
-                prefix.set(self.reachable.then(|| self.calls.clone()));
-            }
-            failure.clone()
-        });
-        self.registered_local_start.is_none()
+        self.unrepresented
+            .borrow_mut()
+            .get_or_insert_with(|| failure.clone());
+        true
     }
 
     /// Check-only operands cannot leave the source region in an executable body.
@@ -7745,138 +5875,19 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// Defer an opaque operation only when its result need not enter typed storage.
-    fn defer_object_error(&self, error: &Failure) -> bool {
-        let Failure::Diagnostic(diagnostic) = error else {
-            return false;
-        };
-        if !error.is_object() {
-            return false;
-        }
-        if self.registered.is_some() {
-            self.unrepresented
-                .borrow_mut()
-                .get_or_insert_with(|| error.clone());
-        } else if self.inference.is_none() {
-            self.graph
-                .deferred_object_error
-                .borrow_mut()
-                .get_or_insert_with(|| diagnostic.clone().in_module(self.graph, self.module));
-        }
-        true
-    }
-
-    fn ordinary_entry(&self) -> Option<ModuleId> {
-        (self.module_scope
-            && self.module == self.graph.entry
-            && (self.inference.is_none() || self.module_namespace.is_unexposed())
-            && self.block_depth <= 1
-            && self.reachable)
-            .then_some(self.module)
-    }
-
     fn statement(
         &mut self,
         statement: &ast::Stmt,
-        mut output: Option<&mut Vec<Statement>>,
-        tail: Option<&ast::StmtFunctionDef>,
+        output: Option<&mut Vec<Statement>>,
     ) -> Result<bool, String> {
-        if self.bound_function_imports
-            && self.graph.session.sole_local_import(self.module, statement)
-        {
-            let mut discarded = Vec::new();
-            let body = output.unwrap_or(&mut discarded);
-            let start = body.len();
-            let falls_through = self.lower_statement(statement, Some(body))?;
-            // A native intrinsic may have consumed the import without producing its
-            // Python namespace operation. Keep its original prepared function in that case.
-            if !matches!(
-                &body[start..],
-                [Statement::Expr(Expr {
-                    kind: ExprKind::Builtin(Builtin::RegisteredImport(_), _),
-                    ..
-                })]
-            ) {
-                self.require_registered_operation(statement)?;
-            }
-            return Ok(falls_through);
-        }
-        if self.registered.is_some() {
-            // Fixed layouts can erase Python stores (for example, a local += becomes +).
-            // Keep every operation in this frame explicit until it has an object-ABI lowering.
-            let supported = match statement {
-                ast::Stmt::AnnAssign(_) => true,
-                ast::Stmt::Assign(assign) => {
-                    assign.targets.iter().all(ast::Expr::is_name_expr)
-                        || matches!(
-                            assign.targets.as_slice(),
-                            [ast::Expr::Attribute(_)
-                                | ast::Expr::Subscript(_)
-                                | ast::Expr::Tuple(_)
-                                | ast::Expr::List(_)]
-                        )
-                }
-                ast::Stmt::AugAssign(assign) => match &*assign.target {
-                    ast::Expr::Attribute(_) => true,
-                    ast::Expr::Name(name) => {
-                        self.registered_in_place_local(name.id.as_str()).is_some()
-                    }
-                    _ => false,
-                },
-                ast::Stmt::Assert(_) | ast::Stmt::FunctionDef(_) | ast::Stmt::ClassDef(_) => {
-                    self.registered_local_start.is_some()
-                }
-                ast::Stmt::With(scope) => !scope.is_async,
-                ast::Stmt::For(_) | ast::Stmt::While(_) => true,
-                ast::Stmt::If(_) => true,
-                ast::Stmt::Try(protected) => !protected.is_star,
-                ast::Stmt::Break(_) | ast::Stmt::Continue(_) => true,
-                ast::Stmt::Return(_) | ast::Stmt::Raise(_) => true,
-                ast::Stmt::Expr(_) | ast::Stmt::Pass(_) => true,
-                _ => false,
-            };
-            if !supported {
-                if let Some(function) = tail
-                    && (self.returns == Type::PythonObject
-                        || self.fixed_checks_tail && self.return_declaration.is_some())
-                    && let Some(body) = output.as_deref_mut()
-                    && let Some(falls) =
-                        registered::finish_source_statement(self, function, statement, body)
-                {
-                    self.returns = Type::PythonObject;
-                    self.frame_arguments = FrameArguments::Python;
-                    return Ok(falls);
-                }
-                self.require_registered_operation(statement)?;
-            }
-        }
-        let entry = self.ordinary_entry();
         let enclosing = std::mem::replace(
             &mut self.unhighlighted_call,
             imre_ast::unhighlighted_call(statement),
         );
         let result = self.lower_statement(statement, output);
-        if let Some(call) = std::mem::replace(&mut self.unhighlighted_call, enclosing)
-            && let Some(sites) = &mut self.fixed_sites
-            && sites
-                .attributes
-                .get(&call)
-                .is_some_and(FixedAttribute::has_call_binding)
-        {
-            sites
-                .attributes
-                .insert(statement.range(), FixedAttribute::UnhighlightedCall(call));
-        }
+        self.unhighlighted_call = enclosing;
+
         if let Err(error) = &result {
-            // A boxed operation in a checked source file must not hide a bad call in
-            // another function, whether this operation is deferred or stops lowering.
-            if self.inference.is_none()
-                && self.registered.is_none()
-                && !self.graph.modules[self.module].bundled
-                && error.is_object()
-            {
-                self.graph.require_fallback_calls();
-            }
             match statement {
                 ast::Stmt::Expr(expression)
                     if matches!(error, Failure::PendingSignature { .. })
@@ -7905,7 +5916,7 @@ impl<'a> Checker<'a> {
                     let ty = self
                         .names
                         .get(name)
-                        .map_or(Type::PythonObject, |&slot| self.locals[slot]);
+                        .map_or(Type::Unrepresented, |&slot| self.locals[slot]);
                     let slot = self.declare(name, ty, target)?;
                     self.assigned_value(slot, &Expr::unrepresented());
                     return Ok(true);
@@ -7913,7 +5924,7 @@ impl<'a> Checker<'a> {
                 _ => {}
             }
         }
-        result.map_err(|error| error.in_entry_statement(entry, statement.start()))
+        result
     }
 
     fn lower_statement(
@@ -7933,20 +5944,11 @@ impl<'a> Checker<'a> {
             statements::append_block(body, bindings);
             return Ok(true);
         }
-        if self.bound_function_imports
-            && let Some(import) = registered::registered_import(statement, None)
-        {
-            body.push(import);
-            return Ok(true);
-        }
+
         if self.module_scope && local_functions::type_variable(self.graph, self.module, statement) {
             return Ok(true);
         }
-        // Fixed parser schemas absorb their declarations. A recovered Python frame needs
-        // the live parser binding and each registration in source order.
-        if self.registered_local_start.is_none()
-            && self.classes.parsers.declaration(self.module, statement)
-        {
+        if self.classes.parsers.declaration(self.module, statement) {
             return Ok(true);
         }
         let module = &self.graph.modules[self.module];
@@ -7959,7 +5961,7 @@ impl<'a> Checker<'a> {
                 })
             {
                 // The lexical frame binds these names in its defining module.
-                let failure = self.scoped_builtin_error("a named module binding", statement);
+                let failure = self.unsupported_builtin("a named module binding", statement);
                 if !self.missing_operation(&failure) {
                     return Err(failure);
                 }
@@ -7977,34 +5979,7 @@ impl<'a> Checker<'a> {
         }
         // A refused representation still contributes argument and receiver facts to inference.
         // finish_region discards its body after the remaining operands have been checked.
-        if self.registered.is_some()
-            && self.unrepresented.borrow().is_some()
-            && let Some(targets) = registered::attribute_effects(statement)
-            && targets.iter().all(|effect| {
-                self.graph
-                    .session
-                    .is_dynamic_receiver(self.module, &effect.field.value)
-            })
-        {
-            for effect in targets {
-                let receiver = usize::from(effect.action == ir::AttributeAction::Store);
-                let mut python_receiver = false;
-                for (index, operand) in effect.operands().enumerate() {
-                    let value = self.expr(operand)?;
-                    if index == receiver {
-                        python_receiver = value.ty == Type::PythonObject;
-                    }
-                }
-                if !python_receiver {
-                    return Err(error(
-                        self.source,
-                        effect.field,
-                        "attribute target requires a Python object",
-                    ));
-                }
-            }
-            return Ok(true);
-        }
+
         if let ast::Stmt::Assert(assertion) = statement {
             if self.graph.python_optimization() > 0 {
                 assertion_syntax::validate(self.source, assertion)?;
@@ -8013,11 +5988,7 @@ impl<'a> Checker<'a> {
             let test = self.condition(&assertion.test)?;
             let message = if let Some(message) = assertion.msg.as_deref() {
                 let successful = self.local_state();
-                let value = if self.registered.is_some() {
-                    self.expr(message)?
-                } else {
-                    self.expr_expected(message, Type::Str)?
-                };
+                let value = self.expr_expected(message, Type::Str)?;
                 self.restore_state(successful);
                 Some(value)
             } else {
@@ -8027,9 +5998,7 @@ impl<'a> Checker<'a> {
             if checking {
                 return Ok(true);
             }
-            if self.registered.is_some() {
-                body.extend(registered::assertion_statements(assertion, test, message));
-            } else {
+            {
                 let failure = Statement::raise(Expr {
                     ty: Type::Exception,
                     kind: ExprKind::Exception {
@@ -8048,12 +6017,8 @@ impl<'a> Checker<'a> {
                 _ => {}
             }
         }
-        let (operation, continues) = self.source_statement(statement, self.module_scope, body)?;
-        if let Some(operation @ Statement::Raise(None)) = &operation
-            && let Some(sites) = &mut self.fixed_sites
-        {
-            sites.record(statement.range(), ir::Node::Statement(operation));
-        }
+        let (operation, continues) = self.source_statement(statement, body)?;
+
         body.extend(operation);
         Ok(continues)
     }
@@ -8064,25 +6029,16 @@ impl<'a> Checker<'a> {
     ) -> Result<statements::Block, String> {
         let result = match statement {
             ast::Stmt::ClassDef(class) if !self.module_scope => {
-                if self.registered_local_start.is_some() {
-                    let header = imre_ast::class_definition_expressions(class)
-                        .map(|expr| self.expr(expr))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    let value = registered::class_definition(class, header);
-                    Some(self.bind_local_definition(&class.name, value)?)
-                } else {
-                    self.define_local_class(class)?;
-                    None
-                }
+                self.define_local_class(class)?;
+                None
             }
             ast::Stmt::AnnAssign(assign) if !imre_ast::annotation_visits_target(assign) => None,
             ast::Stmt::AnnAssign(assign)
-                if let Some(operands) =
-                    registered::values::bare_target_operands(&assign.target) =>
+                if let Some(operands) = bare_target_operands(&assign.target) =>
             {
                 let mut body = Vec::new();
                 for operand in operands {
-                    let (effect, continues) = statements::StatementLowering::effect(self, operand)?;
+                    let (effect, continues) = self.effect(operand)?;
                     body.extend(effect);
                     if !continues {
                         return Ok((body, false));
@@ -8095,20 +6051,14 @@ impl<'a> Checker<'a> {
                 let ty = if document == Some(documents::ANY) {
                     Type::ObjectValue
                 } else {
-                    match annotation_in_class(
+                    annotation_in_class(
                         &assign.annotation,
                         self.graph,
                         self.module,
                         self.classes.declarations,
                         self.types,
                         self.class,
-                    ) {
-                        Ok(ty) => ty,
-                        // The checked Python function stores the RHS. Its local annotation
-                        // has no runtime value and the source checker owns its validity.
-                        Err(_) if self.checked_call_contracts => Type::PythonObject,
-                        Err(error) => return Err(error.into()),
-                    }
+                    )?
                 };
                 if let Some(slot) = self.names.get(name.id.as_str()) {
                     self.inferred_containers.remove(slot);
@@ -8149,9 +6099,6 @@ impl<'a> Checker<'a> {
                     self.names.get(name.id.as_str()).copied().filter(|&old| {
                         outer_local && self.locals[old] != ty && assign.value.is_some()
                     });
-                let new_frame_local = self.registered_local_start.is_some()
-                    && self.block_depth == 1
-                    && !self.names.contains_key(name.id.as_str());
                 let slot = if let Some(old) = replacement {
                     old
                 } else {
@@ -8165,49 +6112,24 @@ impl<'a> Checker<'a> {
                     slot
                 };
                 if let Some(rhs) = &assign.value {
-                    let value = checked.map_or_else(
-                        || {
-                            self.annotated_local_value(
-                                rhs,
-                                ty,
-                                declaration,
-                                &assign.annotation,
-                                new_frame_local,
-                            )
-                        },
-                        Ok,
-                    )?;
+                    let value = checked
+                        .map_or_else(|| self.annotated_local_value(rhs, ty, declaration), Ok)?;
                     if self.ends_before_assignment(&value, &[])? {
                         if let Some(old) = replacement {
                             let slot = self.replacement_slot(name.id.as_str(), old, ty);
                             self.bind_declared_type(slot, declaration);
                         }
-                        return Ok((vec![self.statement_at(rhs, Statement::Expr(value))], false));
+                        return Ok((vec![Statement::Expr(value)], false));
                     }
-                    let value = if self.registered.is_some() && value.ty == Type::PythonObject {
-                        let scalar = registered::store_types(self.graph, self.module)
-                            .scalar_initializer(&assign.annotation, !self.module_scope);
-                        registered::checked_local_scalar(scalar, value)
-                    } else {
-                        value
-                    };
                     self.declare_container(&value, declaration, rhs.as_ref());
                     if replacement.is_some() {
                         let statements = self.replace_local(name.id.as_str(), slot, ty, value);
                         self.bind_declared_type(self.names[name.id.as_str()], declaration);
                         return Ok((statements, true));
                     }
-                    if new_frame_local && value.ty == Type::PythonObject {
-                        // The declaration checks the source contract. The Python local owns its RHS.
-                        self.locals[slot] = value.ty;
-                    }
                     self.assigned_value(slot, &value);
                     let statement = Statement::Assign(slot, value);
-                    Some(if outer_local {
-                        self.statement_at(rhs, statement)
-                    } else {
-                        statement
-                    })
+                    Some(statement)
                 } else {
                     None
                 }
@@ -8215,21 +6137,7 @@ impl<'a> Checker<'a> {
             ast::Stmt::AugAssign(assign) => {
                 if let ast::Expr::Subscript(target) = &*assign.target {
                     let list = self.expr(&target.value)?;
-                    if self.registered.is_some() && list.ty == Type::PythonObject {
-                        let key = registered::values::index_key(&target.slice, &mut |expr| {
-                            self.expr(expr)
-                        })?;
-                        let rhs = self.expr(&assign.value)?;
-                        return Ok((
-                            vec![Statement::AugmentItem(
-                                list,
-                                key,
-                                ir::ItemUpdate::Protocol(assign.op.as_str()),
-                                rhs,
-                            )],
-                            true,
-                        ));
-                    }
+
                     let list = self.json_mutation_receiver(list, target)?;
                     let (key, element) = if let Some(mapping) = self.types.mapping(list.ty) {
                         mapping
@@ -8262,25 +6170,10 @@ impl<'a> Checker<'a> {
                     let value = self.integer_operand(assign.op, value, element);
                     let (op, result) = self.binary_op(assign.op, element, value.ty, statement)?;
                     self.expect(element, result, statement)?;
-                    Some(Statement::AugmentItem(
-                        list,
-                        index,
-                        ir::ItemUpdate::Fixed(op),
-                        value,
-                    ))
-                } else if let Some(effect) = registered::attribute_write(statement) {
-                    let target = effect.field;
+                    Some(Statement::AugmentItem(list, index, op, value))
+                } else if let ast::Expr::Attribute(target) = &*assign.target {
                     let receiver = Self::weak_target(self.expr(&target.value)?);
-                    if self.registered.is_some() {
-                        if self.types.payload(receiver.ty).unwrap_or(receiver.ty)
-                            == Type::PythonObject
-                        {
-                            let rhs = self.expr(&assign.value)?;
-                            let update = effect.statement(vec![receiver, rhs]);
-                            return Ok((vec![update], true));
-                        }
-                        self.require_registered_operation(statement)?;
-                    }
+
                     if let Some(property @ (class, _)) = self.writable_property(receiver.ty, target)
                     {
                         let slot = self.hidden(receiver.ty);
@@ -8328,22 +6221,11 @@ impl<'a> Checker<'a> {
                     } else {
                         value
                     };
-                    let mut field = ir::StoreField::Native(field);
-                    if let Some(sites) = &mut self.fixed_sites {
-                        sites.store_field(target, target.value.range(), &mut field, Some(op));
-                    }
+
                     Some(Statement::AugmentField(receiver, field, op, value))
                 } else if let ast::Expr::Name(name) = &*assign.target {
                     let left = self.expr(&assign.target)?;
-                    if self.registered_local_start.is_some() {
-                        let right = self.expr(&assign.value)?;
-                        let value = registered::in_place(assign.op, left, right);
-                        let slot = self.names[name.id.as_str()];
-                        // An in-place or reflected method can replace the unannotated local.
-                        self.locals[slot] = Type::PythonObject;
-                        self.assigned_value(slot, &value);
-                        return Ok((vec![Statement::Assign(slot, value)], true));
-                    }
+
                     if assign.op == ast::Operator::Add && self.types.element(left.ty).is_some() {
                         // Check the same inserted items as extend. Python owns the in-place
                         // update and writes the original list back even if the RHS rebinds it.
@@ -8354,8 +6236,7 @@ impl<'a> Checker<'a> {
                         if let Some(&slot) = self.names.get(name.id.as_str()) {
                             self.assigned.set_value_source(slot, origin);
                         }
-                        self.require_registered_operation(statement)?;
-                        return Ok((Vec::new(), true));
+                        return Err(self.classified_error(Kind::UnsupportedRepresentation, statement, "list += requires alias-preserving assignment. Use list.extend(values) when the target stays bound to the same list"));
                     }
                     if assign.op == ast::Operator::Add
                         && let Some(element) = self.types.deque_element(left.ty)
@@ -8441,20 +6322,20 @@ impl<'a> Checker<'a> {
                     }
                     if let ast::Expr::Attribute(attr) = target {
                         let receiver = self.expr(&attr.value)?;
-                        if receiver.ty == Type::PythonObject
+                        if receiver.ty == Type::Unrepresented
                             || matches!(self.resolve(&attr.value), Some(Binding::Module(_)))
                         {
                             return Err(
-                                self.scoped_builtin_error("deleting an object attribute", attr)
+                                self.unsupported_builtin("deleting an object attribute", attr)
                             );
                         }
-                        if let Some(name) = self.boxed_float_attribute(attr, receiver.ty) {
-                            return Err(self.scoped_builtin_error(name, attr));
+                        if let Some(name) = self.unsupported_float_attribute(attr, receiver.ty) {
+                            return Err(self.unsupported_builtin(name, attr));
                         }
                         if matches!(receiver.ty, Type::Coroutine(_))
                             && attr.attr.as_str() == "cr_origin"
                         {
-                            return Err(self.object_builtin_error("coroutine.cr_origin", attr));
+                            return Err(self.unsupported_builtin("coroutine.cr_origin", attr));
                         }
                         if receiver.ty == Type::CodecInfo
                             && matches!(
@@ -8462,7 +6343,7 @@ impl<'a> Checker<'a> {
                                 "_is_text_encoding" | "incrementaldecoder" | "incrementalencoder"
                             )
                         {
-                            return Err(self.object_builtin_error(attr.attr.as_str(), attr));
+                            return Err(self.unsupported_builtin(attr.attr.as_str(), attr));
                         }
                         if matches!(receiver.ty, Type::Popen(..)) && attr.attr.as_str() == "poll" {
                             statements.push(Statement::Expr(Expr {
@@ -8493,7 +6374,7 @@ impl<'a> Checker<'a> {
                         }
                     }
                     if self.module_scope && target.is_name_expr() {
-                        return Err(self.scoped_builtin_error("deleting a module binding", target));
+                        return Err(self.unsupported_builtin("deleting a module binding", target));
                     }
                     let ast::Expr::Subscript(target) = target else {
                         return Err(error(
@@ -8516,15 +6397,6 @@ impl<'a> Checker<'a> {
                         continue;
                     }
                     let receiver = self.expr(&target.value)?;
-                    if receiver.ty == Type::PythonObject
-                        && (self.registered.is_some() || self.is_module_namespace(&receiver))
-                    {
-                        let key = registered::values::index_key(&target.slice, &mut |expr| {
-                            self.expr(expr)
-                        })?;
-                        statements.push(Statement::Expr(registered::delete_item(receiver, key)));
-                        continue;
-                    }
                     if matches!(receiver.ty, Type::Deque(_)) {
                         let index = self.integer_index(&target.slice)?;
                         statements.push(Statement::Expr(Expr {
@@ -8546,7 +6418,10 @@ impl<'a> Checker<'a> {
                     let key = self.expr_expected(&target.slice, key)?;
                     self.graph
                         .checked_dict_deletion(self.module, target.range());
-                    statements.push(Statement::Expr(registered::delete_item(receiver, key)));
+                    statements.push(Statement::Expr(Expr {
+                        ty: Type::None,
+                        kind: ExprKind::Builtin(Builtin::DeleteItem, vec![receiver, key]),
+                    }));
                 }
                 return Ok((statements, true));
             }
@@ -8569,7 +6444,6 @@ impl<'a> Checker<'a> {
                     }) => Some(n.as_i64() != Some(0)),
                     _ => None,
                 };
-                let namespace = self.module_namespace.clone();
                 let facts = self.narrowed.clone();
                 let before = self.assigned.clone();
                 self.apply_facts(&loop_.test, true);
@@ -8579,11 +6453,6 @@ impl<'a> Checker<'a> {
                 self.assigned.after_iteration(before);
                 self.narrowed = facts;
                 self.apply_facts(&loop_.test, false);
-                if entered == Some(false) {
-                    self.module_namespace = namespace;
-                } else {
-                    self.module_namespace.join(&namespace);
-                }
                 let can_exhaust = entered != Some(true);
                 let (orelse, falls) = self.loop_else(&loop_.orelse, breaks, can_exhaust)?;
                 let statement =
@@ -8591,27 +6460,6 @@ impl<'a> Checker<'a> {
                 return Ok((statement.into_iter().collect(), falls));
             }
             ast::Stmt::With(with_) if !with_.is_async => {
-                if self.registered.is_some() {
-                    return contexts::python_with(
-                        self,
-                        self.source,
-                        with_,
-                        |cx, source| {
-                            let manager = cx.expr(source)?;
-                            if manager.ty != Type::PythonObject {
-                                cx.require_registered_operation(source)?;
-                            }
-                            Ok(manager)
-                        },
-                        |cx, suite, output| {
-                            let falls = cx.lower_block(suite, Some(output))?;
-                            if cx.registered_result_contract.is_some() && !falls {
-                                cx.assigned.suppressed_exit = true;
-                            }
-                            Ok(falls)
-                        },
-                    );
-                }
                 let keep_body = !self.discarded_function_body();
                 if !with_.body.iter().any(ast::Stmt::is_function_def_stmt) {
                     return self.with_items(&with_.items, &with_.body, keep_body);
@@ -8628,16 +6476,16 @@ impl<'a> Checker<'a> {
             ast::Stmt::Import(_) | ast::Stmt::ImportFrom(_)
                 if self.graph.command_startup.is_some() =>
             {
-                return Err(self.object_runtime_export("a conditional or local import", statement));
+                return Err(self.unsupported_builtin("a conditional or local import", statement));
             }
             ast::Stmt::Import(_) | ast::Stmt::ImportFrom(_) if !self.suite_imports => None,
             ast::Stmt::Import(_) | ast::Stmt::ImportFrom(_)
                 if self.module_scope && self.in_try_body =>
             {
-                return Err(self.scoped_builtin_error("a protected import", statement));
+                return Err(self.unsupported_builtin("a protected import", statement));
             }
             ast::Stmt::TypeAlias(_) => {
-                return Err(self.scoped_builtin_error("type alias declaration", statement));
+                return Err(self.unsupported_builtin("type alias declaration", statement));
             }
             _ => {
                 return Err(error(
@@ -8688,7 +6536,7 @@ impl<'a> Checker<'a> {
             && self.resolve(&call.func) == Some(Binding::Intrinsic(Intrinsic::CatchWarnings))
         {
             if !call.arguments.keywords.is_empty() {
-                return Err(self.scoped_builtin_error("warnings.catch_warnings", call));
+                return Err(self.unsupported_builtin("warnings.catch_warnings", call));
             }
             self.arguments(call, &[], None)?;
             let mut protected = Vec::new();
@@ -8791,8 +6639,8 @@ impl<'a> Checker<'a> {
                 &item.context_expr,
                 "with requires a supported file, socket, ZIP archive, or directory context",
             );
-            if manager.ty == Type::PythonObject {
-                let failure = failure.classify(Kind::ScopedObject);
+            if manager.ty == Type::Unrepresented {
+                let failure = failure.classify(Kind::UnsupportedRepresentation);
                 if self.missing_operation(&failure) {
                     // __enter__ supplies the optional target. Its storage is unknown,
                     // but the same checker can bind it and check the protected suite.
@@ -8899,7 +6747,7 @@ impl<'a> Checker<'a> {
     /// Class-form raises construct a new instance, just like an explicit call.
     fn simple_exception(&mut self, call: &ast::ExprCall, kind: u32) -> Result<Expr, String> {
         let value = self.exception_constructor(call, kind)?;
-        self.record_named_call(call, &value);
+
         Ok(value)
     }
 
@@ -8972,13 +6820,6 @@ impl<'a> Checker<'a> {
         })
     }
 
-    fn fault_enabled(&self) -> bool {
-        self.graph
-            .command_startup
-            .as_ref()
-            .is_some_and(|(flags, _)| flags.faulthandler)
-    }
-
     fn source_filename(&self) -> String {
         if self.graph.virtual_command && self.module == self.graph.entry {
             "<string>".to_owned()
@@ -8992,22 +6833,6 @@ impl<'a> Checker<'a> {
 
     fn source_line(&self, start: TextSize) -> u32 {
         self.graph.session.source_line(self.module, start)
-    }
-
-    fn fault_line(&self, site: &impl Ranged) -> Statement {
-        Statement::Expr(Expr {
-            ty: Type::None,
-            kind: ExprKind::Builtin(Builtin::FaultLine(self.source_line(site.start())), vec![]),
-        })
-    }
-
-    fn fault_frame(&self, body: &mut Vec<Statement>, name: &str, start: TextSize) {
-        if self.fault_enabled() {
-            body.insert(
-                0,
-                fault_frame_statement(self.source_filename(), name, self.source_line(start)),
-            );
-        }
     }
 
     fn fixed_frame(&mut self) -> Arc<ir::FixedFrame> {
@@ -9217,9 +7042,9 @@ impl<'a> Checker<'a> {
             Some(Binding::Intrinsic(Intrinsic::BadGzipFile)) => Some(28),
             Some(Binding::Intrinsic(Intrinsic::BadZipFile)) => Some(36),
             Some(Binding::Intrinsic(Intrinsic::CsvError)) => Some(67),
-            Some(Binding::Intrinsic(Intrinsic::ScopedObjectExport(
-                "socket.timeout" | "_socket.timeout",
-            ))) => exception_kind("TimeoutError"),
+            Some(Binding::Intrinsic(Intrinsic::Named("socket.timeout" | "_socket.timeout"))) => {
+                exception_kind("TimeoutError")
+            }
             Some(Binding::Intrinsic(Intrinsic::GaiError)) => Some(68),
             Some(Binding::Intrinsic(Intrinsic::HError)) => Some(72),
             Some(Binding::Intrinsic(Intrinsic::BinasciiError)) => Some(69),
@@ -9272,8 +7097,6 @@ impl<'a> Checker<'a> {
         let before = self.assigned.clone();
         let before_facts = self.narrowed.clone();
         let earlier_returns = self.explicit_return;
-        let earlier_frame_returns =
-            (!try_.finalbody.is_empty()).then(|| self.caller_frame_returns.take());
         let earlier_breaks = if try_.finalbody.is_empty() {
             None
         } else {
@@ -9318,9 +7141,7 @@ impl<'a> Checker<'a> {
             let ast::ExceptHandler::ExceptHandler(handler) = handler;
             self.assigned = handler_assigned.clone();
             self.narrowed = handler_facts.clone();
-            let categories = if self.registered.is_some() {
-                None
-            } else if let Some(target) = &handler.type_ {
+            let categories = if let Some(target) = &handler.type_ {
                 let expressions = if let ast::Expr::Tuple(tuple) = &**target {
                     tuple.elts.as_slice()
                 } else {
@@ -9336,14 +7157,12 @@ impl<'a> Checker<'a> {
                         continue;
                     }
                     match self.resolve(expression) {
-                        Some(Binding::RegisteredClass(site))
-                            if self.graph.session.is_exception_declaration(site) => {}
-                        Some(Binding::Intrinsic(Intrinsic::ScopedObjectExport(
+                        Some(Binding::Intrinsic(Intrinsic::Named(
                             name @ ("_pickle.PickleError"
                             | "_pickle.PicklingError"
                             | "_pickle.UnpicklingError"
                             | "lzma.LZMAError"),
-                        ))) => return Err(self.scoped_builtin_error(name, expression)),
+                        ))) => return Err(self.unsupported_builtin(name, expression)),
                         _ => {
                             return Err(error(
                                 self.source,
@@ -9361,25 +7180,16 @@ impl<'a> Checker<'a> {
                 None
             };
             let matcher = if let Some(kinds) = categories {
-                if self.fixed_sites.is_some()
-                    && handler.name.is_none()
-                    && let [kind] = kinds.as_slice()
-                    && let Some(name) = handler.type_.as_deref().and_then(ast::Expr::as_name_expr)
-                    && !ruff_python_stdlib::identifiers::is_mangled_private(name.id.as_str())
-                {
-                    ir::ExceptionMatcher::WrittenCategory(*kind, name.range(), name.id.clone())
-                } else {
-                    ir::ExceptionMatcher::Categories(kinds)
-                }
+                ir::ExceptionMatcher::Categories(kinds)
             } else {
-                registered::exception_matcher(handler, try_.is_star, |class, _| {
-                    if self.registered.is_some() {
-                        return self.expr(class);
-                    }
-                    // Continue checking the handler body. Its class operand needs a Python frame.
-                    self.require_registered_operation(class)?;
-                    Ok(Expr::unrepresented())
-                })?
+                if handler.type_.is_some() {
+                    return Err(error(
+                        self.source,
+                        handler,
+                        "exception handlers require fixed exception categories",
+                    ));
+                }
+                ir::ExceptionMatcher::Any
             };
             let name = handler
                 .name
@@ -9389,7 +7199,7 @@ impl<'a> Checker<'a> {
                         ir::ExceptionMatcher::Categories(kinds) => {
                             (Type::Exception, kinds.as_slice())
                         }
-                        _ => (Type::PythonObject, &[][..]),
+                        _ => (Type::Unrepresented, &[][..]),
                     };
                     let slot = self.declare(name.as_str(), ty, handler)?;
                     self.assigned.insert(slot);
@@ -9510,9 +7320,6 @@ impl<'a> Checker<'a> {
         // optional facts it may have changed, rather than recording an early
         // "broken" flag before the final completion is known.
         let pending_breaks = self.take_breaks();
-        // Cleanup may replace a value written on any protected return. Only
-        // a fresh normal exit can establish its value beyond this point.
-        self.caller_frame_returns = earlier_frame_returns.flatten();
         let protected_returns = std::mem::replace(&mut self.explicit_return, earlier_returns);
         let outer_finally = std::mem::replace(&mut self.in_finally, true);
         let final_result = self.placed_suite(&try_.finalbody);
@@ -9591,9 +7398,7 @@ impl<'a> Checker<'a> {
             last_test = test;
             self.branch_layouts(body, &clauses[index..])?;
             let condition = self.condition(test)?;
-            if let Some(sites) = &mut self.fixed_sites {
-                sites.wrapped_operand(test, test.range(), &condition);
-            }
+
             let known = self.instance_condition(&condition);
             if self.graph.reachable_only()
                 && let Some(taken) = known
@@ -9614,8 +7419,7 @@ impl<'a> Checker<'a> {
             }
             let before = self.local_state();
             self.apply_facts(test, true);
-            let view = if self.registered.is_none()
-                && known == Some(false)
+            let view = if known == Some(false)
                 && let ExprKind::Builtin(Builtin::IsInstance(classes), operands) = &condition.kind
                 && let [ir::InstanceType::Exact(ty)] = classes.as_slice()
                 && let [operand] = operands.as_slice()
@@ -9663,10 +7467,7 @@ impl<'a> Checker<'a> {
                 if view.is_some() {
                     // Evaluate the original condition. The selected layout cannot enter
                     // this suite, but every written statement still gets checked.
-                    let sites = self.fixed_sites.take();
-                    let result = self.lower_if_suite(body, None, imports);
-                    self.fixed_sites = sites;
-                    result
+                    self.lower_if_suite(body, None, imports)
                 } else {
                     self.lower_if_suite(body, yes, imports)
                 }
@@ -9745,17 +7546,6 @@ impl<'a> Checker<'a> {
         vec![Statement::Assign(slot, value), Statement::Clear(old)]
     }
 
-    /// An unannotated local without a definite binding can hold either branch’s Python value.
-    fn can_widen_unbound_python_local(&self, slot: usize) -> bool {
-        self.frame_arguments == FrameArguments::Python
-            && self
-                .registered_local_start
-                .is_some_and(|first| slot >= first)
-            && !self.declared_slots.contains_key(&slot)
-            && !self.assigned.contains(&slot)
-            && self.loop_breaks.is_empty()
-    }
-
     fn stored_name(&self, name: &str) -> Option<usize> {
         self.names
             .get(name)
@@ -9780,22 +7570,15 @@ impl<'a> Checker<'a> {
         let value = if let Some(slot) = existing {
             // A pulled object replaces the value in the same unannotated Python
             // binding. An empty loop leaves its previous value there.
-            if value.ty == Type::PythonObject
-                && self.locals[slot] != Type::PythonObject
+            if value.ty == Type::Unrepresented
+                && self.locals[slot] != Type::Unrepresented
                 && !self.declared_slots.contains_key(&slot)
-                && self.registered_local_start.map_or_else(
-                    || self.graph.modules[self.module].is_program_source(),
-                    // On a backedge earlier fixed-layout reads can execute again.
-                    |first| {
-                        slot >= first && self.block_depth == 1
-                            || self.can_widen_unbound_python_local(slot)
-                    },
-                )
+                && self.graph.modules[self.module].is_program_source()
             {
-                if self.registered_local_start.is_none() {
-                    self.require_registered_operation(target)?;
+                {
+                    self.defer_layout_error(target);
                 }
-                self.locals[slot] = Type::PythonObject;
+                self.locals[slot] = Type::Unrepresented;
             }
             self.coerce(value, self.locals[slot], target)
                 .or_else(|failure| self.widen_inferred_store(target, target, failure))?
@@ -9829,13 +7612,6 @@ impl<'a> Checker<'a> {
         }
         self.assigned_value(slot, &value);
         if let Some(output) = output {
-            let value = if self.registered.is_some() && value.ty == Type::PythonObject {
-                let scalar =
-                    registered::store_types(self.graph, self.module).declared_store(target);
-                registered::checked_local_scalar(scalar, value)
-            } else {
-                value
-            };
             output.push(Statement::Assign(slot, value));
         }
         Ok(())
@@ -9861,17 +7637,6 @@ impl<'a> Checker<'a> {
             let (left, left_key) = self.union_operand(&binary.left)?;
             let (right, right_key) = self.union_operand(&binary.right)?;
             if let (Some(left_key), Some(right_key)) = (left_key, right_key) {
-                if self.registered_local_start.is_some()
-                    && self.types.sets_with_object_keys(left.ty, right.ty)
-                {
-                    return Ok(registered::values::binary(
-                        binary,
-                        Type::PythonObject,
-                        left,
-                        right,
-                        None,
-                    ));
-                }
                 self.expect(left_key, right_key, binary)?;
                 return Ok(Expr {
                     ty: self.types.set(left_key),
@@ -9889,46 +7654,22 @@ impl<'a> Checker<'a> {
         } else {
             (self.expr(&binary.left)?, self.expr(&binary.right)?)
         };
-        // Scalar arithmetic keeps both operands in the checked operation. The
-        // registered emitter guards their actual handles, including subclasses.
-        // Power has a distinct fixed operation selected from the exponent.
-        if binary.op != ast::Operator::Pow
-            && matches!(left.ty, Type::Int | Type::Float)
-            && matches!(right.ty, Type::Int | Type::Float)
-        {
-            return self.binary_operands(binary, left, right);
-        }
         let type_union = binary.op == ast::Operator::BitOr
             && matches!(
                 (left.ty, right.ty),
                 (Type::BuiltinClass, Type::BuiltinClass | Type::None)
                     | (Type::None, Type::BuiltinClass)
             );
-        let ty = if left.ty == Type::PythonObject || right.ty == Type::PythonObject || type_union {
-            if self.registered.is_none() {
+        if left.ty == Type::Unrepresented || right.ty == Type::Unrepresented || type_union {
+            {
                 return Err(self.classified_error(
-                    Kind::ScopedObject,
+                    Kind::UnsupportedRepresentation,
                     binary,
-                    "binary operation requires Python object dispatch",
+                    "binary operations need concrete operand types",
                 ));
             }
-            Type::PythonObject
-        } else {
-            if self.registered.is_none() {
-                return self.binary_operands(binary, left, right);
-            }
-            // Other fixed layouts can convert operands or select a builtin. Check the
-            // contract and keep the original handles for the Python operation.
-            self.binary_operands(binary, left.clone(), right.clone())?
-                .ty
-        };
-        Ok(registered::values::binary(
-            binary,
-            ty,
-            left,
-            right,
-            Some(self.graph.session.operand_types(self.module)),
-        ))
+        }
+        self.binary_operands(binary, left, right)
     }
 
     fn binary_operands(
@@ -9963,14 +7704,14 @@ impl<'a> Checker<'a> {
             && left.ty == Type::Calendar(ir::CalendarType::Delta)
             && right.ty == left.ty
         {
-            return Err(self.object_runtime_export("timedelta remainder", binary));
+            return Err(self.unsupported_builtin("timedelta remainder", binary));
         }
         if let (Type::Calendar(first), Type::Calendar(second)) = (left.ty, right.ty) {
             if binary.op == ast::Operator::Sub
                 && first == ir::CalendarType::Date
                 && second == ir::CalendarType::Date
             {
-                return Err(self.object_runtime_export("date difference", binary));
+                return Err(self.unsupported_builtin("date difference", binary));
             }
             return Ok(calendar::binary(
                 first,
@@ -10003,7 +7744,7 @@ impl<'a> Checker<'a> {
         }
         if binary.op == ast::Operator::Div && (left.ty.is_path() || right.ty.is_path()) {
             let value = self.path_join(left, right, binary)?;
-            return Ok(self.expression_at(binary.range(), value));
+            return Ok(value);
         }
         if binary.op == ast::Operator::Add && self.types.element(left.ty).is_some() {
             if matches!(&left.kind, ExprKind::List(items) if items.is_empty())
@@ -10033,7 +7774,7 @@ impl<'a> Checker<'a> {
                 .into_iter()
                 .any(|ty| matches!(ty, Type::Class(id) if self.decimal_class(id)))
         {
-            return Err(self.scoped_builtin_error("Decimal arithmetic", node));
+            return Err(self.unsupported_builtin("Decimal arithmetic", node));
         }
         if op == ast::Operator::Mod
             && let Some(formatted) = single_dispatch::format_argument(self.types, &left, &right)
@@ -10041,13 +7782,7 @@ impl<'a> Checker<'a> {
             return Ok(formatted);
         }
         if op == ast::Operator::Mod && left.ty == Type::Bytes {
-            // The object runtime formats the bytes after the rest of the program type-checks.
-            let error = self.scoped_builtin_error("bytes percent formatting", node);
-            self.defer_object_error(&error);
-            return Ok(Expr {
-                ty: Type::Bytes,
-                kind: ExprKind::Builtin(Builtin::PercentFormat, vec![left, right]),
-            });
+            return Err(self.unsupported_builtin("bytes percent formatting", node));
         }
         if op == ast::Operator::Mod
             && left.ty == Type::Str
@@ -10078,7 +7813,7 @@ impl<'a> Checker<'a> {
             ty,
             kind: ExprKind::Binary(op, Box::new(left), Box::new(right)),
         };
-        Ok(self.expression_at(node.range(), value))
+        Ok(value)
     }
 
     fn binary_op(
@@ -10093,7 +7828,7 @@ impl<'a> Checker<'a> {
                 .into_iter()
                 .any(|ty| matches!(ty, Type::Set(_) | Type::FrozenStrings))
         {
-            return Err(self.object_builtin_error("set binary operator", node));
+            return Err(self.unsupported_builtin("set binary operator", node));
         }
         let bitwise = match op {
             ast::Operator::BitAnd => Some(Binary::BitAnd),
@@ -10110,7 +7845,7 @@ impl<'a> Checker<'a> {
         }
         if op == ast::Operator::Mult {
             if matches!(left, Type::Deque(_)) || matches!(right, Type::Deque(_)) {
-                return Err(self.object_builtin_error("collections.deque repetition", node));
+                return Err(self.unsupported_builtin("collections.deque repetition", node));
             }
             if let Some(sequence) = Type::repeated_sequence(left, right) {
                 return Ok((Binary::Multiply, sequence));
@@ -10118,7 +7853,7 @@ impl<'a> Checker<'a> {
         }
         if op == ast::Operator::Add {
             if matches!(left, Type::Deque(_)) {
-                return Err(self.object_builtin_error("collections.deque concatenation", node));
+                return Err(self.unsupported_builtin("collections.deque concatenation", node));
             }
             if left == right
                 && (matches!(left, Type::Str | Type::Bytes) || self.types.element(left).is_some())
@@ -10189,59 +7924,36 @@ impl<'a> Checker<'a> {
         Some(field)
     }
 
-    fn tracks_called_bindings(&self) -> bool {
-        self.module_scope
-            && (self.globals.registered_initializers || self.module == self.graph.entry)
+    fn in_entry_module(&self) -> bool {
+        self.module_scope && self.module == self.graph.entry
     }
 
     fn expr(&mut self, expression: &ast::Expr) -> Result<Expr, String> {
-        self.expr_for(expression, ResultUse::Fixed)
-    }
-
-    fn expr_for(&mut self, expression: &ast::Expr, result: ResultUse<'_>) -> Result<Expr, String> {
-        // Resolve a closed callee before evaluating arguments that can replace it.
-        let python_call = self.tracks_called_bindings()
-            && expression
-                .as_call_expr()
-                .is_some_and(|call| !self.closed_passive_call(call));
-        let checked = self.typed_expr_for(expression, result);
-        if python_call {
-            self.invalidate_called_bindings(expression, &checked);
-        }
-        let value = checked?;
+        let value = self.typed_expr(expression)?;
         if matches!(value.ty, Type::StrLiteral(_)) {
             return Ok(literals::view(value, Type::Str));
         }
         Ok(value)
     }
 
-    fn object_runtime_export(&self, name: &str, node: &impl Ranged) -> Failure {
-        self.graph.needs_object_runtime.set(true);
-        self.object_export_error(name, node)
-    }
-
-    fn object_builtin_error(&self, name: &str, node: &impl Ranged) -> Failure {
-        self.graph.needs_object_runtime.set(true);
-        self.scoped_builtin_error(name, node)
-    }
-
-    fn boxed_builtin_callable(&self, expression: &ast::Expr) -> Option<&'static str> {
-        ["bin", "exec", "hex", "oct"]
-            .into_iter()
-            .find(|name| self.unshadowed_builtin(expression, name))
-    }
-
-    fn object_builtin_error_with_checked_calls(&self, name: &str, node: &impl Ranged) -> Failure {
-        self.graph
-            .check_fallback_calls
-            .set(crate::analysis::FallbackCalls::FunctionBodies);
-        self.object_builtin_error(name, node)
+    fn unsupported_builtin_callable(&self, expression: &ast::Expr) -> Option<&'static str> {
+        let name = expression.as_name_expr()?.id.as_str();
+        let operation = match name {
+            "eval" => "builtins.eval",
+            "exec" => "builtins.exec",
+            "compile" => "builtins.compile",
+            "bin" => "bin",
+            "hex" => "hex",
+            "oct" => "oct",
+            _ => return None,
+        };
+        self.unshadowed_builtin(expression, name)
+            .then_some(operation)
     }
 
     fn unsupported_comparison(&self, expression: &ast::Expr, left: Type, right: Type) -> Failure {
-        if left == Type::PythonObject || right == Type::PythonObject {
-            // The checked Python operation owns comparisons without a fixed operand layout.
-            self.scoped_builtin_error("comparing Python objects", expression)
+        if left == Type::Unrepresented || right == Type::Unrepresented {
+            self.unsupported_builtin("comparing Python objects", expression)
         } else {
             error(
                 self.source,
@@ -10251,21 +7963,48 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// Select the object provider only when this precise diagnostic reaches the driver.
-    fn scoped_builtin_error(&self, name: &str, node: &impl Ranged) -> Failure {
-        self.object_export_error(name, node)
-            .classify(Kind::ScopedObject)
+    fn unsupported_call(&self, call: &ast::ExprCall) -> Failure {
+        let name = match call.func.as_ref() {
+            ast::Expr::Name(name) => name.id.as_str(),
+            ast::Expr::Attribute(method) => method.attr.as_str(),
+            _ => "indirect call",
+        };
+        self.unsupported_builtin(name, call)
     }
 
-    fn object_export_error(&self, name: &str, node: &impl Ranged) -> Failure {
+    fn unsupported_builtin(&self, name: &str, node: &impl Ranged) -> Failure {
+        if matches!(name, "builtins.eval" | "builtins.exec" | "builtins.compile") {
+            return error(
+                self.source,
+                node,
+                &format!(
+                    "{name} cannot execute Python source at runtime. Define the handlers as Python functions and select one by name"
+                ),
+            );
+        }
+        let help = match name {
+            "list.index" => "Search explicitly with enumerate() and compare each element",
+            "local function argument binding" => {
+                "Annotate the nested function's parameters and return type"
+            }
+            "inferred argument storage" => {
+                "Pass one concrete type or split the function by argument type"
+            }
+            "locals" | "globals" | "vars" | "sys._getframe" => {
+                "Pass the required values as explicit arguments"
+            }
+            "set" => "Use a typed set, for example values: set[int] = set()",
+            "conditional result storage" => "Return the same type from both branches",
+            _ => "Rewrite this operation with supported concrete types",
+        };
         self.classified_error(
-            Kind::Object,
+            Kind::UnsupportedRepresentation,
             node,
-            &format!("{name} requires native Python object operations"),
+            &format!("{name} has no fixed native implementation for these operands. {help}"),
         )
     }
 
-    fn boxed_descriptor(&self, expression: &ast::Expr) -> Option<&'static str> {
+    fn unsupported_descriptor(&self, expression: &ast::Expr) -> Option<&'static str> {
         use ty_python_semantic::types::KnownClass;
 
         if let ast::Expr::Attribute(attribute) = expression
@@ -10296,141 +8035,24 @@ impl<'a> Checker<'a> {
         {
             return Some(method);
         }
-        self.graph.boxed_pattern_method(self.module, expression)
+        self.graph.regex_pattern_method(self.module, expression)
     }
 
     fn typed_expr(&mut self, expression: &ast::Expr) -> Result<Expr, String> {
-        self.typed_expr_for(expression, ResultUse::Fixed)
-    }
-
-    fn typed_expr_for(
-        &mut self,
-        expression: &ast::Expr,
-        result: ResultUse<'_>,
-    ) -> Result<Expr, String> {
-        self.with_expression_site(expression, |checker| {
-            match checker.lower_expression(expression, result) {
-                Err(failure) if checker.missing_operation(&failure) => Ok(Expr::unrepresented()),
-                result => result,
-            }
-        })
-    }
-
-    fn with_expression_site(
-        &mut self,
-        expression: &ast::Expr,
-        lower: impl FnOnce(&mut Self) -> Result<Expr, String>,
-    ) -> Result<Expr, String> {
-        self.with_fixed_site(expression.range(), |checker| {
-            let value = lower(checker)?;
-            if let Some(sites) = &mut checker.fixed_sites
-                && matches!(
-                    (expression, &value.kind),
-                    (ast::Expr::List(_), ExprKind::List(_))
-                        | (
-                            ast::Expr::Subscript(_),
-                            ExprKind::Builtin(Builtin::ListGet(_), _)
-                        )
-                        | (ast::Expr::Tuple(_), ExprKind::Tuple(_))
-                        | (ast::Expr::Dict(_), ExprKind::Dict(_))
-                        | (ast::Expr::Named(_), ExprKind::Bind(_, _))
-                        | (
-                            ast::Expr::FString(_),
-                            ExprKind::Builtin(Builtin::FormatJoin, _)
-                        )
-                )
-            {
-                sites.checked_expression(expression.range(), &value);
-            }
-            Ok(value)
-        })
-    }
-
-    /// Place an original callee in the Python scope already selected for the checked FILE tail.
-    fn placing_module_call(&self, call: &ast::ExprCall) -> bool {
-        self.placement_only
-            && self.module_scope
-            && self.namespace.is_none()
-            && self
-                .fixed_sites
-                .as_ref()
-                .is_some_and(|sites| sites.site_at(call.range()).is_some())
-            && self
-                .graph
-                .session
-                .operand_types(self.module)
-                .is_original_operand(&call.func)
-    }
-
-    /// Keep the written range on the checked expression that produced it.
-    fn expression_at(&mut self, range: TextRange, value: Expr) -> Expr {
-        if let Some(sites) = &mut self.fixed_sites {
-            sites.checked_expression(range, &value);
-        }
-        value
-    }
-
-    /// Record the operation that an ordinary source operand produced for this statement.
-    fn statement_at(&mut self, operand: &ast::Expr, statement: Statement) -> Statement {
-        if let Some(sites) = &mut self.fixed_sites {
-            sites.statement(operand.range(), &statement);
-        }
-        statement
-    }
-
-    fn with_fixed_site<T>(
-        &mut self,
-        range: TextRange,
-        lower: impl FnOnce(&mut Self) -> Result<T, String>,
-    ) -> Result<T, String> {
-        let parent = self
-            .fixed_sites
-            .as_mut()
-            .and_then(|sites| sites.enter(range));
-        let value = lower(self)?;
-        self.leave_fixed_site(parent);
-        Ok(value)
-    }
-
-    fn leave_fixed_site(&mut self, parent: Option<fixed_body_source::PendingSite>) {
-        if let Some(sites) = &mut self.fixed_sites
-            && !sites.leave(parent)
-            && let Some(partial) = self.fixed_sites.take()
-            && let Some(saved) = &mut self.settled_attributes
-        {
-            **saved = partial.attributes;
+        match self.lower_expression(expression) {
+            Err(failure) if self.missing_operation(&failure) => Ok(Expr::unrepresented()),
+            result => result,
         }
     }
 
-    fn lower_expression(
-        &mut self,
-        expression: &ast::Expr,
-        result: ResultUse<'_>,
-    ) -> Result<Expr, String> {
-        if let Some(value) = self.live_module_binding(expression) {
-            return Ok(value);
-        }
+    fn lower_expression(&mut self, expression: &ast::Expr) -> Result<Expr, String> {
         if matches!(
             expression,
             ast::Expr::ListComp(_) | ast::Expr::SetComp(_) | ast::Expr::DictComp(_)
         ) {
-            let value = self.comprehension(expression, None)?;
-            return Ok(if let Some(module) = self.registered {
-                module
-                    .operands(self.source, self.graph.python_optimization())
-                    .located(expression, value)
-            } else {
-                value
-            });
+            return self.comprehension(expression, None);
         }
-        if let Some(literals) = self.registered {
-            if let Some(value) = self.registered_operand(expression, literals, result)? {
-                return Ok(value);
-            }
-            // The public registered operand selector owns the receiver and call proof.
-            // Continue checking the source even when this activation cannot emit the operation.
-            self.require_registered_operation(expression)?;
-        }
+
         self.fixed_expr(expression)
     }
 
@@ -10440,11 +8062,9 @@ impl<'a> Checker<'a> {
             && matches!(right, Type::Int | Type::Str)
     }
 
-    /// Check the current operation with its ordinary layout rules. Children still use their
-    /// selected calling convention, including registered functions and Python values.
     fn fixed_expr(&mut self, expression: &ast::Expr) -> Result<Expr, String> {
-        if let Some(method) = self.boxed_descriptor(expression) {
-            return Err(self.scoped_builtin_error(method, expression));
+        if let Some(method) = self.unsupported_descriptor(expression) {
+            return Err(self.unsupported_builtin(method, expression));
         }
         let base_binding = expression
             .as_attribute_expr()
@@ -10497,10 +8117,7 @@ impl<'a> Checker<'a> {
             if let Some(&flag) = self.bound_flags.get(name) {
                 self.graph
                     .checked_unbound_local_read(self.module, expression.range());
-                return Ok(match flag {
-                    Some(flag) => self.checked_bound_read(slot, flag, name),
-                    None => self.local(slot),
-                });
+                return Ok(self.checked_bound_read(slot, flag, name));
             }
             return Err(error(
                 self.source,
@@ -10508,17 +8125,8 @@ impl<'a> Checker<'a> {
                 "local may be uninitialized on this path",
             ));
         }
-        if let Some(ValueSource::FrameBinding(_)) = self.assigned.value_source(slot) {
-            self.require_registered_operation(expression)?;
-            return Ok(self.local(slot));
-        }
         let value = self.container_read(self.read_local(slot), expression)?;
-        if let Some(sites) = &mut self.fixed_sites
-            && matches!(value.kind, ExprKind::Local(read) if read == slot)
-            && value.ty == self.locals[slot]
-        {
-            sites.checked_expression(expression.range(), &value);
-        }
+
         Ok(value)
     }
 
@@ -10559,8 +8167,8 @@ impl<'a> Checker<'a> {
         expression: &ast::Expr,
         base_binding: Option<Binding>,
     ) -> Result<Expr, String> {
-        if let Some(name) = self.boxed_builtin_callable(expression) {
-            return Err(self.scoped_builtin_error(name, expression));
+        if let Some(name) = self.unsupported_builtin_callable(expression) {
+            return Err(self.unsupported_builtin(name, expression));
         }
         if self.unshadowed_len(expression) {
             return Ok(self.builtin_len());
@@ -10625,10 +8233,7 @@ impl<'a> Checker<'a> {
                 ),
             });
         }
-        if let Some(Binding::Intrinsic(
-            Intrinsic::Declaration(symbol) | Intrinsic::RuntimeImport(symbol),
-        )) = binding
-        {
+        if let Some(Binding::Intrinsic(Intrinsic::Declaration(symbol))) = binding {
             return Err(error(
                 self.source,
                 expression,
@@ -10648,7 +8253,7 @@ impl<'a> Checker<'a> {
                 Binding::IntrinsicModule(crate::modules::IntrinsicModule::Re)
                     | Binding::Intrinsic(Intrinsic::RegexCompile | Intrinsic::RegexMultiline)
             ) {
-                return Err(self.scoped_builtin_error("the re module binding", expression));
+                return Err(self.unsupported_builtin("the re module binding", expression));
             }
             if target == Binding::Intrinsic(Intrinsic::CalendarUtc) {
                 return Ok(calendar::utc());
@@ -10660,7 +8265,7 @@ impl<'a> Checker<'a> {
             }
             if let Binding::Module(id) = target {
                 if self.graph.modules[id].is_namespace() {
-                    return Err(self.object_runtime_export("a namespace package value", expression));
+                    return Err(self.unsupported_builtin("a namespace package value", expression));
                 }
                 return Ok(Expr {
                     ty: Type::SourceModule,
@@ -10707,7 +8312,7 @@ impl<'a> Checker<'a> {
             if binding.is_bound() {
                 // A value read needs the callable created by this execution of def,
                 // including its particular closure and its Python identity.
-                let failure = self.scoped_builtin_error("a local function value", expression);
+                let failure = self.unsupported_builtin("a local function value", expression);
                 if self.missing_operation(&failure) {
                     return Ok(Expr::unrepresented());
                 }
@@ -10722,22 +8327,6 @@ impl<'a> Checker<'a> {
         if let Some(Binding::Definition(definition)) = binding
             && let Some(signature) = self.functions.get(&definition)
         {
-            // A registered definition lives in its Python namespace. Its value can be
-            // stored in a container without inventing a fixed callable signature.
-            if signature.registered_frame() {
-                if let ast::Expr::Name(name) = expression {
-                    self.globals
-                        .missing_bindings
-                        .borrow_mut()
-                        .remove(&signature.id);
-                    return Ok(registered::values::name_binding(name.id.clone()));
-                }
-                return Err(self.classified_error(
-                    Kind::ScopedObject,
-                    expression,
-                    "function lookup requires its Python namespace",
-                ));
-            }
             return self.callable_value(signature, None, None, expression);
         }
         if let Some(Binding::Intrinsic(
@@ -10761,8 +8350,7 @@ impl<'a> Checker<'a> {
                         .operand_types(self.module)
                         .reads_deferred_global(expression)
                     {
-                        self.require_registered_operation(expression)?;
-                        return Ok(registered::values::name_binding(name.id.clone()));
+                        return Err(self.unsupported_builtin(name.id.as_str(), expression));
                     }
                     if definition.statement != 0
                         && self.globals.slot(definition, 0).is_none()
@@ -10775,14 +8363,7 @@ impl<'a> Checker<'a> {
                     }
                 }
                 let value = self.read_module_value(definition, None, expression)?;
-                if let Some(sites) = &mut self.fixed_sites
-                    && definition.module == self.module
-                    && let ast::Expr::Name(name) = expression
-                    && (self.class.is_none()
-                        || !ruff_python_stdlib::identifiers::is_mangled_private(&name.id))
-                {
-                    sites.module_read(name, &value);
-                }
+
                 return Ok(value);
             }
             Some(Binding::ImportedValue(definition, member)) => {
@@ -10813,64 +8394,11 @@ impl<'a> Checker<'a> {
                 ),
             });
         }
-        // A module exported by a source module is read from the owner's live namespace.
-        let module_member = self.graph.modules[self.module].is_program_source()
-            && matches!(
-                (base_binding, binding),
-                (Some(Binding::Module(_)), Some(Binding::IntrinsicModule(_)))
-            );
-        if (module_member || binding == Some(Binding::Intrinsic(Intrinsic::DefaultDict)))
-            && self.has_static_namespace_root(expression)
-        {
-            let source = self
-                .registered
-                .unwrap_or_else(|| self.graph.modules[self.module].registered_values())
-                .operands(self.source, self.graph.python_optimization());
-            if let Some(value) = registered::values::registered_value(expression, source) {
-                self.require_registered_operation(expression)?;
-                return Ok(value);
-            }
-        }
-        // The declaration prefix has installed this Python class before the checked FILE tail.
-        if matches!(binding, Some(Binding::RegisteredClass(_)))
-            && self.placement_only
-            && self.module_scope
-            && self.fixed_sites.is_some()
-            && self.namespace.is_none()
-            && let Some(name) = expression.as_name_expr()
-        {
-            return Ok(self.expression_at(
-                name.range(),
-                registered::values::name_binding(name.id.clone()),
-            ));
-        }
-        if binding.is_some_and(Binding::is_registered_object) {
-            self.require_registered_operation(expression)?;
-            return Ok(Expr::unrepresented());
-        }
         if binding == Some(Binding::RuntimeClass) {
-            return Err(self.object_export_error("a class defined in a module guard", expression));
+            return Err(self.unsupported_builtin("a class defined in a module guard", expression));
         }
         if binding == Some(Binding::ConditionalValue) {
-            let operation = "a value selected by a module guard";
-            let module = &self.graph.modules[self.module];
-            if let Some(name) = expression.as_name_expr()
-                && module
-                    .optional_imports
-                    .values()
-                    .flatten()
-                    .any(|alias| alias == name.id.as_str())
-            {
-                if module.is_program_source() && self.has_static_namespace_root(expression) {
-                    // The try binds the alias on either arm. Read it after intervening imports.
-                    self.require_registered_representation(|| {
-                        self.scoped_builtin_error(operation, name)
-                    })?;
-                    return Ok(registered::values::located_name(name));
-                }
-                return Err(self.object_export_error(operation, expression));
-            }
-            return Err(self.object_runtime_export(operation, expression));
+            return Err(self.unsupported_builtin("a value selected by a module guard", expression));
         }
         if let Some(Binding::Intrinsic(symbol)) = binding {
             if let Some((flags, executable)) = &self.graph.command_startup {
@@ -10884,25 +8412,25 @@ impl<'a> Checker<'a> {
             }
             match symbol {
                 Intrinsic::GetEnv if cfg!(unix) && self.graph.command_startup.is_some() => {
-                    return Err(self.scoped_builtin_error("os.getenv", expression));
+                    return Err(self.unsupported_builtin("os.getenv", expression));
                 }
                 Intrinsic::UrlSplit => {
-                    return Err(self.scoped_builtin_error("urllib.parse.urlsplit", expression));
+                    return Err(self.unsupported_builtin("urllib.parse.urlsplit", expression));
                 }
                 Intrinsic::CodecGetWriter => {
-                    return Err(self.object_builtin_error("codecs.getwriter", expression));
+                    return Err(self.unsupported_builtin("codecs.getwriter", expression));
                 }
                 Intrinsic::Popen | Intrinsic::CompletedProcess if cfg!(unix) => {
-                    return Err(self.scoped_builtin_error("subprocess process class", expression));
+                    return Err(self.unsupported_builtin("subprocess process class", expression));
                 }
                 Intrinsic::SplitResult { .. } => {
-                    return Err(self.scoped_builtin_error("urllib.parse result class", expression));
+                    return Err(self.unsupported_builtin("urllib.parse result class", expression));
                 }
                 Intrinsic::Chdir => {
-                    return Err(self.scoped_builtin_error("posix.chdir", expression));
+                    return Err(self.unsupported_builtin("posix.chdir", expression));
                 }
-                Intrinsic::TracebackFormatter(name) | Intrinsic::ObjectOnlyExport(name) => {
-                    return Err(self.object_export_error(name, expression));
+                Intrinsic::TracebackFormatter(name) => {
+                    return Err(self.unsupported_builtin(name, expression));
                 }
                 // Calls and specialized class attributes have already been handled.
                 // A first-class datetime type needs its actual Python object.
@@ -10910,27 +8438,26 @@ impl<'a> Checker<'a> {
                     if ast::name::UnqualifiedName::from_expr(expression)
                         .is_some_and(|name| !self.names.contains_key(name.segments()[0])) =>
                 {
-                    return Err(self.scoped_builtin_error("datetime class value", expression));
+                    return Err(self.unsupported_builtin("datetime class value", expression));
                 }
                 Intrinsic::Callable => {
-                    return Err(self.scoped_builtin_error("the Callable object", expression));
+                    return Err(self.unsupported_builtin("the Callable object", expression));
                 }
                 Intrinsic::NamedHash(
                     "blake2b" | "blake2s" | "sha3_224" | "sha3_256" | "sha3_384" | "sha3_512"
                     | "shake_128" | "shake_256",
                 ) => {
-                    self.graph.needs_object_runtime.set(true);
                     return Err(self.classified_error(
-                        Kind::Object,
+                        Kind::UnsupportedRepresentation,
                         expression,
                         "a hash constructor used as a type requires native object dispatch",
                     ));
                 }
                 Intrinsic::CachedProperty => {
-                    return Err(self.object_runtime_export("functools.cached_property", expression));
+                    return Err(self.unsupported_builtin("functools.cached_property", expression));
                 }
                 Intrinsic::Base64Decode => {
-                    return Err(self.scoped_builtin_error("base64.b64decode", expression));
+                    return Err(self.unsupported_builtin("base64.b64decode", expression));
                 }
                 Intrinsic::MathPerm => {
                     return Err(error(
@@ -10939,34 +8466,28 @@ impl<'a> Checker<'a> {
                         "checked math.perm requires a direct call",
                     ));
                 }
-                Intrinsic::ScopedObjectExport("math.sumprod") => {
+                Intrinsic::Named("math.sumprod") => {
                     return Err(error(
                         self.source,
                         expression,
                         "checked math.sumprod requires a direct call",
                     ));
                 }
-                Intrinsic::ScopedObjectExport("operator.is_" | "operator.is_not") => {
+                Intrinsic::Named("operator.is_" | "operator.is_not") => {
                     return Err(error(
                         self.source,
                         expression,
                         "checked operator identity functions require a direct call",
                     ));
                 }
-                Intrinsic::ScopedObjectExport(name) => {
-                    return Err(self.scoped_builtin_error(name, expression));
+                Intrinsic::Named(name) => {
+                    return Err(self.unsupported_builtin(name, expression));
                 }
                 Intrinsic::Fd(ir::FdOperation::TcGetPgrp) => {
-                    return Err(self.object_runtime_export("posix.tcgetpgrp", expression));
+                    return Err(self.unsupported_builtin("posix.tcgetpgrp", expression));
                 }
                 Intrinsic::Fd(ir::FdOperation::TcSetPgrp) => {
-                    return Err(self.object_runtime_export("posix.tcsetpgrp", expression));
-                }
-                Intrinsic::ObjectRuntimeExport(name) => {
-                    return Err(self.object_runtime_export(name, expression));
-                }
-                Intrinsic::RegisteredImport(name) => {
-                    return Err(self.object_runtime_export(name, expression));
+                    return Err(self.unsupported_builtin("posix.tcsetpgrp", expression));
                 }
                 Intrinsic::Fnmatch(ir::FnmatchOperation::Match { normcase }) => {
                     return Ok(fnmatch::function(self.types, normcase));
@@ -10986,7 +8507,7 @@ impl<'a> Checker<'a> {
                     ));
                 }
                 Intrinsic::BuiltinsHex => {
-                    return Err(self.scoped_builtin_error("builtins.hex", expression));
+                    return Err(self.unsupported_builtin("builtins.hex", expression));
                 }
                 Intrinsic::BuiltinsLen => return Ok(self.builtin_len()),
                 Intrinsic::CodecBom(bytes) => {
@@ -11014,9 +8535,9 @@ impl<'a> Checker<'a> {
                 // Specialized lookups and mutations are handled at their call sites.
                 // When the mapping itself escapes, preserve its identity and live views.
                 Intrinsic::Environ | Intrinsic::EnvironBytes => {
-                    return Err(self.scoped_builtin_error("environment mapping", expression));
+                    return Err(self.unsupported_builtin("environment mapping", expression));
                 }
-                Intrinsic::Stdin => return Err(self.object_runtime_export("sys.stdin", expression)),
+                Intrinsic::Stdin => return Err(self.unsupported_builtin("sys.stdin", expression)),
                 Intrinsic::Stdout => return Ok(self.stdout_value()),
                 Intrinsic::OriginalStdout | Intrinsic::Stderr => {
                     return Ok(Expr {
@@ -11173,11 +8694,11 @@ impl<'a> Checker<'a> {
             }
         }
         if let Some(literal) = literals::unsigned_scalar(expression, self.source)? {
-            return Ok(self.expression_at(expression.range(), literal));
+            return Ok(literal);
         }
         let (ty, kind) = match expression {
             ast::Expr::NumberLiteral(_) if self.graph.command_startup.is_some() => {
-                return Err(self.scoped_builtin_error("complex literal", expression));
+                return Err(self.unsupported_builtin("complex literal", expression));
             }
             ast::Expr::NumberLiteral(_) => {
                 return Err(error(
@@ -11188,7 +8709,7 @@ impl<'a> Checker<'a> {
             }
             ast::Expr::FString(value) => return self.fstring(value),
             ast::Expr::TString(_) => {
-                return Err(self.object_builtin_error("template literal", expression));
+                return Err(self.unsupported_builtin("template literal", expression));
             }
             ast::Expr::Lambda(lambda) => return self.lambda_value(lambda, None, None),
             ast::Expr::Named(value) => return self.named_expression(value, None),
@@ -11255,8 +8776,7 @@ impl<'a> Checker<'a> {
                             || (self.module_scope
                                 && operands.reads_nested_module_binding(expression))
                         {
-                            self.require_registered_operation(expression)?;
-                            return Ok(registered::values::name_binding(name));
+                            return Err(self.unsupported_builtin(name, expression));
                         }
                         if name == "__doc__" {
                             return Ok(Expr::none());
@@ -11273,12 +8793,11 @@ impl<'a> Checker<'a> {
                         ));
                     }
                     if (imre_ast::providers::BUILTIN_FUNCTIONS.contains(&name)
-                        || imre_ast::exceptions::boxed_builtin_kind(name).is_some())
+                        || imre_ast::exceptions::builtin_kind(name).is_some())
                         && binding.is_none()
                         && self.local_function_binding(expression).is_none()
                     {
-                        self.require_builtin_scope(name, expression);
-                        return Ok(registered::values::name_binding(name));
+                        return Err(self.unsupported_builtin(name, expression));
                     }
                     if matches!(
                         binding,
@@ -11287,20 +8806,19 @@ impl<'a> Checker<'a> {
                         ))
                     ) {
                         return Err(
-                            self.scoped_builtin_error("the builtin module as a value", expression)
+                            self.unsupported_builtin("the builtin module as a value", expression)
                         );
                     }
                     if self.graph.modules[self.module].is_program_source()
                         && matches!(binding, Some(Binding::IntrinsicModule(_)))
                     {
-                        self.require_registered_operation(expression)?;
-                        return Ok(registered::values::name_binding(name));
+                        return Err(self.unsupported_builtin(name, expression));
                     }
                     if let Some(Binding::Definition(_) | Binding::TypeAlias(..)) = binding {
                         return Err(self.classified_error(
-                            Kind::ScopedObject,
+                            Kind::UnsupportedRepresentation,
                             expression,
-                            "using this definition as a value requires object dispatch",
+                            "this definition cannot be passed as a value. Call it directly",
                         ));
                     }
                     return Err(error(
@@ -11329,10 +8847,10 @@ impl<'a> Checker<'a> {
                     }
                     if self.can_mix_list_items(element, item.ty) {
                         mixed |= item.ty != element;
-                    } else if element != item.ty && element != Type::PythonObject {
+                    } else if element != item.ty && element != Type::Unrepresented {
                         // Retain mixed element evidence when the list is later consumed
                         // through a binding, just as for an inferred append.
-                        self.require_registered_operation(list)?;
+                        self.defer_layout_error(list);
                         element = Type::ObjectValue;
                         mixed = false;
                     }
@@ -11389,16 +8907,14 @@ impl<'a> Checker<'a> {
                 let ty = self
                     .types
                     .tuple(values.iter().map(|value| value.ty).collect());
-                if self.registered_local_start.is_none()
-                    && callables::invalid_aggregate(ty, self.types)
-                {
-                    self.require_registered_operation(tuple)?;
+                if callables::invalid_aggregate(ty, self.types) {
+                    self.defer_layout_error(tuple);
                 }
                 (ty, ExprKind::Tuple(values))
             }
             ast::Expr::UnaryOp(unary) => {
                 if let Some(literal) = literals::signed_number(expression, |ty| ty == Type::Float) {
-                    return Ok(self.expression_at(expression.range(), literal));
+                    return Ok(literal);
                 }
                 let value = if unary.op == ast::UnaryOp::Not {
                     self.condition_at(&unary.operand, None)?
@@ -11441,7 +8957,7 @@ impl<'a> Checker<'a> {
                         value.ty
                     }
                 };
-                return Ok(self.expression_at(expression.range(), Expr::unary(unary.op, value, ty)));
+                return Ok(Expr::unary(unary.op, value, ty));
             }
             ast::Expr::BoolOp(boolean) => {
                 return self.boolean_value(boolean, None);
@@ -11502,11 +9018,12 @@ impl<'a> Checker<'a> {
                             && (!matches!(scalar, Type::Str | Type::Int | Type::Bool | Type::Bytes)
                                 || fields.iter().any(|&field| field != scalar))
                         {
-                            self.require_registered_operation(compare)?;
+                            self.defer_layout_error(compare);
                         }
-                        let value =
-                            registered::values::comparison(compare, vec![key, receiver], None);
-                        return Ok(self.expression_at(compare.range(), value));
+                        return Ok(Expr {
+                            ty: Type::Bool,
+                            kind: ExprKind::Compare(vec![key, receiver], compare.ops.to_vec()),
+                        });
                     }
                     if self.types.var_tuple_element(receiver.ty) == Some(Type::Str)
                         && matches!(key.ty, Type::Int | Type::None | Type::Bool | Type::Float)
@@ -11552,21 +9069,11 @@ impl<'a> Checker<'a> {
                         (Type::Str, Builtin::StringTupleContains)
                     } else if self.types.element(receiver.ty) == Some(Type::Str) {
                         (Type::Str, Builtin::StringListContains)
-                    } else if self.placement_only
-                        && self.types.element(receiver.ty).is_some_and(|element| {
-                            key.ty == Type::PythonObject || element == Type::PythonObject
-                        })
-                    {
-                        return Ok(registered::values::comparison(
-                            compare,
-                            vec![key, receiver],
-                            None,
-                        ));
-                    } else if receiver.ty == Type::PythonObject
+                    } else if receiver.ty == Type::Unrepresented
                         || (key.ty == Type::Float
                             && self.types.element(receiver.ty) == Some(Type::Float))
                     {
-                        return Err(self.scoped_builtin_error("membership", expression));
+                        return Err(self.unsupported_builtin("membership", expression));
                     } else {
                         return Err(error(
                             self.source,
@@ -11602,51 +9109,7 @@ impl<'a> Checker<'a> {
                 if let Some(exit) = exit {
                     self.restore_state(exit);
                 }
-                if let Some(first) = self.registered_local_start
-                    && let [op] = compare.ops.as_ref()
-                    && ir::Compare::from_operator(*op).is_some()
-                    && let [left, right] = values.as_slice()
-                {
-                    let operand_types = self.graph.session.operand_types(self.module);
-                    let python_comparison = match op {
-                        ast::CmpOp::Eq | ast::CmpOp::NotEq => {
-                            left.ty == Type::PythonObject
-                                || right.ty == Type::PythonObject
-                                || self.types.sets_with_object_keys(left.ty, right.ty)
-                        }
-                        // A Python handle can still have a checked scalar type at this
-                        // source operand. Keep the original objects for rich comparison.
-                        _ => match (left.ty, right.ty) {
-                            (Type::PythonObject, Type::PythonObject) => true,
-                            (Type::PythonObject, ty) => {
-                                operand_types.scalar_type(&compare.operands[0]) == Some(ty)
-                            }
-                            (ty, Type::PythonObject) => {
-                                operand_types.scalar_type(&compare.operands[1]) == Some(ty)
-                            }
-                            _ => false,
-                        },
-                    };
-                    if python_comparison {
-                        return Ok(registered::values::comparison(
-                            compare,
-                            values,
-                            Some(operand_types),
-                        ));
-                    }
-                    if !values.iter().any(|value| {
-                        value.ty.builtin_scalar_name().is_some()
-                            && value.viewed_local().is_some_and(|slot| slot < first)
-                    }) {
-                        self.require_registered_operation(expression)?;
-                    }
-                }
-                // A registered frame compares its caller's original scalar argument. Keep
-                // the ordinary operand checks before choosing the Python result convention.
-                let live_scalar_operands = self.registered_local_start.is_some()
-                    && values
-                        .iter()
-                        .all(|value| value.ty.builtin_scalar_name().is_some());
+
                 if matches!(compare.ops.as_ref(), [ast::CmpOp::Eq | ast::CmpOp::NotEq])
                     && values
                         .iter()
@@ -11672,10 +9135,7 @@ impl<'a> Checker<'a> {
                         .iter()
                         .any(|op| !matches!(op, ast::CmpOp::Is | ast::CmpOp::IsNot))
                 {
-                    return Err(self.object_builtin_error_with_checked_calls(
-                        "Fraction numeric comparison",
-                        expression,
-                    ));
+                    return Err(self.unsupported_builtin("Fraction numeric comparison", expression));
                 }
                 let decimal =
                     |value: &Expr| matches!(value.ty, Type::Class(id) if self.decimal_class(id));
@@ -11705,10 +9165,7 @@ impl<'a> Checker<'a> {
                             ));
                         }
                     }
-                    return Err(self.object_builtin_error_with_checked_calls(
-                        "Decimal comparison",
-                        expression,
-                    ));
+                    return Err(self.unsupported_builtin("Decimal comparison", expression));
                 }
                 if let [op @ (ast::CmpOp::Eq | ast::CmpOp::NotEq)] = compare.ops.as_ref()
                     && values
@@ -11866,8 +9323,7 @@ impl<'a> Checker<'a> {
                         compare.ops[0] == ast::CmpOp::NotEq,
                     ));
                 }
-                if self.registered_local_start.is_none()
-                    && matches!(compare.ops.as_ref(), [ast::CmpOp::Eq | ast::CmpOp::NotEq])
+                if matches!(compare.ops.as_ref(), [ast::CmpOp::Eq | ast::CmpOp::NotEq])
                     && let [left, right] = values.as_slice()
                     && left.ty == right.ty
                     && self.types.is_text_bytes_union(left.ty)
@@ -11929,7 +9385,7 @@ impl<'a> Checker<'a> {
                     ) && (matches!(ty, Type::Deque(_)) || matches!(right, Type::Deque(_)))
                     {
                         return Err(
-                            self.scoped_builtin_error("collections.deque ordering", expression)
+                            self.unsupported_builtin("collections.deque ordering", expression)
                         );
                     }
                     if ty == Type::Context || right == Type::Context {
@@ -11947,16 +9403,15 @@ impl<'a> Checker<'a> {
                             "ModuleSpec rich comparison requires dynamic attribute protocol support",
                         ));
                     }
-                    // Equality can read lists with different element layouts in the Python frame.
                     if ty != right
                         && matches!(compare.ops.as_ref(), [ast::CmpOp::Eq | ast::CmpOp::NotEq])
                         && matches!(
                             (self.types.element(ty), self.types.element(right)),
-                            (Some(Type::PythonObject), Some(_))
-                                | (Some(_), Some(Type::PythonObject))
+                            (Some(Type::Unrepresented), Some(_))
+                                | (Some(_), Some(Type::Unrepresented))
                         )
                     {
-                        self.require_registered_operation(expression)?;
+                        self.defer_layout_error(expression);
                         return Ok(Expr {
                             ty: Type::Bool,
                             kind: ExprKind::Compare(values, vec![op]),
@@ -12016,7 +9471,7 @@ impl<'a> Checker<'a> {
                             && self.types.element(right).is_some()
                         {
                             // The other list is a comparison operand, not a destination.
-                            return Err(self.scoped_builtin_error("list comparison", expression));
+                            return Err(self.unsupported_builtin("list comparison", expression));
                         }
                         self.expect(ty, right, expression)?;
                     }
@@ -12147,16 +9602,12 @@ impl<'a> Checker<'a> {
                         ));
                     }
                 }
-                let result = if live_scalar_operands {
-                    Type::PythonObject
-                } else {
-                    Type::Bool
-                };
+                let result = Type::Bool;
                 let result = Expr {
                     ty: result,
                     kind: ExprKind::Compare(values, compare.ops.to_vec()),
                 };
-                return Ok(self.expression_at(expression.range(), result));
+                return Ok(result);
             }
             ast::Expr::Subscript(subscript) => {
                 if let Some(ty) = self.environ_item_type(&subscript.value) {
@@ -12190,28 +9641,11 @@ impl<'a> Checker<'a> {
                     }
                 }
                 if self.resolve(&subscript.value) == Some(Binding::Intrinsic(Intrinsic::Callable)) {
-                    return Err(self.object_builtin_error_with_checked_calls(
-                        "a parameterized Callable",
-                        subscript,
-                    ));
+                    return Err(self.unsupported_builtin("a parameterized Callable", subscript));
                 }
                 let list = Self::enum_text(self.expr(&subscript.value)?);
-                if list.ty == Type::PythonObject {
-                    let key_site = self
-                        .fixed_sites
-                        .as_ref()
-                        .map(fixed_body_source::SourceSites::next_operand);
-                    let key =
-                        registered::values::index_key(&subscript.slice, &mut |key| self.expr(key))?;
-                    let value = registered::values::located(
-                        expression.range(),
-                        expression.start(),
-                        registered::values::subscript(subscript, list, key, self.source),
-                    );
-                    if let (Some(start), Some(sites)) = (key_site, &mut self.fixed_sites) {
-                        sites.subscript(subscript, start, &value);
-                    }
-                    return Ok(value);
+                if list.ty == Type::Unrepresented {
+                    return Err(self.unsupported_builtin("indexing", subscript));
                 }
                 if self.dict_or_record(list.ty).is_some() {
                     return self.dict_or_record_item(list, &subscript.slice, expression);
@@ -12233,16 +9667,11 @@ impl<'a> Checker<'a> {
                     });
                 }
                 if list.ty == Type::BuiltinClass {
-                    // The registered initializer evaluates this subscription and
-                    // can raise NameError after earlier import effects have run.
                     if self.module_scope && self.graph.modules[self.module].initializer_only {
                         self.graph
                             .deferred_names(self.module, subscript.slice.range());
                     }
-                    return Err(self.object_builtin_error_with_checked_calls(
-                        "a runtime generic alias",
-                        subscript,
-                    ));
+                    return Err(self.unsupported_builtin("a runtime generic alias", subscript));
                 }
                 if list.ty == Type::Context {
                     return self.context_subscript(list, &subscript.slice);
@@ -12302,7 +9731,7 @@ impl<'a> Checker<'a> {
                     ));
                 }
                 if let ast::Expr::Slice(slice) = &*subscript.slice {
-                    return self.slice(list, slice, subscript.range());
+                    return self.slice(list, slice);
                 }
                 if matches!(list.ty, Type::Str | Type::Bytes) {
                     let index = self.expr_expected(&subscript.slice, Type::Int)?;
@@ -12419,8 +9848,6 @@ impl<'a> Checker<'a> {
             }
             ast::Expr::Attribute(attribute) => {
                 if attribute.attr.as_str() == "__qualname__"
-                    && self.registered.is_none()
-                    && !self.globals.registered_initializers
                     && let Some(call) = attribute.value.as_call_expr()
                     && self.unshadowed_builtin(&call.func, "type")
                     && let [argument] = call.arguments.args.as_ref()
@@ -12435,8 +9862,8 @@ impl<'a> Checker<'a> {
                     let exception = self.expr(argument)?;
                     return Ok(partials::after(exception, unpacking::string(class)));
                 }
-                if self.boxed_deque_descriptor(attribute) {
-                    return Err(self.scoped_builtin_error(
+                if self.unsupported_deque_descriptor(attribute) {
+                    return Err(self.unsupported_builtin(
                         &format!("collections.deque.{}", attribute.attr.as_str()),
                         attribute,
                     ));
@@ -12503,7 +9930,7 @@ impl<'a> Checker<'a> {
                     )
                 ) {
                     return Err(
-                        self.scoped_builtin_error("urllib.parse result counterpart", attribute)
+                        self.unsupported_builtin("urllib.parse result counterpart", attribute)
                     );
                 }
                 if let Some((origin, declaration)) = self.namedtuple_factory(base_binding) {
@@ -12514,7 +9941,7 @@ impl<'a> Checker<'a> {
                             .any(|field| field == attribute.attr.as_str())
                     {
                         return Err(
-                            self.scoped_builtin_error("namedtuple field descriptor", attribute)
+                            self.unsupported_builtin("namedtuple field descriptor", attribute)
                         );
                     }
                     return self.namedtuple_class_attribute(attribute, &declaration);
@@ -12584,8 +10011,8 @@ impl<'a> Checker<'a> {
                         });
                     }
                 }
-                if self.types.payload(receiver.ty).unwrap_or(receiver.ty) == Type::PythonObject {
-                    return Ok(registered::values::loaded_attribute(attribute, receiver));
+                if self.types.payload(receiver.ty).unwrap_or(receiver.ty) == Type::Unrepresented {
+                    return Err(self.unsupported_builtin(attribute.attr.as_str(), attribute));
                 }
                 if receiver.ty == Type::Float && matches!(attribute.attr.as_str(), "real" | "imag")
                 {
@@ -12748,7 +10175,7 @@ impl<'a> Checker<'a> {
                     Type::Str | Type::StrLiteral(_) | Type::StrEnum(_)
                 ) && imre_ast::strings::STR_METHODS.contains(&attribute.attr.as_str())
                 {
-                    return Err(self.object_builtin_error(
+                    return Err(self.unsupported_builtin(
                         &format!("bound str.{}", attribute.attr.as_str()),
                         attribute,
                     ));
@@ -12776,9 +10203,7 @@ impl<'a> Checker<'a> {
                 if matches!(attribute.attr.as_str(), "keys" | "values" | "items")
                     && self.types.mapping(receiver.ty).is_some()
                 {
-                    return Err(
-                        self.scoped_builtin_error("bound dictionary view method", attribute)
-                    );
+                    return Err(self.unsupported_builtin("bound dictionary view method", attribute));
                 }
                 if let Some(element) = self.types.deque_element(receiver.ty) {
                     return self.deque_attribute(attribute, receiver, element);
@@ -12821,10 +10246,7 @@ impl<'a> Checker<'a> {
                             | Type::NamedException(_)
                     )
                 {
-                    return Err(self.object_builtin_error_with_checked_calls(
-                        "exception.__traceback__",
-                        attribute,
-                    ));
+                    return Err(self.unsupported_builtin("exception.__traceback__", attribute));
                 }
                 let receiver = if matches!(
                     attribute.attr.as_str(),
@@ -12934,10 +10356,10 @@ impl<'a> Checker<'a> {
                         kind: ExprKind::Builtin(Builtin::JsonDecoderMemo, vec![receiver]),
                     });
                 }
-                if calendar::boxed_member(receiver.ty, attribute.attr.as_str())
+                if calendar::unsupported_member(receiver.ty, attribute.attr.as_str())
                     || calendar::date_isoformat(receiver.ty, attribute.attr.as_str())
                 {
-                    return Err(self.object_runtime_export("datetime instance member", attribute));
+                    return Err(self.unsupported_builtin("datetime instance member", attribute));
                 }
                 if let Type::Calendar(kind) = receiver.ty {
                     return self.calendar_attribute(kind, receiver, attribute);
@@ -12983,7 +10405,7 @@ impl<'a> Checker<'a> {
                         )
                     {
                         return Err(
-                            self.scoped_builtin_error("Unicode exception attributes", attribute)
+                            self.unsupported_builtin("Unicode exception attributes", attribute)
                         );
                     }
                     if attribute.attr.as_str() == "args"
@@ -13036,7 +10458,7 @@ impl<'a> Checker<'a> {
                             )
                         }
                         "value" if receiver.ty == Type::Exception => {
-                            return Err(self.scoped_builtin_error("an iterator result", attribute));
+                            return Err(self.unsupported_builtin("an iterator result", attribute));
                         }
                         "args" => (Type::ObjectValue, Builtin::ExceptionArgs),
                         "code" => (Type::ObjectValue, Builtin::SystemExitCode),
@@ -13078,7 +10500,7 @@ impl<'a> Checker<'a> {
                     "buffer" | "write_through" | "line_buffering"
                 ) && self.types.payload(receiver.ty).unwrap_or(receiver.ty) == Type::TextIO
                 {
-                    return Err(self.scoped_builtin_error("text stream buffer", attribute));
+                    return Err(self.unsupported_builtin("text stream buffer", attribute));
                 }
                 if matches!(attribute.attr.as_str(), "encoding" | "errors")
                     && matches!(
@@ -13123,7 +10545,7 @@ impl<'a> Checker<'a> {
                     && let Type::Class(class) = receiver.ty
                     && self.bundled_mock_class(class, "_PatchFactory")
                 {
-                    return Err(self.object_runtime_export(
+                    return Err(self.unsupported_builtin(
                         &format!("unittest.mock.patch.{}", attribute.attr.as_str()),
                         attribute,
                     ));
@@ -13131,7 +10553,7 @@ impl<'a> Checker<'a> {
                 if matches!(attribute.attr.as_str(), "args" | "kwargs")
                     && self.mock_call_record(receiver.ty)
                 {
-                    return Err(self.object_runtime_export("unittest.mock call tuple", attribute));
+                    return Err(self.unsupported_builtin("unittest.mock call tuple", attribute));
                 }
                 if let Some(field) = self.setup_field(receiver.ty, attribute.attr.as_str()) {
                     return self.read_setup_field(receiver, attribute, field);
@@ -13170,9 +10592,9 @@ impl<'a> Checker<'a> {
                     && self.classes.declarations.ids.contains_key(&definition)
                 {
                     return Err(self.classified_error(
-                        Kind::ScopedObject,
+                        Kind::UnsupportedRepresentation,
                         attribute,
-                        "using this definition as a value requires object dispatch",
+                        "this definition cannot be passed as a value. Call it directly",
                     ));
                 }
                 if receiver.ty == Type::BuiltinClass
@@ -13183,7 +10605,7 @@ impl<'a> Checker<'a> {
                         ty_python_semantic::types::KnownClass::Str,
                     )
                 {
-                    return Err(self.scoped_builtin_error("str method descriptor", attribute));
+                    return Err(self.unsupported_builtin("str method descriptor", attribute));
                 }
                 let (receiver, field, ty) = self.field_value(attribute, receiver)?;
                 if let Some(name) = attribute.value.as_name_expr()
@@ -13203,11 +10625,7 @@ impl<'a> Checker<'a> {
                     ty,
                     kind: ExprKind::Field(Box::new(receiver), field),
                 };
-                if let Some(sites) = &mut self.fixed_sites
-                    && sites.wrapper_fields
-                {
-                    sites.field(attribute, &value);
-                }
+
                 return Ok(value);
             }
             ast::Expr::Call(_) | ast::Expr::BinOp(_) => unreachable!("dispatched by typed_expr"),
@@ -13222,9 +10640,9 @@ impl<'a> Checker<'a> {
                 return Err(error(
                     self.source,
                     expression,
-                    "generator suspension requires a registered frame",
+                    "this yield cannot be compiled natively. Return a typed list or use a supported generator loop",
                 )
-                .classify(Kind::FrameSuspension));
+                .classify(Kind::UnsupportedRepresentation));
             }
             _ => {
                 return Err(error(
@@ -13248,48 +10666,6 @@ impl<'a> Checker<'a> {
     }
 
     fn call(&mut self, mut call: &ast::ExprCall) -> Result<Expr, String> {
-        let live = match &*call.func {
-            ast::Expr::Attribute(field) => self
-                .live_module_binding(&field.value)
-                .map(|receiver| registered::values::loaded_attribute(field, receiver)),
-            target => self.live_module_binding(target),
-        };
-        if let Some(callee) = live {
-            return self.call_live_target(call, callee);
-        }
-        if self.module_scope
-            && (self.globals.registered_initializers
-                || self
-                    .unrepresented
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(Failure::is_object))
-            && call.arguments.is_empty()
-            && self.unshadowed_builtin(&call.func, "globals")
-        {
-            // A registered initializer owns this namespace, including when the fixed
-            // entry has already declined an operand and is checking the remaining stores.
-            self.namespace_calls.insert(call.range());
-            return Ok(registered::values::name_call(call, "globals", vec![]));
-        }
-        if self.graph.session.fixed_exec_call(self.module, call) {
-            let refusal = self.scoped_builtin_error("exec", call);
-            if self.registered.is_none()
-                && self.namespace.is_none()
-                && let Some(sites) = &mut self.fixed_sites
-                && call.arguments.keywords.is_empty()
-                && let [operand @ ast::Expr::StringLiteral(_)] = call.arguments.args.as_ref()
-                && let Ok(Some(text)) = literals::unsigned_scalar(operand, self.source)
-            {
-                // Keep the checked text and the live callee at the original call site.
-                // Literal linking uses that same site after initializer checks select startup.
-                sites.leaf(operand.range(), &text);
-                if self.missing_operation(&refusal) {
-                    return Ok(self.exec_with_operand(call, text, None));
-                }
-            }
-            return Err(refusal);
-        }
         if self.unshadowed_builtin(&call.func, "range") {
             return self.range_value(call);
         }
@@ -13299,7 +10675,7 @@ impl<'a> Checker<'a> {
                 .find_argument_value("name", 0)
                 .is_some_and(|name| !matches!(name, ast::Expr::StringLiteral(_)))
         {
-            return Err(self.scoped_builtin_error("__import__", call));
+            return Err(self.unsupported_builtin("__import__", call));
         }
         if self.unshadowed_builtin(&call.func, "getattr")
             && call.arguments.keywords.is_empty()
@@ -13309,16 +10685,16 @@ impl<'a> Checker<'a> {
                 == Some(Binding::IntrinsicModule(
                     crate::modules::IntrinsicModule::Time,
                 ))
-            && let Some(Binding::Intrinsic(Intrinsic::ScopedObjectExport(export))) =
+            && let Some(Binding::Intrinsic(Intrinsic::Named(export))) =
                 crate::modules::IntrinsicModule::Time.symbol(key.value.to_str())
         {
-            return Err(self.scoped_builtin_error(export, call));
+            return Err(self.unsupported_builtin(export, call));
         }
-        if let Some(method) = self.boxed_descriptor(&call.func) {
+        if let Some(method) = self.unsupported_descriptor(&call.func) {
             if matches!(method, "re.Pattern.findall" | "re.Pattern.split") {
                 return self.compiled_regex_collection(call, method == "re.Pattern.split", method);
             }
-            return Err(self.scoped_builtin_error(method, call));
+            return Err(self.unsupported_builtin(method, call));
         }
         if let Some(local) = self.local_class(&call.func)?
             && let Some(base) = local.base
@@ -13334,25 +10710,8 @@ impl<'a> Checker<'a> {
             return Ok(method);
         }
 
-        if let Some(name) = self.boxed_builtin_callable(&call.func) {
-            if name == "exec"
-                && self
-                    .graph
-                    .session
-                    .is_stdlib_function(self.module, &call.func, "builtins", name)
-                && call.arguments.keywords.is_empty()
-                && let [operand] = call.arguments.args.as_ref()
-                && self.graph.session.scalar_type(self.module, operand) == Some(Type::Str)
-            {
-                match self.expr(operand) {
-                    Ok(source) if source.ty == Type::Str => {
-                        return Ok(self.exec_with_operand(call, source, Some(operand.range())));
-                    }
-                    Err(error) if !error.is_object() => return Err(error),
-                    _ => {}
-                }
-            }
-            return Err(self.scoped_builtin_error(name, call));
+        if let Some(name) = self.unsupported_builtin_callable(&call.func) {
+            return Err(self.unsupported_builtin(name, call));
         }
         let binding = self.resolve(&call.func);
         self.check_module_member(&call.func, binding, |receiver| self.resolve(receiver))?;
@@ -13437,19 +10796,19 @@ impl<'a> Checker<'a> {
             && (self.unshadowed_builtin(&method.value, "bytes")
                 || self.unshadowed_builtin(&method.value, "bytearray"))
         {
-            return Err(self.object_builtin_error("fromhex", call));
+            return Err(self.unsupported_builtin("fromhex", call));
         }
         if let ast::Expr::Attribute(method) = &*call.func
             && matches!(method.attr.as_str(), "fromhex" | "hex")
             && self.unshadowed_builtin(&method.value, "float")
         {
-            return Err(self.scoped_builtin_error(&format!("float.{}", method.attr), call));
+            return Err(self.unsupported_builtin(&format!("float.{}", method.attr), call));
         }
         if receiver.is_none()
             && let ast::Expr::Attribute(method) = call.func.as_ref()
-            && let Some(name) = self.boxed_set_method(method, None)
+            && let Some(name) = self.unsupported_set_method(method, None)
         {
-            return Err(self.object_builtin_error(name, call));
+            return Err(self.unsupported_builtin(name, call));
         }
         if receiver.is_none()
             && let Some(result) = self.fromkeys_call(call, None)?
@@ -13569,12 +10928,12 @@ impl<'a> Checker<'a> {
                 .operand_types(self.module)
                 .binds_saved_spread(call)
         {
-            return Err(self.scoped_builtin_error("saved callable argument unpacking", call));
+            return Err(self.unsupported_builtin("saved callable argument unpacking", call));
         }
         if let Some(expanded) = self.expand_closed_call(call) {
             return self.call_on(&expanded, receiver);
         }
-        if processes::boxed_launch_keywords(call)
+        if processes::unsupported_launch_keywords(call)
             && matches!(
                 binding,
                 Some(Binding::Intrinsic(
@@ -13586,7 +10945,7 @@ impl<'a> Checker<'a> {
                 ))
             )
         {
-            return Err(self.scoped_builtin_error("subprocess launch keywords", call));
+            return Err(self.unsupported_builtin("subprocess launch keywords", call));
         }
         if binding == Some(Binding::Intrinsic(Intrinsic::OrderedDict)) {
             return self.ordered_dict_constructor(call, None);
@@ -13742,7 +11101,7 @@ impl<'a> Checker<'a> {
         if binding == Some(Binding::Intrinsic(Intrinsic::NamedTuple))
             && !self.local_collection_root(&call.func)
         {
-            return Err(self.scoped_builtin_error("collections.namedtuple", call));
+            return Err(self.unsupported_builtin("collections.namedtuple", call));
         }
         if let Some((method, name)) = crate::classes::super_method(call)
             && self.unshadowed_builtin(name, "super")
@@ -13807,9 +11166,9 @@ impl<'a> Checker<'a> {
             return self.counter_elements(call, None);
         }
         if let ast::Expr::Attribute(attribute) = &*call.func
-            && self.boxed_deque_descriptor(attribute)
+            && self.unsupported_deque_descriptor(attribute)
         {
-            return self.boxed_deque_call(attribute.attr.as_str(), call);
+            return self.unsupported_deque_call(attribute.attr.as_str(), call);
         }
         if let ast::Expr::Attribute(method) = &*call.func
             && method.attr.as_str() == "__len__"
@@ -13818,7 +11177,7 @@ impl<'a> Checker<'a> {
                 .session
                 .is_builtin_sequence_class(self.module, &method.value)
         {
-            return Err(self.scoped_builtin_error("sequence length descriptor", call));
+            return Err(self.unsupported_builtin("sequence length descriptor", call));
         }
         if let ast::Expr::Attribute(method) = &*call.func
             && method.attr.as_str() == "reverse"
@@ -13946,8 +11305,8 @@ impl<'a> Checker<'a> {
                     Some(value) => value,
                     None => self.expr(&method.value)?,
                 };
-                if object.ty == Type::PythonObject {
-                    return self.call_object_method(call, method, object);
+                if object.ty == Type::Unrepresented {
+                    return Err(self.unsupported_call(call));
                 }
                 if let Type::Class(class)
                 | Type::IntEnum(class)
@@ -13959,7 +11318,7 @@ impl<'a> Checker<'a> {
                 }
             } else if binding.is_none() {
                 let callable = self.expr(&call.func)?;
-                if callable.ty == Type::PythonObject {
+                if callable.ty == Type::Unrepresented {
                     return self.invoke(call, callable);
                 }
             }
@@ -14010,7 +11369,6 @@ impl<'a> Checker<'a> {
             }
             if let Some(key) = key.or_else(|| {
                 let (key, _) = self.types.mapping(source.ty)?;
-                self.graph.has_object_constructor_fallback.set(true);
                 Some(key)
             }) {
                 return Ok(Expr {
@@ -14026,13 +11384,12 @@ impl<'a> Checker<'a> {
                 .homogeneous_tuple_element(source.ty)
                 .is_some_and(|ty| self.types.hashable_key(ty))
             {
-                self.graph.has_object_constructor_fallback.set(true);
                 return self
                     .prepare_container(source, false, input, false)
                     .and_then(|items| self.collect_set(items, input))
-                    .map_err(|_| self.object_builtin_error("set", call));
+                    .map_err(|_| self.unsupported_builtin("set", call));
             }
-            return Err(self.object_builtin_error("set", call));
+            return Err(self.unsupported_builtin("set", call));
         }
         if let Some(cached) = self.local_cached_value(&call.func) {
             return self.invoke(call, cached);
@@ -14136,9 +11493,7 @@ impl<'a> Checker<'a> {
             )) => {
                 return self.async_builtin(kind, call);
             }
-            Some(Binding::Intrinsic(
-                Intrinsic::Declaration(symbol) | Intrinsic::RuntimeImport(symbol),
-            )) => {
+            Some(Binding::Intrinsic(Intrinsic::Declaration(symbol))) => {
                 return Err(error(
                     self.source,
                     call,
@@ -14295,10 +11650,8 @@ impl<'a> Checker<'a> {
             Some(Binding::Intrinsic(Intrinsic::Counter)) => return self.counter(call, None, None),
             Some(Binding::Intrinsic(Intrinsic::ChainMap)) => return self.chainmap(call, None),
             Some(Binding::Intrinsic(Intrinsic::CountElements)) => return self.count_elements(call),
-            Some(Binding::Intrinsic(
-                Intrinsic::TracebackFormatter(name) | Intrinsic::ObjectOnlyExport(name),
-            )) => {
-                return Err(self.object_export_error(name, call));
+            Some(Binding::Intrinsic(Intrinsic::TracebackFormatter(name))) => {
+                return Err(self.unsupported_builtin(name, call));
             }
             Some(Binding::Intrinsic(
                 Intrinsic::StandardEnum | Intrinsic::IntEnum | Intrinsic::StrEnum,
@@ -14309,64 +11662,18 @@ impl<'a> Checker<'a> {
                     .iter()
                     .any(|kw| kw.arg.as_deref() == Some("names")) =>
             {
-                return Err(self.scoped_builtin_error("enum.Enum", call));
+                return Err(self.unsupported_builtin("enum.Enum", call));
             }
             Some(Binding::Intrinsic(Intrinsic::BuiltinsHex)) => {
-                return Err(self.scoped_builtin_error("builtins.hex", call));
+                return Err(self.unsupported_builtin("builtins.hex", call));
             }
             Some(Binding::Intrinsic(Intrinsic::CachedProperty)) => {
-                return Err(self.object_runtime_export("functools.cached_property", call));
+                return Err(self.unsupported_builtin("functools.cached_property", call));
             }
-            Some(Binding::Intrinsic(Intrinsic::ScopedObjectExport("pkgutil.get_data"))) => {
-                let params = [
-                    parameter("package", Type::Str, None),
-                    parameter("resource", Type::Str, None),
-                ];
-                let args = self.arguments(call, &params, None)?;
-                let value = Expr {
-                    ty: self.types.optional(Type::Bytes),
-                    kind: ExprKind::Builtin(
-                        Builtin::ObjectCall(
-                            ir::ObjectCall::PkgutilGetData,
-                            self.module,
-                            call.range(),
-                        ),
-                        args.values,
-                    ),
-                };
-                if self.namespace.is_none() {
-                    let target = if let Some(field) = call.func.as_attribute_expr()
-                        && let Some(module) = field.value.as_name_expr()
-                        && !self.names.contains_key(module.id.as_str())
-                        && !ruff_python_stdlib::identifiers::is_mangled_private(module.id.as_str())
-                    {
-                        self.graph.modules[self.module]
-                            .registered_values()
-                            .operands(self.source, self.graph.python_optimization())
-                            .imported_call(
-                                module,
-                                call,
-                                self.graph.session.operand_types(self.module),
-                            )
-                    } else {
-                        self.placed_call_name(call).map(|name| {
-                            FixedAttribute::bound_call(
-                                call,
-                                registered::values::located_name(name),
-                                None,
-                            )
-                        })
-                    };
-                    if let (Some(target), Some(sites)) = (target, &mut self.fixed_sites)
-                        && let Some(written) = value.named_call_arguments()
-                        && sites.has_written_arguments(call, written)
-                    {
-                        sites.written_call(call, &value, || Some(target));
-                    }
-                }
-                return Ok(value);
+            Some(Binding::Intrinsic(Intrinsic::Named("pkgutil.get_data"))) => {
+                return Err(self.unsupported_builtin("pkgutil.get_data", call));
             }
-            Some(Binding::Intrinsic(Intrinsic::ScopedObjectExport(
+            Some(Binding::Intrinsic(Intrinsic::Named(
                 name @ ("bisect.bisect_left" | "bisect.bisect_right"),
             ))) => {
                 let bounded = call.arguments.args.len() > 2
@@ -14404,7 +11711,7 @@ impl<'a> Checker<'a> {
                             return if matches!(source, ast::Expr::NoneLiteral(_)) {
                                 Ok(Expr::none())
                             } else {
-                                Err(checker.object_runtime_export(name, source))
+                                Err(checker.unsupported_builtin(name, source))
                             };
                         }
                         let value = checker.expr(source)?;
@@ -14414,14 +11721,14 @@ impl<'a> Checker<'a> {
                             } else if checker.types.var_tuple_element(value.ty) == Some(Type::Int) {
                                 tuple = true;
                             } else {
-                                return Err(checker.object_runtime_export(name, source));
+                                return Err(checker.unsupported_builtin(name, source));
                             }
                         } else if value.ty != params[index].ty {
-                            return Err(checker.object_runtime_export(name, source));
+                            return Err(checker.unsupported_builtin(name, source));
                         }
                         Ok(value)
                     })
-                    .map_err(|_| self.object_runtime_export(name, call))?;
+                    .map_err(|_| self.unsupported_builtin(name, call))?;
                 if key_none {
                     let immediate = args.order.pop().unwrap();
                     args.values.remove(immediate);
@@ -14437,22 +11744,22 @@ impl<'a> Checker<'a> {
                 };
                 return Ok(self.ordered_builtin(builtin, Type::Int, args));
             }
-            Some(Binding::Intrinsic(Intrinsic::ScopedObjectExport(
+            Some(Binding::Intrinsic(Intrinsic::Named(
                 name @ ("imre._calendar.month_grid"
                 | "calendar.monthcalendar"
                 | "calendar.firstweekday"
                 | "calendar.setfirstweekday"),
             ))) => return self.month_grid_call(name, call),
-            Some(Binding::Intrinsic(Intrinsic::ScopedObjectExport(
+            Some(Binding::Intrinsic(Intrinsic::Named(
                 name @ ("base64.b32encode"
                 | "base64.b32hexencode"
                 | "base64.b32decode"
                 | "base64.b32hexdecode"),
             ))) => return self.base32_codec(call, name),
-            Some(Binding::Intrinsic(Intrinsic::ScopedObjectExport(
+            Some(Binding::Intrinsic(Intrinsic::Named(
                 name @ ("base64.a85encode" | "base64.b85encode" | "base64.z85encode"),
             ))) => return self.base85_encode(call, name),
-            Some(Binding::Intrinsic(Intrinsic::ScopedObjectExport(
+            Some(Binding::Intrinsic(Intrinsic::Named(
                 name @ ("operator.is_" | "operator.is_not"),
             ))) => {
                 if let Some((left, op, right)) = self.operator_identity_call(call, name) {
@@ -14464,7 +11771,7 @@ impl<'a> Checker<'a> {
                     "checked operator identity functions require two positional arguments",
                 ));
             }
-            Some(Binding::Intrinsic(Intrinsic::ScopedObjectExport(name)))
+            Some(Binding::Intrinsic(Intrinsic::Named(name)))
                 if let Some(member) = name.strip_prefix("math.")
                     && let Some(builtin) = stdlib::unary_math_operation(member)
                     && call.arguments.keywords.is_empty()
@@ -14475,11 +11782,11 @@ impl<'a> Checker<'a> {
                     .session
                     .is_stdlib_function(self.module, &call.func, "math", member)
                 {
-                    return Err(self.scoped_builtin_error(name, call));
+                    return Err(self.unsupported_builtin(name, call));
                 }
                 let value = self.expr(arg)?;
                 return stdlib::unary_float_builtin(builtin, value)
-                    .ok_or_else(|| self.scoped_builtin_error(name, call));
+                    .ok_or_else(|| self.unsupported_builtin(name, call));
             }
             Some(Binding::Intrinsic(Intrinsic::OperatorCall)) => {
                 let args = &call.arguments;
@@ -14534,13 +11841,13 @@ impl<'a> Checker<'a> {
                 ));
             }
             Some(Binding::Intrinsic(Intrinsic::MathPerm)) => return self.math_perm(call),
-            Some(Binding::Intrinsic(Intrinsic::ScopedObjectExport(
-                name @ ("math.comb" | "math.factorial"),
-            ))) if call.arguments.keywords.is_empty() => {
+            Some(Binding::Intrinsic(Intrinsic::Named(name @ ("math.comb" | "math.factorial"))))
+                if call.arguments.keywords.is_empty() =>
+            {
                 let (member, op) = match (name, call.arguments.args.len()) {
                     ("math.comb", 2) => ("comb", Builtin::MathComb),
                     ("math.factorial", 1) => ("factorial", Builtin::MathFactorial),
-                    _ => return Err(self.scoped_builtin_error(name, call)),
+                    _ => return Err(self.unsupported_builtin(name, call)),
                 };
                 if self
                     .graph
@@ -14560,9 +11867,9 @@ impl<'a> Checker<'a> {
                         });
                     }
                 }
-                return Err(self.scoped_builtin_error(name, call));
+                return Err(self.unsupported_builtin(name, call));
             }
-            Some(Binding::Intrinsic(Intrinsic::ScopedObjectExport(name @ "math.log2")))
+            Some(Binding::Intrinsic(Intrinsic::Named(name @ "math.log2")))
                 if call.arguments.keywords.is_empty()
                     && let [arg] = call.arguments.args.as_ref()
                     && self.graph.session.is_stdlib_function(
@@ -14574,7 +11881,7 @@ impl<'a> Checker<'a> {
             {
                 let value = self
                     .expr(arg)
-                    .map_err(|_| self.scoped_builtin_error(name, call))?;
+                    .map_err(|_| self.unsupported_builtin(name, call))?;
                 if value.ty == Type::Float {
                     return Ok(Expr {
                         ty: Type::Float,
@@ -14584,17 +11891,17 @@ impl<'a> Checker<'a> {
                         ),
                     });
                 }
-                return Err(self.scoped_builtin_error(name, call));
+                return Err(self.unsupported_builtin(name, call));
             }
-            Some(Binding::Intrinsic(Intrinsic::ScopedObjectExport("math.sumprod"))) => {
+            Some(Binding::Intrinsic(Intrinsic::Named("math.sumprod"))) => {
                 return self.sumprod_call(call);
             }
-            Some(Binding::Intrinsic(Intrinsic::ScopedObjectExport(name @ "math.prod"))) => {
+            Some(Binding::Intrinsic(Intrinsic::Named(name @ "math.prod"))) => {
                 return self
                     .integer_product(call)
-                    .map_err(|_| self.scoped_builtin_error(name, call));
+                    .map_err(|_| self.unsupported_builtin(name, call));
             }
-            Some(Binding::Intrinsic(Intrinsic::ScopedObjectExport("_signal.pause"))) => {
+            Some(Binding::Intrinsic(Intrinsic::Named("_signal.pause"))) => {
                 if call.arguments.is_empty() {
                     return Ok(Expr {
                         ty: Type::None,
@@ -14617,7 +11924,7 @@ impl<'a> Checker<'a> {
                     unpacking::string(message),
                 );
             }
-            Some(Binding::Intrinsic(Intrinsic::ScopedObjectExport("struct._clearcache"))) => {
+            Some(Binding::Intrinsic(Intrinsic::Named("struct._clearcache"))) => {
                 if let ast::Expr::Attribute(attr) = call.func.as_ref()
                     && self
                         .graph
@@ -14649,10 +11956,7 @@ impl<'a> Checker<'a> {
                     .collect::<StdResult<_, _>>()?;
                 return Ok(calls::type_error(Type::None, values, message));
             }
-            Some(Binding::Intrinsic(Intrinsic::ScopedObjectExport(name))) => {
-                return Err(self.scoped_builtin_error(name, call));
-            }
-            Some(Binding::Intrinsic(Intrinsic::ObjectRuntimeExport(name @ "math.copysign")))
+            Some(Binding::Intrinsic(Intrinsic::Named(name @ "math.copysign")))
                 if call.arguments.keywords.is_empty()
                     && let [x, y] = call.arguments.args.as_ref()
                     && self.graph.session.is_stdlib_function(
@@ -14664,19 +11968,19 @@ impl<'a> Checker<'a> {
             {
                 let x = self
                     .expr(x)
-                    .map_err(|_| self.object_runtime_export(name, call))?;
+                    .map_err(|_| self.unsupported_builtin(name, call))?;
                 let y = self
                     .expr(y)
-                    .map_err(|_| self.object_runtime_export(name, call))?;
+                    .map_err(|_| self.unsupported_builtin(name, call))?;
                 if x.ty == Type::Float && y.ty == Type::Float {
                     return Ok(Expr {
                         ty: Type::Float,
                         kind: ExprKind::Builtin(Builtin::FloatCopySign, vec![x, y]),
                     });
                 }
-                return Err(self.object_runtime_export(name, call));
+                return Err(self.unsupported_builtin(name, call));
             }
-            Some(Binding::Intrinsic(Intrinsic::ObjectRuntimeExport("posix.getpid")))
+            Some(Binding::Intrinsic(Intrinsic::Named("posix.getpid")))
                 if call.arguments.is_empty()
                     && self.graph.session.is_stdlib_function(
                         self.module,
@@ -14690,7 +11994,7 @@ impl<'a> Checker<'a> {
                     kind: ExprKind::Builtin(Builtin::process(ir::ProcessOperation::GetPid), vec![]),
                 });
             }
-            Some(Binding::Intrinsic(Intrinsic::ObjectRuntimeExport("itertools.accumulate")))
+            Some(Binding::Intrinsic(Intrinsic::Named("itertools.accumulate")))
                 if self.is_accumulate(call, binding) =>
             {
                 let args = self.accumulate_args(call)?;
@@ -14700,7 +12004,7 @@ impl<'a> Checker<'a> {
                         Type::ListInt | Type::List(_) | Type::Tuple(_) | Type::VarTuple(_)
                     )
                 {
-                    return Err(self.object_runtime_export("itertools.accumulate", call));
+                    return Err(self.unsupported_builtin("itertools.accumulate", call));
                 }
                 let mut operands = vec![args.source];
                 operands.extend(args.initial);
@@ -14709,11 +12013,8 @@ impl<'a> Checker<'a> {
                     kind: ExprKind::Builtin(Builtin::AccumulateCursor, operands),
                 }));
             }
-            Some(Binding::Intrinsic(Intrinsic::ObjectRuntimeExport(name))) => {
-                return Err(self.object_runtime_export(name, call));
-            }
-            Some(Binding::Intrinsic(Intrinsic::RegisteredImport(name))) => {
-                return Err(self.object_runtime_export(name, call));
+            Some(Binding::Intrinsic(Intrinsic::Named(name))) => {
+                return Err(self.unsupported_builtin(name, call));
             }
             Some(Binding::Intrinsic(Intrinsic::AttrGetter)) => {
                 return Err(self.runtime_attrgetter(call));
@@ -14743,7 +12044,7 @@ impl<'a> Checker<'a> {
                 // An ordinary POSIX environment can contain surrogate-escaped text
                 // and getenv returns its default by identity, regardless of its type.
                 if cfg!(unix) && self.graph.command_startup.is_some() {
-                    return Err(self.scoped_builtin_error("os.getenv", call));
+                    return Err(self.unsupported_builtin("os.getenv", call));
                 }
                 return self.environ_get(call);
             }
@@ -14768,21 +12069,7 @@ impl<'a> Checker<'a> {
                 return self.credential_call(call, name);
             }
             Some(Binding::Intrinsic(Intrinsic::Chdir)) => {
-                // The boxed provider performs path and fd conversion. Check the operands
-                // here and keep checking subsequent expressions with its known None result.
-                for arg in &call.arguments.args {
-                    self.evaluated_argument(if let ast::Expr::Starred(star) = arg {
-                        &star.value
-                    } else {
-                        arg
-                    })?;
-                }
-                for keyword in &call.arguments.keywords {
-                    self.evaluated_argument(&keyword.value)?;
-                }
-                let error = self.scoped_builtin_error("posix.chdir", call);
-                self.defer_object_error(&error);
-                return Ok(Expr::none());
+                return Err(self.unsupported_builtin("posix.chdir", call));
             }
             Some(Binding::Intrinsic(Intrinsic::GetCwd { bytes })) => {
                 self.arguments(call, &[], None)?;
@@ -14836,7 +12123,7 @@ impl<'a> Checker<'a> {
             Some(Binding::Intrinsic(Intrinsic::LogFormatter)) => return self.log_formatter(call),
             Some(Binding::Intrinsic(Intrinsic::TracebackPrintExc)) => {
                 if !call.arguments.args.is_empty() || !call.arguments.keywords.is_empty() {
-                    return Err(self.object_export_error("traceback.print_exc", call));
+                    return Err(self.unsupported_builtin("traceback.print_exc", call));
                 }
                 let args = self.arguments(call, &[], None)?;
                 return Ok(self.ordered_builtin(
@@ -15094,11 +12381,7 @@ impl<'a> Checker<'a> {
             self.calendar_class_attribute(attr, base)?;
         }
         if let Some(class) = self.class_reference_with_binding(&call.func, || binding) {
-            let result = self.construct(call, class);
-            if result.is_err() && self.native_mock(class) && self.boxed_mock_arguments(call)? {
-                return Err(self.object_runtime_export("configured unittest.mock.Mock", call));
-            }
-            return result;
+            return self.construct(call, class);
         }
         if let Some(Binding::Intrinsic(Intrinsic::PosixPath(operation))) = binding {
             return self.posix_path(call, operation);
@@ -15155,22 +12438,7 @@ impl<'a> Checker<'a> {
         {
             return self.json_encode(call, op);
         }
-        if matches!(binding, Some(Binding::RegisteredClass(_)))
-            && call.func.is_name_expr()
-            && self.placing_module_call(call)
-        {
-            let class = self.expr(&call.func)?;
-            let value = self.call_with_target(call, class)?;
-            return Ok(self.expression_at(call.range(), value));
-        }
-        if binding.is_some_and(Binding::is_registered_object) {
-            self.require_registered_operation(call.func.as_ref())?;
-            let target = Expr::unrepresented();
-            if self.inference.is_some() {
-                return self.invoke(call, target);
-            }
-            return self.call_with_target(call, target);
-        }
+
         let gzip = binding == Some(Binding::Intrinsic(Intrinsic::GzipOpen));
         let imported_open = binding == Some(Binding::Intrinsic(Intrinsic::BuiltinsOpen))
             && match &*call.func {
@@ -15253,30 +12521,8 @@ impl<'a> Checker<'a> {
                     "generator functions require direct iteration",
                 ));
             }
-            let mut value = self.source_call(call, signature, None, 0)?;
-            if self.module_scope
-                && self.placement_only
-                && let ExprKind::Call(_, args) = &mut value.kind
-                && args.values.len() > call.arguments.len()
-                && !calls::has_unpacking(call)
-                && let Some(name) = self.placed_call_name(call)
-                && let Some(sites) = &mut self.fixed_sites
-                && sites.has_written_arguments(call, &args.values)
-            {
-                // Fixed calls append defaults after the source operands. A rebound callable
-                // supplies its own defaults, while the checker retains the declared result.
-                args.values.truncate(call.arguments.len());
-                let mut placed = registered::values::bound_call(
-                    call,
-                    registered::values::callable_target(call),
-                    registered::values::located_name(name),
-                    std::mem::take(&mut args.values),
-                );
-                placed.ty = value.ty;
-                sites.invoked(call, &placed);
-                return Ok(placed);
-            }
-            self.record_positional_call(call, &value);
+            let value = self.source_call(call, signature, None, 0)?;
+
             return Ok(value);
         }
         if matches!(&*call.func, ast::Expr::Name(name) if self.names.contains_key(name.id.as_str()))
@@ -15355,6 +12601,17 @@ impl<'a> Checker<'a> {
                 });
             }
             self.check_namedtuple_asdict(attribute, None)?;
+            if receiver.is_none()
+                && binding.is_none()
+                && let ast::Expr::Name(module) = attribute.value.as_ref()
+                && matches!(
+                    self.resolve(&attribute.value),
+                    Some(Binding::IntrinsicModule(_))
+                )
+            {
+                return Err(self
+                    .unsupported_builtin(&format!("{}.{}", module.id, attribute.attr), attribute));
+            }
             let receiver = match receiver {
                 Some(value) => value,
                 None => self.expr(&attribute.value)?,
@@ -15378,8 +12635,8 @@ impl<'a> Checker<'a> {
                     operands,
                 ));
             }
-            if receiver.ty == Type::PythonObject {
-                return self.call_object_method(call, attribute, receiver);
+            if receiver.ty == Type::Unrepresented {
+                return Err(self.unsupported_call(call));
             }
             self.check_namedtuple_asdict(attribute, Some(receiver.ty))?;
             if let Some(result) =
@@ -15508,7 +12765,7 @@ impl<'a> Checker<'a> {
                 return self.process_method(receiver, attribute, call);
             }
             if matches!(receiver.ty, Type::Coroutine(_)) && attribute.attr.as_str() == "send" {
-                return Err(self.object_builtin_error_with_checked_calls("coroutine.send", call));
+                return Err(self.unsupported_builtin("coroutine.send", call));
             }
             if matches!(
                 receiver.ty,
@@ -15526,7 +12783,7 @@ impl<'a> Checker<'a> {
                     ("append", [arg], []) => {
                         let value = self.expr(arg)?;
                         if !matches!(value.ty, Type::Int | Type::Bool | Type::IntEnum(_)) {
-                            return Err(self.object_builtin_error("bytearray.append", call));
+                            return Err(self.unsupported_builtin("bytearray.append", call));
                         }
                         args.push(self.index_value(value, arg)?);
                         Builtin::ByteArrayAppend
@@ -15534,13 +12791,13 @@ impl<'a> Checker<'a> {
                     ("extend", [arg], []) => {
                         let value = self.expr(arg)?;
                         if !matches!(value.ty, Type::Bytes | Type::ByteArray) {
-                            return Err(self.object_builtin_error("bytearray.extend", call));
+                            return Err(self.unsupported_builtin("bytearray.extend", call));
                         }
                         args.push(value);
                         Builtin::ByteArrayExtend
                     }
                     ("reverse", [], []) => Builtin::ByteArrayReverse,
-                    _ => return Err(self.object_builtin_error("bytearray method", call)),
+                    _ => return Err(self.unsupported_builtin("bytearray method", call)),
                 };
                 return Ok(Expr {
                     ty: Type::None,
@@ -15594,7 +12851,7 @@ impl<'a> Checker<'a> {
                         parameter("errors", Type::Str, Some(unpacking::string("strict"))),
                     ];
                     self.arguments(call, &params, Some(receiver))?;
-                    return Err(self.scoped_builtin_error("bytes.decode", call));
+                    return Err(self.unsupported_builtin("bytes.decode", call));
                 }
             }
             if receiver.ty == Type::CodecInfo {
@@ -15611,7 +12868,7 @@ impl<'a> Checker<'a> {
             }
             let method = attribute.attr.as_str();
             if receiver.ty == Type::Float && method == "hex" {
-                return Err(self.scoped_builtin_error("float.hex", call));
+                return Err(self.unsupported_builtin("float.hex", call));
             }
             if receiver.ty == Type::Float && method == "is_integer" && call.arguments.is_empty() {
                 return Ok(Expr {
@@ -15649,7 +12906,7 @@ impl<'a> Checker<'a> {
                 ];
                 let args = self
                     .arguments(call, &params, Some(receiver))
-                    .map_err(|_| self.object_runtime_export("int.to_bytes", call))?;
+                    .map_err(|_| self.unsupported_builtin("int.to_bytes", call))?;
                 return Ok(self.ordered_builtin(Builtin::IntToBytes, Type::Bytes, args));
             }
             if receiver.ty == Type::Hash {
@@ -15675,8 +12932,8 @@ impl<'a> Checker<'a> {
             if receiver.ty == Type::ZipFile {
                 return self.zipfile_method(receiver, attribute, call);
             }
-            if calendar::boxed_member(receiver.ty, attribute.attr.as_str()) {
-                return Err(self.object_runtime_export("datetime instance member", attribute));
+            if calendar::unsupported_member(receiver.ty, attribute.attr.as_str()) {
+                return Err(self.unsupported_builtin("datetime instance member", attribute));
             }
             if let Type::Calendar(kind) = receiver.ty {
                 return self.calendar_method(kind, receiver, attribute, call);
@@ -15719,7 +12976,7 @@ impl<'a> Checker<'a> {
                     attribute.attr.as_str(),
                     call,
                 )?;
-                return Ok(self.bound_builtin_result(call, attribute, value));
+                return Ok(value);
             }
             if attribute.attr.as_str() == "expandtabs"
                 && matches!(receiver.ty, Type::Str | Type::StrLiteral(_))
@@ -15734,38 +12991,14 @@ impl<'a> Checker<'a> {
                     ty_python_semantic::types::KnownClass::Str,
                 )
             {
-                return self.registered_method_call(call, attribute, receiver, Type::Str);
+                return Err(self.unsupported_call(call));
             }
             if matches!(attribute.attr.as_str(), "lower" | "upper")
                 && matches!(receiver.ty, Type::Str | Type::StrLiteral(_))
             {
                 let value =
                     self.text_method(Self::string_value(receiver), attribute.attr.as_str(), call)?;
-                return Ok(self.bound_builtin_result(call, attribute, value));
-            }
-            if matches!(receiver.ty, Type::Str | Type::StrLiteral(_))
-                && let Some(method) = stdlib::registered_string_method(call)
-            {
-                let result = if receiver.ty == Type::Str
-                    && matches!(method.attr.as_str(), "removeprefix" | "removesuffix")
-                    && self.graph.modules[self.module].parsed.syntax().body.iter().any(|stmt| {
-                        matches!(stmt, ast::Stmt::ClassDef(class)
-                            if class.arguments.as_ref().is_some_and(|args| args.args.iter().any(|base|
-                                self.graph.session.is_known_class(self.module, base, ty_python_semantic::types::KnownClass::Str)))
-                            && class.body.iter().any(|stmt|
-                                matches!(stmt, ast::Stmt::FunctionDef(function) if function.name.as_str() == method.attr.as_str())))
-                    })
-                {
-                    Type::PythonObject
-                } else {
-                    Type::Str
-                };
-                return self.registered_method_call(
-                    call,
-                    method,
-                    Self::string_value(receiver),
-                    result,
-                );
+                return Ok(value);
             }
             if attribute.attr.as_str() == "format"
                 && matches!(receiver.ty, Type::Str | Type::StrLiteral(_))
@@ -15782,12 +13015,12 @@ impl<'a> Checker<'a> {
                     "join" => return self.join_call(receiver, call),
                     "replace" => {
                         let value = self.replace_call(receiver, call)?;
-                        return Ok(self.bound_builtin_result(call, attribute, value));
+                        return Ok(value);
                     }
                     "split" | "rsplit" | "strip" | "lstrip" | "rstrip" | "startswith"
                     | "endswith" | "find" | "partition" => {
                         let value = self.text_method(receiver, attribute.attr.as_str(), call)?;
-                        return Ok(self.bound_builtin_result(call, attribute, value));
+                        return Ok(value);
                     }
                     _ => {}
                 }
@@ -15831,14 +13064,14 @@ impl<'a> Checker<'a> {
                 && let Some(key) = self.types.set_element(receiver.ty)
             {
                 let [arg] = call.arguments.args.as_ref() else {
-                    return Err(self.object_builtin_error("set.union", call));
+                    return Err(self.unsupported_builtin("set.union", call));
                 };
                 if !call.arguments.keywords.is_empty() || arg.is_starred_expr() {
-                    return Err(self.object_builtin_error("set.union", call));
+                    return Err(self.unsupported_builtin("set.union", call));
                 }
                 let (other, other_key) = self.union_operand(arg)?;
                 if other_key != Some(key) {
-                    return Err(self.object_builtin_error("set.union", call));
+                    return Err(self.unsupported_builtin("set.union", call));
                 }
                 return Ok(Expr {
                     ty: receiver.ty,
@@ -15866,7 +13099,7 @@ impl<'a> Checker<'a> {
                 return self.dict_fromkeys(call, None, Some(receiver));
             }
             if receiver.ty == Type::BinaryIO && attribute.attr.as_str() == "writelines" {
-                return Err(self.object_builtin_error("binary writelines", call));
+                return Err(self.unsupported_builtin("binary writelines", call));
             }
             if attribute.attr.as_str() == "__getitem__"
                 && let Some((key, value)) = self.types.mapping(receiver.ty)
@@ -15920,10 +13153,10 @@ impl<'a> Checker<'a> {
                 };
                 let (builtin, ty) = match (method, call.arguments.args.len()) {
                     ("getbuffer", _) if receiver.ty == Type::BytesIO => {
-                        return Err(self.object_builtin_error("BytesIO.getbuffer", call));
+                        return Err(self.unsupported_builtin("BytesIO.getbuffer", call));
                     }
                     ("readinto", _) if binary => {
-                        return Err(self.object_builtin_error("binary readinto", call));
+                        return Err(self.unsupported_builtin("binary readinto", call));
                     }
                     ("read", 0) => (
                         if binary {
@@ -15949,12 +13182,15 @@ impl<'a> Checker<'a> {
                     ("close", 0) => (Builtin::TextClose, Type::None),
                     ("fileno", 0) => (Builtin::FileFileno, Type::Int),
                     _ => {
-                        return self.unsupported_method_call(
+                        return Err(error(
+                            self.source,
                             call,
-                            attribute,
-                            receiver,
-                            "supported file methods are read(), binary read(size), readline(), write(data), flush(), and close()",
-                        );
+                            &format!(
+                                "{}: {}",
+                                attribute.attr,
+                                "supported file methods are read(), binary read(size), readline(), write(data), flush(), and close()"
+                            ),
+                        ));
                     }
                 };
                 let mut args = vec![receiver];
@@ -16015,7 +13251,7 @@ impl<'a> Checker<'a> {
                 if matches!(attribute.attr.as_str(), "keys" | "values" | "items")
                     && call.arguments.is_empty()
                 {
-                    return Err(self.scoped_builtin_error("dictionary view", call));
+                    return Err(self.unsupported_builtin("dictionary view", call));
                 }
                 let pop = attribute.attr.as_str() == "pop";
                 if (!pop && attribute.attr.as_str() != "get")
@@ -16072,22 +13308,25 @@ impl<'a> Checker<'a> {
                     ty,
                     kind: ExprKind::Builtin(builtin, args),
                 };
-                return Ok(self.bound_builtin_result(call, attribute, value));
+                return Ok(value);
             }
-            if let Some(method) = self.boxed_set_method(attribute, Some(receiver.ty)) {
-                return Err(self.object_builtin_error(method, call));
+            if let Some(method) = self.unsupported_set_method(attribute, Some(receiver.ty)) {
+                return Err(self.unsupported_builtin(method, call));
             }
             if let Some(element) = self.types.set_element(receiver.ty) {
                 let builtin = match attribute.attr.as_str() {
                     "add" if call.arguments.args.len() == 1 => Builtin::SetAdd,
                     "discard" if call.arguments.args.len() == 1 => Builtin::SetDiscard,
                     _ => {
-                        return self.unsupported_method_call(
+                        return Err(error(
+                            self.source,
                             call,
-                            attribute,
-                            receiver,
-                            "supported set methods are add(value) and discard(value)",
-                        );
+                            &format!(
+                                "{}: {}",
+                                attribute.attr,
+                                "supported set methods are add(value) and discard(value)"
+                            ),
+                        ));
                     }
                 };
                 let stopped = self.terminating_operand(&receiver);
@@ -16138,12 +13377,7 @@ impl<'a> Checker<'a> {
                     .session
                     .missing_literal_attribute(self.module, attribute)
                 {
-                    return self.registered_method_call(
-                        call,
-                        attribute,
-                        receiver,
-                        Type::ObjectValue,
-                    );
+                    return Err(self.unsupported_call(call));
                 }
                 if attribute.attr.as_str() == "__repr__"
                     && self.unshadowed_builtin(&attribute.value, "object")
@@ -16152,7 +13386,7 @@ impl<'a> Checker<'a> {
                         &attribute.value,
                         ty_python_semantic::types::KnownClass::Object,
                     )
-                    && registered::values::fixed_positional_arguments(call)
+                    && fixed_positional_arguments(call)
                     && let [arg] = call.arguments.args.as_slice()
                 {
                     let value = self.expr(arg)?;
@@ -16181,26 +13415,9 @@ impl<'a> Checker<'a> {
                             vec![slot],
                         ));
                     }
-                    return Err(self.object_runtime_export("object.__repr__", call));
+                    return Err(self.unsupported_builtin("object.__repr__", call));
                 }
-                let kind = match receiver.kind {
-                    ExprKind::Local(slot)
-                        if self.inference.is_some()
-                            && !self.declared_slots.contains_key(&slot)
-                            && self
-                                .graph
-                                .session
-                                .is_dynamic_receiver(self.module, &attribute.value) =>
-                    {
-                        Kind::InferredMethodReceiver(slot)
-                    }
-                    _ => Kind::Ordinary,
-                };
-                return Err(self.classified_error(
-                    kind,
-                    call,
-                    "supported value methods are typed-list append/pop, dict.get, set.add/discard, and str.split()",
-                ));
+                return Err(self.unsupported_call(call));
             };
             let append = if self.joined_lines.writes_buffer(call.range()) {
                 Builtin::JoinBufferAppend
@@ -16222,12 +13439,7 @@ impl<'a> Checker<'a> {
             let (builtin, ty) = match attribute.attr.as_str() {
                 "append" if call.arguments.args.len() == 1 => {
                     let arg = &call.arguments.args[0];
-                    let coerce_item =
-                        if self.checked_call_contracts && matches!(append, Builtin::Append) {
-                            Self::coerce_python_item
-                        } else {
-                            Self::coerce
-                        };
+                    let coerce_item = Self::coerce;
                     let value = if let Some(ValueSource::InferredListReturn(function)) = self.value_source(&receiver)
                         && let Some(inference) = self.inference
                         && element != Type::ObjectValue
@@ -16280,7 +13492,6 @@ impl<'a> Checker<'a> {
                         }
                         self.coerce(value, element, arg)?
                     } else if let Some(owner) = self.inferred_storage(&receiver)
-                        && !self.checked_call_contracts
                     {
                         self.inserted_operand(&owner, false, arg, element)?
                     } else {
@@ -16309,38 +13520,28 @@ impl<'a> Checker<'a> {
                 "pop" if call.arguments.args.is_empty() => (Builtin::Pop, element),
                 "clear" if call.arguments.args.is_empty() => (Builtin::ListClear, Type::None),
                 "index" => {
-                    return self.registered_method_call(call, attribute, receiver, Type::Int);
+                    return Err(self.unsupported_builtin("list.index", call));
                 }
                 _ => {
-                    return self.unsupported_method_call(
+                    return Err(error(
+                        self.source,
                         call,
-                        attribute,
-                        receiver,
-                        "supported list methods are append(value), extend(iterable), pop(), and clear()",
-                    );
+                        &format!(
+                            "{}: {}",
+                            attribute.attr,
+                            "supported list methods are append(value), extend(iterable), pop(), and clear()"
+                        ),
+                    ));
                 }
             };
-            if self.checked_call_contracts && !matches!(builtin, Builtin::JoinBufferAppend) {
-                self.frame_arguments = FrameArguments::Python;
-                return Ok(registered::values::bound_call(
-                    call,
-                    registered::values::method_target(attribute),
-                    receiver,
-                    args,
-                ));
-            }
+
             args.insert(0, receiver);
             let value = Expr {
                 ty,
                 kind: ExprKind::Builtin(builtin, args),
             };
             // Only the joined-lines rewrite substitutes a private buffer for the list.
-            if let Some(sites) = &mut self.fixed_sites
-                && !matches!(value.kind, ExprKind::Builtin(Builtin::JoinBufferAppend, _))
-                && registered::values::fixed_positional_arguments(call)
-            {
-                sites.method(call, attribute, &value);
-            }
+
             return Ok(value);
         }
         let ast::Expr::Name(name) = &*call.func else {
@@ -16353,25 +13554,7 @@ impl<'a> Checker<'a> {
         self.named_builtin_call(call, name.id.as_str())
     }
 
-    /// Keep the source method binding when the Python frame can pass the original operands.
-    fn bound_builtin_result(
-        &mut self,
-        call: &ast::ExprCall,
-        field: &ast::ExprAttribute,
-        value: Expr,
-    ) -> Expr {
-        if registered::values::fixed_positional_arguments(call)
-            && let Some(sites) = &mut self.fixed_sites
-            && sites.method(call, field, &value)
-        {
-            self.frame_arguments = FrameArguments::Python;
-        }
-        value
-    }
-
     fn named_builtin_call(&mut self, call: &ast::ExprCall, name: &str) -> Result<Expr, String> {
-        const UNSUPPORTED_ARGUMENTS: &str = "unknown function or unsupported builtin arguments";
-
         // Passing stderr as a positional value displays the open text stream.
         if matches!(name, "print" | "repr" | "str")
             && call.arguments.keywords.is_empty()
@@ -16456,9 +13639,6 @@ impl<'a> Checker<'a> {
             "sum" => return self.sum_call(call),
             "min" | "max" => return self.extremum_call(call, name == "min"),
             "any" | "all" => return self.quantifier_call(call, name == "all"),
-            "map" if self.unshadowed_builtin(&call.func, name) => {
-                return self.bind_registered_builtin_call(call, name, Vec::new());
-            }
             "map" | "filter" | "zip" | "reversed" | "enumerate" | "range" => {
                 return Err(error(
                     self.source,
@@ -16526,8 +13706,8 @@ impl<'a> Checker<'a> {
                 value.ty,
                 Type::Int | Type::ListInt | Type::Bytes | Type::ByteArray
             ) {
-                if value.ty == Type::PythonObject {
-                    return Ok(self.registered_builtin_call(call, name, vec![value]));
+                if value.ty == Type::Unrepresented {
+                    return Err(self.unsupported_builtin(name, call));
                 }
                 return Err(error(
                     self.source,
@@ -16552,7 +13732,7 @@ impl<'a> Checker<'a> {
                     Some((crate::types::TupleOrigin::Declaration(_), _))
                 )
             {
-                return Err(self.object_builtin_error("dir", call));
+                return Err(self.unsupported_builtin("dir", call));
             }
         }
         let mut field_names = None;
@@ -16585,7 +13765,7 @@ impl<'a> Checker<'a> {
         }
         keywords?;
         if name == "str" && args.len() == 1 {
-            return self.checked_string(args.into_iter().next().unwrap(), call, true);
+            return self.checked_string(args.into_iter().next().unwrap(), call);
         }
         if self.unshadowed_builtin(&call.func, "str")
             && call.arguments.keywords.is_empty()
@@ -16603,7 +13783,7 @@ impl<'a> Checker<'a> {
             });
         }
         if tuple_dir && self.types.is_plain_or_declared_tuple(args[0].ty) {
-            return Err(self.object_builtin_error("dir", call));
+            return Err(self.unsupported_builtin("dir", call));
         }
         if let [operand] = args.as_slice()
             && self.unshadowed_builtin(&call.func, "type")
@@ -16684,8 +13864,8 @@ impl<'a> Checker<'a> {
             if matches!(value.ty, Type::CmpKey(..)) {
                 return Ok(self.cmp_key_hash(value.clone()));
             }
-            if value.ty == Type::PythonObject && self.unshadowed_builtin(&call.func, "hash") {
-                return Err(self.object_builtin_error_with_checked_calls("hash", call));
+            if value.ty == Type::Unrepresented && self.unshadowed_builtin(&call.func, "hash") {
+                return Err(self.unsupported_builtin("hash", call));
             }
             let args = match value.ty {
                 Type::Class(id)
@@ -16849,13 +14029,13 @@ impl<'a> Checker<'a> {
                         kind: ExprKind::Builtin(Builtin::FloatDivmod, args),
                     });
                 }
-                return Err(self.scoped_builtin_error("float divmod", call));
+                return Err(self.unsupported_builtin("float divmod", call));
             }
             if args
                 .iter()
                 .all(|arg| arg.ty == Type::Calendar(ir::CalendarType::Delta))
             {
-                return Err(self.object_runtime_export("timedelta divmod", call));
+                return Err(self.unsupported_builtin("timedelta divmod", call));
             }
             let mut body = Vec::with_capacity(2);
             let mut slots = Vec::with_capacity(2);
@@ -16907,7 +14087,7 @@ impl<'a> Checker<'a> {
             && matches!(value.ty, Type::Popen(..) | Type::ActivePopen)
             && self.unshadowed_builtin(&call.func, "repr")
         {
-            return Err(self.scoped_builtin_error("subprocess.Popen repr", call));
+            return Err(self.unsupported_builtin("subprocess.Popen repr", call));
         }
         if name == "repr"
             && args.len() == 1
@@ -16970,16 +14150,16 @@ impl<'a> Checker<'a> {
             && matches!(&args[1].kind, ExprKind::Str(member) if member == "cr_origin")
         {
             self.reject_builtin_keywords(call)?;
-            return Err(self.object_builtin_error("coroutine.cr_origin", call));
+            return Err(self.unsupported_builtin("coroutine.cr_origin", call));
         }
         if self.unshadowed_builtin(&call.func, "getattr")
             && let [receiver, attribute] | [receiver, attribute, _] = args.as_slice()
             && let ExprKind::Str(member) = &attribute.kind
-            && (calendar::boxed_date_arithmetic(receiver.ty, member)
+            && (calendar::unsupported_date_arithmetic(receiver.ty, member)
                 || calendar::date_isoformat(receiver.ty, member)
-                || (args.len() == 2 && calendar::boxed_comparison(receiver.ty, member)))
+                || (args.len() == 2 && calendar::unsupported_comparison(receiver.ty, member)))
         {
-            return Err(self.object_runtime_export("datetime instance member", call));
+            return Err(self.unsupported_builtin("datetime instance member", call));
         }
         if matches!(name, "getattr" | "hasattr" | "vars")
             && args.first().is_some_and(|arg| arg.ty == Type::NativeModule)
@@ -17026,7 +14206,7 @@ impl<'a> Checker<'a> {
             && let [value] = args.as_slice()
             && self.mock_call_record(value.ty)
         {
-            return Err(self.object_runtime_export("unittest.mock call tuple", call));
+            return Err(self.unsupported_builtin("unittest.mock call tuple", call));
         }
         if name == "len"
             && let [value] = args.as_slice()
@@ -17049,11 +14229,8 @@ impl<'a> Checker<'a> {
         let (builtin, ty) = match name {
             "bytearray" if self.unshadowed_builtin(&call.func, "bytearray") => {
                 if !args.is_empty() || !call.arguments.keywords.is_empty() {
-                    return Err(self.object_builtin_error("bytearray", call));
+                    return Err(self.unsupported_builtin("bytearray", call));
                 }
-                // The scalar-default caller cache cannot replay object-provider eligibility.
-                self.default_reads = None;
-                self.graph.has_object_constructor_fallback.set(true);
                 (Builtin::ByteArrayNew, Type::ByteArray)
             }
             "input" if args.is_empty() => (Builtin::Input, Type::Str),
@@ -17094,7 +14271,7 @@ impl<'a> Checker<'a> {
                 if let [value] = args.as_slice()
                     && self.has_plain_factory_metaclass(value.ty)
                     && self.unshadowed_builtin(&call.func, "type")
-                    && registered::values::fixed_positional_arguments(call) =>
+                    && fixed_positional_arguments(call) =>
             {
                 return Ok(
                     self.evaluated_receiver(Some(value.clone()), annotations::class_value("type"))
@@ -17112,15 +14289,13 @@ impl<'a> Checker<'a> {
                     && self.types.is_url_split_result(args[0].ty)
                     && self.unshadowed_builtin(&call.func, name) =>
             {
-                return Err(
-                    self.scoped_builtin_error("urllib.parse.urlsplit result identity", call)
-                );
+                return Err(self.unsupported_builtin("urllib.parse.urlsplit result identity", call));
             }
             "id" if args.len() == 1
                 && args[0].ty == Type::Float
                 && self.unshadowed_builtin(&call.func, "id") =>
             {
-                return Err(self.scoped_builtin_error("float identity", call));
+                return Err(self.unsupported_builtin("float identity", call));
             }
             "id" if args.len() == 1
                 && matches!(args[0].ty, Type::Hash | Type::VarTuple(_))
@@ -17168,7 +14343,7 @@ impl<'a> Checker<'a> {
                 if args.len() == 1
                     && matches!(args[0].ty, Type::Class(class) if self.decimal_class(class)) =>
             {
-                return Err(self.scoped_builtin_error("Decimal.__float__", call));
+                return Err(self.unsupported_builtin("Decimal.__float__", call));
             }
             "float" if args.is_empty() => {
                 return Ok(Expr {
@@ -17288,156 +14463,25 @@ impl<'a> Checker<'a> {
                 if self.graph.modules[self.module].initializer_only
                     && args.iter().any(|arg| arg.ty == Type::ByteArray) =>
             {
-                return Err(self.scoped_builtin_error("printing a bytearray", call));
+                return Err(self.unsupported_builtin("printing a bytearray", call));
             }
             "complex"
                 if self.graph.command_startup.is_some()
                     && self.unshadowed_builtin(&call.func, "complex") =>
             {
-                return Err(self.scoped_builtin_error("complex constructor", call));
+                return Err(self.unsupported_builtin("complex constructor", call));
             }
             "set" | "frozenset" if self.unshadowed_builtin(&call.func, name) => {
-                return Err(self.object_builtin_error(name, call));
+                return Err(self.unsupported_builtin(name, call));
             }
-            "exec" | "eval"
-                if self.graph.session.is_stdlib_function(
-                    self.module,
-                    &call.func,
-                    "builtins",
-                    name,
-                ) =>
-            {
-                return Err(self.classified_error(
-                    Kind::ExecutionOperand(self.module),
-                    call,
-                    UNSUPPORTED_ARGUMENTS,
-                ));
-            }
-            _ => return self.positional_builtin_fallback(call, name, args),
+            _ => return Err(self.unsupported_builtin(name, call)),
         };
         let value = Expr {
             ty,
             kind: ExprKind::Builtin(builtin, args),
         };
-        self.record_named_call(call, &value);
+
         Ok(value)
-    }
-
-    /// Use the live builtin when the checked operands have no fixed operation.
-    fn positional_builtin_fallback(
-        &mut self,
-        call: &ast::ExprCall,
-        name: &str,
-        args: Vec<Expr>,
-    ) -> Result<Expr, String> {
-        if (imre_ast::providers::BUILTIN_FUNCTIONS.contains(&name)
-            || imre_ast::providers::BUILTIN_TYPES.contains(&name))
-            && self.unshadowed_builtin(&call.func, name)
-            && registered::values::fixed_positional_arguments(call)
-            && ((matches!(name, "type" | "str") && args.len() == 1)
-                || (name == "memoryview"
-                    && args.len() == 1
-                    && matches!(args[0].ty, Type::Bytes | Type::ByteArray))
-                || args.iter().any(|value| {
-                    self.types.stores_python_object(value.ty)
-                        || name == "print"
-                            && self.types.element(value.ty) == Some(Type::ObjectValue)
-                }))
-        {
-            if self.placing_module_call(call) {
-                // The argument operations are already in the checked tail. Insert the callee
-                // before them the same way as for any other written Python invocation.
-                let value = registered::values::name_call(call, name, args);
-                self.fixed_sites.as_mut().unwrap().invoked(call, &value);
-                return Ok(value);
-            }
-            Ok(self.registered_builtin_call(call, name, args))
-        } else {
-            Err(error(
-                self.source,
-                call,
-                "unknown function or unsupported builtin arguments",
-            ))
-        }
-    }
-
-    /// Only a written, unshadowed bare name can use its module binding for the placed call.
-    fn placed_call_name<'call>(&self, call: &'call ast::ExprCall) -> Option<&'call ast::ExprName> {
-        let name = call.func.as_name_expr()?;
-        (self.fixed_sites.is_some()
-            && self.namespace.is_none()
-            && !self.names.contains_key(name.id.as_str())
-            && !ruff_python_stdlib::identifiers::is_mangled_private(name.id.as_str())
-            && call.start() == name.start()
-            && self
-                .graph
-                .session
-                .operand_types(self.module)
-                .is_original_operand(&call.func))
-        .then_some(name)
-    }
-
-    /// Bind a fixed positional call at its written module member or global name.
-    fn record_positional_call(&mut self, call: &ast::ExprCall, value: &Expr) {
-        if let Some(sites) = &mut self.fixed_sites
-            && self.namespace.is_none()
-            && let Some(field) = call.func.as_attribute_expr()
-            && let Some(module) = field.value.as_name_expr()
-            && !self.names.contains_key(module.id.as_str())
-            && !ruff_python_stdlib::identifiers::is_mangled_private(module.id.as_str())
-        {
-            sites.positional_call(call, value, || {
-                let source = self.graph.modules[self.module]
-                    .registered_values()
-                    .operands(self.source, self.graph.python_optimization());
-                source.imported_call(module, call, self.graph.session.operand_types(self.module))
-            });
-        } else {
-            self.record_named_call(call, value);
-        }
-    }
-
-    /// Retain a written global lookup for the Python entry of a checked positional call.
-    fn record_named_call(&mut self, call: &ast::ExprCall, value: &Expr) {
-        if let Some(name) = self.placed_call_name(call)
-            && let Some(sites) = &mut self.fixed_sites
-        {
-            sites.positional_call(call, value, || {
-                Some(FixedAttribute::bound_call(
-                    call,
-                    registered::values::located_name(name),
-                    Some(ir::RegisteredArguments::Positional),
-                ))
-            });
-        }
-    }
-
-    /// Complete the checked arguments in the original positional and keyword order.
-    fn bind_registered_builtin_call(
-        &mut self,
-        call: &ast::ExprCall,
-        name: &str,
-        mut args: Vec<Expr>,
-    ) -> Result<Expr, String> {
-        for argument in imre_ast::argument_values(&call.arguments).skip(args.len()) {
-            args.push(self.expr(argument)?);
-        }
-        Ok(self.registered_builtin_call(call, name, args))
-    }
-
-    /// A fixed caller still checks the following operations before choosing its frame.
-    fn require_builtin_scope(&self, name: &str, site: &impl Ranged) {
-        if self.registered.is_none() && !self.globals.registered_initializers {
-            self.unrepresented
-                .borrow_mut()
-                .get_or_insert_with(|| self.scoped_builtin_error(name, site));
-        }
-    }
-
-    fn registered_builtin_call(&self, call: &ast::ExprCall, name: &str, args: Vec<Expr>) -> Expr {
-        self.require_builtin_scope(name, call);
-        self.discarded_call(Type::PythonObject)
-            .unwrap_or_else(|| registered::values::name_call(call, name, args))
     }
 
     /// Text uses UTF-8 and defaults to reading; explicit modes stay literal.
@@ -17450,7 +14494,7 @@ impl<'a> Checker<'a> {
                 "w" | "wb" | "wt" | "a" | "ab" | "at" | "x" | "xb" | "xt"
             )
         {
-            return Err(self.scoped_builtin_error("gzip.open", call));
+            return Err(self.unsupported_builtin("gzip.open", call));
         }
         // Sealed file handles close on drop without running Python's warning machinery.
         if !gzip
@@ -17460,10 +14504,10 @@ impl<'a> Checker<'a> {
                 .as_ref()
                 .is_some_and(|(flags, _)| flags.has_warning_options)
         {
-            return Err(self.object_builtin_error("open with startup warning filters", call));
+            return Err(self.unsupported_builtin("open with startup warning filters", call));
         }
         if !gzip && args.find_argument_value("opener", 7).is_some() {
-            return Err(self.object_builtin_error("open with opener", call));
+            return Err(self.unsupported_builtin("open with opener", call));
         }
         let mut checked_path = None;
         // The typed BinaryIO ABI carries neither raw write results nor a buffer size.
@@ -17478,7 +14522,7 @@ impl<'a> Checker<'a> {
         {
             let value = self.expr(path)?;
             if value.ty == Type::Str {
-                return Err(self.object_builtin_error("binary open with buffering", call));
+                return Err(self.unsupported_builtin("binary open with buffering", call));
             }
             checked_path = Some(value);
         }
@@ -17497,7 +14541,7 @@ impl<'a> Checker<'a> {
                 Type::Str | Type::Bytes | Type::Path | Type::PurePath(_)
             ) || (mode.value.to_str().contains('b') && value.ty == Type::Int)
             {
-                return Err(self.scoped_builtin_error("buffered update open", call));
+                return Err(self.unsupported_builtin("buffered update open", call));
             }
             checked_path = Some(value);
         }
@@ -17510,7 +14554,7 @@ impl<'a> Checker<'a> {
             let message = if mode.is_literal_expr() {
                 "open mode must be a string"
             } else {
-                "fixed-layout open requires a literal string mode to select its stream type. Use 'from io import open' for string modes selected at runtime"
+                "open requires a literal string mode. Move open into separate branches with literal modes"
             };
             return Err(error(self.source, mode, message));
         }
@@ -17532,12 +14576,7 @@ impl<'a> Checker<'a> {
             Some(value) => value,
             None => self.expr(path)?,
         };
-        let boxed = !gzip && value.ty == Type::PythonObject;
-        let path = if boxed {
-            value
-        } else {
-            self.path_text(value, path)?
-        };
+        let path = self.path_text(value, path)?;
         let (ty, mut builtin) = match (gzip, mode) {
             (true, "rt") => (Type::TextIO, Builtin::GzipOpen),
             (true, "rb") => (Type::BinaryIO, Builtin::GzipOpen),
@@ -17557,9 +14596,6 @@ impl<'a> Checker<'a> {
             })?,
         };
         let mut args = vec![path];
-        if boxed && let Some(mode) = call.arguments.args.get(1) {
-            args.push(self.expr(mode)?);
-        }
         if ty == Type::BinaryIO {
             self.reject_builtin_keywords(call)?;
         } else if gzip {
@@ -17577,7 +14613,7 @@ impl<'a> Checker<'a> {
                             {
                                 "open encoding must be a string or None"
                             } else {
-                                "fixed-layout open requires encoding='utf-8'. Use 'from io import open' to pass another string encoding or None"
+                                "text open requires encoding='utf-8'. Omit the encoding or pass the literal 'utf-8'"
                             };
                             return Err(error(self.source, value, message));
                         }
@@ -17586,9 +14622,6 @@ impl<'a> Checker<'a> {
                     }
                     Some("newline") if !newline => {
                         builtin = self.text_newline(&keyword.value, builtin)?;
-                        if boxed {
-                            args.push(self.expr(&keyword.value)?);
-                        }
                         newline = true;
                     }
                     _ => {
@@ -17600,11 +14633,6 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
-        }
-        if boxed {
-            // Keep the written callable, argument layout, and boxed stream in the
-            // same checked call that the registered frame will consume.
-            return self.call_import_with_operands(call, args);
         }
         Ok(Expr {
             ty,
@@ -17708,49 +14736,57 @@ fn literal_binding_names(suite: &[ast::Stmt]) -> Option<std::collections::HashSe
         .collect()
 }
 
+pub(in crate::frontend) fn fixed_positional_arguments(call: &ast::ExprCall) -> bool {
+    call.arguments.keywords.is_empty()
+        && fixed_arguments(&call.arguments, calls::has_unpacking(call))
+}
+
+pub(in crate::frontend) fn call_arguments<E>(
+    call: &ast::ExprCall,
+    check: impl FnMut(&ast::Expr) -> StdResult<Expr, E>,
+) -> StdResult<Vec<Expr>, E> {
+    imre_ast::argument_values(&call.arguments)
+        .map(check)
+        .collect()
+}
+pub(in crate::frontend) fn slice_bounds(slice: &ast::ExprSlice) -> [Option<&ast::Expr>; 3] {
+    [
+        slice.lower.as_deref(),
+        slice.upper.as_deref(),
+        slice.step.as_deref(),
+    ]
+}
+
+/// A bare annotated target evaluates its receiver and key expressions without accessing
+/// the final attribute or item. Each slice bound remains an ordinary expression.
+pub(in crate::frontend) fn bare_target_operands(target: &ast::Expr) -> Option<Vec<&ast::Expr>> {
+    fn key_operands<'a>(key: &'a ast::Expr, inputs: &mut Vec<&'a ast::Expr>) {
+        match key {
+            ast::Expr::Tuple(tuple) => {
+                for item in &tuple.elts {
+                    key_operands(item, inputs);
+                }
+            }
+            ast::Expr::Slice(slice) => inputs.extend(slice_bounds(slice).into_iter().flatten()),
+            value => inputs.push(value),
+        }
+    }
+    match target {
+        ast::Expr::Attribute(field) => Some(vec![&field.value]),
+        ast::Expr::Subscript(item) => {
+            let mut inputs = vec![item.value.as_ref()];
+            key_operands(&item.slice, &mut inputs);
+            Some(inputs)
+        }
+        _ => None,
+    }
+}
+fn fixed_arguments(args: &ast::Arguments, expanded: bool) -> bool {
+    args.len() <= 64 && !expanded
+}
+
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn an_active_source_check_keeps_the_original_optional_match_fallback() {
-        use crate::modules::SourceGraph;
-
-        let directory = tempfile::tempdir().unwrap();
-        let entry = directory.path().join("example.py");
-        let source = r#"import re
-
-def get_indent(line: str) -> str:
-    return re.match(r"^\s*", line).group()
-
-print(get_indent("  source"))
-"#;
-        std::fs::write(&entry, source).unwrap();
-        let mut graph = SourceGraph::load(&entry, Some(directory.path()), &[]).unwrap();
-        graph.registered_startup = true;
-        graph.session.use_registered_body_rules();
-        let _ = super::lower_current(&graph, None, None, true);
-    }
-
-    #[test]
-    fn named_startup_retains_only_unresolved_generators_after_a_source_error() {
-        use crate::modules::SourceGraph;
-        use ruff_text_size::TextSize;
-
-        let source = concat!(
-            "status: int = True\n",
-            "def stream(value):\n    yield value\n",
-            "def ordinary(value):\n    return value\n",
-        );
-        let mut graph = SourceGraph::single(source).unwrap();
-        graph.registered_startup = true;
-        graph.session.use_registered_body_rules();
-        let report = super::lower_with_caller_cache(&mut graph, None)
-            .err()
-            .expect("the declared int must reject bool");
-        assert!(report.to_string().contains("expected int, got bool"));
-        let start = |name: &str| TextSize::try_from(source.find(name).unwrap()).unwrap();
-        assert!(graph.has_registered_function(graph.entry, start("def stream")));
-        assert!(!graph.has_registered_function(graph.entry, start("def ordinary")));
-    }
 
     #[test]
     fn checked_conversions_keep_their_operand_fault_sites() {
@@ -17804,13 +14840,43 @@ print(get_indent("  source"))
     }
 
     #[test]
+    fn unsupported_operations_keep_their_source_and_explain_a_rewrite() {
+        for (source, site, reason, help) in [
+            (
+                "def run():\n    return eval('1')\nprint(run())",
+                ":2:12:",
+                "builtins.eval",
+                "Define",
+            ),
+            (
+                "from builtins import exec as run\nrun('pass')",
+                ":2:1:",
+                "builtins.exec",
+                "Define",
+            ),
+            (
+                "print(sum([1.0, 2.0]))",
+                ":1:12:",
+                "sum requires integers",
+                "Use a loop",
+            ),
+            ("xs = [1]\nxs += [2]", ":2:1:", "list +=", "extend"),
+        ] {
+            let error = crate::check(source).unwrap_err();
+            for expected in [site, reason, help] {
+                assert!(error.contains(expected), "{source}: {error}");
+            }
+        }
+    }
+
+    #[test]
     fn fixed_open_diagnostics_preserve_literal_errors() {
         use crate::modules::SourceGraph;
 
         for (source, expected) in [
             ("mode = 'r'\nopen('data', mode)", "literal string mode"),
             ("open('data', None)", "open mode must be a string"),
-            ("open('data', encoding=None)", "from io import open"),
+            ("open('data', encoding=None)", "pass the literal"),
             (
                 "open('data', encoding=1)",
                 "open encoding must be a string or None",
@@ -17824,93 +14890,6 @@ print(get_indent("  source"))
             let error = super::lower(&graph).err().expect("invalid fixed open");
             assert!(error.contains(expected), "{source}: {error}");
         }
-    }
-
-    #[test]
-    fn boxed_open_retains_the_original_callable_and_stream() {
-        use crate::ir::{Builtin, ExprKind, Node, RegisteredArguments, RegisteredCallTarget, Type};
-        use crate::modules::SourceGraph;
-        use ruff_text_size::TextRange;
-
-        for (import, written, positional, keywords) in [
-            ("", "open(args.file)", 1, &[][..]),
-            (
-                "from builtins import open as selected\n",
-                "selected(args.file, 'r', encoding='utf-8', newline='')",
-                2,
-                &["encoding", "newline"][..],
-            ),
-            ("import builtins\n", "builtins.open(args.file)", 1, &[][..]),
-        ] {
-            let source = format!(
-                "import argparse\n{import}def options() -> argparse.Namespace:\n    parser = argparse.ArgumentParser()\n    parser.add_argument('file', type=str)\n    parser.add_argument('--benchmark', action='append')\n    return parser.parse_args()\ndef main():\n    args = options()\n    with {written} as f:\n        for line in f: print(line.rstrip())\nmain()\n"
-            );
-            let mut graph = SourceGraph::single(&source).unwrap();
-            crate::checked_lower(&mut graph).unwrap();
-            let (functions, _) = graph.take_registered_functions();
-            let mut found = 0;
-            for body in functions[&graph.entry].values() {
-                crate::ir::walk_nodes(&body.function.body, &mut |node, _| {
-                    let Node::Expression(value) = node else {
-                        return;
-                    };
-                    let ExprKind::Invoke { callable, args } = &value.kind else {
-                        return;
-                    };
-                    let Some(site) = value.python_call() else {
-                        return;
-                    };
-                    if &source[site.range] != written {
-                        return;
-                    }
-                    found += 1;
-                    assert_eq!(value.ty, Type::PythonObject, "{written} stream");
-                    assert_eq!(callable.ty, Type::PythonObject, "{written} callable");
-                    assert!(
-                        matches!(site.target, RegisteredCallTarget::Callable { .. }),
-                        "{written}"
-                    );
-                    let target = &source[TextRange::new(site.range.start(), site.target.end())];
-                    assert_eq!(target, written.split_once('(').unwrap().0);
-                    match &callable.without_location().kind {
-                        ExprKind::Builtin(Builtin::RegisteredName(name), _) => {
-                            assert_eq!(name.as_str(), target)
-                        }
-                        ExprKind::Builtin(Builtin::RegisteredAttribute { name, .. }, _) => {
-                            assert_eq!(name.as_str(), target.rsplit('.').next().unwrap());
-                        }
-                        _ => panic!("{written}: original callable was not retained"),
-                    }
-                    assert_eq!(args.values.len(), positional + keywords.len(), "{written}");
-                    assert_eq!(args.values[0].ty, Type::PythonObject, "{written} path");
-                    match &site.arguments {
-                        RegisteredArguments::Positional => {
-                            assert!(keywords.is_empty(), "{written}")
-                        }
-                        RegisteredArguments::Keywords {
-                            positional: actual,
-                            names,
-                        } => {
-                            assert_eq!(*actual, positional, "{written}");
-                            assert!(
-                                names
-                                    .iter()
-                                    .map(|name| name.as_str())
-                                    .eq(keywords.iter().copied()),
-                                "{written}"
-                            );
-                        }
-                        _ => panic!("{written}: unexpected argument layout"),
-                    }
-                });
-            }
-            assert_eq!(found, 1, "{written}");
-        }
-        assert!(
-            crate::check("open([1])\n")
-                .unwrap_err()
-                .contains("a filesystem path requires str or pathlib.Path")
-        );
     }
 
     #[test]
@@ -17946,13 +14925,13 @@ print(get_indent("  source"))
     #[test]
     fn an_opaque_operand_cannot_hide_an_independent_bad_write() {
         for earlier in [
-            "manager.value",
-            "manager[0]",
+            "dir(manager)",
+            "locals()",
             "lambda item: item + manager",
             "lambda item=None, *args, **kwargs: (item, args, kwargs)",
         ] {
             let source = format!(
-                "def check(manager):\n    earlier = {earlier}\n    items: list[int] = [3]\n    items.append(True)\ndef produce():\n    return set()\ncheck(produce())\n"
+                "def check(manager: int) -> None:\n    earlier = {earlier}\n    items: list[int] = [3]\n    items.append(True)\ncheck(1)\n"
             );
             let mut graph = crate::modules::SourceGraph::single(&source).unwrap();
             let Err(error) = super::lower_with_caller_cache(&mut graph, None) else {
@@ -17964,7 +14943,7 @@ print(get_indent("  source"))
     }
 
     #[test]
-    fn a_python_context_still_checks_its_body_and_successors() {
+    fn a_file_context_checks_its_body_and_successors() {
         for (body, line) in [
             (
                 "        items: list[int] = [3]\n        items.append(True)\n",
@@ -17976,7 +14955,7 @@ print(get_indent("  source"))
             ),
         ] {
             let source = format!(
-                "def check(manager):\n    with manager as stream:\n{body}def get_context():\n    return set()\ncheck(get_context())\n"
+                "def check(path: str) -> None:\n    with open(path) as stream:\n{body}check('test.txt')\n"
             );
             let mut graph = crate::modules::SourceGraph::single(&source).unwrap();
             let Err(error) = super::lower_with_caller_cache(&mut graph, None) else {
@@ -17997,7 +14976,6 @@ print(get_indent("  source"))
             .err()
             .expect("numeric comparison requires the Python method");
         assert!(error.contains("Fraction numeric comparison"), "{error}");
-        assert!(graph.needs_object_runtime.get());
     }
 
     #[test]
@@ -18020,8 +14998,8 @@ print(choose("x"))
         let report = super::lower_with_caller_cache(&mut graph, None)
             .err()
             .expect("the two suites require different storage");
-        assert_eq!(report.kind, super::Kind::ScopedObject);
-        crate::check(source).unwrap();
+        assert_eq!(report.kind, super::Kind::UnsupportedRepresentation);
+        assert!(crate::check(source).unwrap_err().contains("fixed type"));
     }
 
     #[test]
@@ -18042,14 +15020,6 @@ print(choose("x"))
             HashSet::from([1]),
         ];
         assert_eq!(super::recursive_call_entries(&graph), HashSet::from([2]));
-    }
-
-    #[test]
-    fn typing_mapping_alias_checks_without_boxed_lowering() {
-        crate::check(include_str!(
-            "../../../tests/fixtures/classes/mapping_alias.py"
-        ))
-        .unwrap();
     }
 
     #[test]

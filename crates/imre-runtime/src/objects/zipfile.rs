@@ -139,16 +139,6 @@ fn store(storage: Storage) -> Result<ObjectOwner> {
 }
 
 impl Archive {
-    /// Open a filesystem archive for CRC-checked metadata member reads.
-    pub(crate) fn open_path(path: &str) -> Result<Self> {
-        Self::open_path_with(
-            path,
-            DirectoryMode::ZipFile {
-                empty_unicode_path: || Ok(()),
-            },
-        )
-    }
-
     fn open_path_with(path: &str, mode: DirectoryMode) -> Result<Self> {
         Self::open_with(Source::open(path)?, Some(StrOwner::new(path.into())), mode)
     }
@@ -259,14 +249,6 @@ impl Archive {
                 visit(&info.filename);
             }
         })
-    }
-
-    /// Read an optional member with the same header and CRC checks as ZipFile.read.
-    pub(crate) fn read_named(&self, name: &Str) -> Result<Option<Bytes>> {
-        if !self.by_name.contains_key(name) || name.ends_with('/') {
-            return Ok(None);
-        }
-        self.member_by_name(name)?.read(None).map(Some)
     }
 
     fn for_infos<T>(&self, f: impl FnOnce(&[usize]) -> T) -> T {

@@ -253,23 +253,6 @@ impl DoubleByte {
             offset = issue.end;
         }
     }
-
-    /// POSIX filesystem decoding preserves every unmapped byte as a low surrogate.
-    pub(super) fn decode_filesystem(self, data: &[u8], points: &mut Vec<u32>) {
-        let mut offset = 0;
-        while offset < data.len() {
-            match self.character(data, offset) {
-                Ok((ch, size)) => {
-                    points.push(u32::from(ch));
-                    offset += size;
-                }
-                Err(_) => {
-                    points.push(0xdc00 + u32::from(data[offset]));
-                    offset += 1;
-                }
-            }
-        }
-    }
 }
 
 #[inline]

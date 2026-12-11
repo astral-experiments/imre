@@ -142,7 +142,6 @@ impl Checker<'_> {
             }
         }
         let source = &args.values[args.order[0]];
-        // A Python error handler can return lone surrogates, which need the boxed str layout.
         if !quote {
             let policy = &args.values[args.order[2]];
             let scalar_result = match &policy.kind {
@@ -150,7 +149,7 @@ impl Checker<'_> {
                 _ => policy.ty == Type::None,
             };
             if !scalar_result {
-                return Err(self.scoped_builtin_error("urllib.parse.unquote", call));
+                return Err(self.unsupported_builtin("urllib.parse.unquote", call));
             }
         }
         if !quote && call.arguments.len() == 1 && source.ty != Type::Bytes {

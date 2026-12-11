@@ -86,20 +86,6 @@ pub struct NativeToolchain {
     bundle: Option<PathBuf>,
 }
 
-/// The installed provider archive can also be linked by the native system toolchain.
-pub fn provider_archive(optimization: &OsStr, sanitize: bool) -> Option<PathBuf> {
-    let mut root = super::installation_file("imre-toolchain")
-        .ok()?
-        .join("lib/imre-stdlib");
-    if sanitize {
-        root.push("asan");
-    }
-    let path = root
-        .join(format!("O{}", optimization.to_str()?))
-        .join("providers.a");
-    path.is_file().then_some(path)
-}
-
 impl NativeToolchain {
     pub fn bundled() -> Option<Self> {
         if !cfg!(target_os = "linux") {
@@ -222,51 +208,6 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     file.write_all(bytes)?;
     file.persist(path)?;
     Ok(())
-}
-
-/// Locate the compiler's source resource independently of Cargo and executable caches.
-#[cfg(unix)]
-pub(super) fn stdlib_archive_path() -> Result<PathBuf, String> {
-    // SAFETY: geteuid takes no arguments and has no failure mode.
-    let uid = unsafe { libc::geteuid() };
-    let digest = blake3::hash(super::packaged_stdlib_zip()).to_hex();
-    Ok(std::path::absolute(env::temp_dir())
-        .map_err(|e| e.to_string())?
-        .join(format!("imre-stdlib-{uid}-{digest}"))
-        .join("imre-stdlib.zip"))
-}
-
-/// Publish the exact embedded bytes into a private directory; races publish identical data.
-#[cfg(unix)]
-pub(super) fn prepare_stdlib_archive(path: &Path) -> io::Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-    let parent = path
-        .parent()
-        .expect("stdlib archive has a parent directory");
-    match fs::DirBuilder::new().mode(0o700).create(parent) {
-        Ok(()) => {}
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(err) => return Err(err),
-    }
-    let metadata = parent.symlink_metadata()?;
-    if !metadata.is_dir()
-        || metadata.mode() & 0o077 != 0
-        // SAFETY: geteuid takes no arguments and has no failure mode.
-        || metadata.uid() != unsafe { libc::geteuid() }
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "unsafe stdlib resource directory",
-        ));
-    }
-    if path
-        .symlink_metadata()
-        .is_ok_and(|m| m.is_file() && m.len() == super::packaged_stdlib_zip().len() as u64)
-        && fs::read(path)? == super::packaged_stdlib_zip()
-    {
-        return Ok(());
-    }
-    atomic_write(path, super::packaged_stdlib_zip())
 }
 
 /// An action index points to a verified object. Publishing the bytes first
@@ -525,7 +466,7 @@ impl Cache {
             .command
             .as_ref()
             .map(|command| blake3::hash(command.source.as_bytes()).to_hex().to_string());
-        let file = if command_hash.is_none() && options.module_entry.is_none() {
+        let file = if command_hash.is_none() {
             Some(entry.canonicalize().ok()?)
         } else {
             None
@@ -534,7 +475,7 @@ impl Cache {
         // IR can share an object across invocations using the same native tools.
         // Pre-policy objects and executables may contain registered code.
         let object_inputs = serde_json::to_vec(&(
-            2,
+            3,
             (env::consts::ARCH, env::consts::OS),
             opt.to_str()?,
             path.to_str()?,
@@ -578,34 +519,15 @@ impl Cache {
             crate::cli::Relro::Partial => 1,
             crate::cli::Relro::Off => 2,
         };
-        // An unreadable or incomplete index can select local provider bodies without
-        // placing the archive in the linker's dependency file. Its identity still
-        // determines whether this executable can be reused.
-        let provider_archive = match &options.bundled_provider_archive {
-            Some(path) => Some(Stamp::read(path)?),
-            None => None,
-        };
         let link_inputs = serde_json::to_vec(&(
-            7,
-            provider_archive,
+            8,
             module_objects,
             (
                 file,
                 command_hash,
-                &options.module_entry,
-                options.path_entry,
                 options.python_startup(),
-                (
-                    &options.extension_paths,
-                    &options.pythonpath,
-                    &options.application_roots,
-                ),
-                (&options.include_modules, &options.launcher_arguments),
-                &options.python_archive_indices,
+                &options.extension_paths,
                 (&options.stdlib_dir, &options.site_dirs),
-                (&options.user_site_pth, &options.venv_site_pth),
-                (options.sitecustomize, options.stdlib_sitecustomize),
-                (&options.stdlib_fallback, &options.installed_stdlib_archive),
             ),
             env::current_dir().ok()?.join(entry).into_os_string(),
             module_root,
@@ -684,7 +606,6 @@ impl Cache {
         file: &Path,
         materialized_output: &Path,
         extension_archives: &[PathBuf],
-        bundled_provider_archive: Option<&Path>,
     ) -> Option<()> {
         // A wheel symlink's physical target need not have an archive suffix.
         if extension_archives
@@ -739,11 +660,9 @@ impl Cache {
                 };
                 let cwd_symlink = p.parent() == Some(cwd.as_path()) && p.is_symlink();
                 // Ordinary archives explicitly selected by the compiler have known identities.
-                let is_provider = (bundled_provider_archive == Some(p.as_path())
-                    || extension_archives.contains(&p))
-                    && ordinary_archive(&resolved);
+                let is_extension = extension_archives.contains(&p) && ordinary_archive(&resolved);
                 if resolved != self.runtime
-                    && !is_provider
+                    && !is_extension
                     && !(supported(&resolved) && (supported(&p) || cwd_symlink))
                 {
                     return None;

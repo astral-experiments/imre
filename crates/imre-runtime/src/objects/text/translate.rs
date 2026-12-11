@@ -133,50 +133,6 @@ pub(crate) fn borrowed_text<'a, E: From<Error>>(
     })
 }
 
-/// Preserve the observable order of subscriptions to a Python translation table.
-pub(crate) fn text<T: AsRef<str>, E: From<Error>>(
-    source: &str,
-    mut lookup: impl FnMut(char) -> std::result::Result<Piece<T>, E>,
-) -> std::result::Result<Str, E> {
-    let mut fast = source.is_ascii();
-    let mut ascii = [None; 128];
-    let mut deleting = false;
-    let output = Str::try_with_capacity(source.len()).map_err(|_| Error::memory_error())?;
-    write_translation(source, output, |ch| {
-        if fast {
-            // CPython caches one-byte ASCII replacements and deletions. A longer
-            // replacement switches paths and queries this ordinal again.
-            const DELETE: u8 = 128;
-            let slot = &mut ascii[ch as usize];
-            if slot.is_none() {
-                *slot = match lookup(ch)? {
-                    Piece::Delete => Some(DELETE),
-                    Piece::Character(c) if c.is_ascii() => Some(c as u8),
-                    Piece::Text(s) if s.as_ref().len() == 1 => Some(s.as_ref().as_bytes()[0]),
-                    _ => None,
-                };
-            }
-            if let Some(byte) = *slot {
-                return Ok(if byte == DELETE {
-                    Piece::Delete
-                } else {
-                    Piece::Character(char::from(byte))
-                });
-            }
-            fast = false;
-        }
-
-        let mut piece = lookup(ch)?;
-        if deleting && !matches!(piece, Piece::Delete) {
-            // The lookup that ends a run of deletions only probes the next
-            // character. Subscribing again is observable on a Python table.
-            piece = lookup(ch)?;
-        }
-        deleting = matches!(piece, Piece::Delete);
-        Ok(piece)
-    })
-}
-
 /// Append each replacement while keeping output growth fallible.
 fn write_translation<T: AsRef<str>, E: From<Error>>(
     source: &str,

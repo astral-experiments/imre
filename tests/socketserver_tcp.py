@@ -1,7 +1,6 @@
-"""Compare typed and boxed TCPServer programs with real CPython sockets."""
+"""Compare typed TCPServer programs with real CPython sockets."""
 import argparse
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -9,27 +8,6 @@ import tempfile
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures/socketserver"
 REJECT = {
-    "registered_factory_unknown_keyword": (
-        "from socketserver import TCPServer\n"
-        "calls = bytearray()\n"
-        "def handler(request, address, server): calls.append(1)\n"
-        'TCPServer(("127.0.0.1", 0), handler, bind_and_activate=False, extra=True)\n',
-        "unknown-argument",
-    ),
-    "runtime_server_keeps_argument_checks": (
-        "from socketserver import ThreadingTCPServer\n"
-        "def identity(value: int) -> int: return value\n"
-        "class Derived(ThreadingTCPServer): pass\n"
-        "identity('wrong')\n",
-        "runtime_server_keeps_argument_checks.py:4:10: Imre: expected int, got str",
-    ),
-    "runtime_server_value_keeps_argument_checks": (
-        "from socketserver import ThreadingTCPServer\n"
-        "def identity(value: int) -> int: return value\n"
-        "print(ThreadingTCPServer)\n"
-        "identity('wrong')\n",
-        "expected int, got str",
-    ),
     "timed_listener_subclass": (
         "from socketserver import TCPServer, BaseRequestHandler\n"
         "class Timed(TCPServer):\n"
@@ -128,8 +106,6 @@ def main():
     args = parser.parse_args()
     compiler = args.compiler.resolve()
     oracles = {source: observe([args.python, "-E", source]) for source in sorted(FIXTURES.glob("*.py"))}
-    threaded = FIXTURES.parent / "boxed_threading_tcp_server.py"
-    threaded_output = observe([args.python, "-E", threaded])
     with tempfile.TemporaryDirectory(prefix="imre-socketserver-") as tmp:
         root = Path(tmp)
         for name, (source, message) in REJECT.items():
@@ -144,27 +120,13 @@ def main():
         failure.write_text(CHECKED_ERROR)
         check_handler_error([args.python, "-E", failure], failure)
 
-        for fixture in (threaded, FIXTURES.parent / "boxed_socketserver_source.py"):
-            shutil.copyfile(fixture, root / fixture.name)
-        imported = root / "import_servers.py"
-        imported.write_text(
-            "import boxed_threading_tcp_server\n"
-            "from boxed_socketserver_source import current\n"
-            "current()\n"
-        )
-        imported_output = observe([args.python, "-E", imported])
-
         def build(source, level):
             binary = root / source.stem
             subprocess.run([compiler, "build", source, "--no-cache", "--runtime", args.runtime.resolve(),
                             "--clang", args.clang, "--opt-level", level, "-o", binary], check=True, timeout=180)
             return binary
 
-        threaded_entry = root / "threaded_server.py"
-        threaded_entry.write_text("import boxed_threading_tcp_server\n")
         for level in args.opt_levels:
-            assert observe([build(imported, level)]) == imported_output
-            assert observe([build(threaded_entry, level)]) == threaded_output
             check_handler_error([build(failure, level)], failure)
             timed_binary = build(timed, level)
             assert observe([timed_binary]) == b"socketserver listener timeout only supports None\n"

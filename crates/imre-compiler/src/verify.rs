@@ -50,9 +50,17 @@ pub(crate) fn module(module: &Module) -> Result<(), String> {
         let result = (|| {
             // Shape accessors assume valid identities. Check expression and
             // embedded metadata types before inspecting any operand's shape.
-            expressions(&function.body, |value| verifier.expression_types(value))?;
+            expressions(&function.body, |value, parent| {
+                if matches!(value.kind, ExprKind::Builtin(Builtin::ListSpread, _)) {
+                    require(
+                        parent.is_some_and(|p| matches!(p.kind, ExprKind::List(_))),
+                        "list spread requires an enclosing list display",
+                    )?;
+                }
+                verifier.expression_types(value)
+            })?;
             verifier.block(&function.body)?;
-            expressions(&function.body, |value| verifier.expression(value))
+            expressions(&function.body, |value, _| verifier.expression(value))
         })();
         result.map_err(|error| {
             let name = if index == module.functions.len() {
@@ -64,153 +72,6 @@ pub(crate) fn module(module: &Module) -> Result<(), String> {
         })?;
     }
     Ok(())
-}
-
-/// Registered frames resolve slots by their original Python names and can carry either a
-/// checked native scalar or a Python handle as a display operand. They have no native
-/// container layout table. Validate this handoff before the emitter indexes its operands.
-pub(crate) fn registered(frame: crate::frontend::RegisteredRegion<'_>) -> Result<(), String> {
-    use std::collections::BTreeMap;
-
-    const LOCAL: &str = "invalid registered frame slot or missing Python name";
-    const ENTERED: &str = "context binding needs a private entered-value slot";
-    const PULL: &str = "registered pull needs distinct private cursor, item and readiness slots";
-    let mut required = BTreeMap::new();
-    let local = |slot: usize, required: &mut BTreeMap<_, _>| {
-        if !frame.local_names.contains_key(&slot) {
-            required.entry(slot).or_insert(LOCAL);
-        }
-        require(slot < frame.locals.len(), LOCAL)
-    };
-    // A formal can remain allocated after its last use disappears. It needs a valid local
-    // index, but only an actual read or store requires a named or private frame slot.
-    for &slot in frame.params {
-        require(slot < frame.locals.len(), LOCAL)?;
-    }
-    for &slot in frame.local_names.keys() {
-        local(slot, &mut required)?;
-    }
-    let mut result = Ok(());
-    let layout = frame.frame_layout(|node, parent, positions| {
-        result = match node {
-            ir::Node::Statement(Statement::Assign(slot, _)) => local(*slot, &mut required),
-            ir::Node::Statement(Statement::With {
-                binding: Some(binding),
-                ..
-            }) => {
-                required.entry(binding.entered).or_insert(ENTERED);
-                require(frame.locals.get(binding.entered) == Some(&Type::PythonObject), ENTERED)
-            }
-            ir::Node::Statement(Statement::ContainerFor(input)) => {
-                let [iterator, item] = input.slots;
-                for slot in input.slots { required.entry(slot).or_insert(PULL); }
-                local(input.target, &mut required).and_then(|()| require(
-                    iterator != item
-                    && frame.locals.get(iterator) == Some(&Type::PythonObject)
-                    && frame.locals.get(item) == Some(&Type::PythonObject), PULL))
-            }
-            ir::Node::Statement(Statement::IterNext {
-                kind: kind @ (ir::IterNextKind::Generic | ir::IterNextKind::Pair(_) | ir::IterNextKind::Async(_)),
-                iterator,
-                key,
-                ready,
-                value,
-            }) => {
-                for slot in [Some(*iterator), Some(*key), Some(*ready), *value].into_iter().flatten() {
-                    required.entry(slot).or_insert(PULL);
-                }
-                require(
-                    (matches!(kind, ir::IterNextKind::Pair(_)) == value.is_some()) && value.is_none_or(|slot| {
-                        slot != *iterator && slot != *key && slot != *ready
-                            && frame.locals.get(slot) == Some(&Type::PythonObject)
-                    }) && iterator != key && key != ready && iterator != ready
-                        && frame.locals.get(*iterator) == Some(&Type::PythonObject)
-                        && frame.locals.get(*key) == Some(&Type::PythonObject)
-                        && frame.locals.get(*ready) == Some(&Type::Bool),
-                    PULL,
-                )
-            }
-            ir::Node::Expression(value) => match &value.kind {
-                ExprKind::Local(slot) => local(*slot, &mut required),
-                ExprKind::List(_) => require(
-                    matches!(value.ty, Type::PythonObject | Type::ListInt | Type::List(_)),
-                    "invalid checked list type",
-                ),
-                ExprKind::Tuple(_) => require(
-                    matches!(value.ty, Type::PythonObject | Type::Tuple(_)),
-                    "invalid checked tuple type",
-                ),
-                ExprKind::Set { element, values } => require(
-                    match value.ty {
-                        Type::PythonObject => *element == Type::PythonObject,
-                        Type::Set(_) => {
-                            *element != Type::PythonObject
-                                && values.iter().all(|item| {
-                                    matches!(
-                                        item.kind,
-                                        ExprKind::Builtin(Builtin::RegisteredSpread, _)
-                                    ) || item.ty == *element
-                                })
-                        }
-                        _ => false,
-                    },
-                    "inconsistent checked set element type",
-                ),
-                ExprKind::Builtin(Builtin::RegisteredAssertionFailure { .. }, args) => require(
-                    value.ty == Type::None && args.len() <= 1,
-                    "registered assertion failure takes at most one message",
-                ),
-                ExprKind::Invoke { .. } => require(
-                    frame.is_registered_invoke(positions, value),
-                    "registered invocation needs a Python callable, call position and matching argument layout",
-                ),
-                ExprKind::Builtin(Builtin::RegisteredLocation(..), args) => match args.as_slice() {
-                    [inner] => same(value.ty, inner.ty),
-                    _ => Err("registered location needs one operand".into()),
-                },
-                ExprKind::Builtin(Builtin::RegisteredSpread, args) => {
-                    let collection = parent.is_some_and(|parent| match &parent.kind {
-                        ExprKind::List(_) | ExprKind::Tuple(_) | ExprKind::Set { .. } => true,
-                        ExprKind::Builtin(Builtin::Append | Builtin::SetAdd, args) => {
-                            matches!(args.as_slice(), [out, item] if out.ty == Type::PythonObject && std::ptr::eq(item, value))
-                        }
-                        _ => false,
-                    });
-                    require(
-                        collection && matches!(args.as_slice(), [input] if value.ty == Type::PythonObject
-                            || value.ty == input.ty && matches!(value.ty, Type::ListInt | Type::List(_))),
-                        "registered spread needs one operand in a Python collection",
-                    )
-                }
-                ExprKind::Builtin(op, args) if let Some((_, scoped, _, written)) = op.generator_site(args) => {
-                    ir::generator_operands(scoped, written)
-                        .map(|_| ())
-                        .map_err(str::to_owned)
-                }
-                ExprKind::Builtin(op, args) => op
-                    .iteration_operands(args)
-                    .transpose()
-                    .map(|_| ())
-                    .map_err(str::to_owned),
-                _ => Ok(()),
-            },
-            _ => Ok(()),
-        };
-        result.is_ok()
-    });
-    result?;
-    let layout = layout.ok_or("registered fixed sites disagree with the physical body")?;
-    // Declarations may follow reads. Unused allocated slots can survive an IR replacement.
-    for (slot, error) in required {
-        require(layout.index(&slot).is_some(), error)?;
-    }
-    require(
-        layout.slots().iter().all(|slot| {
-            frame.frame_slots.index(slot).is_some()
-                && frame.frame_slots.cursor(slot) == layout.cursor(slot)
-        }),
-        "registered frame storage disagrees with its scoped operations",
-    )
 }
 
 fn require(condition: bool, message: &str) -> Result<(), String> {
@@ -231,13 +92,14 @@ fn same(actual: Type, expected: Type) -> Result<(), String> {
 
 fn expressions(
     body: &[Statement],
-    mut visit: impl FnMut(&Expr) -> Result<(), String>,
+    mut visit: impl FnMut(&Expr, Option<&Expr>) -> Result<(), String>,
 ) -> Result<(), String> {
     let mut result = Ok(());
-    ir::walk_expressions(body, &mut |value| {
-        if result.is_ok() {
-            result = visit(value);
+    ir::all_nodes(body, &mut |node, parent| {
+        if let ir::Node::Expression(value) = node {
+            result = visit(value, parent);
         }
+        result.is_ok()
     });
     result
 }
@@ -357,13 +219,6 @@ impl Verifier<'_> {
             Statement::Assign(slot, value) => same(value.ty, self.local(*slot)?),
             Statement::Move(target, source) => same(self.local(*source)?, self.local(*target)?),
             Statement::Clear(slot) => self.local(*slot).map(|_| ()),
-            Statement::With { binding, body, .. } => {
-                if let Some(binding) = binding {
-                    same(self.local(binding.entered)?, Type::PythonObject)?;
-                    self.block(&binding.body)?;
-                }
-                self.block(body)
-            }
             Statement::Scope { body, clear } => {
                 self.slots(clear)?;
                 self.block(body)
@@ -375,44 +230,21 @@ impl Verifier<'_> {
                 self.item(receiver.ty, index.ty).map(|_| ())
             }
             Statement::SetField(receiver, field, value) => {
-                self.field(receiver.ty, field.slot(), value.ty)
+                self.field(receiver.ty, *field, value.ty)
             }
             Statement::AugmentField(receiver, field, _, _) => {
                 let Type::Class(class) = receiver.ty else {
                     return Err("augmented field assignment needs a class receiver".into());
                 };
                 require(
-                    field.slot() < self.module.class_fields[class].len(),
+                    *field < self.module.class_fields[class].len(),
                     "invalid augmented field index",
                 )
-            }
-            Statement::Match(_, cases) => {
-                for case in cases {
-                    if case.captures.len() != case.pattern.names.len() {
-                        return Err("match capture names and slots have different lengths".into());
-                    }
-                    self.slots(&case.captures)?;
-                    if let Some(guard) = &case.guard {
-                        same(guard.ty, Type::Bool)?;
-                    }
-                    self.block(&case.body)?;
-                }
-                Ok(())
             }
             Statement::If(test, yes, no) | Statement::While(test, yes, no) => {
                 same(test.ty, Type::Bool)?;
                 self.block(yes)?;
                 self.block(no)
-            }
-            Statement::ContainerFor(input) => {
-                self.expression(&input.iterable)?;
-                same(self.local(input.slots[0])?, input.iterable.ty)?;
-                self.local(input.target)?;
-                same(self.local(input.slots[1])?, Type::Int)?;
-                self.slots(&input.slots)?;
-                self.expression(&input.item)?;
-                same(self.local(input.target)?, input.item.ty)?;
-                self.block(&input.body)
             }
             Statement::For {
                 target,
@@ -450,9 +282,6 @@ impl Verifier<'_> {
                     crate::ir::IterNextKind::CodePoint | crate::ir::IterNextKind::Utf8Byte => {
                         Some(Type::Int)
                     }
-                    crate::ir::IterNextKind::Async(_) | crate::ir::IterNextKind::Pair(_) => {
-                        return Err("Python cursor requires a registered frame".into());
-                    }
                     crate::ir::IterNextKind::Generic => None,
                 };
                 if let Some(ty) = item_type {
@@ -481,14 +310,6 @@ impl Verifier<'_> {
                 finalbody,
             } => {
                 self.block(body)?;
-                let subgroup = |h: &crate::ir::ExceptHandler| {
-                    matches!(h.matcher, crate::ir::ExceptionMatcher::Subgroup(..))
-                };
-                if let Some(first) = handlers.first()
-                    && handlers.iter().any(|h| subgroup(h) != subgroup(first))
-                {
-                    return Err("cannot mix whole-exception and subgroup handlers".into());
-                }
                 for handler in handlers {
                     if let Some(slot) = handler.name {
                         self.local(slot)?;
@@ -515,9 +336,8 @@ impl Verifier<'_> {
             }
             Statement::Raise(None)
             | Statement::Expr(_)
-            | Statement::Position(..)
-            | Statement::Break(_)
-            | Statement::Continue(_)
+            | Statement::Break
+            | Statement::Continue
             | Statement::Exhaust => Ok(()),
         }
     }
@@ -525,7 +345,7 @@ impl Verifier<'_> {
     fn expression_types(&self, value: &Expr) -> Result<(), String> {
         self.ty(value.ty)?;
         match &value.kind {
-            ExprKind::Builtin(Builtin::Unrepresented | Builtin::UnrepresentedCall, _) => {
+            ExprKind::Builtin(Builtin::Unrepresented, _) => {
                 Err("unrepresented source operand in executable IR".into())
             }
             ExprKind::Set { element, .. } => self.ty(*element),
@@ -605,7 +425,7 @@ impl Verifier<'_> {
                     .element(value.ty)
                     .ok_or("list expression has non-list type")?;
                 for value in values {
-                    if let ExprKind::Builtin(Builtin::RegisteredSpread, operands) = &value.kind {
+                    if let ExprKind::Builtin(Builtin::ListSpread, operands) = &value.kind {
                         let [input] = operands.as_slice() else {
                             return Err("list spread requires one operand".into());
                         };
@@ -622,7 +442,6 @@ impl Verifier<'_> {
                 }
                 Ok(())
             }
-            ExprKind::Dict(_) if value.ty == Type::PythonObject => Ok(()),
             ExprKind::Dict(entries) => {
                 let (key, item) = types
                     .mapping(value.ty)
@@ -676,9 +495,7 @@ impl Verifier<'_> {
                 "unwrap result does not match optional payload",
             ),
             ExprKind::Compare(values, ops) => {
-                if value.ty != Type::PythonObject {
-                    same(value.ty, Type::Bool)?;
-                }
+                same(value.ty, Type::Bool)?;
                 require(
                     !ops.is_empty() && values.len() == ops.len() + 1,
                     "comparison operand/operator count mismatch",
@@ -697,7 +514,6 @@ impl Verifier<'_> {
                 same(yes.ty, value.ty)?;
                 same(no.ty, value.ty)
             }
-            ExprKind::Unary(_, _) if value.ty == Type::PythonObject => Ok(()),
             ExprKind::Unary(UnaryOp::Not, _) => same(value.ty, Type::Bool),
             ExprKind::Unary(_, operand) => same(value.ty, operand.ty),
             ExprKind::Call(id, args) => {
@@ -740,10 +556,6 @@ impl Verifier<'_> {
                 same(native_result, callee.returns)
             }
             ExprKind::Invoke { callable, args } => {
-                require(
-                    args.site.python().is_none(),
-                    "fixed invocation cannot use a Python call site",
-                )?;
                 let (params, returns) = types
                     .signature(callable.ty)
                     .ok_or("indirect call needs a callable")?;
@@ -776,19 +588,6 @@ impl Verifier<'_> {
             ExprKind::Field(receiver, field) => self.field(receiver.ty, *field, value.ty),
             ExprKind::Builtin(operation, args) => {
                 match operation {
-                    Builtin::GeneratorInput { slots, .. } => {
-                        let [outer, parts] = args.as_slice() else {
-                            return Err(
-                                "generator input needs its outer and native collection".into()
-                            );
-                        };
-                        require(
-                            slots.start < slots.end && slots.end <= self.function.locals.len(),
-                            "invalid generator slots",
-                        )?;
-                        same(self.local(slots.start)?, outer.ty)?;
-                        same(value.ty, parts.ty)?;
-                    }
                     Builtin::StaticFunction(function) => {
                         let [entry] = args.as_slice() else {
                             return Err("static function needs one callable".into());
@@ -798,6 +597,20 @@ impl Verifier<'_> {
                             matches!(crate::callables::singleton_entry(entry).kind,
                                 ExprKind::Callable { function: target, receiver: None } if target == *function),
                             "static function does not own its declared entry",
+                        )?;
+                    }
+                    Builtin::StringFormat(labels) => {
+                        let Some((template, fields)) = args.split_first() else {
+                            return Err("str.format needs a template".into());
+                        };
+                        same(value.ty, Type::Str)?;
+                        same(template.ty, Type::Str)?;
+                        require(
+                            labels.len() == fields.len()
+                                && fields
+                                    .iter()
+                                    .all(|field| matches!(field.ty, Type::Str | Type::Int)),
+                            "str.format needs one str or int per field label",
                         )?;
                     }
                     Builtin::RecordFromFields => {
@@ -892,7 +705,6 @@ mod tests {
             class_fields: Vec::new(),
             class_metadata: Vec::new(),
             command_flags: None,
-            builtin_module_sources: None,
             json_records: Vec::new(),
             globals: Vec::new(),
             source_frames: Vec::new(),
@@ -913,109 +725,55 @@ mod tests {
     }
 
     #[test]
-    fn registered_display_handoff_accepts_heterogeneous_operands_and_checks_frame_slots() {
-        use crate::{frontend, modules::SourceGraph};
-        let text = "out = [1, ('s', callback(arg)), *rest]\n";
-        let graph = SourceGraph::single(text).unwrap();
-        let source = frontend::RegisteredSource {
-            python_optimization: 0,
-            operand_types: None,
-            template_fields: None,
-            generators: None,
-            lambdas: None,
-            text,
-            private_names: None,
-            replacements: &Default::default(),
-            method_imports: &Default::default(),
-        };
-        let operations = Default::default();
-        let body = &graph.modules[graph.entry].parsed.syntax().body;
-        for scope in [
-            frontend::RegisteredScope::Module,
-            frontend::RegisteredScope::Function { is_async: false },
-        ] {
-            let mut frame =
-                frontend::RegisteredFunction::from_suite(body, scope, source, &operations, true)
-                    .unwrap();
-            registered(frame.region()).unwrap();
-            let slot = frame.function.locals.len();
-            frame.function.locals.push(Type::PythonObject);
-            frame
-                .function
-                .body
-                .push(Statement::Expr(Expr::local(slot, Type::PythonObject)));
-            frame.function.body.push(Statement::Scope {
-                body: Vec::new(),
-                clear: vec![slot],
-            });
-            frame.frame_slots = frame.region().frame_layout(|_, _, _| true).unwrap();
-            registered(frame.region()).unwrap();
-            frame.function.body.pop(); // A read still requires a declaration for its allocated slot.
-            assert!(registered(frame.region()).is_err());
-            frame.function.body.pop();
-            registered(frame.region()).unwrap();
-            frame.local_names.clear();
-            assert!(
-                registered(frame.region())
-                    .unwrap_err()
-                    .contains("frame slot")
-            );
-        }
-    }
+    fn rejects_inference_markers_in_storage_and_executable_operations() {
+        let mut module = empty();
+        module.entry.locals.push(Type::Unrepresented);
+        reject(&module, "unrepresented value");
+        module.entry.locals.clear();
 
-    #[test]
-    fn registered_namespace_checks_the_optional_parent_before_emission() {
-        let mut frame = crate::frontend::RegisteredFunction {
-            inputs: Default::default(),
-            frame_slots: Default::default(),
-            placed_from: 0,
-            fixed_sites: Box::default(),
-            fixed_attributes: None,
-            function: empty().entry,
-            local_names: Default::default(),
-        };
-        for count in 0..=2 {
-            let parent = Expr::none();
-            frame.function.body = vec![Statement::Expr(Expr {
-                ty: Type::PythonObject,
-                kind: ExprKind::Builtin(
-                    Builtin::RegisteredNamespace(Vec::new()),
-                    vec![parent; count],
-                ),
-            })];
-            if count < 2 {
-                registered(frame.region()).unwrap();
-            } else {
-                assert_eq!(
-                    registered(frame.region()).unwrap_err(),
-                    "registered namespace takes at most one parent"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn registered_display_handoff_rejects_a_misplaced_or_malformed_spread() {
-        let mut frame = crate::frontend::RegisteredFunction {
-            inputs: Default::default(),
-            frame_slots: Default::default(),
-            placed_from: 0,
-            fixed_sites: Box::default(),
-            fixed_attributes: None,
-            function: empty().entry,
-            local_names: Default::default(),
-        };
-        let spread = |args| Expr {
-            ty: Type::PythonObject,
-            kind: ExprKind::Builtin(Builtin::RegisteredSpread, args),
-        };
-        frame.function.body = vec![Statement::Expr(spread(vec![Expr::integer(42)]))];
-        assert!(registered(frame.region()).unwrap_err().contains("spread"));
-        frame.function.body = vec![Statement::Expr(Expr {
-            ty: Type::PythonObject,
-            kind: ExprKind::Tuple(vec![Expr::integer(42), spread(vec![])]),
+        module.entry.body = vec![Statement::Expr(Expr {
+            ty: Type::None,
+            kind: ExprKind::Builtin(Builtin::Unrepresented, vec![]),
         })];
-        assert!(registered(frame.region()).unwrap_err().contains("spread"));
+        reject(&module, "unrepresented source operand");
+    }
+
+    #[test]
+    fn list_spread_requires_a_display_and_an_operand() {
+        let mut module = empty();
+        let spread = Expr {
+            ty: Type::ListInt,
+            kind: ExprKind::Builtin(Builtin::ListSpread, vec![]),
+        };
+        module.entry.body = vec![Statement::Expr(spread.clone())];
+        reject(&module, "enclosing list display");
+        module.entry.body = vec![Statement::Expr(Expr {
+            ty: Type::ListInt,
+            kind: ExprKind::List(vec![spread]),
+        })];
+        reject(&module, "list spread requires one operand");
+    }
+
+    #[test]
+    fn checks_format_field_labels_and_types_before_emission() {
+        let mut module = empty();
+        let format = |fields: Vec<Expr>| {
+            let mut args = vec![Expr {
+                ty: Type::Str,
+                kind: ExprKind::Str("{item}".into()),
+            }];
+            args.extend(fields);
+            Statement::Expr(Expr {
+                ty: Type::Str,
+                kind: ExprKind::Builtin(Builtin::StringFormat(vec!["item".into()]), args),
+            })
+        };
+        module.entry.body = vec![format(vec![Expr::integer(1)])];
+        super::module(&module).unwrap();
+        for invalid in [vec![], vec![Expr::none()]] {
+            module.entry.body = vec![format(invalid)];
+            reject(&module, "str.format needs one str or int");
+        }
     }
 
     #[test]
@@ -1123,21 +881,6 @@ mod tests {
         };
         module.entry.body = vec![invoke(CallArgs::positional(vec![Expr::integer(1)]))];
         super::module(&module).unwrap();
-        let mut frame_args = CallArgs::positional(vec![Expr::integer(1)]);
-        frame_args.site = ir::CallSite::Python(
-            ir::RegisteredCall::new(
-                ruff_text_size::TextRange::new(0.into(), 4.into()),
-                ir::RegisteredCallTarget::Callable {
-                    end: 1.into(),
-                    suspended_name: None,
-                    direct_eval: false,
-                },
-                ir::RegisteredArguments::Positional,
-            )
-            .invoke_site(),
-        );
-        module.entry.body = vec![invoke(frame_args)];
-        reject(&module, "fixed invocation cannot use a Python call site");
         module.entry.body = vec![invoke(CallArgs::positional(Vec::new()))];
         reject(&module, "argument count");
         module.functions[0].locals[0] = Type::Float;
@@ -1242,7 +985,7 @@ class Item:
         let empty = literal(vec![]);
         let spread = literal(vec![Expr {
             ty: floats,
-            kind: ExprKind::Builtin(Builtin::RegisteredSpread, vec![unknown.clone()]),
+            kind: ExprKind::Builtin(Builtin::ListSpread, vec![unknown.clone()]),
         }]);
         let nonempty = literal(vec![Expr::local(1, Type::Float)]);
         let exposed = Expr {

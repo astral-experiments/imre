@@ -66,7 +66,7 @@ impl Checker<'_> {
     /// arbitrary bases and executable class statements must not be silently elided.
     pub(super) fn define_local_class(&mut self, node: &ast::StmtClassDef) -> Result<(), String> {
         if crate::classes::defines_pickle_reducer(node) {
-            return Err(self.object_runtime_export("pickle reducers", node));
+            return Err(self.unsupported_builtin("pickle reducers", node));
         }
         for base in node.arguments.iter().flat_map(|args| &args.args) {
             if self.graph.session.is_known_class(
@@ -75,15 +75,15 @@ impl Checker<'_> {
                 ty_python_semantic::types::KnownClass::Str,
             ) {
                 return Err(self
-                    .object_export_error("str subclasses", base)
-                    .classify(Kind::ScopedClassLayout));
+                    .unsupported_builtin("str subclasses", base)
+                    .classify(Kind::UnsupportedRepresentation));
             }
             if self
                 .graph
                 .session
                 .is_collections_storage_base(self.module, base)
             {
-                return Err(self.scoped_builtin_error("collections storage subclasses", base));
+                return Err(self.unsupported_builtin("collections storage subclasses", base));
             }
         }
         if let Some(base) = node
@@ -93,9 +93,9 @@ impl Checker<'_> {
             .find(|base| {
                 matches!(
                     self.resolve(base),
-                    Some(crate::modules::Binding::Intrinsic(
-                        Intrinsic::ObjectRuntimeExport("contextlib.ContextDecorator")
-                    ))
+                    Some(crate::modules::Binding::Intrinsic(Intrinsic::Named(
+                        "contextlib.ContextDecorator"
+                    )))
                 ) && self.graph.session.is_stdlib_class(
                     self.module,
                     base,
@@ -104,22 +104,21 @@ impl Checker<'_> {
                 )
             })
         {
-            return Err(self.object_runtime_export("contextlib.ContextDecorator", base));
+            return Err(self.unsupported_builtin("contextlib.ContextDecorator", base));
         }
         if node.type_params.is_some() {
-            self.graph.needs_object_runtime.set(true);
             return Err(error(
                 self.source,
                 node,
-                "class type parameters require the object runtime",
+                "generic classes need a concrete specialization. Declare a class with concrete field types",
             ));
         }
         let name = node.name.as_str();
         for decorator in &node.decorator_list {
-            if let Some(crate::modules::Binding::Intrinsic(Intrinsic::ObjectRuntimeExport(name))) =
+            if let Some(crate::modules::Binding::Intrinsic(Intrinsic::Named(name))) =
                 self.resolve(&decorator.expression)
             {
-                return Err(self.object_runtime_export(name, decorator));
+                return Err(self.unsupported_builtin(name, decorator));
             }
         }
         if !self
@@ -155,17 +154,17 @@ impl Checker<'_> {
                     value
                         .as_name_expr()
                         .and_then(|name| self.names.get(name.id.as_str()))
-                        .is_some_and(|&slot| self.locals[slot] == Type::PythonObject)
+                        .is_some_and(|&slot| self.locals[slot] == Type::Unrepresented)
                         && self.graph.session.reads_parameter(self.module, value)
                 })
             {
-                let failure = failure.classify(Kind::ScopedObject);
+                let failure = failure.classify(Kind::UnsupportedRepresentation);
                 if !self.missing_operation(&failure) {
                     return Err(failure);
                 }
                 // A decorated class binds the decorator's result in this scope.
                 self.local_classes.remove(name);
-                let slot = self.declare(name, Type::PythonObject, &node.name)?;
+                let slot = self.declare(name, Type::Unrepresented, &node.name)?;
                 self.assigned_value(slot, &Expr::unrepresented());
                 return Ok(());
             }
@@ -201,22 +200,22 @@ impl Checker<'_> {
                         self.resolve(base),
                         Some(crate::modules::Binding::Intrinsic(Intrinsic::PICKLER))
                     ) {
-                        return Err(self.object_runtime_export("pickle.Pickler", base));
+                        return Err(self.unsupported_builtin("pickle.Pickler", base));
                     }
                     if let Some(crate::modules::Binding::Intrinsic(intrinsic)) = self.resolve(base)
                         && let Some(name) = intrinsic.scoped_class_base()
                     {
-                        return Err(self.scoped_builtin_error(name, base));
+                        return Err(self.unsupported_builtin(name, base));
                     }
                     if self.graph.session.is_known_class(
                         self.module,
                         base,
                         ty_python_semantic::types::KnownClass::Super,
                     ) {
-                        return Err(self.scoped_builtin_error("super subclasses", base));
+                        return Err(self.unsupported_builtin("super subclasses", base));
                     }
                     if self.graph.is_protocol_base(self.module, base) {
-                        return Err(self.object_runtime_export("typing.Protocol", base));
+                        return Err(self.unsupported_builtin("typing.Protocol", base));
                     }
                     let python_subclasses = match self.resolve(base) {
                         Some(crate::modules::Binding::Intrinsic(kind))
@@ -230,7 +229,7 @@ impl Checker<'_> {
                         _ => None,
                     };
                     if let Some(name) = python_subclasses {
-                        return Err(self.object_runtime_export(name, base));
+                        return Err(self.unsupported_builtin(name, base));
                     }
                     return Err(error(
                         self.source,

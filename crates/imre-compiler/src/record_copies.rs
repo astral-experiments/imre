@@ -74,7 +74,7 @@ fn copy(function: &Function, module: &Module) -> Option<Overrides> {
         let Statement::SetField(base, field, parameter) = statement else {
             return None;
         };
-        let field = field.slot();
+        let field = *field;
         if slot(base) != Some(init.params[0]) || field != fields.len() {
             return None;
         }

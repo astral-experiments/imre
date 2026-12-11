@@ -20,55 +20,44 @@ impl Checker<'_> {
         if let ast::Expr::UnaryOp(unary) = expression
             && unary.op == UnaryOp::Not
         {
-            return self.with_fixed_site(unary.range(), |cx| {
-                let value = cx.condition(&unary.operand)?;
-                if let Some(sites) = &mut cx.fixed_sites {
-                    sites.wrapped_operand(&unary.operand, unary.operand.range(), &value);
-                }
-                Ok(cx.expression_at(unary.range(), Expr::not(value)))
-            });
+            return {
+                let value = self.condition(&unary.operand)?;
+
+                Ok(Expr::not(value))
+            };
         }
         if let ast::Expr::If(value) = expression {
             return self.conditional_with(value, false, Self::condition);
         }
         if let ast::Expr::BoolOp(boolean) = expression {
-            return self.with_fixed_site(boolean.range(), |cx| {
+            return {
                 let and = boolean.op == ast::BoolOp::And;
                 let mut values = Vec::new();
                 let mut exits = assignments::BooleanExits::default();
                 for (index, value) in boolean.values.iter().enumerate() {
-                    let condition = cx.condition(value)?;
+                    let condition = self.condition(value)?;
                     if index + 1 < boolean.values.len() {
-                        let known = match condition.without_location().kind {
+                        let known = match condition.kind {
                             ExprKind::Bool(truth) => Some(truth),
                             _ => None,
                         };
-                        exits.operand(cx, value, and, known);
+                        exits.operand(self, value, and, known);
                     }
                     values.push(condition);
                 }
-                exits.finish(cx);
+                exits.finish(self);
                 if and && let Some(test) = guarded_string_boundary(&values) {
                     return Ok(test);
                 }
-                Ok(cx.expression_at(
-                    boolean.range(),
-                    Expr {
-                        ty: Type::Bool,
-                        kind: ExprKind::Boolean(and, values),
-                    },
-                ))
-            });
+                Ok(Expr {
+                    ty: Type::Bool,
+                    kind: ExprKind::Boolean(and, values),
+                })
+            };
         }
         // A fixed callable signature checks the arguments. The frame tests the
         // actual Python result, which can implement its own truth protocol.
-        let value = if self.registered_local_start.is_some()
-            && let Some(call) = self.registered_callback(expression)?
-        {
-            call
-        } else {
-            self.expr(expression)?
-        };
+        let value = self.expr(expression)?;
         self.test_truth_at(value, expression, site)
     }
 
@@ -105,10 +94,6 @@ impl Checker<'_> {
         at: &impl Ranged,
         site: Option<ast::ExprRef<'_>>,
     ) -> Result<Expr, String> {
-        if self.registered.is_some() {
-            // A recorded parameter type does not replace the object's live truth protocol.
-            return Ok(registered::truth(value));
-        }
         let value = Self::weak_target(value);
         if !self.needs_truth_dispatch(value.ty) {
             return Ok(self.truth_value_at(value, site));
@@ -233,7 +218,7 @@ impl Checker<'_> {
         mut expected: Option<Type>,
         class_skip: bool,
     ) -> Result<Expr, String> {
-        let fixed_context = expected.is_some_and(|ty| ty != Type::PythonObject);
+        let fixed_context = expected.is_some_and(|ty| ty != Type::Unrepresented);
         let and = boolean.op == ast::BoolOp::And;
         let (last, prefix) = boolean
             .values
@@ -305,7 +290,7 @@ impl Checker<'_> {
                             "and/or results require the same concrete type or its optional form",
                         )
                     } else {
-                        self.scoped_builtin_error("and/or result storage", first)
+                        self.unsupported_builtin("and/or result storage", first)
                     }
                 })?
             };

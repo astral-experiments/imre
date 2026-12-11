@@ -417,7 +417,7 @@ impl Emitter<'_, '_> {
         self.periodic_struct_sum(&plan, body, &view.length.operand, &index_mask, ordinary);
         self.start(&condition);
         self.check_interrupt();
-        CheckedBody::native(self).branch_condition(test, &visit, exhausted);
+        self.branch_condition(test, &visit, exhausted);
         self.start(&visit);
 
         self.block(&body[..2]);

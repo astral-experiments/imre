@@ -12,8 +12,6 @@ pub(crate) enum Side {
 pub(crate) enum Number<'a> {
     Int(&'a Int),
     Float(f64),
-    Bool(bool),
-    Other,
 }
 
 /// Both iterators are acquired left to right before entry. Values yielded or
@@ -123,13 +121,11 @@ fn as_long(value: &Int) -> Option<c_long> {
 }
 
 fn float_pair(left: Number<'_>, right: Number<'_>) -> Option<(f64, f64)> {
-    use Number::{Bool, Float, Int};
+    use Number::{Float, Int};
     match (left, right) {
         (Float(x), Float(y)) => Some((x, y)),
         (Float(x), Int(y)) => Some((x, crate::floats::int_to_float(y).ok()?)),
         (Int(x), Float(y)) => Some((crate::floats::int_to_float(x).ok()?, y)),
-        (Float(x), Bool(y)) => Some((x, f64::from(y))),
-        (Bool(x), Float(y)) => Some((f64::from(x), y)),
         _ => None,
     }
 }

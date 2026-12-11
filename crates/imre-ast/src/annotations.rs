@@ -1,4 +1,4 @@
-//! Source spelling of annotation expressions shared by native and runtime compilation.
+//! Source spelling of annotation expressions.
 use ruff_python_ast as ast;
 use ruff_python_codegen::{Generator, Mode};
 

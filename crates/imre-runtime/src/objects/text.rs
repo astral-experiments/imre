@@ -10,10 +10,9 @@ pub(crate) mod urlquote;
 pub(crate) mod urlsplit;
 pub(crate) mod zfill;
 
-pub(crate) use expandtabs::expand_tabs;
 pub(super) use lowercase::lowercase_chars;
-pub(crate) use lowercase::{Case, case_map, case_map_points, python_islower, python_istitle};
-pub(crate) use normalization::{Form, normalize_unicode};
+pub(crate) use lowercase::{Case, case_map, python_islower, python_istitle};
+pub(crate) use normalization::Form;
 
 use num_traits::{Signed, ToPrimitive};
 use std::fmt::Write;
@@ -37,19 +36,6 @@ impl<'a> UrlInput<'a> {
         match self {
             Self::Text(s) => s.as_bytes(),
             Self::Bytes(b) => b,
-        }
-    }
-
-    /// URL splitting accepts Unicode text and decodes byte components as strict ASCII.
-    pub(crate) fn decoded(self) -> Result<&'a str> {
-        match self {
-            Self::Text(s) => Ok(s),
-            Self::Bytes(b) => {
-                if let Some(i) = b.iter().position(|c| !c.is_ascii()) {
-                    return Err(super::bytes::ascii_decode_error(b, i));
-                }
-                Ok(std::str::from_utf8(b).expect("ASCII is UTF-8"))
-            }
         }
     }
 }
@@ -383,30 +369,6 @@ pub(crate) fn python_isalpha(text: &str) -> bool {
     }
     const LETTERS: &[(u32, u32)] = include!(concat!(env!("OUT_DIR"), "/unicode_alpha.rs"));
     text.chars().all(|ch| in_ranges(ch, LETTERS))
-}
-
-pub(crate) fn python_isidentifier(text: &str) -> bool {
-    const START: &[(u32, u32)] = include!(concat!(env!("OUT_DIR"), "/unicode_identifier_start.rs"));
-    const CONTINUE: &[(u32, u32)] =
-        include!(concat!(env!("OUT_DIR"), "/unicode_identifier_continue.rs"));
-    let mut chars = text.chars();
-    chars.next().is_some_and(|ch| in_ranges(ch, START)) && chars.all(|ch| in_ranges(ch, CONTINUE))
-}
-
-/// Matches CPython 3.14's printable characters using its Unicode 16 repertoire.
-pub(crate) fn python_isprintable(text: &str) -> bool {
-    use icu_properties::props::{EnumeratedProperty, GeneralCategory, GeneralCategoryGroup};
-
-    const NONPRINTABLE: GeneralCategoryGroup =
-        GeneralCategoryGroup::Other.union(GeneralCategoryGroup::Separator);
-    text.chars().all(|ch| {
-        if ch.is_ascii() {
-            (' '..='~').contains(&ch)
-        } else {
-            !NONPRINTABLE.contains(GeneralCategory::for_char(ch))
-                && !crate::integer_text::newer_printable(ch)
-        }
-    })
 }
 
 fn numeric_characters(text: &str, predicate: impl Fn(char) -> bool) -> bool {
@@ -1028,7 +990,6 @@ unsafe fn split_field(value: *const Str, separator: *const Str, field: SplitFiel
 pub(crate) enum StripChars<'a> {
     Whitespace,
     Text(&'a str),
-    Codepoints(&'a [u32]),
 }
 
 impl StripChars<'_> {
@@ -1036,7 +997,6 @@ impl StripChars<'_> {
         match self {
             Self::Whitespace => char::from_u32(point).is_some_and(python_whitespace),
             Self::Text(set) => char::from_u32(point).is_some_and(|ch| set.contains(ch)),
-            Self::Codepoints(set) => set.contains(&point),
         }
     }
 
@@ -1217,86 +1177,6 @@ pub(crate) fn search_window<'a>(
         .and_then(|i| search_start(source, Some(i)))
         .map_or(source.len(), |(b, _)| b);
     Some((source.get(begin..end)?, scalar))
-}
-
-pub(crate) fn count_text(
-    source: &str,
-    needle: &str,
-    start: Option<&Int>,
-    end: Option<&Int>,
-) -> Int {
-    Int::from_usize(
-        search_window(source, start, end).map_or(0, |(window, _)| window.matches(needle).count()),
-    )
-}
-
-/// Resolve a slice of a Python string stored as code points, preserving the original offset.
-pub(crate) fn codepoint_search_window<'a>(
-    source: &'a [u32],
-    start: Option<&Int>,
-    end: Option<&Int>,
-) -> Option<(&'a [u32], usize)> {
-    let bounds = indexed_search_bounds(source.len(), start, end)?;
-    let begin = bounds.start;
-    Some((&source[bounds], begin))
-}
-
-/// Resolve search bounds for strings whose stored elements each represent one code point.
-pub(crate) fn indexed_search_bounds(
-    length: usize,
-    start: Option<&Int>,
-    end: Option<&Int>,
-) -> Option<std::ops::Range<usize>> {
-    let end = end
-        .and_then(|n| search_offset(Some(n), || length))
-        .unwrap_or(length)
-        .min(length);
-    let start = search_offset(start, || length)?;
-    (start <= end).then_some(start..end)
-}
-
-/// Find the first or last match when either string contains surrogate code points.
-pub(crate) fn find_codepoints(
-    source: &[u32],
-    needle: &[u32],
-    start: Option<&Int>,
-    end: Option<&Int>,
-    reverse: bool,
-) -> Int {
-    let found = codepoint_search_window(source, start, end).and_then(|(window, start)| {
-        if needle.is_empty() {
-            return Some(if reverse { start + window.len() } else { start });
-        }
-        let mut windows = window.windows(needle.len());
-        let offset = if reverse {
-            windows.rposition(|part| part == needle)
-        } else {
-            windows.position(|part| part == needle)
-        }?;
-        Some(start + offset)
-    });
-    found.map_or_else(|| Int::small(-1).unwrap(), Int::from_usize)
-}
-
-/// Count non-overlapping matches when either Python string contains surrogate code points.
-pub(crate) fn count_codepoints(
-    source: &[u32],
-    needle: &[u32],
-    start: Option<&Int>,
-    end: Option<&Int>,
-) -> Int {
-    let Some((mut window, _)) = codepoint_search_window(source, start, end) else {
-        return Int::from_usize(0);
-    };
-    if needle.is_empty() {
-        return Int::from_usize(window.len() + 1);
-    }
-    let mut count = 0;
-    while let Some(index) = window.windows(needle.len()).position(|part| part == needle) {
-        count += 1;
-        window = &window[index + needle.len()..];
-    }
-    Int::from_usize(count)
 }
 
 /// Search a Python slice without converting its Unicode-scalar bounds to byte indices twice.

@@ -444,7 +444,7 @@ impl Checker<'_> {
                 Some(ValueSource::CapturedArgument(..))
             )
         {
-            return Err(self.scoped_builtin_error("a deferred partial attribute", attribute));
+            return Err(self.unsupported_builtin("a deferred partial attribute", attribute));
         }
         let name = attribute.attr.as_str();
         if let Some(base) = self.types.constructor_base(receiver.ty)
@@ -454,15 +454,13 @@ impl Checker<'_> {
                 })
             })
         {
-            return Err(
-                self.scoped_builtin_error("descriptor lookup on a class factory", attribute)
-            );
+            return Err(self.unsupported_builtin("descriptor lookup on a class factory", attribute));
         }
         let site = self.types.source_method_site(receiver.ty);
         if site.is_some_and(|(_, _, ty)| matches!(ty, None | Some(Type::BuiltinClass)))
             && typing::attribute_index(name).is_some()
         {
-            return Err(self.scoped_builtin_error("source method metadata", attribute));
+            return Err(self.unsupported_builtin("source method metadata", attribute));
         }
         if !matches!(name, "__func__" | "__self__" | "__wrapped__")
             || !matches!(receiver.ty, Type::Callable(_))
@@ -497,7 +495,7 @@ impl Checker<'_> {
                     |_| false,
                 ) {
                     return Err(
-                        self.scoped_builtin_error("the declaring classmethod function", attribute)
+                        self.unsupported_builtin("the declaring classmethod function", attribute)
                     );
                 }
                 self.classes.declarations.ids[&origin]
@@ -508,7 +506,7 @@ impl Checker<'_> {
                 .get(method.name.as_str())
                 .cloned()
             else {
-                return Err(self.scoped_builtin_error("the declaring method function", attribute));
+                return Err(self.unsupported_builtin("the declaring method function", attribute));
             };
             scope.hold(self, receiver.clone());
             self.callable_value(&signature, None, None, attribute)?

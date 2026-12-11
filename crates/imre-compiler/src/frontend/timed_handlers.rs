@@ -33,7 +33,7 @@ impl Checker<'_> {
                 self.expr(e)
                     .is_ok_and(|v| v.ty == Type::Calendar(ir::CalendarType::Zone))
             }) {
-                self.object_builtin_error("fixed-offset datetime.time", call)
+                self.unsupported_builtin("fixed-offset datetime.time", call)
             } else {
                 self.packed_calendar_error(call, 2, error)
             }

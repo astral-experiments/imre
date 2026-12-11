@@ -92,32 +92,15 @@ impl BooleanExits {
 // nested suite only copies the paths for slots whose facts actually change.
 #[derive(Clone, Default)]
 pub(super) struct Assigned {
-    pub(super) has_frame_writes: bool,
     /// Every incoming normal path has suppressed an exception from a live with suite.
     pub(super) suppressed_exit: bool,
-    alternatives: bool,
     words: rpds::HashTrieMap<usize, u64>,
     /// A value keeps its storage origin only when every incoming write agrees.
-    type_sources: rpds::HashTrieMap<SourceSlot, ValueSource>,
-}
-
-#[derive(Clone, Hash, PartialEq, Eq)]
-pub(super) enum SourceSlot {
-    Local(usize),
-    Caller(String),
+    type_sources: rpds::HashTrieMap<usize, ValueSource>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum ValueSource {
-    /// A potentially live frame namespace received a write to this named slot.
-    FrameBinding(std::rc::Rc<HashSet<(TextSize, Type)>>),
-    /// The stored value is a writable namespace acquired by a checked frame lookup.
-    FrameLocals {
-        site: TextSize,
-        caller: bool,
-    },
-    /// The selected invoke produces a live Python handle and has no alternative fixed layout.
-    PythonCall,
     Declaration(TypeDeclaration),
     /// A single unbound target stored under an exact coroutine callback annotation.
     CoroutineCallback(TypeDeclaration, usize),
@@ -170,7 +153,7 @@ impl Eq for Container {}
 impl ValueSource {
     pub(super) fn allocation(value: &Expr) -> Option<Self> {
         fn display(value: &Expr) -> Option<bool> {
-            match &value.without_location().kind {
+            match &value.kind {
                 ExprKind::List(items) | ExprKind::Set { values: items, .. } => {
                     Some(items.is_empty())
                 }
@@ -180,7 +163,7 @@ impl ValueSource {
         }
         let empty = display(value).or_else(|| {
             // A collecting loop returns a private accumulator with a single initializer.
-            let ExprKind::Scope { body, value, clear } = &value.without_location().kind else {
+            let ExprKind::Scope { body, value, clear } = &value.kind else {
                 return None;
             };
             let ExprKind::Local(result) = value.kind else {
@@ -210,7 +193,7 @@ impl ValueSource {
 
 impl Assigned {
     pub(super) fn value_source(&self, slot: usize) -> Option<ValueSource> {
-        self.type_sources.get(&SourceSlot::Local(slot)).cloned()
+        self.type_sources.get(&slot).cloned()
     }
 
     pub(super) fn set_type_source(&mut self, slot: usize, source: Option<TypeDeclaration>) {
@@ -218,32 +201,11 @@ impl Assigned {
     }
 
     pub(super) fn set_value_source(&mut self, slot: usize, source: Option<ValueSource>) {
-        let slot = SourceSlot::Local(slot);
         if let Some(source) = source {
             self.type_sources.insert_mut(slot, source);
         } else {
             self.type_sources.remove_mut(&slot);
         }
-    }
-
-    /// A second lookup can return a different frame. Only writes through the
-    /// same acquired namespace replace one another's possible value.
-    pub(super) fn write_frame_local(
-        &mut self,
-        slot: SourceSlot,
-        owner: TextSize,
-        types: impl IntoIterator<Item = Type>,
-    ) {
-        self.has_frame_writes = true;
-        let mut writes = match self.type_sources.get(&slot) {
-            Some(ValueSource::FrameBinding(writes)) => writes.clone(),
-            _ => Default::default(),
-        };
-        let possible = std::rc::Rc::make_mut(&mut writes);
-        possible.retain(|(prior, _)| *prior != owner);
-        possible.extend(types.into_iter().map(|ty| (owner, ty)));
-        self.type_sources
-            .insert_mut(slot, ValueSource::FrameBinding(writes));
     }
 
     pub(super) fn contains(&self, slot: &usize) -> bool {
@@ -261,7 +223,7 @@ impl Assigned {
     }
 
     pub(super) fn remove(&mut self, slot: &usize) {
-        self.type_sources.remove_mut(&SourceSlot::Local(*slot));
+        self.type_sources.remove_mut(slot);
         let index = slot / 64;
         if let Some(&bits) = self.words.get(&index) {
             let remaining = bits & !(1 << (slot % 64));
@@ -279,77 +241,22 @@ impl Assigned {
         }
     }
 
-    /// A storage origin must agree on every incoming path. A frame write can
-    /// affect a later read when either incoming path reaches it.
+    /// A storage origin must agree on every incoming path.
     fn merge_type_sources(&mut self, other: &Self, include_new_slots: bool) {
-        self.has_frame_writes |= other.has_frame_writes;
-        self.alternatives |= other.alternatives;
         if self.type_sources.ptr_eq(&other.type_sources) {
             return;
         }
-        self.alternatives |= self.has_frame_writes;
         for (slot, source) in &self.type_sources.clone() {
-            if let ValueSource::FrameBinding(left) = source {
-                // A shared finally also runs on interrupted paths. A possible
-                // value from only one of its incoming states cannot prove a
-                // normal caller return. Keep the slot live for its scalar guard.
-                if include_new_slots && other.type_sources.get(slot) != Some(source) {
-                    let mut agreed = left.clone();
-                    std::rc::Rc::make_mut(&mut agreed).retain(|write| matches!(
-                        other.type_sources.get(slot), Some(ValueSource::FrameBinding(right)) if right.contains(write)
-                    ));
-                    self.type_sources
-                        .insert_mut(slot.clone(), ValueSource::FrameBinding(agreed));
-                }
-            } else if (!include_new_slots
-                || matches!(slot, SourceSlot::Local(n) if other.contains(n)))
+            if (!include_new_slots || other.contains(slot))
                 && other.type_sources.get(slot) != Some(source)
             {
                 self.type_sources.remove_mut(slot);
             }
         }
-        if !include_new_slots && !other.has_frame_writes {
-            return;
-        }
-        for (slot, source) in &other.type_sources {
-            if let ValueSource::FrameBinding(right) = source {
-                if include_new_slots {
-                    if !matches!(
-                        self.type_sources.get(slot),
-                        Some(ValueSource::FrameBinding(_))
-                    ) {
-                        self.type_sources.insert_mut(
-                            slot.clone(),
-                            ValueSource::FrameBinding(Default::default()),
-                        );
-                    }
-                    continue;
-                }
-                match self.type_sources.get_mut(slot) {
-                    Some(ValueSource::FrameBinding(left)) if left != right => {
-                        std::rc::Rc::make_mut(left).extend(right.iter().copied());
-                    }
-                    Some(ValueSource::FrameBinding(_)) => {}
-                    _ => self.type_sources.insert_mut(slot.clone(), source.clone()),
-                }
-            } else if include_new_slots && matches!(slot, SourceSlot::Local(n) if !self.contains(n))
-            {
-                self.type_sources.insert_mut(slot.clone(), source.clone());
-            }
-        }
-    }
-
-    /// A new conditional suite may exclude the path that wrote the observed
-    /// slot. The Python frame stays live, but its earlier value is no longer
-    /// evidence that an annotated store can succeed on this path.
-    pub(super) fn enter_frame_statement(&mut self, stmt: &ast::Stmt) {
-        if self.alternatives && (ast::helpers::is_compound_statement(stmt) || stmt.is_assert_stmt())
-        {
-            self.alternatives = false;
-            for (slot, source) in &self.type_sources.clone() {
-                if matches!(source, ValueSource::FrameBinding(_)) {
-                    self.type_sources
-                        .insert_mut(slot.clone(), ValueSource::FrameBinding(Default::default()));
+        if include_new_slots {
+            for (slot, source) in &other.type_sources {
+                if !self.contains(slot) {
+                    self.type_sources.insert_mut(*slot, source.clone());
                 }
             }
         }
@@ -413,312 +320,10 @@ pub(super) fn intersect(
     }
 }
 
-/// Effects on Python namespaces along the current control-flow path.
-#[derive(Clone, Default)]
-pub(super) struct ModuleNamespace {
-    aliases: HashSet<usize>,
-    keys: HashMap<usize, String>,
-    exposed: HashSet<String>,
-    unknown_key: bool,
-    last_python_call: Option<TextSize>,
-    released_owner: bool,
-    /// Pairs of supplied class objects and layouts whose fields a parser can write.
-    pub(super) supplied_classes: HashSet<(usize, usize)>,
-}
-
-impl ModuleNamespace {
-    /// During signature discovery, only the initial module bindings have a
-    /// concrete owner independent of the eventual registered calling convention.
-    pub(super) fn is_unexposed(&self) -> bool {
-        self.last_python_call.is_none()
-            && !self.released_owner
-            && !self.unknown_key
-            && self.exposed.is_empty()
-    }
-
-    pub(super) fn join(&mut self, other: &Self) {
-        self.supplied_classes.extend(&other.supplied_classes);
-        self.aliases.extend(&other.aliases);
-        self.keys
-            .retain(|slot, key| other.keys.get(slot) == Some(key));
-        self.exposed.extend(other.exposed.iter().cloned());
-        self.unknown_key |= other.unknown_key;
-        self.last_python_call = self.last_python_call.max(other.last_python_call);
-        self.released_owner |= other.released_owner;
-    }
-
-    fn key(&self, value: &Expr) -> Option<String> {
-        match &value.kind {
-            ExprKind::Str(name) => Some(name.clone()),
-            ExprKind::Builtin(
-                Builtin::RegisteredLocation(..) | Builtin::RegisteredIndexConstant(_),
-                args,
-            ) => self.key(args.first()?),
-            ExprKind::Local(slot) => self.keys.get(slot).cloned(),
-            _ => None,
-        }
-    }
-}
-
-impl Checker<'_> {
-    /// Resolve a direct frame lookup where the namespace object is first acquired.
-    pub(super) fn frame_locals(&self, source: &ast::Expr) -> Option<ValueSource> {
-        let field = source.as_attribute_expr()?;
-        let call = field.value.as_call_expr()?;
-        if field.attr.as_str() != "f_locals"
-            || !call.arguments.keywords.is_empty()
-            || !self
-                .graph
-                .session
-                .operand_types(self.module)
-                .is_original_operand(source)
-            || !self
-                .graph
-                .session
-                .is_stdlib_function(self.module, &call.func, "sys", "_getframe")
-        {
-            return None;
-        }
-        let caller = match call.arguments.args.as_ref() {
-            [] => false,
-            [ast::Expr::NumberLiteral(n)] if let ast::Number::Int(depth) = &n.value => {
-                match depth.as_i64()? {
-                    0 => false,
-                    1 => true,
-                    _ => return None,
-                }
-            }
-            _ => return None,
-        };
-        Some(ValueSource::FrameLocals {
-            site: source.start(),
-            caller,
-        })
-    }
-
-    pub(super) fn record_caller_frame_return(&mut self) {
-        if !self.assigned.has_frame_writes
-            || !self
-                .assigned
-                .type_sources
-                .keys()
-                .any(|slot| matches!(slot, SourceSlot::Caller(_)))
-        {
-            return;
-        }
-        if let Some(prior) = &mut self.caller_frame_returns {
-            prior.merge_type_sources(&self.assigned, false);
-        } else {
-            self.caller_frame_returns = Some(Box::new(self.assigned.clone()));
-        }
-    }
-
-    /// Publish only values that reached a normal exit from this physical callee.
-    pub(super) fn finish_caller_frame_stores(&mut self, signature: &Signature, falls: bool) {
-        if falls {
-            self.record_caller_frame_return();
-        }
-        let mut summaries = self.classes.caller_frame_stores.borrow_mut();
-        if let Some(returned) = self.caller_frame_returns.take() {
-            summaries.insert(signature.id, returned);
-        } else {
-            summaries.remove(&signature.id);
-        }
-    }
-
-    pub(super) fn apply_caller_frame_stores(
-        &mut self,
-        signature: &Signature,
-        call: &ast::ExprCall,
-    ) {
-        if self.module_scope
-            || !self.reachable
-            || signature.asynchronous
-            || self.classes.generators.contains(&signature.id)
-        {
-            return;
-        }
-        if let Some(stores) = self.classes.caller_frame_stores.borrow().get(&signature.id) {
-            for (key, value) in &stores.type_sources {
-                if let (SourceSlot::Caller(name), ValueSource::FrameBinding(writes)) = (key, value)
-                    && let Some(&slot) = self.names.get(name)
-                    && !self.declared_slots.contains_key(&slot)
-                {
-                    // A return can reach the caller without writing this slot.
-                    self.assigned.alternatives = true;
-                    self.assigned.write_frame_local(
-                        SourceSlot::Local(slot),
-                        call.start(),
-                        writes.iter().map(|&(_, ty)| ty),
-                    );
-                }
-            }
-        }
-    }
-
-    pub(super) fn live_module_binding(&self, expr: &ast::Expr) -> Option<Expr> {
-        let name = &expr.as_name_expr()?.id;
-        self.live_module_name(name)
-            .then(|| registered::values::name_binding(name.clone()))
-    }
-
-    pub(super) fn live_module_name(&self, name: &str) -> bool {
-        self.module_scope
-            && (self.module_namespace.exposed.contains(name)
-                || self.module_namespace.unknown_key && self.names.contains_key(name))
-    }
-
-    pub(super) fn is_module_namespace(&self, value: &Expr) -> bool {
-        match &value.kind {
-            ExprKind::Invoke { args, .. } => args
-                .site
-                .python()
-                .is_some_and(|site| self.namespace_calls.contains(&site.call.range)),
-            ExprKind::Local(slot) => self.module_namespace.aliases.contains(slot),
-            _ => false,
-        }
-    }
-
-    pub(super) fn closed_passive_call(&self, call: &ast::ExprCall) -> bool {
-        if self.module_namespace.unknown_key
-            || self.module_namespace.released_owner
-            || self.live_module_binding(&call.func).is_some()
-            || !call.func.is_name_expr()
-            || !call.arguments.args.iter().all(ast::Expr::is_literal_expr)
-            || !call
-                .arguments
-                .keywords
-                .iter()
-                .all(|keyword| keyword.arg.is_some() && keyword.value.is_literal_expr())
-        {
-            return false;
-        }
-        let Some(Binding::Definition(id)) = self.resolve(&call.func) else {
-            return false;
-        };
-        let definition = &self.graph.modules[id.module].parsed.syntax().body[id.statement];
-        id.module == self.module
-            && self
-                .module_namespace
-                .last_python_call
-                .is_none_or(|end| end <= definition.start())
-            && definition
-                .as_function_def_stmt()
-                .is_some_and(crate::analysis::passive_function)
-    }
-
-    /// Calling Python can replace any module binding visible when control enters the
-    /// callee. A later first assignment still establishes its normal checked layout.
-    pub(super) fn invalidate_called_bindings(
-        &mut self,
-        call: &ast::Expr,
-        checked: &Result<Expr, String>,
-    ) {
-        if checked
-            .as_ref()
-            .is_ok_and(|value| self.is_module_namespace(value))
-        {
-            return;
-        }
-        let can_call_python = match checked {
-            Ok(value) => matches!(
-                &value.kind,
-                ExprKind::Call(..)
-                    | ExprKind::Invoke { .. }
-                    | ExprKind::Construct { .. }
-                    | ExprKind::Builtin(Builtin::UnrepresentedCall, _)
-            ),
-            Err(error) => error.is_object(),
-        };
-        if can_call_python {
-            self.module_namespace.last_python_call =
-                self.module_namespace.last_python_call.max(Some(call.end()));
-            if !self.globals.registered_initializers {
-                return;
-            }
-            self.module_namespace.exposed.extend(
-                self.names
-                    .iter()
-                    .filter(|(_, slot)| self.assigned.contains(slot))
-                    .map(|(name, _)| name.clone()),
-            );
-            self.module_namespace.keys.clear();
-        }
-    }
-
-    fn can_release_owner(&self, slot: usize) -> bool {
-        self.assigned.contains(&slot) && self.types.stores_python_object(self.locals[slot])
-    }
-
-    // A store installs its RHS before releasing the previous owner. A Python finalizer
-    // can change any binding already visible in this module before the next lookup.
-    fn release_module_owner(&mut self) {
-        // A finalizer can replace a function before the next direct call looks it up.
-        self.module_namespace.released_owner = true;
-        self.module_namespace
-            .exposed
-            .extend(self.names.keys().cloned());
-        self.module_namespace.keys.clear();
-    }
-
-    pub(super) fn namespace_item_store(&mut self, index: &Expr, value: &Expr) {
-        if let Some(name) = self.module_namespace.key(index) {
-            if self.module_namespace.unknown_key
-                || self.module_namespace.exposed.contains(&name)
-                || self
-                    .names
-                    .get(&name)
-                    .is_some_and(|&slot| self.can_release_owner(slot))
-            {
-                self.release_module_owner();
-            }
-            if self.types.stores_python_object(value.ty) {
-                self.module_namespace.exposed.insert(name);
-            }
-        } else if matches!(index.ty, Type::Str | Type::PythonObject) {
-            if !self.module_namespace.exposed.is_empty()
-                || self.module_namespace.unknown_key
-                || self
-                    .names
-                    .values()
-                    .any(|&slot| self.can_release_owner(slot))
-            {
-                self.release_module_owner();
-            }
-            self.module_namespace.unknown_key |= self.types.stores_python_object(value.ty);
-        }
-    }
-
-    pub(super) fn namespace_assignment(&mut self, slot: usize, value: &Expr) {
-        let alias = self.is_module_namespace(value);
-        let key = self.module_namespace.key(value);
-        let releases_owner = self.can_release_owner(slot)
-            || self.module_namespace.unknown_key
-            || !self.module_namespace.exposed.is_empty()
-                && self.names.iter().any(|(name, &local)| {
-                    local == slot && self.module_namespace.exposed.contains(name)
-                });
-        if releases_owner {
-            self.release_module_owner();
-        }
-        if alias {
-            self.module_namespace.aliases.insert(slot);
-        } else if !releases_owner {
-            self.module_namespace.aliases.remove(&slot);
-        }
-        if let Some(key) = key.filter(|_| !releases_owner) {
-            self.module_namespace.keys.insert(slot, key);
-        } else {
-            self.module_namespace.keys.remove(&slot);
-        }
-    }
-}
-
 #[derive(Clone)]
 pub(super) struct LocalState {
     pub(super) assigned: Assigned,
     pub(super) narrowed: Narrowed,
-    module_namespace: ModuleNamespace,
 }
 
 impl LocalState {
@@ -729,7 +334,6 @@ impl LocalState {
             &other.assigned,
             &other.narrowed,
         );
-        self.module_namespace.join(&other.module_namespace);
     }
 }
 
@@ -748,7 +352,6 @@ impl Checker<'_> {
         LocalState {
             assigned: self.assigned.clone(),
             narrowed: self.narrowed.clone(),
-            module_namespace: self.module_namespace.clone(),
         }
     }
 
@@ -765,7 +368,6 @@ impl Checker<'_> {
     pub(super) fn restore_state(&mut self, state: LocalState) {
         self.assigned = state.assigned;
         self.narrowed = state.narrowed;
-        self.module_namespace = state.module_namespace;
     }
 
     /// A binding yields the original RHS value; optional promotion belongs to
@@ -799,7 +401,6 @@ impl Checker<'_> {
                 &expression.target,
                 &expression.value,
                 (self.locals[slot], self.declared_slots.get(&slot).copied()),
-                ResultUse::Fixed,
             )?
         } else {
             // A new binding inherits literal context, not the consumer's type:
@@ -822,9 +423,7 @@ impl Checker<'_> {
         if let Some(exports) = &mut self.comprehension_exports {
             exports.insert(name.id.to_string(), slot);
         }
-        if self.registered.is_none()
-            && !self.placement_only
-            && value.ty.builtin_scalar_name().is_some()
+        if value.ty.builtin_scalar_name().is_some()
             && matches!(
                 value.kind,
                 ExprKind::BooleanValue(..) | ExprKind::Boolean(..)
@@ -901,23 +500,10 @@ impl Checker<'_> {
             ast::Expr::Subscript(subscript) => &*subscript.value,
             _ => return None,
         };
-        // A bound Python method returns a live object. Neither the local nor that
-        // call supplies a fixed field or item type for the assignment's RHS.
-        let object = if self.checked_call_contracts
-            && let Some(module) = self.registered
-            && let Some(call) = receiver.as_call_expr()
-            && stdlib::registered_string_method(call).is_none()
-            && let Some(method) = module
-                .operands(self.source, self.graph.python_optimization())
-                .direct_method(call)
-        {
-            method.value.as_ref()
-        } else {
-            receiver
-        };
+        let object = receiver;
         if let Some(name) = object.as_name_expr()
             && let Some(&slot) = self.names.get(name.id.as_str())
-            && self.locals[slot] == Type::PythonObject
+            && self.locals[slot] == Type::Unrepresented
             && !self.narrowed.contains_key(&slot)
             && !self.is_class_receiver(object)
             && self.graph.resolve(self.module, object).is_none()
@@ -1047,40 +633,6 @@ mod tests {
             "    print(args.command == 'write' and args.text != '')\n    print(args.text)",
         ] {
             assert!(checked(expr).unwrap_err().contains("unknown field"));
-        }
-    }
-
-    #[test]
-    fn an_annotated_local_requires_a_reaching_frame_write() {
-        let check = |after_store, after_call| {
-            let source = format!(
-                r"import sys
-def update(flag: bool) -> None:
-    if flag:
-        sys._getframe(1).f_locals['chosen'] = 17
-        {after_store}
-def read(flag: bool) -> int:
-    chosen = 'old'
-    update(flag)
-    {after_call}
-    alias = chosen if flag else chosen
-    required: int = alias
-    return required
-print(read(True))
-"
-            );
-            crate::check(&source)
-        };
-        check("return", "pass").unwrap();
-        for (after_store, after_call) in [
-            ("raise ValueError()", "pass"),
-            ("return", "if flag: raise ValueError()"),
-        ] {
-            let error = check(after_store, after_call).unwrap_err();
-            assert!(
-                error.contains("11:21: Imre: expected int, got str"),
-                "{error}"
-            );
         }
     }
 

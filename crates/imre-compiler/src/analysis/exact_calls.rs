@@ -305,7 +305,7 @@ impl<'db> Calls<'db, '_> {
             return true;
         }
         if let Expr::Name(name) = value {
-            let Some(binding) = super::shipped_exports::binding_at_use(db, model.file(), value)
+            let Some(binding) = super::bindings::binding_at_use(db, model.file(), value)
                 .or_else(|| super::sole_global_name(model, name))
             else {
                 return false;
@@ -407,10 +407,9 @@ impl<'db> Calls<'db, '_> {
         if function.is_async || function.returns.is_some() {
             return None;
         }
-        let (_, returned) =
-            super::initializer_calls::passive_function_return(function, |value| {
-                self.session.parameter_read(file, &parsed, value)
-            })??;
+        let (_, returned) = super::scalar_contracts::passive_function_return(function, |value| {
+            self.session.parameter_read(file, &parsed, value)
+        })??;
         let (_, operand) =
             crate::frontend::fixed_display_call_arguments(call, &function.parameters, method)?
                 .into_iter()
@@ -704,9 +703,6 @@ impl<'db> Calls<'db, '_> {
                     if self.checked.iter().any(|note| matches!(note,
                          super::CheckedDiagnostic::NativeOperand { operand, annotation, .. }
                          if *operand == value.range() && *annotation == stmt.annotation.range())))
-                || self
-                    .checked
-                    .contains(&super::CheckedDiagnostic::FrameScalarStore(value.range()))
             {
                 return;
             }

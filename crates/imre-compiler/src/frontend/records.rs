@@ -427,8 +427,7 @@ impl Checker<'_> {
         self.returns = returns;
         self.frame = LexicalFrame::Named("__imre_record_factory".into());
         let result = self.block(&source);
-        let (mut body, _) = self.finish_region(result)?;
-        self.fault_frame(&mut body, "__imre_record_factory", range.start());
+        let (body, _) = self.finish_region(result)?;
         let mut class_reads = self.class_reads.into_inner();
         self.graph
             .ordered_reads(self.module, &source, true, &mut class_reads);
@@ -708,16 +707,6 @@ impl Checker<'_> {
         } else {
             let binding = self.graph.resolve(self.module, expression);
             if let Some(Binding::Definition(definition)) = binding {
-                if self
-                    .classes
-                    .declarations
-                    .registered_classes
-                    .contains(&definition)
-                {
-                    return Some(Binding::RegisteredClass(
-                        self.graph.session.class_declaration(definition),
-                    ));
-                }
                 let namedtuple = self.types.namedtuple(definition).is_some();
                 if namedtuple
                     && (self.names.contains_key(name) || self.comprehension_targets.contains(name))
@@ -943,7 +932,7 @@ impl Checker<'_> {
                 .and_then(|def| self.classes.declarations.ids.get(&def))
                 .is_some_and(|&base| self.classes.declarations.subclass(id, base))
             {
-                return Err(self.object_builtin_error("StreamHandler.__repr__", at));
+                return Err(self.unsupported_builtin("StreamHandler.__repr__", at));
             } else {
                 None
             }
@@ -977,45 +966,6 @@ impl Checker<'_> {
         Some((field, self.classes.fields[class][field]))
     }
 
-    /// Resolve the fixed receiver's checked field accesses through the current class layout.
-    pub(super) fn checked_receiver_fields(
-        &self,
-        class: usize,
-        function: &ir::Function,
-    ) -> HashSet<&str> {
-        let mut fields = HashSet::new();
-        let Some(&receiver) = function.params.first() else {
-            return fields;
-        };
-        let declarations = &self.classes.declarations.definitions[class].fields;
-        ir::walk_nodes(&function.body, &mut |node, _| {
-            let (base, slot, ty) = match node {
-                ir::Node::Expression(Expr {
-                    ty,
-                    kind: ExprKind::Field(base, slot),
-                }) => (base.as_ref(), *slot, *ty),
-                ir::Node::Statement(Statement::SetField(
-                    base,
-                    ir::StoreField::Written(field, name),
-                    value,
-                )) if declarations
-                    .get(field.slot)
-                    .is_some_and(|decl| decl.name == name.as_str()) =>
-                {
-                    (base, field.slot, value.ty)
-                }
-                _ => return,
-            };
-            if matches!(base.kind, ExprKind::Local(local) if local == receiver)
-                && base.ty == Type::Class(class)
-                && self.classes.fields[class].get(slot) == Some(&ty)
-            {
-                fields.insert(declarations[slot].name.as_str());
-            }
-        });
-        fields
-    }
-
     /// A generated initializer fills every declared field. The checked class layout
     /// preserves inherited field types and offsets, including on subclass instances.
     pub(super) fn finite_field_getattr(
@@ -1031,8 +981,7 @@ impl Checker<'_> {
             return Ok(None);
         };
         let declaration = &self.classes.declarations.definitions[class];
-        if self.registered.is_some()
-            || !declaration.generated_initializer
+        if !declaration.generated_initializer
             || !matches!(key.ty, Type::Str | Type::StrLiteral(_))
             || self
                 .classes
@@ -1165,7 +1114,6 @@ impl Checker<'_> {
         Ok(self.evaluated_receiver(receiver, value))
     }
 
-    /// Route members supplied by the object runtime when the typed class lacks them.
     pub(super) fn missing_class_member(
         &self,
         class: usize,
@@ -1174,7 +1122,7 @@ impl Checker<'_> {
         diagnostic: &str,
     ) -> Failure {
         if name == "quantize" && self.decimal_class(class) {
-            return self.scoped_builtin_error("Decimal.quantize", node);
+            return self.unsupported_builtin("Decimal.quantize", node);
         }
         if matches!(
             name,
@@ -1192,15 +1140,15 @@ impl Checker<'_> {
                 | "assertTupleEqual"
         ) && self.unittest_case(class)
         {
-            return self.object_runtime_export(name, node);
+            return self.unsupported_builtin(name, node);
         }
         if self.native_mock(class) && !name.starts_with('_') {
-            return self.object_runtime_export("live unittest.mock.Mock attributes", node);
+            return self.unsupported_builtin("live unittest.mock.Mock attributes", node);
         }
         if matches!(name, "loadTestsFromName" | "loadTestsFromNames")
             && self.unittest_subclass(class, "TestLoader")
         {
-            return self.object_runtime_export(name, node);
+            return self.unsupported_builtin(name, node);
         }
         error(self.source, node, diagnostic)
     }
@@ -1226,7 +1174,7 @@ impl Checker<'_> {
             return Ok(self.evaluated_receiver(receiver, unpacking::string("fractions")));
         }
         if attribute.attr.as_str() == "__float__" && self.decimal_class(class) {
-            return Err(self.scoped_builtin_error("Decimal.__float__", attribute));
+            return Err(self.unsupported_builtin("Decimal.__float__", attribute));
         }
         if attribute.attr.starts_with("__")
             && !matches!(
@@ -1242,22 +1190,6 @@ impl Checker<'_> {
         }
         let name = attribute.attr.as_str();
         let Some(signature) = self.classes.methods[class].get(name) else {
-            if receiver.is_none()
-                && let Some(binding) = attribute.value.as_name_expr()
-                && self.has_static_namespace_root(&attribute.value)
-                && self
-                    .module_namespace
-                    .supplied_classes
-                    .iter()
-                    .any(|&(owner, layout)| {
-                        owner == class && self.declared_field(layout, name).is_some()
-                    })
-            {
-                return Ok(registered::values::loaded_attribute(
-                    attribute,
-                    registered::values::located_name(binding),
-                ));
-            }
             return Err(self.missing_class_member(class, name, attribute, "unknown class member"));
         };
         match signature.method.unwrap().kind(self.classes.declarations) {
@@ -1394,7 +1326,7 @@ impl Checker<'_> {
             ));
         }
         if attribute.attr.as_str() == "__float__" && self.decimal_class(class) {
-            return Err(self.scoped_builtin_error("Decimal.__float__", call));
+            return Err(self.unsupported_builtin("Decimal.__float__", call));
         }
         if attribute.attr.starts_with("__")
             && !matches!(
@@ -1426,7 +1358,7 @@ impl Checker<'_> {
             && !self.classes.methods[class].contains_key("debug")
             && self.unittest_subclass(class, "_SuiteMember")
         {
-            return Err(self.object_runtime_export("unittest debug fixtures", call));
+            return Err(self.unsupported_builtin("unittest debug fixtures", call));
         }
         if attribute.attr.as_str() == "_declaredCaseMethods"
             && let Some(object) = &receiver
@@ -1499,7 +1431,6 @@ impl Checker<'_> {
         if matches!(attribute.attr.as_str(), "object" | "multiple")
             && self.bundled_mock_class(class, "_PatchFactory")
         {
-            // Class and module references are valid patch operands in the object runtime.
             for arg in call
                 .arguments
                 .args
@@ -1515,7 +1446,7 @@ impl Checker<'_> {
                     self.expr(arg)?;
                 }
             }
-            return Err(self.object_runtime_export(
+            return Err(self.unsupported_builtin(
                 &format!("unittest.mock.patch.{}", attribute.attr.as_str()),
                 call,
             ));
@@ -1577,49 +1508,8 @@ impl Checker<'_> {
             _ => (None, receiver),
         };
         let skip = usize::from(receiver.is_some());
-        let mut value = self.source_call(call, &signature, receiver, skip)?;
-        let written = 1 + call.arguments.len();
-        if kind == MethodKind::Instance
-            && skip == 1
-            && let Some(sites) = &mut self.fixed_sites
-        {
-            let can_record_call = if call.arguments.keywords.is_empty()
-                && (!self.python_method_frame
-                    || value
-                        .named_call_arguments()
-                        .is_some_and(|args| args.len() == written))
-            {
-                registered::values::fixed_positional_arguments(call)
-            } else {
-                self.placement_only
-                    && self.graph.modules[self.module]
-                        .registered_values()
-                        .operands(self.source, self.graph.python_optimization())
-                        .direct_method(call)
-                        .is_some()
-            };
-            if can_record_call
-                && !sites.method(call, attribute, &value)
-                && self.python_method_frame
-                && let ExprKind::Call(_, args) = &mut value.kind
-                && !args.exhaustive_enum_match
-                && args.values.len() >= written
-            {
-                // Fixed binding appends defaults after the receiver and written values.
-                // The live method binds its own defaults after evaluating those operands.
-                let mut values = std::mem::take(&mut args.values);
-                values.truncate(written);
-                let receiver = values.remove(0);
-                value.kind = registered::values::bound_call(
-                    call,
-                    registered::values::method_target(attribute),
-                    receiver,
-                    values,
-                )
-                .kind;
-                sites.checked_expression(call.range(), &value);
-            }
-        }
+        let value = self.source_call(call, &signature, receiver, skip)?;
+
         Ok(self.evaluated_receiver(discarded, value))
     }
 
@@ -1633,7 +1523,7 @@ impl Checker<'_> {
         at: &ast::Expr,
     ) -> Result<Expr, String> {
         if self.fraction_class(class) {
-            return Err(self.object_builtin_error("Fraction constructor callback", at));
+            return Err(self.unsupported_builtin("Fraction constructor callback", at));
         }
         let declared = &self.classes.declarations.definitions[class];
         if (class != base && !declared.bases.contains(&base))
@@ -1898,7 +1788,6 @@ impl Checker<'_> {
         }
         let mut scope = calls::ArgumentScope::default();
         let normalization = self.normalized_record_input(class);
-        let source_arguments = materialized.is_none() && normalization.is_none();
         let args = if let Some((field, wrapper, template)) = normalization {
             let params = &signature.params[1..];
             let mut normalized = None;
@@ -1942,9 +1831,6 @@ impl Checker<'_> {
         });
         let record = self.register_logging_handler(class, record);
         let record = self.wrap_exception_record(class, record);
-        if source_arguments && matches!(record.kind, ExprKind::Construct { .. }) {
-            self.record_named_call(call, &record);
-        }
         Ok(record)
     }
 

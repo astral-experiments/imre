@@ -42,7 +42,7 @@ pub fn environment_hash_seed() -> Result<Option<u32>, &'static str> {
     Ok(Some(seed as u32))
 }
 
-/// Read the decimal digit limit, whose validation precedes the CPU-count startup setting.
+/// Read the decimal digit limit for Python integers.
 pub fn environment_digit_limit() -> Result<Option<u32>, &'static str> {
     let Some(raw) = std::env::var_os("PYTHONINTMAXSTRDIGITS").filter(|raw| !raw.is_empty()) else {
         return Ok(None);
@@ -53,24 +53,3 @@ pub fn environment_digit_limit() -> Result<Option<u32>, &'static str> {
         .ok_or("Fatal Python error: config_init_int_max_str_digits: PYTHONINTMAXSTRDIGITS: invalid limit; must be >= 640 or 0 for unlimited.\nPython runtime state: preinitialized\n")?;
     Ok(Some(limit as u32))
 }
-
-/// Resolve a CPython CPU count setting; zero denotes the host's default.
-pub fn parse_cpu_count(raw: &OsStr) -> Option<i32> {
-    if raw == "default" {
-        return Some(0);
-    }
-    raw.to_str()?
-        .trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r'])
-        .parse::<i32>()
-        .ok()
-        .filter(|n| *n > 0)
-}
-
-/// Select the default or the positive count configured in the environment.
-pub fn environment_cpu_count() -> Option<i32> {
-    std::env::var_os("PYTHON_CPU_COUNT")
-        .filter(|raw| !raw.is_empty())
-        .map_or(Some(0), |raw| parse_cpu_count(&raw))
-}
-
-pub const CPU_COUNT_ERROR: &str = "Fatal Python error: config_init_cpu_count: -X cpu_count=n option: n is missing or an invalid number, n must be greater than 0\nPython runtime state: preinitialized\n";

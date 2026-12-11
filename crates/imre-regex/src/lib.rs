@@ -4,9 +4,6 @@
 mod casefold;
 mod named;
 
-pub use casefold::expand_case;
-
-use std::collections::HashMap;
 use std::fmt::Write;
 
 use regex_syntax::hir::HirKind;
@@ -27,7 +24,7 @@ pub const MAX_GROUPS: u32 = if usize::BITS > 32 {
 pub const FINAL_NEWLINE_ANCHOR: &str = r"(?P<imre.eol>\n)?\z";
 
 /// Translate Python's ASCII character classes inside or outside a bracket expression.
-pub fn ascii_class(escape: char) -> Option<&'static str> {
+fn ascii_class(escape: char) -> Option<&'static str> {
     Some(match escape {
         'd' => "[0-9]",
         'D' => "[^0-9]",
@@ -108,43 +105,8 @@ pub fn byte_pattern(bytes: &[u8]) -> String {
     source
 }
 
-/// Read an ordinary ASCII bracket run without compiling an automaton. Escapes,
-/// nested sets and operators with Python warning behavior use the full parser.
-pub fn plain_run(pattern: &[u8]) -> Option<[u8; 256]> {
-    let body = pattern.strip_prefix(b"[")?.strip_suffix(b"]+")?;
-    let (body, excluded) = body
-        .strip_prefix(b"^")
-        .map_or((body, false), |rest| (rest, true));
-    let atom =
-        |b: u8| b.is_ascii() && !matches!(b, b'[' | b']' | b'\\' | b'-' | b'&' | b'|' | b'~');
-    if body.is_empty() {
-        return None;
-    }
-    let mut members = [u8::from(excluded); 256];
-    let mut at = 0;
-    while at < body.len() {
-        let start = body[at];
-        if !atom(start) {
-            return None;
-        }
-        at += 1;
-        let end = if body.get(at) == Some(&b'-') {
-            let end = *body.get(at + 1)?;
-            if !atom(end) || end < start {
-                return None;
-            }
-            at += 2;
-            end
-        } else {
-            start
-        };
-        members[usize::from(start)..=usize::from(end)].fill(u8::from(!excluded));
-    }
-    Some(members)
-}
-
 /// Find the next maximal byte run without revisiting an accepted byte.
-pub fn next_byte_run(
+fn next_byte_run(
     bytes: &[u8],
     members: &[u8; 256],
     offset: usize,
@@ -480,7 +442,7 @@ pub struct Capture {
 }
 
 /// Keep a zero-count group's capture slots when regex-syntax simplifies repetitions.
-pub fn preserve_zero_repeat_groups(source: String) -> Result<String, String> {
+fn preserve_zero_repeat_groups(source: String) -> Result<String, String> {
     use regex_syntax::ast::{Ast, RepetitionKind::Range, RepetitionRange, parse::Parser};
 
     if !source.contains('{') || !source.contains('0') || !source.contains('(') {
@@ -533,13 +495,23 @@ pub fn translate(pattern: &str, verbose: bool) -> Result<FixedPattern, String> {
 }
 
 /// Translate with the character classes selected by Python's ASCII flag.
-pub fn translate_with_flags(
+fn translate_with_flags(
     pattern: &str,
     verbose: bool,
     ascii: bool,
     dotall: bool,
 ) -> Result<FixedPattern, String> {
-    translate_for_runtime(pattern, verbose, ascii, dotall, true)
+    translate_pattern(
+        pattern,
+        verbose,
+        if ascii {
+            Alphabet::Ascii
+        } else {
+            Alphabet::Unicode
+        },
+        dotall,
+        true,
+    )
 }
 
 /// Character and case rules for Python pattern escapes.
@@ -581,34 +553,10 @@ impl Alphabet {
 
 struct Escapes {
     alphabet: Alphabet,
-    preserve_categories: bool,
     bracketed_word: bool,
-    // Source-only walks keep Python literals outside the Unicode scalar domain.
-    code_points: bool,
 }
 
-/// Use the caller's regex flags to limit literal guards to sound text modes.
-pub fn translate_for_runtime(
-    pattern: &str,
-    verbose: bool,
-    ascii: bool,
-    dotall: bool,
-    literal_guards: bool,
-) -> Result<FixedPattern, String> {
-    translate_pattern(
-        pattern,
-        verbose,
-        if ascii {
-            Alphabet::Ascii
-        } else {
-            Alphabet::Unicode
-        },
-        dotall,
-        literal_guards,
-    )
-}
-
-/// Translate a boxed pattern with its byte and Unicode escape rules.
+/// Translate a Python pattern with its byte and Unicode escape rules.
 pub fn translate_pattern(
     pattern: &str,
     verbose: bool,
@@ -619,7 +567,7 @@ pub fn translate_pattern(
     translate_pattern_with_line_mode(pattern, verbose, alphabet, dotall, literal_guards, false)
 }
 
-/// Translate a boxed pattern with the matcher's line mode for zero-width anchors.
+/// Translate a Python pattern with the matcher's line mode for zero-width anchors.
 pub fn translate_pattern_with_line_mode(
     pattern: &str,
     verbose: bool,
@@ -640,7 +588,7 @@ pub fn translate_pattern_with_line_mode(
 }
 
 /// Translate a regular Python pattern, preserving its declared capture slots.
-pub fn regular_pattern(
+fn regular_pattern(
     pattern: &str,
     verbose: bool,
     alphabet: Alphabet,
@@ -654,434 +602,20 @@ pub fn regular_pattern(
         alphabet,
         dotall,
         literal_guards,
-        Grammar::Standard { multiline },
-        None,
+        multiline,
     )?;
     parsed.source = preserve_zero_repeat_groups(parsed.source)?;
     Ok(parsed)
 }
 
-/// Normalize a text pattern requiring a lookaround without accepting backend-specific syntax.
-pub fn lookahead_source(
-    pattern: &str,
-    verbose: bool,
-    alphabet: Alphabet,
-    dotall: bool,
-) -> Result<(String, Vec<Option<String>>), String> {
-    tokenize(
-        pattern,
-        verbose,
-        alphabet,
-        dotall,
-        false,
-        Grammar::Lookahead,
-        None,
-    )
-    .map(TokenizedPattern::into_parts)
-}
-
-/// Translate a pattern needing native backtracking, retaining Python capture slots.
-/// Bytes patterns use this matcher for references, forward assertions and atomic operations.
-pub fn backtracking_source(
-    pattern: &str,
-    verbose: bool,
-    alphabet: Alphabet,
-    dotall: bool,
-) -> Result<(String, Vec<Option<String>>), String> {
-    let pattern = backtracking_pattern(pattern, verbose, alphabet, dotall)?;
-    if pattern.fold_ascii_references {
-        return Err("case-insensitive group reference requires a folded subject".into());
-    }
-    Ok(pattern.into_parts())
-}
-
-/// Lower a backtracking pattern and retain its minimum width in Python characters.
-pub fn backtracking_pattern(
-    pattern: &str,
-    verbose: bool,
-    alphabet: Alphabet,
-    dotall: bool,
-) -> Result<TokenizedPattern, String> {
-    tokenize(
-        pattern,
-        verbose,
-        alphabet,
-        dotall,
-        false,
-        Grammar::Backtracking,
-        None,
-    )
-}
-
 /// Fixed regex lowering cannot execute Python warning filters.
 pub const NEEDS_CLASS_WARNING: &str = "ambiguous character class requires runtime warning handling";
 
-/// A warning label and its zero-based position in the Python spelling.
-pub type ClassWarning = (&'static str, usize);
-
-struct WarningVisitor<'a> {
-    escapes: Option<PatternEscapes>,
-    scoped_verbose: fn(&str, bool, bool) -> Option<bool>,
-    literals: &'a mut Vec<usize>,
-    valid_name: fn(&str, bool) -> bool,
-    emit: &'a mut dyn FnMut(ClassWarning) -> bool,
-    reference: Option<&'a mut ReferenceDiagnostic>,
-}
-
-struct ReferenceDiagnostic {
-    digit_limit: usize,
-    report_open: bool,
-    error: Option<(String, usize)>,
-}
-
-/// Report ambiguous tokens as the Python grammar consumes them. A promoted warning
-/// stops parsing immediately, including before another error in the same class.
-pub fn visit_class_warnings(
-    pattern: &str,
-    verbose: bool,
-    alphabet: Alphabet,
-    dotall: bool,
-    scoped_verbose: fn(&str, bool, bool) -> Option<bool>,
-    valid_name: fn(&str, bool) -> bool,
-    mut emit: impl FnMut(ClassWarning) -> bool,
-) -> Vec<usize> {
-    let mut literals = Vec::new();
-    let mut visitor = WarningVisitor {
-        escapes: None,
-        scoped_verbose,
-        literals: &mut literals,
-        valid_name,
-        emit: &mut emit,
-        reference: None,
-    };
-    let _ = tokenize(
-        pattern,
-        verbose,
-        alphabet,
-        dotall,
-        false,
-        Grammar::Validation,
-        Some(&mut visitor),
-    );
-    literals
-}
-
-/// Syntax messages carry an offset from the escape. Undefined names use Python's string repr.
-pub enum EscapeError {
-    Syntax(String, usize),
-    Undefined(String),
-    UnknownGroup(String),
-    InvalidGroupName(String),
-}
-
-/// Named scalar replacements and the first escape diagnostic, in original character offsets.
-#[derive(Default)]
-pub struct PatternEscapes {
-    pub named_scalars: Vec<(usize, usize, char)>,
-    /// Opening parenthesis of the first group header rejected during the syntax walk.
-    pub rejected_header: Option<usize>,
-    pub error: Option<(EscapeError, usize)>,
-}
-
-/// Visit escapes in grammar order, skipping comments, quoted backslashes and group names.
-pub fn pattern_escapes(
-    pattern: &str,
-    verbose: bool,
-    alphabet: Alphabet,
-    dotall: bool,
-    scoped_verbose: fn(&str, bool, bool) -> Option<bool>,
-    valid_name: fn(&str, bool) -> bool,
-) -> PatternEscapes {
-    let mut visitor = WarningVisitor {
-        escapes: Some(PatternEscapes::default()),
-        scoped_verbose,
-        literals: &mut Vec::new(),
-        valid_name,
-        emit: &mut |_| true,
-        reference: None,
-    };
-    let _ = tokenize(
-        pattern,
-        verbose,
-        alphabet,
-        dotall,
-        false,
-        Grammar::Validation,
-        Some(&mut visitor),
-    );
-    visitor.escapes.unwrap()
-}
-
-/// Locate an invalid numeric condition using the source-ordered Python syntax visitor.
-pub fn numeric_condition_diagnostic(
-    pattern: &str,
-    verbose: bool,
-    alphabet: Alphabet,
-    dotall: bool,
-    scoped_verbose: fn(&str, bool, bool) -> Option<bool>,
-    valid_name: fn(&str, bool) -> bool,
-    digit_limit: usize,
-) -> Option<(String, usize)> {
-    group_reference_diagnostic(
-        pattern,
-        verbose,
-        alphabet,
-        dotall,
-        scoped_verbose,
-        valid_name,
-        digit_limit,
-        false,
-    )
-}
-
-/// Diagnose the first invalid reference in source order, optionally including open backreferences.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Preserve the public diagnostic signature for callers that configure the syntax visitor."
-)]
-pub fn group_reference_diagnostic(
-    pattern: &str,
-    verbose: bool,
-    alphabet: Alphabet,
-    dotall: bool,
-    scoped_verbose: fn(&str, bool, bool) -> Option<bool>,
-    valid_name: fn(&str, bool) -> bool,
-    digit_limit: usize,
-    report_open: bool,
-) -> Option<(String, usize)> {
-    let mut condition = ReferenceDiagnostic {
-        digit_limit,
-        report_open,
-        error: None,
-    };
-    let mut visitor = WarningVisitor {
-        escapes: None,
-        scoped_verbose,
-        literals: &mut Vec::new(),
-        valid_name,
-        emit: &mut |_| true,
-        reference: Some(&mut condition),
-    };
-    let _ = tokenize(
-        pattern,
-        verbose,
-        alphabet,
-        dotall,
-        false,
-        Grammar::Validation,
-        Some(&mut visitor),
-    );
-    condition.error
-}
-
-/// Translate Python syntax for validation without requiring a particular matcher.
-pub fn validation_source(
-    pattern: &str,
-    verbose: bool,
-    alphabet: Alphabet,
-    dotall: bool,
-) -> Result<(String, Vec<Option<String>>), String> {
-    tokenize(
-        pattern,
-        verbose,
-        alphabet,
-        dotall,
-        false,
-        Grammar::Validation,
-        None,
-    )
-    .map(TokenizedPattern::into_parts)
-}
-
-/// Tokenize byte patterns without expanding categories into ordinary literal ranges.
-pub fn locale_byte_source(pattern: &str, verbose: bool, dotall: bool) -> Option<String> {
-    tokenize(
-        pattern,
-        verbose,
-        Alphabet::Bytes,
-        dotall,
-        false,
-        Grammar::LocaleBytes,
-        None,
-    )
-    .ok()
-    .map(|pattern| pattern.source)
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Grammar {
-    Validation,
-    LocaleBytes,
-    Standard { multiline: bool },
-    Lookahead,
-    Backtracking,
-}
-
-enum Scope {
-    Plain,
-    Capture(usize),
-    Conditional { has_else: bool },
-    Lookahead,
-    Lookbehind { first_local_group: usize },
-}
-
-// Widths count Python characters rather than UTF-8 bytes. Saturation also
-// covers widths beyond Python's maximum representable lookbehind distance.
-const VARIABLE_WIDTH: u64 = u64::MAX;
-
-#[derive(Clone, Copy, Default)]
-struct Width {
-    min: u64,
-    max: u64,
-}
-
-impl Width {
-    const UNKNOWN: Self = Self {
-        min: 0,
-        max: VARIABLE_WIDTH,
-    };
-
-    fn fixed(n: u64) -> Self {
-        Self { min: n, max: n }
-    }
-
-    fn exact(self) -> u64 {
-        if self.min == self.max {
-            self.min
-        } else {
-            VARIABLE_WIDTH
-        }
-    }
-}
-
-#[derive(Default)]
-struct BranchWidth {
-    prefix: Width,
-    atom: Width,
-    previous: Option<Width>,
-}
-
-impl BranchWidth {
-    fn push(&mut self, atom: Width) {
-        self.prefix.min = self.prefix.min.saturating_add(self.atom.min);
-        self.prefix.max = self.prefix.max.saturating_add(self.atom.max);
-        self.atom = atom;
-    }
-
-    fn width(&self) -> Width {
-        let mut min = self.prefix.min.saturating_add(self.atom.min);
-        let mut max = self.prefix.max.saturating_add(self.atom.max);
-        if let Some(previous) = self.previous {
-            min = min.min(previous.min);
-            max = max.max(previous.max);
-        }
-        Width { min, max }
-    }
-
-    fn finish_branch(&mut self) {
-        *self = Self {
-            previous: Some(self.width()),
-            ..Self::default()
-        };
-    }
-}
-
 struct GroupState {
-    open: usize,
     alphabet: Alphabet,
     backtrack: bool,
     dotall: bool,
     verbose: bool,
-    atomic_assertion: bool,
-    width: BranchWidth,
-    scope: Scope,
-}
-
-/// Python can retain an earlier end slot while a repeated capture is open.
-/// The backend tests only the start slot, so reject open conditions as well
-/// as Python's invalid backreferences to an open group.
-fn check_reference(id: usize, open: &[GroupState]) -> Result<(), String> {
-    if id == 0
-        || open.iter().any(|g| match g.scope {
-            Scope::Capture(n) => n == id,
-            Scope::Lookbehind { first_local_group } => id >= first_local_group,
-            _ => false,
-        })
-    {
-        return Err("invalid or open regex group reference".into());
-    }
-    Ok(())
-}
-
-fn check_backreference(
-    id: usize,
-    open: &[GroupState],
-    visitor: Option<&mut WarningVisitor<'_>>,
-    at: usize,
-) -> Result<(), String> {
-    let result = check_reference(id, open);
-    if result.is_err()
-        && let Some(probe) = visitor.and_then(|v| v.reference.as_deref_mut())
-        && probe.report_open
-        && open
-            .iter()
-            .any(|g| matches!(g.scope, Scope::Capture(n) if n == id))
-    {
-        probe.error = Some(("cannot refer to an open group".into(), at));
-    }
-    result
-}
-
-fn reference_name<'a>(
-    input: &mut Input<'a>,
-    visitor: Option<&mut WarningVisitor<'_>>,
-) -> Result<&'a str, String> {
-    let spelling = input.chars.as_str();
-    let start = input.position;
-    loop {
-        let (message, at) = match input.next() {
-            Some(')') if input.clone().eq(['\\']) => {
-                ("bad escape (end of pattern)", input.position)
-            }
-            Some(')') => {
-                let end = spelling.len() - input.chars.as_str().len() - 1;
-                if end != 0 {
-                    return Ok(&spelling[..end]);
-                }
-                ("missing group name", start)
-            }
-            None if input.position == start => ("missing group name", start),
-            None => ("missing ), unterminated name", start),
-            Some('\\') => {
-                if input.next().is_some() {
-                    continue;
-                }
-                ("bad escape (end of pattern)", input.position - 1)
-            }
-            Some(_) => continue,
-        };
-        return Err(syntax_error(input, visitor, at, message.into()));
-    }
-}
-
-fn reference_id(
-    name: &str,
-    groups: &[Option<String>],
-    name_index: Option<&HashMap<&str, usize>>,
-    conditional: bool,
-) -> Result<usize, String> {
-    if conditional && !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()) {
-        return name
-            .parse()
-            .map_err(|_| "invalid regex group reference".into());
-    }
-    match name_index {
-        Some(index) => index.get(name).copied(),
-        None => groups
-            .iter()
-            .position(|group| group.as_deref() == Some(name)),
-    }
-    .ok_or_else(|| "unknown regex group name".into())
 }
 
 fn skip_comment(input: &mut impl Iterator<Item = char>) -> Result<(), String> {
@@ -1099,19 +633,10 @@ fn skip_comment(input: &mut impl Iterator<Item = char>) -> Result<(), String> {
 }
 
 /// Translation and capture information produced in one pass over the Python spelling.
-pub struct TokenizedPattern {
+struct TokenizedPattern {
     pub source: String,
     verbose: bool,
     pub groups: Vec<Option<String>>,
-    pub minimum_width: u64,
-    /// Match exact references on a subject with ASCII-valued simple lowercases.
-    pub fold_ascii_references: bool,
-}
-
-impl TokenizedPattern {
-    fn into_parts(self) -> (String, Vec<Option<String>>) {
-        (self.source, self.groups)
-    }
 }
 
 fn tokenize(
@@ -1120,59 +645,29 @@ fn tokenize(
     alphabet: Alphabet,
     mut dotall: bool,
     literal_guards: bool,
-    grammar: Grammar,
-    mut warnings: Option<&mut WarningVisitor<'_>>,
+    multiline: bool,
 ) -> Result<TokenizedPattern, String> {
-    let lookahead = !matches!(grammar, Grammar::Standard { .. });
-    let visiting = warnings.is_some();
     let mut escapes = Escapes {
         alphabet,
-        preserve_categories: grammar == Grammar::LocaleBytes,
-        code_points: visiting,
         bracketed_word: false,
     };
     let mut modes = vec![(0, alphabet)];
     let mut scoped_mode = false;
-    // Earlier captures can provide the width of a later lookbehind backreference.
-    let needs_lookbehind_width = lookahead && pattern.contains("(?<");
-    let mut has_lookaround = false;
-    let mut has_lookbehind = false;
-    let mut has_reference = false;
-    let mut has_atomic = false;
-    let mut nullable_repeat = false;
-    let mut width = BranchWidth::default();
-    let mut group_widths = Vec::new(); // Indexed by capture number minus one.
-    let mut has_boundary = false;
-    let mut highest_condition = 0;
-    let mut pending_conditions = Vec::new();
     let mut literal_brace = false;
     let mut input = Input::new(pattern);
     let mut output = String::new();
     let mut groups = vec![None]; // Group zero is the whole match.
-    // Small patterns have few captures. Scan their existing slots and save the
-    // name index for patterns large enough for repeated scans to dominate.
-    let mut name_index = (lookahead && pattern.len() > 256).then(HashMap::new);
     let mut can_repeat = false;
     let mut last_was_repeat = false;
     let mut may_backtrack = false;
     let mut outer_prefixes = Vec::new();
     while let Some(c) = next_token(&mut input, verbose)? {
         let previous_repeat = std::mem::take(&mut last_was_repeat);
-        let atom_width = match c {
+        match c {
             '(' => {
-                let open = input.position - 1;
-                // A rejected opener may be a Python error or a matcher limitation.
-                // Keep its source position so the caller can inspect the actual header.
-                let reject_header = |visitor: Option<&mut WarningVisitor<'_>>, reason: String| {
-                    if let Some(escapes) = visitor.and_then(|v| v.escapes.as_mut()) {
-                        escapes.rejected_header = Some(open);
-                    }
-                    reason
-                };
                 let extension = input.next_if_eq(&'?').is_some();
                 if extension && input.next_if_eq(&'#').is_some() {
-                    skip_comment(&mut input)
-                        .map_err(|error| reject_header(warnings.as_deref_mut(), error))?;
+                    skip_comment(&mut input)?;
                     last_was_repeat = previous_repeat;
                     continue;
                 }
@@ -1184,7 +679,6 @@ fn tokenize(
                     guarded_class(&mut input, &mut output, verbose, &mut escapes)?;
                     // A following quantifier would repeat the consumed class alone.
                     can_repeat = false;
-                    width.push(Width::fixed(1));
                     continue;
                 }
                 // A standalone (?x) may follow only earlier global flags and ignored layout.
@@ -1197,139 +691,16 @@ fn tokenize(
                     verbose = true;
                     continue;
                 }
-                if lookahead && extension && input.clone().take(2).eq(['P', '=']) {
-                    input.next();
-                    input.next();
-                    let at = input.position;
-                    let name = reference_name(&mut input, warnings.as_deref_mut())?;
-                    let id = reference_id(name, &groups, name_index.as_ref(), false)?;
-                    check_backreference(id, &outer_prefixes, warnings.as_deref_mut(), at)?;
-                    has_reference = true;
-                    write!(output, r"\k<{id}>").unwrap();
-                    can_repeat = true;
-                    width.push(group_widths[id - 1]);
-                    continue;
-                }
-                let behind = lookahead && extension && input.next_if_eq(&'<').is_some();
-                let assertion = if lookahead && extension {
-                    input.next_if(|c| matches!(c, '=' | '!'))
-                } else {
-                    None
-                };
-                if behind && assertion.is_none() {
-                    return Err(reject_header(
-                        warnings.as_deref_mut(),
-                        "expected Python lookbehind assertion".into(),
-                    ));
-                }
-                let atomic_assertion = assertion == Some('=');
-                let mut group = GroupState {
-                    open,
+                let group = GroupState {
                     alphabet: escapes.alphabet,
                     backtrack: may_backtrack,
                     dotall,
                     verbose,
-                    atomic_assertion,
-                    scope: Scope::Plain,
-                    width: std::mem::take(&mut width),
                 };
                 may_backtrack = false;
                 output.push('(');
                 if extension {
-                    if let Some(assertion) = assertion {
-                        has_lookaround = true;
-                        output.push('?');
-                        group.scope = if behind {
-                            has_lookbehind = true;
-                            output.push('<');
-                            Scope::Lookbehind {
-                                first_local_group: groups.len(),
-                            }
-                        } else {
-                            Scope::Lookahead
-                        };
-                        output.push(assertion);
-                        if atomic_assertion {
-                            // CPython commits to the first successful positive assertion.
-                            output.push_str("(?>");
-                        }
-                    } else if lookahead && input.next_if_eq(&'(').is_some() {
-                        let start = input.position;
-                        let name = reference_name(&mut input, warnings.as_deref_mut())?;
-                        if let Some(probe) =
-                            warnings.as_mut().and_then(|v| v.reference.as_deref_mut())
-                            && !name.is_empty()
-                            && name.bytes().all(|c| c.is_ascii_digit())
-                        {
-                            if probe.digit_limit != 0 && name.len() > probe.digit_limit {
-                                return Err("invalid regex group reference".into());
-                            }
-                            let digits = name.trim_start_matches('0');
-                            let group = digits.parse::<u32>().unwrap_or(u32::MAX);
-                            if digits.is_empty() || group >= MAX_GROUPS {
-                                let msg = if digits.is_empty() {
-                                    "bad group number".into()
-                                } else {
-                                    format!("invalid group reference {digits}")
-                                };
-                                probe.error = Some((msg, start));
-                                return Err("invalid conditional group reference".into());
-                            }
-                            pending_conditions.push((group as usize, start));
-                        }
-                        let id = reference_id(name, &groups, name_index.as_ref(), true)
-                            .inspect_err(|_| {
-                                if let Some(visitor) = warnings.as_mut()
-                                    && let Some(escapes) = visitor.escapes.as_mut()
-                                    && !name.bytes().all(|c| c.is_ascii_digit())
-                                {
-                                    let error = if (visitor.valid_name)(
-                                        name,
-                                        alphabet == Alphabet::Bytes,
-                                    ) {
-                                        EscapeError::UnknownGroup(name.to_owned())
-                                    } else {
-                                        EscapeError::InvalidGroupName(name.to_owned())
-                                    };
-                                    escapes.error = Some((error, start));
-                                }
-                            })?;
-                        if visiting {
-                            if id == 0
-                                || id >= MAX_GROUPS as usize
-                                || outer_prefixes.iter().any(|g| {
-                                    matches!(g.scope,
-                                Scope::Lookbehind { first_local_group } if id >= first_local_group)
-                                })
-                            {
-                                return Err("invalid conditional group reference".into());
-                            }
-                        } else {
-                            check_reference(id, &outer_prefixes)?;
-                        }
-                        highest_condition = highest_condition.max(id);
-                        write!(output, "?({id})").unwrap();
-                        group.scope = Scope::Conditional { has_else: false };
-                    } else if input.next_if_eq(&':').is_some() {
-                        output.push_str("?:");
-                    } else if visiting && input.peek().is_some_and(|c| "aiLmsux-".contains(c)) {
-                        let spec: String =
-                            std::iter::from_fn(|| input.next_if(|c| "aiLmsux-".contains(*c)))
-                                .collect();
-                        if input.next() != Some(':') {
-                            return Err(reject_header(
-                                warnings.as_deref_mut(),
-                                "expected a scoped flag".into(),
-                            ));
-                        }
-                        verbose = (warnings.as_ref().unwrap().scoped_verbose)(
-                            &spec,
-                            alphabet == Alphabet::Bytes,
-                            verbose,
-                        )
-                        .ok_or_else(|| {
-                            reject_header(warnings.as_deref_mut(), "invalid scoped flags".into())
-                        })?;
+                    if input.next_if_eq(&':').is_some() {
                         output.push_str("?:");
                     } else if matches!(input.peek(), Some('a' | 'u' | 'i' | 's' | 'x' | '-')) {
                         let enable = input.next_if_eq(&'-').is_none();
@@ -1366,23 +737,10 @@ fn tokenize(
                         };
                         output.push_str(opener);
                     } else if input.next_if_eq(&'>').is_some() {
-                        if grammar == Grammar::Backtracking || visiting {
-                            has_atomic = true;
-                            output.push_str("?>");
-                        } else {
-                            atomic_delimited(
-                                &mut input,
-                                &mut output,
-                                dotall,
-                                verbose,
-                                &mut escapes,
-                            )?;
-                            may_backtrack = group.backtrack;
-                            width = group.width;
-                            width.push(Width::UNKNOWN);
-                            can_repeat = true;
-                            continue;
-                        }
+                        atomic_delimited(&mut input, &mut output, dotall, verbose, &mut escapes)?;
+                        may_backtrack = group.backtrack;
+                        can_repeat = true;
+                        continue;
                     } else if input.next_if_eq(&'P').is_some() && input.next_if_eq(&'<').is_some() {
                         let spelling = input.chars.as_str();
                         let start = input.position;
@@ -1394,43 +752,19 @@ fn tokenize(
                                     break &spelling[..end];
                                 }
                                 Some(c)
-                                    if lookahead && c != '>'
-                                        || c == '_'
+                                    if c == '_'
                                         || c.is_ascii_alphabetic()
                                         || !first && c.is_ascii_digit() => {}
                                 _ => return Err("expected an ASCII Python capture name".into()),
                             }
                         };
-                        let id = groups.len();
-                        let duplicate = if let Some(index) = name_index.as_mut() {
-                            *index.entry(name).or_insert(id) != id
-                        } else {
-                            warnings.is_some() && groups.iter().flatten().any(|old| old == name)
-                        };
-                        if let Some(visitor) = warnings.as_ref()
-                            && (!(visitor.valid_name)(name, alphabet == Alphabet::Bytes)
-                                || duplicate)
-                        {
-                            return Err("invalid Python group name".into());
-                        }
-                        // The text lookahead backend uses the original Python names
-                        // separately, including identifiers outside its own name syntax.
-                        if !lookahead {
-                            write!(output, "?P<{name}>").unwrap();
-                        }
-                        group.scope = Scope::Capture(id);
+                        write!(output, "?P<{name}>").unwrap();
                         groups.push(Some(name.to_owned()));
-                        group_widths.push(Width::UNKNOWN);
                     } else {
-                        return Err(reject_header(
-                            warnings.as_deref_mut(),
-                            "unsupported regex group, assertion, or inline flag".into(),
-                        ));
+                        return Err("unsupported regex group, assertion, or inline flag".into());
                     }
                 } else {
-                    group.scope = Scope::Capture(groups.len());
                     groups.push(None);
-                    group_widths.push(Width::UNKNOWN);
                 }
                 outer_prefixes.push(group);
                 can_repeat = false;
@@ -1443,59 +777,17 @@ fn tokenize(
                 // these alternatives separate without adding a capture.
                 if let Some(group) = outer_prefixes.last_mut() {
                     group.backtrack = true;
-                    if let Scope::Conditional { has_else } = &mut group.scope {
-                        if *has_else {
-                            // The parser sees this separator before fetching the next token.
-                            return Err(record_syntax(
-                                warnings.as_deref_mut(),
-                                input.position - 1,
-                                "conditional backref with more than two branches".into(),
-                            ));
-                        }
-                        *has_else = true;
-                        may_backtrack = false; // A conditional cannot take an extra unreachable branch.
-                    }
                 }
                 output.push('|');
                 if may_backtrack {
-                    // A synthetic branch must preserve the backend's fixed-width
-                    // analysis inside lookbehinds and the captures they reference.
-                    let size = if needs_lookbehind_width {
-                        width.width().exact()
-                    } else {
-                        1
-                    };
-                    if size == 0 {
-                        output.push_str("(?!)");
-                    } else {
-                        // A one-character atom that cannot match in any case mode.
-                        output.push_str("[0&&1]");
-                        if (2..u64::from(u32::MAX)).contains(&size) {
-                            write!(output, "{{{size}}}").unwrap();
-                        }
-                    }
-                    output.push('|');
+                    output.push_str("[0&&1]|");
                 }
                 may_backtrack = false;
                 can_repeat = false;
-                width.finish_branch();
                 continue;
             }
             ')' => {
-                let mut body_width = width.width();
                 if let Some(group) = outer_prefixes.pop() {
-                    match group.scope {
-                        Scope::Lookbehind { .. }
-                            if !visiting && body_width.exact() > u64::from(u32::MAX) =>
-                        {
-                            return Err("look-behind requires fixed-width pattern".into());
-                        }
-                        Scope::Lookbehind { .. } | Scope::Lookahead => body_width = Width::fixed(0),
-                        Scope::Capture(id) => group_widths[id - 1] = body_width,
-                        Scope::Conditional { has_else: false } => body_width.min = 0,
-                        _ => {}
-                    }
-                    width = group.width;
                     may_backtrack |= group.backtrack;
                     dotall = group.dotall;
                     verbose = group.verbose;
@@ -1503,26 +795,20 @@ fn tokenize(
                         escapes.alphabet = group.alphabet;
                         modes.push((output.len(), group.alphabet));
                     }
-                    if group.atomic_assertion {
-                        output.push(')');
-                    }
-                } else if visiting {
+                } else {
                     return Err("unbalanced parenthesis".into());
                 }
                 output.push(c);
                 can_repeat = true;
-                body_width
             }
             '.' | '^' => {
                 output.push(c);
                 can_repeat = c == '.';
-                Width::fixed(u64::from(can_repeat))
             }
-            '$' if grammar != (Grammar::Standard { multiline: false }) => {
+            '$' if multiline => {
                 // Literals are escaped, so the runtime can lower this anchor using its line mode.
                 output.push('$');
                 can_repeat = false;
-                Width::fixed(0)
             }
             '$' if input.peek().is_none()
                 || verbose && next_token(&mut input.clone(), true)?.is_none() =>
@@ -1531,103 +817,25 @@ fn tokenize(
                 // from group zero. Dots are not valid in Python group names.
                 output.push_str(FINAL_NEWLINE_ANCHOR);
                 can_repeat = false;
-                Width::fixed(0)
             }
             '$' => return Err("the $ anchor is supported only at the end of a pattern".into()),
             '[' => {
-                parse_class(
-                    &mut input,
-                    &mut output,
-                    &mut escapes,
-                    None,
-                    None,
-                    warnings.as_deref_mut(),
-                )?;
+                parse_class(&mut input, &mut output, &mut escapes)?;
                 can_repeat = true;
-                Width::fixed(1)
-            }
-            '\\' if lookahead && matches!(input.peek(), Some('b' | 'B')) => {
-                // Compare the Python word status on either side without consuming a scalar.
-                // The lookahead engine cannot switch its Unicode mode even for ASCII boundaries.
-                has_boundary = true;
-                let word = if escapes.alphabet.ascii() {
-                    r"[A-Za-z0-9_]"
-                } else if escapes.alphabet.ignores_case() {
-                    r"(?-i:[\p{L}\p{N}_])"
-                } else {
-                    r"[\p{L}\p{N}_]"
-                };
-                let (after_word, after_nonword) = if input.next() == Some('b') {
-                    ('!', '=')
-                } else {
-                    ('=', '!')
-                };
-                write!(
-                    output,
-                    "(?:(?<={word})(?{after_word}{word})|(?<!{word})(?{after_nonword}{word}))"
-                )
-                .unwrap();
-                can_repeat = false;
-                Width::fixed(0)
-            }
-            '\\' if lookahead
-                && push_octal_escape(&mut input, &mut output, false, warnings.as_deref_mut())?
-                    .is_some() =>
-            {
-                can_repeat = true;
-                Width::fixed(1)
-            }
-            '\\' if lookahead && matches!(input.peek(), Some('1'..='9')) => {
-                let at = input.position - 1;
-                let first = input.next().unwrap();
-                let mut id = (first as u8 - b'0') as usize;
-                if let Some(second) = input.next_if(char::is_ascii_digit) {
-                    id = id * 10 + (second as u8 - b'0') as usize;
-                }
-                if let Some(probe) = warnings.as_mut().and_then(|v| v.reference.as_deref_mut())
-                    && probe.report_open
-                {
-                    // Consuming the last digit fetches the next token before validating the group.
-                    if input.clone().eq(['\\']) {
-                        let msg = "bad escape (end of pattern)";
-                        probe.error = Some((msg.into(), input.position));
-                        return Err(msg.into());
-                    }
-                    if id >= groups.len() {
-                        probe.error = Some((format!("invalid group reference {id}"), at + 1));
-                    }
-                }
-                if id >= groups.len() {
-                    return Err("invalid regex group reference".into());
-                }
-                check_backreference(id, &outer_prefixes, warnings.as_deref_mut(), at)?;
-                has_reference = true;
-                write!(output, r"\k<{id}>").unwrap();
-                can_repeat = true;
-                group_widths[id - 1]
             }
             '\\' => {
-                let kind = escaped(
-                    &mut input,
-                    &mut output,
-                    false,
-                    &mut escapes,
-                    warnings.as_deref_mut(),
-                )?;
+                let kind = escaped(&mut input, &mut output, false, &mut escapes)?;
                 can_repeat = kind != Escape::Anchor;
-                Width::fixed(u64::from(can_repeat))
             }
             '{' if !starts_counted_repeat(input.clone()) => {
                 literal_brace = true;
                 literal(&mut output, c);
                 can_repeat = true;
-                Width::fixed(1)
             }
             '*' | '+' | '?' | '{' => {
                 may_backtrack = true;
-                let at = input.position - 1;
                 output.push(c);
-                let (lo, hi) = if c == '{' {
+                if c == '{' {
                     let lo = if input.peek() == Some(',') {
                         output.push('0');
                         0
@@ -1637,54 +845,32 @@ fn tokenize(
                     };
                     let hi = if input.next_if_eq(&',').is_some() {
                         output.push(',');
-                        count(&mut input, &mut output)?.map_or(VARIABLE_WIDTH, u64::from)
+                        count(&mut input, &mut output)?.unwrap_or(u32::MAX)
                     } else {
-                        u64::from(lo)
+                        lo
                     };
                     if input.next_if_eq(&'}').is_none() {
                         return Err("expected a compact regex repetition count".into());
                     }
-                    if hi < u64::from(lo) {
+                    if hi < lo {
                         return Err(syntax_error(
                             &input,
-                            warnings.as_deref_mut(),
-                            at + 1,
                             "min repeat greater than max repeat".into(),
                         ));
                     }
                     output.push('}');
-                    (u64::from(lo), hi)
-                } else {
-                    (
-                        u64::from(c == '+'),
-                        if c == '?' { 1 } else { VARIABLE_WIDTH },
-                    )
-                };
+                }
                 if !can_repeat {
                     let message = if previous_repeat {
                         "multiple repeat"
                     } else {
                         "nothing to repeat"
                     };
-                    return Err(syntax_error(
-                        &input,
-                        warnings.as_deref_mut(),
-                        at,
-                        message.into(),
-                    ));
+                    return Err(syntax_error(&input, message.into()));
                 }
-                // Another optional iteration at the same offset can change the last capture.
-                nullable_repeat |= width.atom.min == 0 && hi.saturating_sub(lo) > 1;
-                width.atom.min = width.atom.min.saturating_mul(lo);
-                width.atom.max = width.atom.max.saturating_mul(hi);
                 // Modifiers must be adjacent even in verbose mode.
                 if input.next_if_eq(&'?').is_some() {
                     output.push('?');
-                } else if (grammar == Grammar::Backtracking || visiting)
-                    && input.next_if_eq(&'+').is_some()
-                {
-                    has_atomic = true;
-                    output.push('+');
                 }
                 can_repeat = false;
                 last_was_repeat = true;
@@ -1693,89 +879,22 @@ fn tokenize(
             c => {
                 literal(&mut output, c);
                 can_repeat = true;
-                Width::fixed(1)
             }
-        };
-        width.push(atom_width);
+        }
     }
-    if let Some(unclosed) = outer_prefixes.last()
-        && outer_prefixes
-            .iter()
-            .any(|g| matches!(g.scope, Scope::Conditional { .. }))
-    {
-        return Err(record_syntax(
-            warnings.as_deref_mut(),
-            unclosed.open,
-            "missing ), unterminated subpattern".into(),
-        ));
-    }
-    if (literal_brace || lookahead || scoped_mode) && escapes.bracketed_word {
+    if (literal_brace || scoped_mode) && escapes.bracketed_word {
         return Err(
             "case-insensitive Unicode word sets inside bracket expressions are unsupported".into(),
         );
     }
-    if highest_condition >= groups.len() {
-        if outer_prefixes.is_empty()
-            && let Some(probe) = warnings.as_mut().and_then(|v| v.reference.as_deref_mut())
-            && let Some((group, start)) = pending_conditions
-                .into_iter()
-                .find(|(g, _)| *g >= groups.len())
-        {
-            probe.error = Some((format!("invalid group reference {group}"), start));
-        }
-        return Err("invalid conditional group reference".into());
-    }
     let casefold = modes.iter().any(|(_, mode)| mode.ignores_case());
-    let text_assertions =
-        alphabet != Alphabet::Bytes && (has_lookaround || scoped_mode || has_boundary);
-    // Bytes lookbehind has its own bounded matcher. Keep nullable repeats out
-    // of the forward-assertion fallback so a stalled iteration cannot change a capture.
-    let byte_lookahead =
-        alphabet == Alphabet::Bytes && has_lookaround && !has_lookbehind && !nullable_repeat;
-    // Literal dollar signs are hex-escaped. A real anchor can use the runtime's
-    // zero-width final-newline assertion when the regular matcher cannot lower it.
-    let dollar_assertion = !has_lookaround && !nullable_repeat && output.contains('$');
-    // A conditional reads capture participation even without a backreference.
-    // A stalled optional iteration can change which capture is set.
-    let standalone_condition = highest_condition != 0 && !has_lookaround && !nullable_repeat;
-    match grammar {
-        Grammar::Lookahead if !has_lookaround => {
-            return Err("expected a Python lookahead assertion".into());
-        }
-        Grammar::Backtracking
-            if !has_reference
-                && !text_assertions
-                && !byte_lookahead
-                && !dollar_assertion
-                && !standalone_condition
-                && !(has_atomic && (alphabet != Alphabet::Bytes || !has_lookbehind)) =>
-        {
-            return Err("pattern does not require backtracking".into());
-        }
-        // Keep previously supported case-sensitive text assertions on their existing matcher.
-        // For newly admitted references, a stalled repeat could leave the wrong capture.
-        Grammar::Backtracking
-            if nullable_repeat
-                && (has_atomic || has_reference && (!text_assertions || casefold)) =>
-        {
-            return Err("a repeated empty match could change the referenced capture".into());
-        }
-        _ => {}
-    }
-    let mut fold_ascii_references = false;
     if casefold {
-        if grammar == Grammar::Backtracking && has_reference {
-            (output, fold_ascii_references) = casefold::backrefs(&output, &modes)?;
-        } else {
-            output = casefold::scoped(&output, &modes, lookahead)?;
-        }
+        output = casefold::scoped(&output, &modes)?;
     }
     Ok(TokenizedPattern {
-        fold_ascii_references,
         verbose,
         source: output,
         groups,
-        minimum_width: width.width().min,
     })
 }
 
@@ -1812,7 +931,7 @@ impl TokenizedPattern {
 }
 
 /// Check capture participation and the repetition restrictions of a fixed matcher.
-pub fn fixed_pattern(
+fn fixed_pattern(
     parsed: TokenizedPattern,
     bytes: bool,
     multiline: bool,
@@ -1866,7 +985,7 @@ pub fn fixed_pattern(
 }
 
 mod replacement;
-pub use replacement::{ReplacementError, ReplacementPart, parse_replacement, replacement};
+pub use replacement::replacement;
 
 /// Position in the original Python spelling, before escape expansion.
 #[derive(Clone)]
@@ -1915,7 +1034,7 @@ impl Iterator for Input<'_> {
 
 /// Does the text after an unescaped opening brace form a Python repetition count?
 /// Only a complete ASCII bound (including an omitted bound in `{,}`) is a quantifier.
-pub fn starts_counted_repeat(input: impl Iterator<Item = char> + Clone) -> bool {
+fn starts_counted_repeat(input: impl Iterator<Item = char> + Clone) -> bool {
     if !matches!(input.clone().next(), Some('0'..='9' | ',')) {
         return false;
     }
@@ -1925,100 +1044,6 @@ pub fn starts_counted_repeat(input: impl Iterator<Item = char> + Clone) -> bool 
         Some(',') => suffix.find(|c| !c.is_ascii_digit()) == Some('}'),
         _ => false,
     }
-}
-
-/// Find a quantified anchor or repeated quantifier in a pattern accepted by the raw backend.
-/// Offsets are byte indices into the Python spelling, before escape or alphabet translation.
-pub fn repeat_diagnostic(source: &str, verbose: bool) -> Option<(&'static str, usize)> {
-    use regex_syntax::ast::{Ast, parse::ParserBuilder};
-    use std::borrow::Cow;
-
-    let layout = verbose
-        || source.match_indices("(?").any(|(i, _)| {
-            source[i + 2..]
-                .bytes()
-                .take_while(|b| b"aiLmsux-".contains(b))
-                .any(|b| b == b'x')
-        });
-    if !layout
-        && !source
-            .as_bytes()
-            .windows(2)
-            .any(|p| b"*+?}^$AbBZz".contains(&p[0]) && b"*+?{".contains(&p[1]))
-    {
-        return None;
-    }
-    // Rust and Python can disagree about which characters are tokens in these verbose
-    // patterns. Leave those to the Python tokenizer rather than reject a literal or comment.
-    if layout
-        && (source.contains('[')
-            || source.contains("\\\n")
-            || source.chars().any(|c| !c.is_ascii() && c.is_whitespace()))
-    {
-        return None;
-    }
-    let spelling = if source.contains(r"\Z") {
-        Cow::Owned(source.replace(r"\Z", r"\z"))
-    } else {
-        Cow::Borrowed(source)
-    };
-    let ast = ParserBuilder::new()
-        .ignore_whitespace(verbose)
-        .empty_min_range(true)
-        .build()
-        .parse(&spelling)
-        .ok()?;
-    let mut first = None;
-    let mut pending = vec![&ast];
-    while let Some(node) = pending.pop() {
-        match node {
-            Ast::Repetition(outer) => {
-                // Parentheses make a new operand. Only adjacent repetitions share this span.
-                let mut inner = outer.as_ref();
-                while let Ast::Repetition(child) = inner.ast.as_ref() {
-                    inner = child;
-                }
-                pending.push(&inner.ast);
-                let start = inner.op.span.start.offset;
-                let end = outer.op.span.end.offset;
-                let mut chars = Input::new(&source[start..end]);
-                if chars.next() == Some('{') {
-                    if !starts_counted_repeat(chars.clone()) {
-                        continue;
-                    }
-                    chars.by_ref().find(|&c| c == '}');
-                }
-                // The backend also calls escaped angles and \b{start} assertions.
-                // Those spellings contain repeatable literals in Python.
-                let anchor = matches!(inner.ast.as_ref(), Ast::Assertion(a) if matches!(
-                    &source[a.span.start.offset..a.span.end.offset],
-                    "^" | "$" | r"\A" | r"\Z" | r"\z" | r"\b" | r"\B"));
-                let error = if anchor {
-                    ("nothing to repeat", start)
-                } else {
-                    // Python permits exactly one adjacent lazy or possessive modifier.
-                    chars.next_if(|c| matches!(c, '?' | '+'));
-                    match next_token(&mut chars, layout) {
-                        Ok(Some('*' | '+' | '?')) => {}
-                        Ok(Some('{')) if starts_counted_repeat(chars.clone()) => {}
-                        _ => continue,
-                    }
-                    (
-                        "multiple repeat",
-                        end - chars.map(char::len_utf8).sum::<usize>() - 1,
-                    )
-                };
-                if first.is_none_or(|(_, pos)| error.1 < pos) {
-                    first = Some(error);
-                }
-            }
-            Ast::Group(g) => pending.push(&g.ast),
-            Ast::Concat(c) => pending.extend(c.asts.iter().rev()),
-            Ast::Alternation(a) => pending.extend(a.asts.iter().rev()),
-            _ => {}
-        }
-    }
-    first
 }
 
 fn count(input: &mut Input<'_>, output: &mut String) -> Result<Option<u32>, String> {
@@ -2071,7 +1096,7 @@ fn guarded_class(
     loop {
         match next_token(input, verbose)? {
             Some('\\')
-                if escaped(input, &mut excluded, false, escapes, None)?
+                if escaped(input, &mut excluded, false, escapes)?
                     .point()
                     .is_some() => {}
             Some(c) if !r"\.^$*+?{}[]()|".contains(c) => literal(&mut excluded, c),
@@ -2085,8 +1110,8 @@ fn guarded_class(
     }
     output.push('[');
     match next_token(input, verbose)? {
-        Some('[') => parse_class(input, output, escapes, None, None, None)?,
-        Some('\\') if escaped(input, output, false, escapes, None)? == Escape::Class => {}
+        Some('[') => parse_class(input, output, escapes)?,
+        Some('\\') if escaped(input, output, false, escapes)? == Escape::Class => {}
         _ => return Err(unsupported.into()),
     }
     write!(output, "--[{excluded}]]").unwrap();
@@ -2108,11 +1133,11 @@ fn atomic_delimited(
     }
     let mut delimiter = String::new();
     match input.next() {
-        Some('[') => parse_class(input, &mut delimiter, escapes, None, None, None)?,
+        Some('[') => parse_class(input, &mut delimiter, escapes)?,
         Some('\\') => {
             // The delimiter also appears inside a negated class in the lowered scan.
             let word_delimiter = matches!(input.peek(), Some('w' | 'W'));
-            if escaped(input, &mut delimiter, word_delimiter, escapes, None)? == Escape::Anchor {
+            if escaped(input, &mut delimiter, word_delimiter, escapes)? == Escape::Anchor {
                 return Err("an atomic scan delimiter must consume a character".into());
             }
         }
@@ -2160,25 +1185,12 @@ impl Escape {
 }
 
 /// CPython fetches the following token before reporting an error in the current operand.
-fn syntax_error(
-    input: &Input<'_>,
-    visitor: Option<&mut WarningVisitor<'_>>,
-    start: usize,
-    message: String,
-) -> String {
-    let (message, at) = if input.clone().eq(['\\']) {
-        ("bad escape (end of pattern)".into(), input.position)
+fn syntax_error(input: &Input<'_>, message: String) -> String {
+    if input.clone().eq(['\\']) {
+        "bad escape (end of pattern)".into()
     } else {
-        (message, start)
-    };
-    record_syntax(visitor, at, message)
-}
-
-fn record_syntax(visitor: Option<&mut WarningVisitor<'_>>, at: usize, message: String) -> String {
-    if let Some(escapes) = visitor.and_then(|visitor| visitor.escapes.as_mut()) {
-        escapes.error = Some((EscapeError::Syntax(message.clone(), 0), at));
+        message
     }
-    message
 }
 
 /// Consume a Python pattern octal and emit one scalar (or one octet in a bytes pattern).
@@ -2187,7 +1199,6 @@ fn push_octal_escape(
     input: &mut Input<'_>,
     output: &mut String,
     in_class: bool,
-    visitor: Option<&mut WarningVisitor<'_>>,
 ) -> Result<Option<char>, String> {
     let Some(first @ '0'..='7') = input.peek() else {
         return Ok(None);
@@ -2207,8 +1218,6 @@ fn push_octal_escape(
     if value > 0xff {
         return Err(syntax_error(
             &digits,
-            visitor,
-            input.position - 1,
             format!(r"octal escape value \{value:o} outside of range 0-0o377"),
         ));
     }
@@ -2222,21 +1231,14 @@ fn escaped(
     output: &mut String,
     in_class: bool,
     escapes: &mut Escapes,
-    mut visitor: Option<&mut WarningVisitor<'_>>,
 ) -> Result<Escape, String> {
-    let start = input.position - 1;
-    if let Some(value) = push_octal_escape(input, output, in_class, visitor.as_deref_mut())? {
+    if let Some(value) = push_octal_escape(input, output, in_class)? {
         return Ok(Escape::Literal(u32::from(value)));
     }
     let c = input.next().ok_or("incomplete regex escape")?;
     let ascii = escapes.alphabet.ascii();
     if ascii && let Some(class) = ascii_class(c) {
-        if escapes.preserve_categories {
-            output.push('\\');
-            output.push(c);
-        } else {
-            output.push_str(class);
-        }
+        output.push_str(class);
         return Ok(Escape::Class);
     }
     let value = match c {
@@ -2287,30 +1289,9 @@ fn escaped(
         'v' => '\x0b',
         'f' => '\x0c',
         'r' => '\r',
-        'N' => {
-            let names = visitor.and_then(|v| v.escapes.as_mut());
-            match named::named_scalar(input, escapes.alphabet == Alphabet::Bytes) {
-                Ok(ch) => {
-                    if let Some(names) = names {
-                        names.named_scalars.push((start, input.position, ch));
-                    }
-                    ch
-                }
-                Err(error) => {
-                    if let Some(names) = names {
-                        names.error = Some((error, start));
-                    }
-                    return Err(r"unsupported Python regex escape \N".into());
-                }
-            }
-        }
+        'N' => named::named_scalar(input, escapes.alphabet == Alphabet::Bytes)?,
         'u' | 'U' if escapes.alphabet == Alphabet::Bytes => {
-            return Err(syntax_error(
-                input,
-                visitor,
-                start,
-                format!(r"bad escape \{c}"),
-            ));
+            return Err(syntax_error(input, format!(r"bad escape \{c}")));
         }
         'x' | 'u' | 'U' => {
             let digits = match c {
@@ -2325,8 +1306,6 @@ fn escaped(
                     let prefix: String = operand.take(count).collect();
                     return Err(syntax_error(
                         input,
-                        visitor,
-                        start,
                         format!(r"incomplete escape \{c}{prefix}"),
                     ));
                 };
@@ -2334,129 +1313,31 @@ fn escaped(
             }
             if result > 0x10ffff {
                 let value: String = operand.take(digits).collect();
-                return Err(syntax_error(
-                    input,
-                    visitor,
-                    start,
-                    format!(r"bad escape \{c}{value}"),
-                ));
+                return Err(syntax_error(input, format!(r"bad escape \{c}{value}")));
             }
             if c == 'x' {
                 // The same escape denotes a scalar in text and a single octet in bytes.
                 write!(output, "\\x{result:02x}").unwrap();
                 return Ok(Escape::Literal(result));
             }
-            if escapes.code_points && (0xd800..=0xdfff).contains(&result) {
-                return Ok(Escape::Literal(result));
-            }
             char::from_u32(result).ok_or("regex escape is not a Unicode scalar")?
         }
         c if !c.is_ascii_alphanumeric() => c,
         _ => {
-            return Err(syntax_error(
-                input,
-                visitor,
-                start,
-                format!(r"bad escape \{c}"),
-            ));
+            return Err(syntax_error(input, format!(r"bad escape \{c}")));
         }
     };
     literal(output, value);
     Ok(Escape::Literal(u32::from(value)))
 }
 
-/// Inspect one class in its original spelling before the backend expands Python categories.
-/// CPython computes the position from tokenizer heads, even for multi-digit escapes.
-pub fn class_range_diagnostic(source: &str, bytes: bool) -> Option<(String, usize)> {
-    let mut input = Input::new(source.strip_prefix('[')?);
-    let mut escapes = Escapes {
-        preserve_categories: false,
-        code_points: true,
-        alphabet: if bytes {
-            Alphabet::Bytes
-        } else {
-            Alphabet::Unicode
-        },
-        bracketed_word: false,
-    };
-    let mut from_end = 0;
-    let error = parse_class(
-        &mut input,
-        &mut String::new(),
-        &mut escapes,
-        Some(&mut from_end),
-        None,
-        None,
-    )
-    .err()?;
-    if from_end == 0 {
-        return None;
-    }
-    let position = source.chars().count() - from_end;
-    if bytes && !error.is_ascii() {
-        // Tokenizer.error uses ASCII backslash replacement after calculating the offset.
-        let mut message = String::new();
-        for c in error.chars() {
-            if c.is_ascii() {
-                message.push(c);
-            } else {
-                write!(message, r"\x{:02x}", c as u32).unwrap();
-            }
-        }
-        return Some((message, position));
-    }
-    Some((error, position))
-}
-
-/// One literal class and its optional single-character repetition in a text pattern.
-pub struct LiteralClass<'a> {
-    pub negated: bool,
-    pub ranges: Vec<(u32, u32)>,
-    pub repeat: &'a str,
-}
-
-pub fn literal_class(source: &str) -> Option<LiteralClass<'_>> {
-    let mut input = Input::new(source.strip_prefix('[')?);
-    let negated = input.peek() == Some('^');
-    let mut ranges = Vec::new();
-    let mut escapes = Escapes {
-        alphabet: Alphabet::Unicode,
-        preserve_categories: false,
-        bracketed_word: false,
-        code_points: true,
-    };
-    parse_class(
-        &mut input,
-        &mut String::new(),
-        &mut escapes,
-        None,
-        Some(&mut ranges),
-        None,
-    )
-    .ok()?;
-    let repeat = input.chars.as_str();
-    matches!(repeat, "" | "*" | "+" | "?").then_some(LiteralClass {
-        negated,
-        ranges,
-        repeat,
-    })
-}
-
 fn parse_class(
     input: &mut Input<'_>,
     output: &mut String,
     escapes: &mut Escapes,
-    from_end: Option<&mut usize>,
-    mut ranges: Option<&mut Vec<(u32, u32)>>,
-    mut warnings: Option<&mut WarningVisitor<'_>>,
 ) -> Result<(), String> {
     output.push('[');
-    if input.peek() == Some('[')
-        && from_end.is_none()
-        && !warnings
-            .as_mut()
-            .is_some_and(|v| (v.emit)(("nested set", input.position)))
-    {
+    if input.peek() == Some('[') {
         return Err(NEEDS_CLASS_WARNING.into());
     }
     if input.next_if_eq(&'^').is_some() {
@@ -2468,35 +1349,16 @@ fn parse_class(
     let mut left_atom = None;
     let mut range_start = None;
     while let Some(c) = input.next() {
-        if from_end.is_some() {
-            // Diagnostics only need the current atom's decoded value.
-            output.clear();
-        }
         if c == ']' && !first {
             output.push(']');
             return Ok(());
         }
-        if !first && range_start.is_none() && input.peek() == Some(c) && from_end.is_none() {
-            let operation = match c {
-                '-' => Some("set difference"),
-                '&' => Some("set intersection"),
-                '|' => Some("set union"),
-                '~' => Some("set symmetric difference"),
-                _ => None,
-            };
-            if let Some(name) = operation {
-                // When '-' separates two endpoints, the tokenizer has already
-                // fetched the token following the right endpoint.
-                let missing_escape =
-                    c == '-' && left_atom.is_some() && input.clone().skip(1).eq(['\\']);
-                if !missing_escape
-                    && !warnings
-                        .as_mut()
-                        .is_some_and(|v| (v.emit)((name, input.position - 1)))
-                {
-                    return Err(NEEDS_CLASS_WARNING.into());
-                }
-            }
+        if !first
+            && range_start.is_none()
+            && input.peek() == Some(c)
+            && matches!(c, '-' | '&' | '|' | '~')
+        {
+            return Err(NEEDS_CLASS_WARNING.into());
         }
         if c == '-' && left_atom.is_some() && input.peek() != Some(']') {
             output.push('-');
@@ -2506,13 +1368,8 @@ fn parse_class(
         let mut second = None;
         let value = if c == '\\' {
             second = input.peek();
-            escaped(input, output, true, escapes, warnings.as_deref_mut())?.point()
+            escaped(input, output, true, escapes)?.point()
         } else {
-            if matches!(c, '[' | '-' | '&' | '~' | '|')
-                && let Some(visitor) = warnings.as_mut()
-            {
-                visitor.literals.push(input.position - 1);
-            }
             literal(output, c);
             Some(u32::from(c))
         };
@@ -2527,19 +1384,9 @@ fn parse_class(
                     .chain(['-', c])
                     .chain(second)
                     .collect();
-                if let Some(offset) = from_end {
-                    *offset = input.clone().count() + range.chars().count();
-                }
                 return Err(format!("bad character range {range}"));
             }
-            if let Some(ranges) = &mut ranges {
-                ranges.last_mut().expect("left endpoint").1 = value.expect("validated range");
-            }
         } else {
-            if let Some(ranges) = &mut ranges {
-                let point = value.ok_or("expected a literal class member")?;
-                ranges.push((point, point));
-            }
             left_atom = Some((value, c, second));
         }
         first = false;
@@ -2611,64 +1458,22 @@ mod tests {
 
     #[test]
     fn escape_errors_observe_source_order_and_token_boundaries() {
-        use super::{Alphabet, EscapeError, group_reference_diagnostic, pattern_escapes};
-        for (pattern, message, position) in [
-            (r"\N{LF}[\u1fZ]", r"incomplete escape \u1f", 7),
-            (r"[\U0011FFab]", r"bad escape \U0011FFab", 1),
-            (r"[\8]", r"bad escape \8", 1),
-            (r"a{3,2}\xZ", "min repeat greater than max repeat", 2),
-            (r"\x１", r"incomplete escape \x", 0),
-            (r"\xF\", "bad escape (end of pattern)", 3),
-            (r"\xFz\", r"incomplete escape \xF", 0),
-            (r"\400\", "bad escape (end of pattern)", 4),
-            (r"a**\N{BAD}", "multiple repeat", 2),
-            (r"a*?(?#ignored)*\N{BAD}", "multiple repeat", 14),
-            (r"^{2}\N{BAD}", "nothing to repeat", 1),
-            (r"\N{LF}**\", "bad escape (end of pattern)", 8),
+        for (pattern, message) in [
+            (r"\N{LF}[\u1fZ]", r"incomplete escape \u1f"),
+            (r"[\U0011FFab]", r"bad escape \U0011FFab"),
+            (r"[\8]", r"bad escape \8"),
+            (r"a{3,2}\xZ", "min repeat greater than max repeat"),
+            (r"\x１", r"incomplete escape \x"),
+            (r"\xF\", "bad escape (end of pattern)"),
+            (r"\xFz\", r"incomplete escape \xF"),
+            (r"\400\", "bad escape (end of pattern)"),
+            (r"a**\N{BAD}", "multiple repeat"),
+            (r"a*?(?#ignored)*\N{BAD}", "multiple repeat"),
+            (r"^{2}\N{BAD}", "nothing to repeat"),
+            (r"\N{LF}**\", "bad escape (end of pattern)"),
         ] {
-            let names = pattern_escapes(
-                pattern,
-                false,
-                Alphabet::Unicode,
-                false,
-                |_, _, v| Some(v),
-                |_, _| true,
-            );
-            assert!(
-                matches!(names.error, Some((EscapeError::Syntax(m, 0), p)) if (m.as_str(), p) == (message, position)),
-                "{pattern}"
-            );
-        }
-        for (pattern, message, position) in [
-            (r"(?:\N{LF})\9", "invalid group reference 9", 11),
-            (r"\999", "invalid group reference 99", 1),
-            (r"\99\", "bad escape (end of pattern)", 3),
-        ] {
-            assert_eq!(
-                group_reference_diagnostic(
-                    pattern,
-                    false,
-                    Alphabet::Unicode,
-                    false,
-                    |_, _, v| Some(v),
-                    |_, _| true,
-                    0,
-                    true
-                ),
-                Some((message.into(), position))
-            );
-        }
-    }
-
-    #[test]
-    fn named_references_use_the_number_of_the_original_capture() {
-        for prefix in ["", &"x".repeat(256)] {
-            let pattern = format!("{prefix}(x)(?P<été>a)(?P=été)");
-            let (source, groups) =
-                super::backtracking_source(&pattern, false, super::Alphabet::Unicode, false)
-                    .unwrap();
-            assert!(source.ends_with(r"\k<2>"));
-            assert_eq!(groups, [None, None, Some("été".to_owned())]);
+            let actual = translate(pattern, false).err().unwrap();
+            assert_eq!(actual, message, "{pattern}");
         }
     }
 
@@ -2703,35 +1508,7 @@ mod tests {
                 "{pattern}"
             );
         }
-        assert!(super::lookahead_source(r"(?i:(?=\w)(a)\1)", false, Unicode, false).is_err());
         assert!(translate_pattern(r"(?u:.)", false, Bytes, false, false).is_err());
-        let named = "(?P<é>.)(?-i:I)";
-        assert!(super::lookahead_source(named, false, UnicodeIgnoreCase, false).is_err());
-        assert!(super::lookahead_source(r"(?u:\b)", false, Unicode, false).is_err());
-        let (source, groups) =
-            super::backtracking_source(named, false, UnicodeIgnoreCase, false).unwrap();
-        assert_eq!(groups, [None, Some("é".to_owned())]);
-        let compiled = regex::RegexBuilder::new(&source)
-            .case_insensitive(true)
-            .build()
-            .unwrap();
-        assert!(compiled.is_match("aI"));
-        assert!(!compiled.is_match("aİ"));
-    }
-
-    #[test]
-    fn unicode_ascii_capture_projection_is_explicit() {
-        use super::Alphabet::UnicodeIgnoreCase;
-        let pattern = r"([a-z]+):\1";
-        let parsed = super::backtracking_pattern(pattern, false, UnicodeIgnoreCase, false).unwrap();
-        assert!(parsed.fold_ascii_references);
-        assert!(parsed.source.contains(r"(?-i:\k<1>)"));
-        assert!(super::backtracking_source(pattern, false, UnicodeIgnoreCase, false).is_err());
-        for rejected in [r"(.)\1", r"(?-i:([a-z]+))\1", r"([a-z]*)*\1"] {
-            assert!(
-                super::backtracking_pattern(rejected, false, UnicodeIgnoreCase, false).is_err()
-            );
-        }
     }
 
     #[test]
@@ -2865,39 +1642,6 @@ mod tests {
         }
         for pattern in ["{2}", "a{2,1}", "a*{2}", "a{4294967295}"] {
             assert!(translate(pattern, false).is_err(), "{pattern}");
-        }
-    }
-
-    #[test]
-    fn reports_numeric_conditions_in_python_parse_order() {
-        let probe = |pat: &str| {
-            super::numeric_condition_diagnostic(
-                pat,
-                false,
-                super::Alphabet::Unicode,
-                false,
-                |_, _, verbose| Some(verbose),
-                |_, _| true,
-                4300,
-            )
-        };
-        assert_eq!(probe("é(?(0)x)["), Some(("bad group number".into(), 4)));
-        assert_eq!(
-            probe("(?(3)x)(?(2)y)"),
-            Some(("invalid group reference 3".into(), 3))
-        );
-        assert_eq!(
-            probe("(?(2)x)(?(1073741823)y)["),
-            Some(("invalid group reference 1073741823".into(), 10))
-        );
-        for source in [
-            "(?(2)x)[",
-            "(?(2)x)(",
-            r"\p{Letter}(?(0)x)",
-            "(?(01)x|y)(a)",
-            "[(?(0)]",
-        ] {
-            assert_eq!(probe(source), None);
         }
     }
 

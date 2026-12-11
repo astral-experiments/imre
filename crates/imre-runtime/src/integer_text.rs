@@ -33,29 +33,6 @@ pub(crate) fn try_parse_radix(source: &str, base: u32) -> crate::Result<Option<c
     parse_radix_digits(prefix, base, prefix.len() != source.len())
 }
 
-pub(crate) fn parse_bytes_radix(source: &[u8], base: u32) -> crate::Result<crate::Int> {
-    let invalid = || {
-        let mut repr = String::new();
-        // CPython clips the bytes before choosing repr quotes, then clips the ASCII repr.
-        crate::objects::write_bytes_repr(&mut repr, &source[..source.len().min(200)]);
-        repr.truncate(200);
-        Error::new(
-            Kind::ValueError,
-            format!("invalid literal for int() with base {base}: {repr}"),
-        )
-    };
-    let prefix = source.split(|&byte| byte == 0).next().unwrap_or_default();
-    if !prefix.is_ascii() {
-        return Err(invalid());
-    }
-    parse_radix_digits(
-        std::str::from_utf8(prefix).expect("ASCII integer"),
-        base,
-        prefix.len() != source.len(),
-    )?
-    .ok_or_else(invalid)
-}
-
 fn parse_radix_digits(
     source: &str,
     mut base: u32,
@@ -160,11 +137,6 @@ fn decimal_limit() -> &'static AtomicU32 {
 
 pub(super) fn decimal_digit_limit() -> u32 {
     decimal_limit().load(Ordering::Relaxed)
-}
-
-/// Change the interpreter's limit for subsequent integer conversions on every thread.
-pub(super) fn set_decimal_digit_limit(limit: u32) {
-    decimal_limit().store(limit, Ordering::Relaxed);
 }
 
 pub(super) fn decimal_digits_allowed(count: usize) -> bool {

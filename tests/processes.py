@@ -25,6 +25,7 @@ from pathlib import Path
 """
 CALL = "run(['command'], capture_output=True, encoding='utf-8')"
 REJECTED = {
+    "raw_environ": "run(['command'], capture_output=True, encoding='utf-8', env=os.environ)",
     "rebound_async_capture": (
         "import asyncio\nasync def outer() -> int:\n"
         "    value = 1\n    async def read() -> int:\n        return value\n"
@@ -278,6 +279,8 @@ def main() -> None:
                 reference = run([python, "-E", "-B", str(source), *arguments], reference_dir, **options)
                 if name == "unobserved_child":
                     unobserved_children(reference)
+                elif name == "stream_modes":
+                    assert reference.returncode == 0 and reference.stderr == b"E\rO\r\nX", reference
                 elif name == "check_output":
                     assert reference.returncode == 0 and reference.stderr == b"inherited", reference
                 else:
@@ -301,27 +304,23 @@ def main() -> None:
                     actual = run([str(binary), *arguments], native_dir, **options)
                     if name == "unobserved_child":
                         unobserved_children(actual)
-                    elif name == "check_output":
+                    elif name in ("check_output", "stream_modes"):
                         assert actual.returncode == 0 and actual.stderr == reference.stderr, actual
                     else:
                         files.check_result(actual, None, f"Imre {name} O{level}")
                     if name != "unobserved_child":
                         assert actual.stdout == reference.stdout, (name, level, actual.stdout, reference.stdout)
+                    binary.unlink()
                     assert snapshot(native_dir) == expected_files, (name, level, "filesystem effects differ")
                     checks += 1
-        path = temporary / "raw_environ.py"
-        path.write_text(
-            IMPORTS + "run(['command'], capture_output=True, encoding='utf-8', env=os.environ)\n",
-            encoding="utf-8",
-        )
-        files.check_result(files.run([compiler, "check", str(path)], temporary), None, "check raw_environ")
-        checks += 1
         for name, source in REJECTED.items():
             path = temporary / f"reject-{name}.py"
             path.write_text(IMPORTS + source + "\n", encoding="utf-8")
             result = files.run([compiler, "check", str(path)], temporary)
-            assert result.returncode > 0 and result.stderr, (name, result)
+            assert result.returncode == 1 and result.stderr, (name, result)
             assert b"panicked" not in result.stderr and b"Sanitizer" not in result.stderr, (name, result.stderr)
+            if name == "raw_environ":
+                assert b"environment mapping has no fixed native implementation" in result.stderr, result.stderr
             if name == "platform_option_first_party_contract":
                 line = len((IMPORTS + source).splitlines())
                 assert f"{path}:{line}:17: Imre: expected int, got str".encode() in result.stderr, result.stderr
@@ -340,7 +339,7 @@ def main() -> None:
             (shadow / f"{module}.py").write_text("def value() -> int:\n    return 1\n")
             (shadow / "main.py").write_text(f"import {module}\nprint({module}.value())\n")
             result = files.run([compiler, "check", str(shadow / "main.py")], temporary)
-            assert result.returncode > 0 and b"standard-library" in result.stderr, result.stderr
+            assert result.returncode == 1 and b"standard-library" in result.stderr, result.stderr
             checks += 1
         source = temporary / "invalid_environment.py"
         source.write_text(INVALID_ENV)

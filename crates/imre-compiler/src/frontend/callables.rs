@@ -21,11 +21,9 @@ impl Signature {
 }
 
 impl Checker<'_> {
-    /// An initializer call supplies a fixed witness only on the normal path,
-    /// before any Python operation could have replaced its module bindings.
+    /// An unconditional initializer call supplies concrete callback types.
     pub(super) fn fixed_callback_call(&self, call: &ast::ExprCall) -> bool {
-        self.tracks_called_bindings()
-            && self.module_namespace.is_unexposed()
+        self.in_entry_module()
             && self.reachable
             && self
                 .graph
@@ -119,7 +117,7 @@ pub(super) fn handler_signature(ty: Type, types: &Types) -> Option<Type> {
     if !matches!(item, Type::Callable(_)) || ty != types.dict(key, item) {
         return None;
     }
-    types.with_callback_signature(item, |_, _| item)
+    types.is_synchronous_callback(item).then_some(item)
 }
 
 #[derive(Default)]
@@ -398,9 +396,9 @@ impl<'a> Checker<'a> {
         }) {
             if expected.is_none() && receiver.is_none() {
                 return Err(self.classified_error(
-                    Kind::ScopedObject,
+                    Kind::UnsupportedRepresentation,
                     node,
-                    "using this function as a value requires Python argument binding",
+                    "this callable needs a fixed signature. Annotate its parameters and return type or call it directly",
                 ));
             }
             return Err(error(
@@ -523,7 +521,7 @@ impl<'a> Checker<'a> {
                 .may_own_file(receiver, &self.classes.fields, true)
                 != self.types.may_own_file(formal, &self.classes.fields, true)
             {
-                return Err(self.scoped_builtin_error(
+                return Err(self.unsupported_builtin(
                     "an inherited callable with different receiver ownership",
                     node,
                 ));
@@ -584,14 +582,9 @@ impl<'a> Checker<'a> {
         pull: bool,
     ) -> Result<Expr, String> {
         if matches!(*lambda.body, ast::Expr::Yield(_)) {
-            return Err(self.object_builtin_error("generator lambda", lambda));
+            return Err(self.unsupported_builtin("generator lambda", lambda));
         }
-        // A declared result still needs the fixed Callable type checks.
-        let layout = if returns.is_some() {
-            Kind::UnsupportedRepresentation
-        } else {
-            Kind::ScopedObject
-        };
+        let layout = Kind::UnsupportedRepresentation;
         let declared = lambda.parameters.as_deref();
         let object_signature = declared.is_some_and(|parameters| {
             parameters.vararg.is_some()
@@ -605,7 +598,7 @@ impl<'a> Checker<'a> {
             self.classified_error(
                 layout,
                 lambda,
-                "lambda defaults and variadic parameters require the registered binder",
+                "lambda parameters must be positional and required. Use a named function for defaults",
             )
         });
         let names = declared
@@ -618,18 +611,18 @@ impl<'a> Checker<'a> {
                     self.expr(default)?;
                 }
             }
-            vec![Type::PythonObject; names.len()]
+            vec![Type::Unrepresented; names.len()]
         } else if let Some(parameters) = parameters {
             parameters
         } else {
             if !names.is_empty() {
                 unavailable = Some(self.classified_error(
-                    Kind::ScopedObject,
+                    Kind::UnsupportedRepresentation,
                     lambda,
-                    "lambda parameter layouts require the registered binder",
+                    "lambda parameters need concrete types. Use an annotated function",
                 ));
             }
-            vec![Type::PythonObject; names.len()]
+            vec![Type::Unrepresented; names.len()]
         };
         if parameters.len() != names.len() {
             return Err(error(
@@ -646,13 +639,13 @@ impl<'a> Checker<'a> {
                 params
                     .vararg
                     .as_deref()
-                    .map(|param| (param, self.types.var_tuple(Type::PythonObject)))
+                    .map(|param| (param, self.types.var_tuple(Type::Unrepresented)))
                     .into_iter()
                     .chain(
                         params
                             .kwarg
                             .as_deref()
-                            .map(|param| (param, self.types.dict(Type::Str, Type::PythonObject))),
+                            .map(|param| (param, self.types.dict(Type::Str, Type::Unrepresented))),
                     )
             })
             .collect::<Vec<_>>();
@@ -667,7 +660,7 @@ impl<'a> Checker<'a> {
                 self.classified_error(
                     layout,
                     lambda,
-                    "an escaping lambda requires closure cells in its registered frame",
+                    "this lambda captures a changing value. Pass it explicitly to a named function",
                 )
             });
         }
@@ -735,8 +728,7 @@ impl<'a> Checker<'a> {
         };
         let body = helper.finish_region(result)?;
         let returns = body.ty;
-        let mut body = vec![Statement::Return(body)];
-        helper.fault_frame(&mut body, "<lambda>", lambda.start());
+        let body = vec![Statement::Return(body)];
         self.helpers.finish(
             id,
             comprehensions::Helper {
@@ -770,12 +762,8 @@ impl<'a> Checker<'a> {
 
     /// Callable types contain positional types, not parameter names or defaults.
     pub(super) fn invoke(&mut self, call: &ast::ExprCall, callable: Expr) -> Result<Expr, String> {
-        if callable.ty == Type::PythonObject {
-            if let Some(result) = self.discarded_call(Type::PythonObject) {
-                self.check_discarded_arguments(call, 0)?;
-                return Ok(result);
-            }
-            return self.call_with_target(call, callable);
+        if callable.ty == Type::Unrepresented {
+            return Err(self.unsupported_call(call));
         }
         if let Type::WeakProxy(class) = callable.ty {
             return self.weak_proxy_call(call, callable, class);
@@ -855,7 +843,7 @@ impl<'a> Checker<'a> {
         if let Type::Class(class) = callable.ty
             && self.bundled_mock_class(class, "_PatchFactory")
         {
-            return Err(self.object_runtime_export("unittest.mock.patch", call));
+            return Err(self.unsupported_builtin("unittest.mock.patch", call));
         }
         if let Type::Class(class) = callable.ty
             && self.native_mock(class)
@@ -895,37 +883,7 @@ impl<'a> Checker<'a> {
                 "an indirect call requires a nonoptional exact Callable value",
             )
         })?;
-        self.positional_invoke(call, callable, params, returns, None)
-    }
-
-    pub(super) fn registered_callback(&mut self, expr: &ast::Expr) -> Result<Option<Expr>, String> {
-        let Some(call) = expr.as_call_expr() else {
-            return Ok(None);
-        };
-        let Some(slot) = call
-            .func
-            .as_name_expr()
-            .and_then(|name| self.names.get(name.id.as_str()))
-            .copied()
-        else {
-            return Ok(None);
-        };
-        let ty = self.locals[slot];
-        if !self.assigned.contains(&slot) {
-            return Ok(None);
-        }
-        let Some((params, returns)) = self
-            .types
-            .with_callback_signature(ty, |params, returns| {
-                registered::values::fixed_positional_arguments(call)
-                    .then(|| (params.to_vec(), returns))
-            })
-            .flatten()
-        else {
-            return Ok(None);
-        };
-        self.positional_invoke(call, self.local(slot), params, returns, Some(expr))
-            .map(Some)
+        self.positional_invoke(call, callable, params, returns)
     }
 
     fn positional_invoke(
@@ -934,22 +892,10 @@ impl<'a> Checker<'a> {
         callable: Expr,
         params: Vec<Type>,
         returns: Type,
-        registered_site: Option<&ast::Expr>,
     ) -> Result<Expr, String> {
         let needs_cell_default = call.arguments.args.len() < params.len()
             && matches!(callable.kind, ExprKind::Local(slot)
                 if self.assigned.value_source(slot) == Some(ValueSource::ReboundMethod));
-        // A positional Callable carries no keyword names. The selected dictionary
-        // value binds the written keywords in its Python call frame.
-        if !call.arguments.keywords.is_empty()
-            && matches!(&callable.kind, ExprKind::Builtin(Builtin::DictGet, args)
-                if handler_signature(args[0].ty, self.types).is_some())
-        {
-            return Ok(Expr {
-                ty: returns,
-                ..self.call_live_target(call, callable)?
-            });
-        }
         if !call.arguments.keywords.is_empty()
             || (call.arguments.args.len() != params.len() && !needs_cell_default)
         {
@@ -976,12 +922,7 @@ impl<'a> Checker<'a> {
         // A stored function supplies layout evidence even when this invocation must
         // still load the callable. Keep the stronger saved-target proof for direct dispatch.
         let sequence_callee = self.inference.and_then(|inference| {
-            if let Some(ValueSource::Function(id)) = self.value_source(&callable)
-                && !call
-                    .func
-                    .as_name_expr()
-                    .is_some_and(|name| self.live_module_name(&name.id))
-            {
+            if let Some(ValueSource::Function(id)) = self.value_source(&callable) {
                 Some((inference, id))
             } else {
                 None
@@ -994,11 +935,10 @@ impl<'a> Checker<'a> {
             .copied()
             .or_else(|| self.value_declaration(&callable));
         let index_callable = self.types.index_callable_signature(callable.ty).is_some();
-        let cold_frame = registered_site.is_none() && matches!(returns, Type::Coroutine(_));
+        let cold_frame = matches!(returns, Type::Coroutine(_));
         // Resolve the loaded callable before an argument can replace its slot.
         let eager = cold_frame
             && self.asynchronous
-            && self.registered.is_none()
             && matches!(self.value_source(&callable), Some(ValueSource::CoroutineCallback(_, target))
                 if self.types.coroutine_target(target).is_none());
         let mut values = Vec::with_capacity(call.arguments.args.len() + usize::from(cold_frame));
@@ -1013,19 +953,12 @@ impl<'a> Checker<'a> {
         let origin = self.value_source(&callable);
         for (slot, (argument, ty)) in call.arguments.args.iter().zip(params).enumerate() {
             let checked_tail = || last_source_operand.is_none_or(|last| last <= slot);
-            let value = if registered_site.is_some() || slot == 0 && index_callable {
+            let value = if slot == 0 && index_callable {
                 let value = self.expr(argument)?;
                 if self.terminating_operand(&value) && checked_tail() {
                     value
-                } else if registered_site.is_none() {
-                    self.index_value(value, argument)?
-                } else if value.ty == ty {
-                    // A Python activation passes the original object, without conversion.
-                    value
                 } else {
-                    return Err(
-                        self.scoped_builtin_error("a converted callable argument", argument)
-                    );
+                    self.index_value(value, argument)?
                 }
             } else {
                 let context = sequence_callee.map_or(ty, |(inference, id)| {
@@ -1072,7 +1005,7 @@ impl<'a> Checker<'a> {
                                 && matches!(&error, Failure::Diagnostic(d) if d.kind == Kind::ExactType)
                                 && matches!(checker.value_source(&callable), Some(ValueSource::Function(_)))
                             {
-                                return checker.scoped_builtin_error("a converted callable argument", site);
+                                return checker.unsupported_builtin("a converted callable argument", site);
                             }
                             let Some(parameter) = checker
                                 .graph
@@ -1093,7 +1026,7 @@ impl<'a> Checker<'a> {
                                 && matches!(&error, Failure::Diagnostic(d) if d.kind == Kind::ExactType)
                                 && checker.graph.session.reads_parameter(checker.module, &call.func)
                             {
-                                return checker.scoped_builtin_error("an inferred callback argument", site);
+                                return checker.unsupported_builtin("an inferred callback argument", site);
                             }
                             error
                                 .expected_from(declaration, site.range())
@@ -1115,14 +1048,11 @@ impl<'a> Checker<'a> {
         if needs_cell_default {
             // The checked positional ABI constrains supplied arguments. The current
             // function in the shared cell owns the defaults for the remaining slots.
-            self.require_registered_operation(call)?;
+            self.defer_layout_error(call);
             return Ok(Expr {
                 ty: returns,
                 ..Expr::unrepresented()
             });
-        }
-        if let Some(expr) = registered_site {
-            return Ok(self.located_callback(expr, call, callable, values));
         }
         if eager {
             let failure =
@@ -1152,17 +1082,12 @@ impl<'a> Checker<'a> {
                 args,
             },
         };
-        if let Some(sites) = &mut self.fixed_sites
-            && registered::values::fixed_positional_arguments(call)
-        {
-            sites.positional_invoke(call, &value, local_callable);
-        }
+
         Ok(value)
     }
 
     pub(super) fn saved_call_target(&self, slot: usize) -> Option<usize> {
-        if self.tracks_called_bindings()
-            && self.module_namespace.is_unexposed()
+        if self.in_entry_module()
             && let Some(ValueSource::Function(id)) = self.assigned.value_source(slot)
         {
             Some(id)
@@ -1174,22 +1099,6 @@ impl<'a> Checker<'a> {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn a_keyword_only_function_value_keeps_its_python_binder_and_checked_body() {
-        let project = tempfile::tempdir().unwrap();
-        let main = project.path().join("app.py");
-        let source = include_str!("../../../../tests/fixtures/boxed_methodcaller.py");
-        std::fs::write(&main, source).unwrap();
-        crate::check_file(&main, None).unwrap();
-
-        let invalid = source.replace(
-            "    return values[:], label",
-            "    checked: list[int] = []\n    checked.append(True)\n    return values[:], label",
-        );
-        std::fs::write(&main, invalid).unwrap();
-        let error = crate::check_file(&main, None).unwrap_err();
-        assert!(error.contains("expected int, got bool"), "{error}");
-    }
 
     #[test]
     fn a_trailing_declaration_preserves_a_raising_call_operand() {
@@ -1242,112 +1151,13 @@ mod tests {
         .unwrap();
         let mut graph = SourceGraph::load(&entry, None, &[installed.path().to_path_buf()]).unwrap();
         let diagnostic = lower_with_caller_cache(&mut graph, None).err().unwrap();
-        assert_eq!(diagnostic.kind, Kind::ScopedObject);
+        assert_eq!(diagnostic.kind, Kind::UnsupportedRepresentation);
         assert_eq!(
             diagnostic.to_string(),
             format!(
-                "{}:2:1: Imre: using this function as a value requires Python argument binding",
+                "{}:2:1: Imre: this callable needs a fixed signature. Annotate its parameters and return type or call it directly",
                 provider.canonicalize().unwrap().display()
             ),
-        );
-    }
-
-    #[test]
-    fn registered_entry_reuses_the_typed_callback_body() {
-        use crate::frontend::caller_cache::observe_lowerings;
-        use crate::ir::{self, ExprKind, Type};
-        use crate::modules::SourceGraph;
-        use ruff_text_size::Ranged;
-
-        let source = concat!(
-            "from typing import Callable\n",
-            "def report(n: int, sink: Callable[[int], None]) -> None:\n",
-            "    sink(n + 1)\n",
-            "def first(n): print(n)\n",
-            "def second(n): print(n)\n",
-            "def publish(sink): sink(3)\n",
-            "def marker(n: int) -> None: print(n)\n",
-            "report(7, marker)\n",
-            "handlers = {'first': first, 'second': second}\n",
-            "publish(handlers[input()])\n",
-        );
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("app.py");
-        std::fs::write(&path, source).unwrap();
-        let mut graph = SourceGraph::load(&path, None, &[]).unwrap();
-        let (program, lowered) = observe_lowerings(|| crate::checked_lower(&mut graph).unwrap());
-        assert!(matches!(program, crate::CheckedProgram::Registered(_)));
-        let site = graph.modules[graph.entry].parsed.syntax().body[1].start();
-        let bodies = graph.registered_functions();
-        let body = &bodies[&graph.entry][&site].function;
-        assert_eq!(lowered.iter().filter(|name| *name == "report").count(), 1);
-        assert!(matches!(body.locals[body.params[1]], Type::Callable(_)));
-        let mut invokes = 0;
-        ir::walk_expressions(&body.body, &mut |expr| {
-            if let ExprKind::Invoke { callable, args } = &expr.kind {
-                assert!(expr.is_registered_invoke());
-                assert!(matches!(callable.ty, Type::Callable(_)));
-                assert_eq!(args.values[0].ty, Type::Int);
-                let range = args.site.python().unwrap().call.range;
-                assert_eq!(&source[range], "sink(n + 1)");
-                invokes += 1;
-            }
-        });
-        assert_eq!(invokes, 1);
-
-        std::fs::write(&path, source.replace("sink(n + 1)", "sink('bad')")).unwrap();
-        let error = crate::check_file(&path, None).unwrap_err();
-        assert!(
-            error.contains("app.py:3:10: Imre: expected int, got str"),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn a_named_loop_tests_the_checked_callbacks_python_result() {
-        use crate::ir;
-        use crate::modules::SourceGraph;
-        use ruff_text_size::Ranged;
-
-        let source = include_str!("../../../../tests/fixtures/boxed_while_truth.py");
-        let dir = tempfile::tempdir().unwrap();
-        let app = dir.path().join("app.py");
-        std::fs::write(&app, "import subject\nsubject.current()\n").unwrap();
-        std::fs::write(dir.path().join("subject.py"), source).unwrap();
-        let mut graph = SourceGraph::load(&app, None, &[]).unwrap();
-        graph.registered_startup = true;
-        crate::checked_lower(&mut graph).unwrap();
-
-        let (module, subject) = graph
-            .modules
-            .iter()
-            .enumerate()
-            .find(|(_, module)| module.name == "subject")
-            .unwrap();
-        let consume = subject
-            .parsed
-            .syntax()
-            .body
-            .iter()
-            .find_map(|stmt| {
-                stmt.as_function_def_stmt()
-                    .filter(|f| f.name.as_str() == "consume")
-            })
-            .unwrap();
-        let functions = graph.registered_functions();
-        let body = &functions[&module][&consume.start()].function;
-        let mut calls = Vec::new();
-        ir::walk_expressions(&body.body, &mut |expr| {
-            if expr.is_registered_invoke()
-                && let ir::ExprKind::Invoke { args, .. } = &expr.kind
-            {
-                calls.push(&subject.source[args.site.python().unwrap().call.range]);
-            }
-        });
-        assert_eq!(
-            calls.iter().filter(|&&site| site == "right()").count(),
-            1,
-            "{calls:?}"
         );
     }
 
@@ -1378,8 +1188,6 @@ mod tests {
             "    if False:\n",
             "        return method('x')\n",
             "    return 42\n",
-            "def expose(): return locals()\n",
-            "print(set([1, 2]))\n",
         );
         std::fs::write(&file, source).unwrap();
         let error = crate::check_file(&file, None).unwrap_err();
@@ -1404,115 +1212,5 @@ mod tests {
         );
         std::fs::write(&path, source.replace("'wrong'", "7")).unwrap();
         crate::check_file(&path, None).unwrap();
-    }
-
-    #[test]
-    fn eager_coroutine_factories_remain_direct_calls() {
-        use crate::frontend::{lower, lower_with_caller_cache, phase::Kind};
-        use crate::ir::{self, Builtin, ExprKind, ProcessOperation};
-        use crate::modules::SourceGraph;
-
-        let source = "from collections.abc import Awaitable, Callable\nasync def cold(x: int) -> int:\n    return x\ndef factory(x: int) -> Awaitable[int]:\n    return cold(x)\n";
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("callbacks.py");
-        for callback in ["cold", "factory", "lambda x: cold(x)"] {
-            let program = format!(
-                "{source}async def run() -> int:\n    cb: Callable[[int], Awaitable[int]] = {callback}\n    return await cb(7)\n"
-            );
-            let mut graph = SourceGraph::single(&program).unwrap();
-            if callback == "cold" {
-                let module = lower(&graph).unwrap();
-                let mut indirect = false;
-                ir::walk_expressions(&module.functions[2].body, &mut |expr| {
-                    indirect |= matches!(
-                        expr.kind,
-                        ExprKind::Builtin(
-                            Builtin::Process(ProcessOperation::IndirectCoroutine { .. }, _),
-                            _
-                        )
-                    );
-                });
-                assert!(indirect);
-            } else {
-                let Err(error) = lower_with_caller_cache(&mut graph, None) else {
-                    panic!("eager factory cannot enter a cold callback adapter");
-                };
-                assert_eq!(error.kind, Kind::UnsupportedRepresentation);
-                assert_eq!(
-                    error.to_string(),
-                    format!(
-                        "{}:8:18: Imre: an Awaitable callback must be defined with async def",
-                        graph.modules[graph.entry].path.display()
-                    )
-                );
-            }
-            std::fs::write(&path, &program).unwrap();
-            crate::check(&program).unwrap();
-            crate::check_file(&path, None).unwrap();
-            if callback != "cold" {
-                let mut entry = SourceGraph::load(&path, None, &[]).unwrap();
-                crate::checked_lower(&mut entry).unwrap();
-                let (functions, _) = entry.take_registered_functions();
-                let start =
-                    ruff_text_size::TextSize::try_from(program.find("async def cold").unwrap())
-                        .unwrap();
-                let cold = &functions[&entry.entry][&start];
-                assert!(
-                    matches!(cold.function.body.as_slice(), [ir::Statement::Return(value)]
-                    if matches!(value.kind, ExprKind::Local(0)))
-                );
-                let caller = dir.path().join("main.py");
-                std::fs::write(
-                    &caller,
-                    "import asyncio\nimport callbacks\nprint(asyncio.run(callbacks.run()))\n",
-                )
-                .unwrap();
-                let mut imported = SourceGraph::load(&caller, None, &[]).unwrap();
-                crate::checked_lower(&mut imported).unwrap();
-                let id = imported
-                    .modules
-                    .iter()
-                    .position(|module| module.name == "callbacks")
-                    .unwrap();
-                let (functions, _) = imported.take_registered_functions();
-                let body = |declaration| {
-                    let start =
-                        ruff_text_size::TextSize::try_from(program.find(declaration).unwrap())
-                            .unwrap();
-                    &functions[&id][&start]
-                };
-                let sites = |declaration| {
-                    body(declaration)
-                        .fixed_sites
-                        .iter()
-                        .map(|&site| &program[site])
-                        .collect::<Vec<_>>()
-                };
-                assert_eq!(sites("async def cold"), ["return x", "x"]);
-                assert_eq!(sites("def factory"), ["return cold(x)", "cold(x)", "x"]);
-                let factory = body("def factory");
-                assert!(matches!(factory.fixed_attribute(factory.fixed_sites[1]),
-                    Some(crate::frontend::FixedAttribute::Call(Some(callee), _))
-                    if matches!(&callee.without_location().kind,
-                        ExprKind::Builtin(Builtin::RegisteredName(name), _) if name == "cold")));
-            }
-        }
-        for tail in ["return 7", "cb = cold\n    return await cb(7)"] {
-            let source = format!(
-                "{source}async def run() -> int:\n    cb: Callable[[int], Awaitable[int]] = factory\n    {tail}\n"
-            );
-            let mut graph = SourceGraph::single(&source).unwrap();
-            let Err(failure) = lower_with_caller_cache(&mut graph, None) else {
-                panic!("the stored factory still needs graph validation");
-            };
-            assert_eq!(failure.to_string(), super::EAGER_CALLBACK_ABI);
-        }
-        let direct = format!("{source}async def run() -> int:\n    return await factory(7)\n");
-        let module = lower(&SourceGraph::single(&direct).unwrap()).unwrap();
-        let mut calls_factory = false;
-        ir::walk_expressions(&module.functions[2].body, &mut |expr| {
-            calls_factory |= matches!(expr.kind, ExprKind::Call(1, _));
-        });
-        assert!(calls_factory);
     }
 }

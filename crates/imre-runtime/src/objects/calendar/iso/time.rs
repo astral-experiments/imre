@@ -68,11 +68,6 @@ fn components(mut bytes: &[u8], before_zone: bool) -> Option<[i32; 4]> {
     (before_zone || trailing.is_none_or(|&b| b == 0)).then_some(fields)
 }
 
-pub(crate) fn parse(text: &str) -> Option<([i32; 4], Option<i64>)> {
-    let bytes = text.as_bytes();
-    parse_clock(bytes.strip_prefix(b"T").unwrap_or(bytes))
-}
-
 /// Parse the clock payload after any caller-specific prefix or separator.
 pub(super) fn parse_clock(text: &[u8]) -> Option<([i32; 4], Option<i64>)> {
     let boundary = text

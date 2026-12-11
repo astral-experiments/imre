@@ -1,17 +1,16 @@
 """Compare native text parsing, fixed regexes and bounded URL decoding with CPython."""
 
 import argparse
-import ast
 from pathlib import Path
+import resource
+import subprocess
 import sys
 import tempfile
-from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from comprehensions import require_result, run
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "text"
-STDLIB = FIXTURES.parents[2] / "benchmarks" / "cpython_stdlib"
 REJECTED = {
     "uuid_subclass_key": (
         "from uuid import UUID\nclass Ticket(UUID):\n    pass\n"
@@ -96,42 +95,17 @@ REJECTED = {
 }
 
 
-def cpython_sub_cases(directory):
-    """Keep the three upstream bodies byte-identical, including their expected values."""
-    sys.path.insert(0, str(STDLIB))
-    from upstream import verify_upstream
-
-    verify_upstream()
-    data = (STDLIB / "upstream/Lib/test/test_re.py").read_bytes()
-    cls = next(n for n in ast.parse(data).body if isinstance(n, ast.ClassDef) and n.name == "ReTests")
-    adapter = b"""import re
-
-class Case:
-    checks: int
-
-    def __init__(self) -> None:
-        self.checks = 0
-
-    def assertEqual(self, actual: str, expected: str) -> None:
-        assert actual == expected
-        self.checks += 1
-
-"""
-    for name, count in (("test_bug_449964", 1), ("test_bug_449000", 4), ("test_bug_114660", 1)):
-        method = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == name)
-        assert not method.decorator_list
-        body = b"".join(data.splitlines(keepends=True)[method.lineno - 1:method.end_lineno])
-        entry = f"\ncase = Case()\ncase.{name}()\nassert case.checks == {count}\n"
-        source = directory / (name + ".py")
-        source.write_bytes(adapter + body + entry.encode())
-        yield source
+def limit_address_space() -> None:
+    cap = 128 * 1024 * 1024
+    resource.setrlimit(resource.RLIMIT_AS, (cap, cap))
 
 
-def run_fixture(source: Path, command: list[str], directory: Path):
-    if source.name == "gettext_catalog.py":
-        with patch.dict("os.environ", LANGUAGE="fr:yy"):
-            return run(command, directory)
-    return run(command, directory)
+def limited_output(command: list[str]) -> bytes:
+    result = subprocess.run(
+        command, check=True, capture_output=True, preexec_fn=limit_address_space, timeout=60
+    )
+    assert not result.stderr and result.stdout.startswith(b"MemoryError()\n"), result
+    return result.stdout
 
 
 def main() -> None:
@@ -158,8 +132,8 @@ def main() -> None:
     checks = 0
     with tempfile.TemporaryDirectory(prefix="imre-text-") as directory:
         temporary = Path(directory)
-        for source in [*sorted(FIXTURES.glob("*.py")), *cpython_sub_cases(temporary)]:
-            expected = run_fixture(source, [args.python, "-I", "-B", str(source)], temporary)
+        for source in sorted(FIXTURES.glob("*.py")):
+            expected = run([args.python, "-I", "-B", str(source)], temporary)
             require_result(expected, None)
             for level in args.opt_levels:
                 binary = temporary / f"{source.stem}-O{level}"
@@ -168,16 +142,26 @@ def main() -> None:
                     "-o", str(binary), "--opt-level", level, *flags,
                 ], temporary)
                 require_result(built, None)
-                actual = run_fixture(source, [str(binary)], temporary)
+                actual = run([str(binary)], temporary)
                 require_result(actual, None)
                 assert actual.stdout == expected.stdout, (source.name, level, actual.stdout, expected.stdout)
                 binary.unlink()
                 checks += 1
+        if sys.platform == "linux" and not args.sanitize:
+            for source in sorted((FIXTURES.parent / "text_limits").glob("*.py")):
+                expected = limited_output([args.python, "-I", str(source)])
+                binary = temporary / source.stem
+                for level in args.opt_levels:
+                    built = run([compiler, "build", str(source), "-o", str(binary),
+                                 "--opt-level", level, *flags], temporary)
+                    require_result(built, None)
+                    assert limited_output([str(binary)]) == expected, (source, level)
+                    checks += 1
         for name, source in REJECTED.items():
             path = temporary / f"{name}.py"
             path.write_text(source + "\n", encoding="utf-8")
             result = run([compiler, "check", str(path)], temporary)
-            assert result.returncode > 0 and result.stderr and "panicked" not in result.stderr, (name, result)
+            assert result.returncode == 1 and result.stderr and "panicked" not in result.stderr, (name, result)
             checks += 1
     print(f"Passed {checks} text checks ({len(REJECTED)} rejections; optimization levels {args.opt_levels}; ASan={args.sanitize})")
 

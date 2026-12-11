@@ -145,20 +145,7 @@ impl Emitter<'_, '_> {
                 };
                 let table = self.entry_alloca(format!("[{} x {slot_type}]", count * width));
                 for (index, field) in fields.iter().enumerate() {
-                    let positional;
-                    let name = match layout {
-                        ir::RegisteredArguments::Keywords { names, .. } => names[index].as_str(),
-                        ir::RegisteredArguments::Packed(packed) if !packed.keywords.is_empty() => {
-                            packed.keywords[index]
-                                .as_deref()
-                                .expect("named format field")
-                        }
-                        _ => {
-                            positional = format!("arg{index}");
-                            &positional
-                        }
-                    };
-                    let name = self.literal_root(name.as_bytes(), Type::Str);
+                    let name = self.literal_root(layout[index].as_bytes(), Type::Str);
                     let value = &field.value;
                     let tagged_field = tagged.then(|| {
                         (

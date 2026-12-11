@@ -1,4 +1,4 @@
-//! CPython 3.14 `code.co_flags` values shared by the compiler and boxed runtime.
+//! CPython 3.14 `code.co_flags` values.
 use ruff_python_ast as ast;
 use ruff_python_ast::visitor::{self, Visitor};
 

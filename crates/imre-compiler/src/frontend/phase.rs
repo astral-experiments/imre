@@ -4,7 +4,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use ruff_text_size::{Ranged, TextRange, TextSize};
+use ruff_text_size::{Ranged, TextRange};
 
 use crate::modules::{DefinitionId, ModuleId, SourceGraph};
 
@@ -15,37 +15,13 @@ pub(crate) enum Kind {
     Ordinary,
     MissingFormatter(DefinitionId),
     UnsupportedRepresentation,
-    FrameSuspension,
-    InferredMethodReceiver(usize),
-    UnresolvedLayout(ModuleId, ruff_text_size::TextSize),
-    ExecutionOperand(ModuleId),
-    /// The registered initializer checks this operation after the program's source contracts.
-    RegisteredInitializer,
     ExactType,
     DeclaredArgument,
     ReturnType,
-    Object,
-    ScopedObject,
-    ClassLayout,
-    ScopedClassLayout,
-    RegisteredClassDefinition,
-    SourceClassReturn {
-        owner: DefinitionId,
-        class: ruff_db::files::FileRange,
-    },
     GuardedSignature {
         owner: DefinitionId,
         missing_layout: bool,
-        class: Option<ruff_db::files::FileRange>,
     },
-}
-
-/// The entry operand and physical source containing its checked diagnostic.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct EntryOperand {
-    pub(crate) module: ModuleId,
-    pub(crate) statement: TextSize,
-    pub(crate) operand: TextRange,
 }
 
 /// The source annotation that supplied an operand's expected type.
@@ -55,22 +31,9 @@ pub(super) struct TypeDeclaration {
     pub(super) annotation: TextRange,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum BodyCheck {
-    Inference,
-    Lowering,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum CheckedSite {
-    Entry(EntryOperand),
-    Function(ModuleId, TextRange, BodyCheck),
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Position {
     range: TextRange,
-    checked_site: Option<Box<CheckedSite>>,
     expected_from: Option<TypeDeclaration>,
     line: usize,
     column: usize,
@@ -106,7 +69,7 @@ impl Diagnostic {
         Self::at(
             source,
             operand,
-            format!("expected {expected}, got {actual}; annotations are enforced contracts"),
+            format!("expected {expected}, got {actual}"),
         )
         .classified(Kind::ExactType)
     }
@@ -131,7 +94,6 @@ impl<M> Diagnostic<M> {
         Self {
             position: Some(Box::new(Position {
                 range,
-                checked_site: None,
                 expected_from: None,
                 line,
                 column,
@@ -145,17 +107,6 @@ impl<M> Diagnostic<M> {
         self
     }
 
-    pub(crate) fn entry_operand(&self) -> Option<EntryOperand> {
-        let CheckedSite::Entry(entry) = self.position.as_ref()?.checked_site.as_deref()? else {
-            return None;
-        };
-        (self.kind == Kind::ExactType).then_some(*entry)
-    }
-
-    pub(super) fn operand_range(&self) -> Option<TextRange> {
-        self.position.as_ref().map(|position| position.range)
-    }
-
     pub(super) fn exact_operand(&self) -> Option<TextRange> {
         (self.kind == Kind::ExactType).then_some(self.position.as_ref()?.range)
     }
@@ -164,51 +115,8 @@ impl<M> Diagnostic<M> {
         self.position.as_ref()?.expected_from
     }
 
-    /// Attach the original declaration to a refused operand in its synchronous body.
-    pub(super) fn in_function(
-        &mut self,
-        graph: &SourceGraph,
-        owner: DefinitionId,
-        check: BodyCheck,
-    ) {
-        let module = &graph.modules[owner.module];
-        if graph.registered_startup
-            && module.is_program_source()
-            && let Some(operand) = self.exact_operand()
-            && let Some(function) =
-                module.parsed.syntax().body[owner.statement].as_function_def_stmt()
-            && function.decorator_list.is_empty()
-            && !function.is_async
-            && function.range().contains_range(operand)
-            && graph
-                .session
-                .unconditional_function_operand(owner.module, function, operand)
-            && let Some(position) = &mut self.position
-        {
-            position.checked_site = Some(Box::new(CheckedSite::Function(
-                owner.module,
-                function.range(),
-                check,
-            )));
-        }
-    }
-
-    pub(crate) fn function_site(&self) -> Option<(ModuleId, TextRange)> {
-        let CheckedSite::Function(module, range, _) =
-            self.position.as_ref()?.checked_site.as_deref()?
-        else {
-            return None;
-        };
-        Some((*module, *range))
-    }
-
     pub(crate) fn reports(&self) -> impl Iterator<Item = &Self> {
         std::iter::once(self).chain(&self.following)
-    }
-
-    pub(crate) fn function_reports(&self) -> impl Iterator<Item = ((ModuleId, TextRange), &Self)> {
-        self.reports()
-            .filter_map(|report| Some((report.function_site()?, report)))
     }
 
     pub(crate) fn with_path(mut self, path: &std::path::Path) -> Self {
@@ -228,14 +136,7 @@ impl<M> Diagnostic<M> {
     where
         M: fmt::Display,
     {
-        // Lowering delegates a named body to startup. Inference's existing
-        // declaration check still applies when the report also carries an owner.
-        let site = self
-            .position
-            .as_ref()
-            .and_then(|p| p.checked_site.as_deref());
-        if !matches!(site, Some(CheckedSite::Function(_, _, BodyCheck::Lowering)))
-            && matches!(self.kind, Kind::ExactType | Kind::DeclaredArgument)
+        if matches!(self.kind, Kind::ExactType | Kind::DeclaredArgument)
             && self
                 .operand_declaration()
                 .is_some_and(|owner| selected.clone().any(|(id, _)| id == owner.module))
@@ -245,18 +146,6 @@ impl<M> Diagnostic<M> {
         } else {
             Ok(())
         }
-    }
-
-    pub(crate) fn earlier_contract(&self, other: &Self) -> bool {
-        matches!(
-            self.kind,
-            Kind::ExactType | Kind::DeclaredArgument | Kind::ReturnType
-        ) && self.path == other.path
-            && self
-                .position
-                .as_ref()
-                .zip(other.position.as_ref())
-                .is_some_and(|(a, b)| a.range.start() < b.range.start())
     }
 
     pub(crate) fn matching_declared_operand(
@@ -324,36 +213,8 @@ impl From<&str> for Diagnostic {
 }
 
 impl Kind {
-    pub(super) fn is_exact_contract(self) -> bool {
-        matches!(
-            self,
-            Self::ExactType | Self::DeclaredArgument | Self::ReturnType
-        )
-    }
-
     pub(crate) fn is_representation(self) -> bool {
-        matches!(
-            self,
-            Self::UnsupportedRepresentation | Self::SourceClassReturn { .. }
-        ) || self.is_object()
-    }
-
-    pub(super) fn is_object(self) -> bool {
-        matches!(
-            self,
-            Self::Object | Self::ScopedObject | Self::RegisteredClassDefinition
-        ) || self.is_class_layout()
-    }
-
-    pub(crate) fn checks_object_calls(self) -> bool {
-        matches!(
-            self,
-            Self::ScopedObject | Self::ScopedClassLayout | Self::RegisteredClassDefinition
-        )
-    }
-
-    pub(crate) fn is_class_layout(self) -> bool {
-        matches!(self, Self::ClassLayout | Self::ScopedClassLayout)
+        self == Self::UnsupportedRepresentation
     }
 }
 
@@ -388,26 +249,6 @@ impl From<&str> for Failure {
 }
 
 impl Failure {
-    pub(super) fn in_entry_statement(
-        mut self,
-        entry: Option<ModuleId>,
-        statement: TextSize,
-    ) -> Self {
-        if let (Some(module), Self::Diagnostic(report)) = (entry, &mut self)
-            && report.kind == Kind::ExactType
-            && let Some(position) = &mut report.position
-        {
-            position.checked_site.get_or_insert_with(|| {
-                Box::new(CheckedSite::Entry(EntryOperand {
-                    module,
-                    statement,
-                    operand: position.range,
-                }))
-            });
-        }
-        self
-    }
-
     pub(super) fn expected_from(
         mut self,
         declaration: Option<TypeDeclaration>,
@@ -455,10 +296,6 @@ impl Failure {
 
     pub(super) fn is_representation(&self) -> bool {
         matches!(self, Self::Diagnostic(d) if d.kind.is_representation())
-    }
-
-    pub(super) fn is_object(&self) -> bool {
-        matches!(self, Self::Diagnostic(d) if d.kind.is_object())
     }
 
     pub(super) fn map_message(mut self, f: impl FnOnce(String) -> String) -> Self {

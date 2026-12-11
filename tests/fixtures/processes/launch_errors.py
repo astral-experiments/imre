@@ -44,11 +44,11 @@ try:
 except FileNotFoundError as error:
     describe(error)
 try:
-    subprocess.Popen(Path("/no-imre-program"))
+    subprocess.Popen(Path("/no-imre-program"), close_fds=False)
 except FileNotFoundError as error:
     describe(error)
 try:
-    subprocess.Popen(["/bin/true"], executable=Path("/no-imre-program"))
+    subprocess.Popen(["/bin/true"], executable=Path("/no-imre-program"), close_fds=False)
 except FileNotFoundError as error:
     describe(error)
 directory = Path("/no-imre-directory")
@@ -101,6 +101,6 @@ try:
 except FileNotFoundError as error:
     describe(error)
 try:
-    subprocess.Popen([program], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    subprocess.Popen([program], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, close_fds=False)
 except FileNotFoundError as error:
     describe(error)

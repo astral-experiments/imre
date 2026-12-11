@@ -116,12 +116,6 @@ impl Analysis<'_> {
     fn block(&mut self, body: &mut [Statement], state: &mut State) {
         for statement in body {
             match statement {
-                Statement::ContainerFor(input) => {
-                    self.expression(&mut input.iterable, state);
-                    state.fill(None);
-                    self.block(&mut input.body, state);
-                    state.fill(None);
-                }
                 Statement::Assign(slot, value) => {
                     let fact = self.expression(value, state);
                     state[*slot] = fact;
@@ -138,19 +132,6 @@ impl Analysis<'_> {
                 }
                 Statement::Expr(value) | Statement::Return(value) => {
                     self.expression(value, state);
-                }
-                Statement::Match(..) => {
-                    // A failed equality or guard may have mutated any live list.
-                    ir::statement_children_mut(statement, |child| {
-                        state.fill(None);
-                        match child {
-                            ir::ChildMut::Expression(expr) => {
-                                self.expression(expr, state);
-                            }
-                            ir::ChildMut::Suite(body) => self.block(body, state),
-                        }
-                    });
-                    state.fill(None);
                 }
                 Statement::If(test, yes, no) => {
                     self.expression(test, state);
@@ -169,20 +150,6 @@ impl Analysis<'_> {
                         self.expression(arg, state);
                     }
                     self.loop_body(None, body, orelse, state);
-                }
-                Statement::With {
-                    manager,
-                    binding,
-                    body,
-                    ..
-                } => {
-                    self.expression(manager, state);
-                    state.fill(None);
-                    if let Some(binding) = binding {
-                        self.block(&mut binding.body, state);
-                    }
-                    self.block(body, state);
-                    state.fill(None);
                 }
                 Statement::Try {
                     body,
@@ -239,10 +206,7 @@ impl Analysis<'_> {
                         state[slot] = None;
                     }
                 }
-                Statement::Position(..)
-                | Statement::Break(_)
-                | Statement::Continue(_)
-                | Statement::Exhaust => {}
+                Statement::Break | Statement::Continue | Statement::Exhaust => {}
             }
         }
     }
@@ -277,13 +241,7 @@ impl Analysis<'_> {
     }
 
     fn expression(&mut self, expression: &mut Expr, state: &mut State) -> Fact {
-        let python_unary = expression.uses_python_unary_protocol();
         match &mut expression.kind {
-            ExprKind::Unary(_, operand) if python_unary => {
-                self.expression(operand, state);
-                state.fill(None);
-                None
-            }
             ExprKind::Local(slot) => state[*slot],
             ExprKind::Builtin(operation, args) => {
                 let arguments_readonly = args.iter().all(readonly);
@@ -398,13 +356,10 @@ impl Analysis<'_> {
                     }
                     self.expression(value, state);
                 }
-                if expression.ty == Type::PythonObject {
-                    state.fill(None);
-                }
                 None
             }
             ExprKind::Compare(values, ops)
-                if crate::ir::Compare::uses_python_protocol(expression.ty, ops) =>
+                if crate::ir::Compare::has_identity_or_membership(ops) =>
             {
                 for (index, value) in values.iter_mut().enumerate() {
                     self.expression(value, state);
@@ -493,7 +448,6 @@ fn literal(value: &Expr) -> Option<i64> {
 /// heap writes and callbacks can change aliases and are never treated as pure.
 fn readonly(expression: &Expr) -> bool {
     match &expression.kind {
-        ExprKind::Unary(..) if expression.uses_python_unary_protocol() => false,
         ExprKind::Call(..) | ExprKind::Construct { .. } | ExprKind::Invoke { .. } => false,
         ExprKind::Callable { receiver, .. } => receiver.as_deref().is_none_or(readonly),
         ExprKind::Builtin(operation, args) => {
@@ -505,15 +459,11 @@ fn readonly(expression: &Expr) -> bool {
         | ExprKind::Set { values, .. }
         | ExprKind::Boolean(_, values) => values.iter().all(readonly),
         ExprKind::Compare(values, ops) => {
-            !crate::ir::Compare::uses_python_protocol(expression.ty, ops)
-                && values.iter().all(readonly)
+            !crate::ir::Compare::has_identity_or_membership(ops) && values.iter().all(readonly)
         }
-        ExprKind::Dict(entries) => {
-            expression.ty != Type::PythonObject
-                && entries
-                    .iter()
-                    .all(|entry| entry.key.as_ref().is_some_and(readonly) && readonly(&entry.value))
-        }
+        ExprKind::Dict(entries) => entries
+            .iter()
+            .all(|entry| entry.key.as_ref().is_some_and(readonly) && readonly(&entry.value)),
         ExprKind::Bind(_, value)
         | ExprKind::Present(value)
         | ExprKind::Absent(value)
@@ -552,9 +502,8 @@ pub(crate) fn block_readonly(body: &[Statement]) -> bool {
         }),
         Statement::Move(..)
         | Statement::Clear(_)
-        | Statement::Position(..)
-        | Statement::Break(_)
-        | Statement::Continue(_)
+        | Statement::Break
+        | Statement::Continue
         | Statement::Exhaust => true,
         _ => false,
     })
@@ -582,19 +531,6 @@ mod tests {
             });
         }
         reads
-    }
-
-    #[test]
-    fn a_unary_protocol_call_invalidates_aliased_list_bounds() {
-        let mut state = vec![Some(Bounds { min: 0, max: 9 }), None];
-        let mut value = Expr::unary(
-            UnaryOp::Invert,
-            Expr::local(1, Type::PythonObject),
-            Type::PythonObject,
-        );
-        assert!(!readonly(&value));
-        Analysis::Rewrite.expression(&mut value, &mut state);
-        assert_eq!(state, vec![None, None]);
     }
 
     #[test]

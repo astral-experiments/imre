@@ -34,13 +34,11 @@ mod integer_regions;
 mod json;
 mod line_views;
 mod literals;
-mod module_registration;
 pub(crate) mod operations;
 mod paths;
 mod posixpath;
 mod processes;
 mod records;
-pub(crate) mod registered;
 mod runtime;
 mod socket;
 mod stdlib;
@@ -52,32 +50,14 @@ mod truthiness;
 mod unions;
 mod units;
 
-pub(crate) use module_registration::{ModuleLauncher, ProviderBody};
-use operations::{CheckedBody, LoopEdges};
+use operations::LoopEdges;
 use units::Output;
 
-/// Fixed data uses hex escapes throughout. Registered strings keep printable ASCII readable.
-enum ByteEscapes {
-    All,
-    NonPrintable,
-}
-
 /// Write the exact initializer bytes, including any terminator supplied by the caller.
-fn write_byte_string(
-    output: &mut String,
-    bytes: impl IntoIterator<Item = u8>,
-    escapes: ByteEscapes,
-) {
+fn write_byte_string(output: &mut String, bytes: impl IntoIterator<Item = u8>) {
     output.push_str("c\"");
     for byte in bytes {
-        if matches!(escapes, ByteEscapes::NonPrintable)
-            && (b' '..=b'~').contains(&byte)
-            && !matches!(byte, b'"' | b'\\')
-        {
-            output.push(char::from(byte));
-        } else {
-            write!(output, "\\{byte:02X}").unwrap();
-        }
+        write!(output, "\\{byte:02X}").unwrap();
     }
     output.push_str("\"\n");
 }
@@ -89,7 +69,7 @@ fn write_private_bytes(output: &mut String, name: &str, value: &str) {
         value.len()
     )
     .unwrap();
-    write_byte_string(output, value.bytes(), ByteEscapes::All);
+    write_byte_string(output, value.bytes());
 }
 
 enum LlvmType {
@@ -125,8 +105,8 @@ impl Type {
     /// Classifies the type once for LLVM values, retain/release calls, and field descriptors.
     fn word_kind(self) -> WordKind {
         match self {
-            Self::PythonObject => {
-                unreachable!("registered heap handle in fixed calling convention")
+            Self::Unrepresented => {
+                unreachable!("unrepresented type in executable IR")
             }
             Self::None => WordKind::None,
             Self::Bool => WordKind::Bool,
@@ -290,17 +270,6 @@ pub(crate) struct Operand {
     ownership: Ownership,
 }
 
-impl Operand {
-    pub(crate) fn int_word(&self, protected: bool) -> (&str, bool) {
-        assert_eq!(self.value.ty, Type::Int, "expected the native integer ABI");
-        assert!(
-            protected || matches!(self.ownership, Ownership::Borrowed),
-            "a registered native owner must survive a failing conversion"
-        );
-        (&self.value.operand, self.value.small_integer)
-    }
-}
-
 #[derive(Clone)]
 struct ForwardCursor {
     next: String,
@@ -378,7 +347,7 @@ pub(crate) fn emit(
     module: &Module,
     ranges: &RangeFacts<'_>,
     sanitize: bool,
-) -> Result<String, crate::LoweringDiagnostic> {
+) -> Result<String, String> {
     let program =
         crate::callables::layouts(module, crate::callables::TargetCollector::analyze(module))?;
     let mut unit = crate::CodegenUnit::new("__main__", String::new());
@@ -615,20 +584,6 @@ fn emit_program(
             )
             .push_str("zeroinitializer\n");
     }
-    if module
-        .command_flags
-        .as_ref()
-        .is_some_and(|flags| flags.faulthandler)
-    {
-        emitter.output.common().push_str(concat!(
-            "@imre_typed_fault_depth = linkonce_odr hidden thread_local global i64 0\n",
-            "declare i32 @imre_fault_enable(i32, i32, i32)\n",
-            "declare void @perror(ptr)\n",
-            "declare void @imre_fault_frame(i64, ptr, i64, ptr, i64, i32)\n",
-            "declare void @imre_fault_line(i64, i32)\n",
-            "declare void @imre_fault_truncate(i64)\n",
-        ));
-    }
     if emitter.uses_percent_tuple {
         emitter
             .output
@@ -735,20 +690,13 @@ fn emit_program(
         let owner = emitter.output.string_owner(id);
         emitter.output.byte_constant(owner, &name, bytes);
     }
-    if let Some(sources) = &module.builtin_module_sources {
-        emitter.output.byte_constant(
-            emitter.output.entry,
-            "imre_builtin_sources",
-            sources.as_bytes(),
-        );
-    }
     emitter.enum_table();
     emitter.literal_pool();
     emitter.output.common().push('\n');
     let entry = emitter.output.entry_buffer();
     body::begin_main(entry, emitter.uses_sys_argv, attrs);
     entry.push_str(&emitter.body.code);
-    body::end_main(entry, "@imre_finish_stdio()");
+    body::end_main(entry);
     // Layout hints never replace the representation, overflow, or error guards.
     emitter.output.common().push_str(BRANCH_WEIGHTS);
 }
@@ -990,7 +938,7 @@ impl Emitter<'_, '_> {
     /// Captures in source order, preserving earlier owners across later argument
     /// effects and errors. Parameter reordering happens only after this step.
     fn call_operands(&mut self, args: &CallArgs) -> Vec<Operand> {
-        operations::capture_call_operands(&args.values, None, |arg| self.operand(arg))
+        args.values.iter().map(|arg| self.operand(arg)).collect()
     }
 
     /// Once every argument is evaluated, the callee takes an owner of each
@@ -1175,7 +1123,7 @@ impl Emitter<'_, '_> {
 
     fn at_builtin_origin<R>(&mut self, builtin: &Builtin, emit: impl FnOnce(&mut Self) -> R) -> R {
         let origin = match builtin {
-            Builtin::Process(_, site) => site.origin().cloned().map(CheckedFaultOrigin::Single),
+            Builtin::Process(_, site) => site.clone().map(CheckedFaultOrigin::Single),
             Builtin::Int(origin)
             | Builtin::Float(origin)
             | Builtin::ListGet(origin)
@@ -2276,35 +2224,6 @@ impl Emitter<'_, '_> {
                 self.line(format!("store i64 0, ptr %str_count{slot}"));
             }
         }
-        let fault_frame = if let Some(Statement::Expr(Expr {
-            kind: ExprKind::Builtin(Builtin::FaultFrame { file, name, line }, _),
-            ..
-        })) = function.body.first()
-        {
-            if entry {
-                let result = self.instruction("call i32 @imre_fault_enable(i32 2, i32 1, i32 1)");
-                let enabled = self.instruction(format!("icmp eq i32 {result}, 0"));
-                let (ready, failed) = (self.label(), self.label());
-                self.branch(&enabled, &ready, &failed);
-                self.start(&failed);
-                let message = self.byte_array(b"cannot enable faulthandler\0".to_vec());
-                self.line(format!("call void @perror(ptr @{message})"));
-                self.body.end("ret i32 1");
-                self.start(&ready);
-            }
-            let filename = self.byte_array(file.as_bytes().to_vec());
-            let function_name = self.byte_array(name.as_bytes().to_vec());
-            self.line("%fault_depth = load i64, ptr @imre_typed_fault_depth");
-            self.line(format!(
-                "call void @imre_fault_frame(i64 %fault_depth, ptr @{filename}, i64 {}, ptr @{function_name}, i64 {}, i32 {line})",
-                file.len(), name.len()
-            ));
-            let depth = self.instruction("add i64 %fault_depth, 1");
-            self.line(format!("store i64 {depth}, ptr @imre_typed_fault_depth"));
-            true
-        } else {
-            false
-        };
         let directory_slots: Vec<_> = self
             .locals
             .iter()
@@ -2452,9 +2371,8 @@ impl Emitter<'_, '_> {
         let startup_at = self.body.code.len();
         if entry {
             self.line(format!(
-                "call void @imre_process_config_init(i32 {}, i32 {}, i32 {})",
+                "call void @imre_native_config_init(i32 {}, i32 {})",
                 u32::from(ignore_env),
-                command_flags.map_or(-1, |flags| flags.cpu_count),
                 command_flags.map_or(-1, |flags| i32::from(flags.context_aware_warnings))
             ));
             self.line("call void @imre_record_error_init()");
@@ -2498,7 +2416,7 @@ impl Emitter<'_, '_> {
             Some(ir::SourceFrame::Depth) => Some(self.enter_frame(None)),
             None => None,
         };
-        CheckedBody::native(self).emit_function(function);
+        self.emit_function(function);
         if !self.body.terminated {
             self.jump(&self.return_exit.clone());
         }
@@ -2538,10 +2456,6 @@ impl Emitter<'_, '_> {
         }
         if let Some(leave) = leave_frame {
             self.line(leave);
-        }
-        if fault_frame {
-            self.line("call void @imre_fault_truncate(i64 %fault_depth)");
-            self.line("store i64 %fault_depth, ptr @imre_typed_fault_depth");
         }
         if let Some(failed) = failed {
             // A formatter can use module globals. Report before clearing them, and
@@ -2631,7 +2545,7 @@ impl Emitter<'_, '_> {
     }
 
     fn block(&mut self, statements: &[Statement]) {
-        CheckedBody::native(self).emit_block(statements);
+        self.emit_block(statements);
     }
 
     fn move_local(&mut self, target: usize, source: usize) {
@@ -2935,10 +2849,7 @@ impl Emitter<'_, '_> {
             self.retain(&value);
             value
         } else {
-            CheckedBody::native(self)
-                .emit_value(expression)
-                .into_native()
-                .value
+            self.emit_value(expression)
         };
         value.small_integer |= self.ranges.integer(expression).is_some();
         self.owned(value)
@@ -3330,9 +3241,7 @@ impl Emitter<'_, '_> {
             | Binary::Multiply
             | Binary::FloorDivide
             | Binary::Modulo
-            | Binary::RightShift => {
-                CheckedBody::native(self).integer_word(op, &left.operand, &right.operand)
-            }
+            | Binary::RightShift => self.integer_word(op, &left.operand, &right.operand),
             Binary::Divide => self.call("imre_int_true_divide", Type::Float, &[left, right]),
             Binary::BitAnd => self.call("int_and", Type::Int, &[left, right]),
             Binary::BitOr => self.call("int_or", Type::Int, &[left, right]),
@@ -3708,8 +3617,8 @@ impl Emitter<'_, '_> {
             self.instruction(format!("icmp {predicate} i32 {equal}, 0"))
         } else {
             match left.ty {
-                Type::PythonObject => {
-                    unreachable!("registered comparison in fixed calling convention")
+                Type::Unrepresented => {
+                    unreachable!("unrepresented operand in executable IR")
                 }
                 Type::CmpKey(..) => unreachable!("comparator keys use their callback"),
                 Type::ForwardRef(_) | Type::AnnotationValue(_) => {
@@ -3734,17 +3643,14 @@ impl Emitter<'_, '_> {
                 ),
                 Type::Int => {
                     let (a, b) = (&left.operand, &right.operand);
-                    operations::CheckedBody::native(self)
-                        .integer_relation(op, a, b, |code| {
-                            let rank = code.fixed().instruction(format!(
-                                "call i32 @imre_int_compare(i64 {a}, i64 {b}) cold"
-                            ));
-                            let bit = code
-                                .fixed()
-                                .instruction(format!("icmp {predicate} i32 {rank}, 0"));
-                            operations::CheckedValue::condition(bit)
-                        })
-                        .into_condition()
+                    self.integer_relation(op, a, b, |code| {
+                        let rank = code.instruction(format!(
+                            "call i32 @imre_int_compare(i64 {a}, i64 {b}) cold"
+                        ));
+                        let bit = code.instruction(format!("icmp {predicate} i32 {rank}, 0"));
+                        Value::condition(bit)
+                    })
+                    .operand
                 }
                 Type::Float => {
                     let predicate = match op {
@@ -4326,19 +4232,6 @@ impl Emitter<'_, '_> {
     }
 
     fn builtin(&mut self, builtin: &Builtin, expressions: &[Expr], returns: Type) -> Value {
-        if let Builtin::GeneratorInput { slots, .. } = builtin {
-            let [outer, parts] = expressions else {
-                unreachable!("checked generator input")
-            };
-            let root = [slots.start];
-            self.push_slot_cleanup(&root);
-            let outer = self.expr(outer);
-            self.store(root[0], &outer);
-            let parts = self.expr(parts);
-            self.cleanups.pop();
-            self.clear_slots(&root);
-            return parts;
-        }
         if let Some(v) = self.at_builtin_origin(builtin, |e| e.line_builtin(builtin, expressions)) {
             return v;
         }
@@ -4384,13 +4277,10 @@ impl Emitter<'_, '_> {
                 ty: Type::Tuple(*layout),
                 kind: ExprKind::Builtin(Builtin::RecordView, expressions.to_vec()),
             };
-            return CheckedBody::native(self)
-                .emit_value(&Expr {
-                    ty: returns,
-                    kind: ExprKind::Field(Box::new(frame), 0),
-                })
-                .into_native()
-                .value;
+            return self.emit_value(&Expr {
+                ty: returns,
+                kind: ExprKind::Field(Box::new(frame), 0),
+            });
         }
         if let Builtin::BoxAnnotation(layout) = builtin {
             return Value {
@@ -4409,13 +4299,10 @@ impl Emitter<'_, '_> {
                 ty: Type::Tuple(id),
                 kind: ExprKind::Builtin(Builtin::RecordView, vec![reference.clone()]),
             };
-            return CheckedBody::native(self)
-                .emit_value(&Expr {
-                    ty: returns,
-                    kind: ExprKind::Field(Box::new(frame), *index),
-                })
-                .into_native()
-                .value;
+            return self.emit_value(&Expr {
+                ty: returns,
+                kind: ExprKind::Field(Box::new(frame), *index),
+            });
         }
         if matches!(builtin, Builtin::NewForwardRef) {
             let Type::ForwardRef(id) = returns else {
@@ -4476,7 +4363,7 @@ impl Emitter<'_, '_> {
                 })
         });
         let mut probe_fields = Vec::new();
-        let mut args = expressions
+        let args = expressions
             .iter()
             .enumerate()
             .map(|(index, arg)| {
@@ -4512,9 +4399,6 @@ impl Emitter<'_, '_> {
                 }
             })
             .collect::<Vec<_>>();
-        if let Builtin::Process(_, ir::ProcessSite::Written(binding)) = builtin {
-            ir::reorder_operands(&mut args, &mut binding.order.clone());
-        }
         // Each operand has already performed its own checks at its own site.
         self.at_builtin_origin(builtin, |e| {
             e.prepared_builtin(builtin, expressions, returns, args, probe_fields)
@@ -4530,49 +4414,12 @@ impl Emitter<'_, '_> {
         probe_fields: Vec<Value>,
     ) -> Value {
         let result = match builtin {
-            Builtin::FormatConversion('r') | Builtin::Repr | Builtin::ReprWithMethods(_) => {
-                self.value_repr(&args[0].value)
+            Builtin::Repr | Builtin::ReprWithMethods(_) => self.value_repr(&args[0].value),
+            Builtin::Unrepresented => {
+                unreachable!("unrepresented source operand in executable IR")
             }
-            Builtin::RegisteredImport(_)
-            | Builtin::RegisteredSuspend(..)
-            | Builtin::RegisteredAssertionFailure { .. }
-            | Builtin::RegisteredNamespaceAnnotation(_)
-            | Builtin::RegisteredAnnotationFormat
-            | Builtin::RegisteredAnnotations { .. }
-            | Builtin::BindAnnotationExpression(_)
-            | Builtin::RegisteredDeleteName(..)
-            | Builtin::RegisteredDefinition(_)
-            | Builtin::RegisteredClassNamespace(..)
-            | Builtin::RegisteredLambda(..)
-            | Builtin::GeneratorInput { .. }
-            | Builtin::RegisteredGenerator(..)
-            | Builtin::RegisteredTypeAlias(_)
-            | Builtin::RegisteredSuite(_)
-            | Builtin::RegisteredInput(_)
-            | Builtin::RegisteredDiscard
-            | Builtin::RegisteredDisplayHook
-            | Builtin::RegisteredNamespace(_)
-            | Builtin::RegisteredUnpack { .. }
-            | Builtin::RegisteredIter(_)
-            | Builtin::RegisteredName(_)
-            | Builtin::RegisteredLocalScalar(_)
-            | Builtin::Unrepresented
-            | Builtin::UnrepresentedCall
-            | Builtin::RegisteredInPlace(_)
-            | Builtin::RegisteredSubscript(..)
-            | Builtin::RegisteredSpread
-            | Builtin::RegisteredIndexConstant(_)
-            | Builtin::RegisteredSlice
-            | Builtin::DeleteItem
-            | Builtin::RegisteredEllipsis
-            | Builtin::RegisteredComplex(..)
-            | Builtin::FormatConversion(_)
-            | Builtin::RegisteredString(_)
-            | Builtin::RegisteredTemplate
-            | Builtin::RegisteredInterpolation { .. }
-            | Builtin::RegisteredAttribute { .. }
-            | Builtin::RegisteredLocation(..) => {
-                unreachable!("registered operation in fixed calling convention")
+            Builtin::ListSpread | Builtin::DeleteItem => {
+                unreachable!("emitted by the enclosing operation")
             }
             Builtin::TupleGet
             | Builtin::TupleIndex
@@ -5800,7 +5647,6 @@ impl Emitter<'_, '_> {
                 small_integer: false,
             },
             Builtin::Bool => self.truth(&args[0].value),
-            Builtin::ObjectCall(..) => unreachable!("object calls require a registered entry"),
             Builtin::Input => self.call("imre_input", Type::Str, &[]),
             Builtin::InputSelectStdout => self.call("imre_input_select_stdout", Type::TextIO, &[]),
             Builtin::InputFinish => self.call(
@@ -6033,27 +5879,11 @@ impl Emitter<'_, '_> {
                 returns,
                 &[&args[0].value, &args[1].value],
             ),
-            Builtin::SysBuiltinModuleNames => {
-                let sources = self
-                    .module
-                    .builtin_module_sources
-                    .as_ref()
-                    .expect("inventory registration manifest");
-                let names = self.output.global_ref("imre_builtin_sources".to_owned());
-                let frozen = self
-                    .module
-                    .command_flags
-                    .as_ref()
-                    .is_none_or(|flags| flags.frozen_modules);
-                Value {
-                    ty: returns,
-                    operand: self.checked_instruction(format!(
-                        "call ptr @imre_sys_builtin_module_names(ptr @{names}, i64 {}, i1 {frozen})",
-                        sources.len()
-                    )),
-                    small_integer: false,
-                }
-            }
+            Builtin::SysBuiltinModuleNames => Value {
+                ty: returns,
+                operand: self.checked_instruction("call ptr @imre_sys_builtin_module_names()"),
+                small_integer: false,
+            },
             Builtin::SysStdlibModuleNames => {
                 let names = self.call("imre_sys_stdlib_module_names", returns, &[]);
                 self.check_error();
@@ -6112,16 +5942,6 @@ impl Emitter<'_, '_> {
                     operand: self.instruction(format!("ptrtoint ptr {pointer} to i64")),
                     small_integer: false,
                 }
-            }
-            // The prologue publishes this frame before any operation that can unwind.
-            Builtin::FaultFrame { .. } => none(),
-            Builtin::FaultLine(line) => {
-                let depth = self.instruction("load i64, ptr @imre_typed_fault_depth");
-                let index = self.instruction(format!("sub i64 {depth}, 1"));
-                self.line(format!(
-                    "call void @imre_fault_line(i64 {index}, i32 {line})"
-                ));
-                none()
             }
             Builtin::GeneratorFrameEnter(name) => {
                 match self.module.source_frames.iter().flatten().next() {
@@ -9195,9 +9015,6 @@ impl Emitter<'_, '_> {
         }
         let iterator = self.borrow_slot(iterator);
         let (available, direct_key) = match kind {
-            ir::IterNextKind::Async(_) | ir::IterNextKind::Pair(_) => {
-                unreachable!("Python pull requires a registered frame")
-            }
             ir::IterNextKind::SplitField => {
                 let field = self.instruction(format!(
                     "call i64 @imre_split_field_next(ptr {})",
@@ -10827,7 +10644,7 @@ declare void @imre_exception_raise(ptr)
 declare void @imre_exception_reraise()
 declare i32 @imre_finish_stdio()
 declare void @imre_typed_start(i32, ptr)
-declare void @imre_process_config_init(i32, i32, i32)
+declare void @imre_native_config_init(i32, i32)
 declare i64 @imre_sys_context_aware_warnings()
 declare void @imre_record_error_init()
 declare void @imre_stdio_start(i32, i32, i32)
@@ -11162,7 +10979,7 @@ declare ptr @imre_sys_platform()
 declare i64 @imre_sys_maxsize()
 declare ptr @imre_frozenset_strings(ptr)
 declare i1 @imre_str_tuple_contains(ptr, ptr)
-declare ptr @imre_sys_builtin_module_names(ptr, i64, i1)
+declare ptr @imre_sys_builtin_module_names()
 declare ptr @imre_sys_stdlib_module_names()
 declare i32 @imre_str_is_ascii(ptr)
 declare i32 @imre_str_is_lower(ptr)
@@ -11599,23 +11416,16 @@ heap:
 }
 "#;
 
-/// Tagged add, subtract and multiply used by checked integer operations in either call ABI.
+/// Tagged add, subtract and multiply used by checked integer operations.
 /// Overflow promotes an unbounded input. For a bounded operation it violates the
 /// range proof, so the immediate result carries the same poison as a signed no-wrap operation.
-fn write_integer_arithmetic(output: &mut String, op: Binary, declare_overflow: bool) {
+fn write_integer_arithmetic(output: &mut String, op: Binary) {
     let (op, intrinsic, number) = match op {
         Binary::Add => ("add", "sadd", 0),
         Binary::Subtract => ("sub", "ssub", 1),
         Binary::Multiply => ("mul", "smul", 2),
         _ => unreachable!("expected integer addition, subtraction or multiplication"),
     };
-    if declare_overflow {
-        writeln!(
-            output,
-            "declare {{ i64, i1 }} @llvm.{intrinsic}.with.overflow.i64(i64, i64)"
-        )
-        .unwrap();
-    }
     let (left, decode) = if op == "mul" {
         ("%x", "  %x = ashr i64 %a, 1\n")
     } else {

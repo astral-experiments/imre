@@ -1,5 +1,5 @@
 #[test]
-fn checks_pathlib_child_imports() {
+fn rejects_unimplemented_pathlib_child_imports() {
     let root = tempfile::tempdir().unwrap();
     let source = root.path().join("main.py");
     for program in [
@@ -11,7 +11,11 @@ fn checks_pathlib_child_imports() {
         "from pathlib import types\nprint(types.PathInfo)",
     ] {
         std::fs::write(&source, program).unwrap();
-        imre_compiler::check_file(&source, Some(root.path())).unwrap();
+        let error = imre_compiler::check_file(&source, Some(root.path())).expect_err(program);
+        assert!(
+            error.contains("main.py:1:") && error.contains("pathlib"),
+            "{error}"
+        );
     }
 }
 
@@ -26,7 +30,7 @@ fn importing_pathlib_does_not_parse_unused_project_children() {
     let source = root.path().join("main.py");
     std::fs::write(
         &source,
-        "from sys import modules\nimport pathlib\nassert 'pathlib.types' not in modules",
+        "from pathlib import Path\nprint(Path('file').name)",
     )
     .unwrap();
     imre_compiler::check_file(&source, Some(root.path())).unwrap();

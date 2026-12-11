@@ -112,14 +112,9 @@ impl Checker<'_> {
             && zip.arguments.args.len() == 2
             && self.unshadowed_builtin(&zip.func, "zip")
         {
-            let input = self.iteration_input(source, None, None)?;
+            let input = self.iteration_input(source, None, false)?;
             let input = self.prepare_iteration(input, source, false)?;
-            let pair =
-                if self.registered.is_some() && self.locals[input.value] == Type::PythonObject {
-                    (Type::PythonObject, Type::PythonObject)
-                } else {
-                    self.dictionary_pair_types(&input, source)?
-                };
+            let pair = self.dictionary_pair_types(&input, source)?;
             self.check_dictionary_key(pair.0, call)?;
             return self.collect_dictionary_pairs(call, call.range(), input, pair, pair);
         }
@@ -150,10 +145,10 @@ impl Checker<'_> {
                         | ExpansionSource::Iteration(Iteration::Container {
                             iterable: value,
                             items: false,
-                        }) if value.ty == Type::PythonObject
+                        }) if value.ty == Type::Unrepresented
                             && self.unshadowed_builtin(&call.func, "dict") =>
                         {
-                            return self.bind_registered_builtin_call(call, "dict", vec![value]);
+                            return Err(self.unsupported_call(call));
                         }
                         input => input.into_iteration(self, source)?,
                     }
@@ -288,8 +283,8 @@ impl Checker<'_> {
             },
         ));
         let mut body = self.expand_items(Iteration::Prepared(input), &site, |c, item| {
-            if item.ty == Type::PythonObject {
-                return Ok(vec![c.store_object_pair(target, item, site)]);
+            if item.ty == Type::Unrepresented {
+                return Err(c.unsupported_builtin("unpacking unknown dict entries", &site));
             }
             let key = c.coerce(
                 Expr {
@@ -664,30 +659,7 @@ impl Checker<'_> {
                     _ => e,
                 })?
         };
-        let mut input = match input {
-            ExpansionSource::Value(value)
-            | ExpansionSource::Iteration(Iteration::Container {
-                iterable: value,
-                items: false,
-            }) if let Some((method, call)) = method
-                && self.checked_call_contracts
-                && (value.ty == receiver.ty || value.ty == Type::PythonObject)
-                && matches!(append, Builtin::Append) =>
-            {
-                self.frame_arguments = FrameArguments::Python;
-                let value = self.graph.modules[self.module]
-                    .registered_values()
-                    .operands(self.source, self.graph.python_optimization())
-                    .located(source, value);
-                return Ok(registered::values::bound_call(
-                    call,
-                    registered::values::method_target(method),
-                    receiver,
-                    vec![value],
-                ));
-            }
-            input => input.into_iteration(self, source)?,
-        };
+        let mut input = input.into_iteration(self, source)?;
         if let Iteration::Container {
             mut iterable,
             items: false,
@@ -870,7 +842,7 @@ impl Checker<'_> {
             }
             if matches!(&*call.func, ast::Expr::Name(name) if name.id == "range") {
                 return self
-                    .iteration_input(expression, None, None)
+                    .iteration_input(expression, None, false)
                     .map(ExpansionSource::Iteration);
             }
             if let Some(method) = self.items_method(call) {
@@ -907,10 +879,10 @@ impl Checker<'_> {
         method: &ast::ExprAttribute,
         receiver: Expr,
     ) -> Result<Option<ExpansionSource>, String> {
-        let source = if receiver.ty == Type::PythonObject
+        let source = if receiver.ty == Type::Unrepresented
             || (receiver.ty == Type::JsonObject && call.arguments.is_empty())
         {
-            ExpansionSource::Value(self.call_object_method(call, method, receiver)?)
+            return Err(self.unsupported_call(call));
         } else if let Type::Class(class) = receiver.ty {
             ExpansionSource::Value(self.iteration_method_call(call, method, class, receiver)?)
         } else if self.dict_or_record(receiver.ty).is_some() {
@@ -1077,40 +1049,36 @@ impl Checker<'_> {
         is_set: bool,
         node: &impl Ranged,
     ) -> Result<Expr, String> {
-        // A native list and a Python frame can both consume the written spread.
-        // Introduce a private destination only when an iterator needs a checked loop.
         let mut result = is_set.then(|| self.hidden(Type::None));
         let mut prefix = Vec::new();
         let mut body = Vec::new();
         for expression in values {
             if let ast::Expr::Starred(starred) = expression {
-                let Some(input) = self.with_fixed_site(expression.range(), |checker| {
-                    let input = checker.expansion_input(&starred.value, element)?;
+                let Some(input) = {
+                    let input = self.expansion_input(&starred.value, element)?;
                     match input {
                         Iteration::Container {
                             iterable,
                             items: false,
                         } if result.is_none()
                             && matches!(iterable.ty, Type::ListInt | Type::List(_))
-                            && checker
+                            && self
                                 .types
                                 .element(iterable.ty)
                                 .is_some_and(|ty| element.is_none_or(|dst| dst == ty)) =>
                         {
-                            element = checker.types.element(iterable.ty);
+                            element = self.types.element(iterable.ty);
                             let spread = Expr {
                                 ty: iterable.ty,
-                                kind: ExprKind::Builtin(Builtin::RegisteredSpread, vec![iterable]),
+                                kind: ExprKind::Builtin(Builtin::ListSpread, vec![iterable]),
                             };
-                            if let Some(sites) = &mut checker.fixed_sites {
-                                sites.checked_expression(expression.range(), &spread);
-                            }
+
                             prefix.push(spread);
                             Ok(None)
                         }
-                        input => Ok(Some(input)),
+                        input => Ok::<_, Failure>(Some(input)),
                     }
-                })?
+                }?
                 else {
                     continue;
                 };

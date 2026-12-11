@@ -118,11 +118,11 @@ impl Checker<'_> {
         if operation == PosixPathOperation::Commonpath {
             return self.posix_commonpath(&written[0]);
         }
-        let operands = registered::values::call_arguments(call, |arg| self.expr(arg))?;
+        let operands = call_arguments(call, |arg| self.expr(arg))?;
         if (join || operation == PosixPathOperation::Abspath)
-            && operands.iter().any(|value| value.ty == Type::PythonObject)
+            && operands.iter().any(|value| value.ty == Type::Unrepresented)
         {
-            return self.call_import_with_operands(call, operands);
+            return Err(self.unsupported_call(call));
         }
         let bytes = operands[0].ty == Type::Bytes;
         let mixed = join

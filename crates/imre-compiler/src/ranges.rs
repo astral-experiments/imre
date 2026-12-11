@@ -557,8 +557,6 @@ impl Analyzer {
                 .or_insert(small);
         }
         match statement {
-            Statement::ContainerFor(_) => return Flow::next(State::unknown(state.0.len())),
-            Statement::Position(..) => {}
             Statement::Assign(slot, value) => {
                 state.0[*slot] = self.expression(value, &mut state, record)
             }
@@ -568,17 +566,6 @@ impl Analyzer {
                 state.0[*target] = value;
             }
             Statement::Clear(slot) => state.0[*slot] = self.cleared[*slot],
-            Statement::Match(_, cases) => {
-                let unknown = State::unknown(state.0.len());
-                statement.operands(|value| {
-                    self.expression(value, &mut unknown.clone(), record);
-                });
-                let mut flow = Flow::next(unknown.clone());
-                for case in cases {
-                    flow = flow.join(self.block(&case.body, unknown.clone(), record));
-                }
-                return flow;
-            }
             Statement::Scope { body, clear } => {
                 let mut flow = self.block(body, state, record);
                 for state in [
@@ -594,19 +581,6 @@ impl Analyzer {
                         state.0[slot] = self.cleared[slot];
                     }
                 }
-                return flow;
-            }
-            Statement::With {
-                manager,
-                binding,
-                body,
-                ..
-            } => {
-                self.expression(manager, &mut state, record);
-                let unknown = State::unknown(state.0.len());
-                let protected = binding.iter().flat_map(|binding| &binding.body).chain(body);
-                let mut flow = self.block(protected, unknown.clone(), record);
-                flow.next = Some(unknown);
                 return flow;
             }
             Statement::Try {
@@ -747,13 +721,13 @@ impl Analyzer {
                 }
                 return self.for_loop(*target, &args, body, orelse, state, record);
             }
-            Statement::Break(_) => {
+            Statement::Break => {
                 return Flow {
                     breaks: Some(state),
                     ..Flow::default()
                 };
             }
-            Statement::Continue(_) => {
+            Statement::Continue => {
                 return Flow {
                     continues: Some(state),
                     ..Flow::default()
@@ -902,10 +876,6 @@ impl Analyzer {
                     Interval::UNKNOWN
                 }
             }
-            ExprKind::Unary(_, operand) if expression.uses_python_unary_protocol() => {
-                self.expression(operand, state, record);
-                Interval::UNKNOWN
-            }
             ExprKind::Unary(UnaryOp::UAdd, operand) => self.expression(operand, state, record),
             ExprKind::Unary(UnaryOp::Invert, operand) => self
                 .expression(operand, state, record)
@@ -977,7 +947,7 @@ impl Analyzer {
                     .unwrap_or_else(|| State::unknown(state.0.len()));
                 result
             }
-            ExprKind::Compare(values, ops) if Compare::uses_python_protocol(expression.ty, ops) => {
+            ExprKind::Compare(values, ops) if Compare::has_identity_or_membership(ops) => {
                 for value in values {
                     self.expression(value, state, record);
                 }
@@ -1156,7 +1126,7 @@ impl Analyzer {
                     alternatives
                 }
             }
-            ExprKind::Compare(values, ops) if !Compare::uses_python_protocol(test.ty, ops) => {
+            ExprKind::Compare(values, ops) if !Compare::has_identity_or_membership(ops) => {
                 let mut alternatives = None;
                 let mut current = Some(state);
                 for (index, &op) in ops.iter().enumerate() {
@@ -1655,8 +1625,8 @@ mod tests {
     fn scoped_cleanup_restores_integers_on_every_loop_exit() {
         for exit in [
             None,
-            Some(Statement::Break(None)),
-            Some(Statement::Continue(Default::default())),
+            Some(Statement::Break),
+            Some(Statement::Continue),
             Some(Statement::Exhaust),
         ] {
             let mut module = module("def scoped(again: bool) -> int:\n    return 0\n");
@@ -1894,10 +1864,14 @@ def pop_ready(ready: list[int]) -> int:
         assert!(arithmetic >= 7);
         // Heap elements remain arbitrary precision, while the count and both
         // loop indices have no possible owning BigInt value, even on cleanup.
-        assert_eq!(
-            facts.small_locals(&module.functions[0]),
-            [false, false, false, true, true, true]
-        );
+        let function = &module.functions[0];
+        let integers: Vec<_> = function
+            .locals
+            .iter()
+            .zip(facts.small_locals(function))
+            .filter_map(|(&ty, small)| (ty == Type::Int).then_some(small))
+            .collect();
+        assert_eq!(integers, [false, false, true, true, true]);
     }
 
     #[test]

@@ -170,7 +170,6 @@ pub(super) struct Declarations {
     pub ids: HashMap<DefinitionId, u32>,
     pub named: Vec<NamedException>,
     pub layouts: HashSet<DefinitionId>,
-    pub registered: HashSet<DefinitionId>,
     /// A concrete descendant shares one compatible record prefix with its parent.
     pub storage_parent: HashMap<DefinitionId, DefinitionId>,
 }
@@ -178,7 +177,6 @@ pub(super) fn collect(graph: &SourceGraph) -> Result<Declarations, String> {
     let mut ids: HashMap<DefinitionId, u32> = HashMap::new();
     let mut named: Vec<NamedException> = Vec::new();
     let mut layouts = HashSet::new();
-    let mut registered = HashSet::new();
     let mut storage_parent = HashMap::new();
     let mut implementation = HashMap::<DefinitionId, DefinitionId>::new();
     loop {
@@ -204,7 +202,6 @@ pub(super) fn collect(graph: &SourceGraph) -> Result<Declarations, String> {
                 let mut bases = Vec::new();
                 let mut mros = Vec::new();
                 let mut storage = None;
-                let mut registered_base = false;
                 for base in &arguments.args {
                     let (id, mro) = match graph.resolve(module_id, base) {
                         None => {
@@ -223,7 +220,6 @@ pub(super) fn collect(graph: &SourceGraph) -> Result<Declarations, String> {
                             let Some(&id) = ids.get(&parent) else {
                                 break;
                             };
-                            registered_base |= registered.contains(&parent);
                             if layouts.contains(&parent) {
                                 match storage {
                                     None => storage = Some(parent),
@@ -281,18 +277,18 @@ pub(super) fn collect(graph: &SourceGraph) -> Result<Declarations, String> {
                             .find(|f| f.name.as_str() == name)
                     };
                     let initializer = method("__init__").or_else(|| method("__post_init__"));
-                    if !registered_base && (storage.is_none() || initializer.is_some()) {
-                        registered_base =
-                            !initializer.is_some_and(|init| fixed_layout(module, init));
+                    if (storage.is_none() || initializer.is_some())
+                        && !initializer.is_some_and(|init| fixed_layout(module, init))
+                    {
+                        return Err(module.error(
+                            node,
+                            "use a pass-only body or a fixed initializer with one call to super().__init__()",
+                        ));
                     }
-                    if !registered_base {
-                        layouts.insert(def);
-                        implementation.insert(def, def);
-                    }
+                    layouts.insert(def);
+                    implementation.insert(def, def);
                 }
-                if registered_base {
-                    registered.insert(def);
-                } else if let Some(parent) = storage {
+                if let Some(parent) = storage {
                     storage_parent.insert(def, parent);
                     layouts.insert(def);
                     let origin = implementation[&parent];
@@ -326,7 +322,6 @@ pub(super) fn collect(graph: &SourceGraph) -> Result<Declarations, String> {
         ids,
         named,
         layouts,
-        registered,
         storage_parent,
     })
 }

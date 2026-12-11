@@ -1,13 +1,10 @@
 """Compare fixed module values and ordered initialization with CPython."""
 
 import argparse
-import os
 import shutil
 import sys
 import tempfile
 from pathlib import Path
-from subprocess import CompletedProcess
-from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 # Validation also runs under -I; use only the trusted sibling harness directory.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -84,93 +81,6 @@ REJECTED = {
 }
 
 
-def write_file_finder_data(project: Path) -> None:
-    # Exercise the same discovery sequence while reading the winning package as bytes.
-    original = (project / "file_finder" / "main.py").read_text(encoding="utf-8")
-    execute = (
-        "    scope = {}\n"
-        '    exec(spec.loader.get_code("some.item"), scope)\n'
-        '    assert scope["value"] == 41\n'
-    )
-    assert original.count(execute) == 1, "file_finder execution block changed"
-    expected = ("value = 41" + os.linesep).encode("ascii")
-    read = f"    assert spec.loader.get_data(init) == {expected!r}\n"
-    write_files(project / "file_finder_data", {"main.py": original.replace(execute, read)})
-
-
-def write_import_registries_data(project: Path) -> None:
-    original = (project / "import_registries" / "main.py").read_text(encoding="utf-8")
-    replacements = {
-        "        scope = {}\n": "",
-        "            exec(direct.get_code(name), scope)\n": (
-            "            if sys.implementation.name == 'imre':\n"
-            "                try:\n"
-            "                    direct.get_code(name)\n"
-            "                except ImportError as exc:\n"
-            "                    assert type(exc) is ImportError\n"
-            "                    assert exc.name == name and exc.path == filename\n"
-            "                    assert 'no matching linked code' in str(exc)\n"
-            "                    assert 'Declare and import the qualified module' in str(exc)\n"
-            "                else:\n"
-            "                    raise AssertionError('fresh unlinked source unexpectedly compiled')\n"
-            "            else:\n"
-            "                assert direct.get_code(name).co_filename == filename\n"
-            "            assert direct.get_data(filename) == b'answer = 42\\n'\n"
-        ),
-        "        assert scope['answer'] == 42 and name not in sys.modules\n":
-            "        assert name not in sys.modules\n",
-        "        assert __import__(name).answer == 42\n": (
-            "        if sys.implementation.name == 'imre':\n"
-            "            try:\n"
-            "                __import__(name)\n"
-            "            except ImportError as exc:\n"
-            "                assert type(exc) is ImportError\n"
-            "                assert exc.name == name and exc.path == filename\n"
-            "                assert 'no matching linked code' in str(exc)\n"
-            "                assert 'Declare and import the qualified module' in str(exc)\n"
-            "            else:\n"
-            "                raise AssertionError('fresh unlinked module unexpectedly imported')\n"
-            "        else:\n"
-            "            assert __import__(name).answer == 42\n"
-        ),
-        "        del sys.modules[name]\n": "        sys.modules.pop(name, None)\n",
-    }
-    for before, after in replacements.items():
-        assert original.count(before) == 1, f"import_registries block changed: {before!r}"
-        original = original.replace(before, after)
-    write_files(project / "import_registries_data", {"main.py": original})
-
-
-def require_linked_exec_refusal(
-    build: CompletedProcess[str], source: Path, binary: Path, level: str, position: str
-) -> None:
-    assert build.returncode == 1 and not build.stdout, build
-    diagnostic = build.stderr.removeprefix(f" Compiling {source} (-O{level})\n")
-    refusal = (
-        f":{position}: Imre: this call may select builtins.exec without a linked body "
-        "for its source. Define the handlers as Python functions and select one "
-        "by name, or declare the finite modules with --include-module.\n"
-    )
-    assert diagnostic.endswith(refusal), diagnostic
-    reported = diagnostic.removesuffix(refusal)
-    assert "\n" not in reported and Path(reported).samefile(source), build.stderr
-    assert not binary.exists() and not binary.with_suffix(".exe").exists(), binary
-
-
-def write_distribution_archive(directory: Path) -> None:
-    with ZipFile(directory / "unsupported.zip", "w") as archive:
-        member = ZipInfo("unsupported")
-        member.extract_version = 99
-        archive.writestr(member, b"")
-    with ZipFile(directory / "packages.whl", "w", ZIP_DEFLATED) as archive:
-        archive.writestr("demo_tools-7.dist-info/METADATA", "Name: Renamed-Tools\r\nVersion: 2.9\r\n")
-        archive.writestr("demo_tools-7.dist-info/entry_points.txt", "[cli]\nrun = demo:main\n")
-        archive.writestr("demo_tools-7.dist-info/RECORD", "demo_tools-7.dist-info/METADATA,,\nmissing,,\n")
-        archive.writestr("legacy.egg-info", "Name: Other\nVersion: 1\n")
-    with ZipFile(directory / "replacement.whl", "w", ZIP_DEFLATED) as archive:
-        archive.writestr("demo_tools-7.dist-info/METADATA", "Name: Renamed-Tools\nVersion: 3.1\n")
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", required=True, type=Path)
@@ -207,9 +117,6 @@ def main() -> None:
         temporary = Path(directory)
         project = temporary / "project"
         shutil.copytree(FIXTURES, project, ignore=shutil.ignore_patterns("__pycache__"))
-        write_distribution_archive(project / "distribution_archive")
-        write_file_finder_data(project)
-        write_import_registries_data(project)
         for case in sorted(project.iterdir()):
             source = case / "main.py"
             error = ERRORS.get(case.name)
@@ -222,13 +129,6 @@ def main() -> None:
                 actual_dir.mkdir()
                 binary = actual_dir / "program"
                 timeout = 300 if args.lto_linker else 60
-                if case.name == "file_finder_data":
-                    # The optimized filesystem-discovery links can take over 150 seconds.
-                    timeout = 900
-                included = {
-                    "live_module_cache": ["--include-module", "pkg.replace_parent"],
-                    "module_cache_cleanup": ["--include-module", "flaky"],
-                }.get(case.name, [])
                 build = run_build(
                     [
                         compiler,
@@ -244,17 +144,11 @@ def main() -> None:
                         level,
                         "-o",
                         str(binary),
-                        *included,
                         *flags,
                     ],
                     temporary,
                     timeout=timeout,
                 )
-                if case.name in {"file_finder", "import_registries"}:
-                    position = "36:10" if case.name == "file_finder" else "61:18"
-                    require_linked_exec_refusal(build, source, binary, level, position)
-                    checks += 1
-                    continue
                 require_success(build)
                 actual = run([str(binary)], actual_dir)
                 require_result(actual, error)
@@ -276,7 +170,7 @@ def main() -> None:
             case = temporary / f"reject-{name}"
             write_files(case, {"main.py": "import library\n", **files})
             actual = run([compiler, "check", str(case / "main.py")], temporary)
-            assert actual.returncode != 0, (name, actual.stdout, actual.stderr)
+            assert actual.returncode == 1 and actual.stderr, (name, actual.stdout, actual.stderr)
             assert "panicked" not in actual.stderr, (name, actual.stderr)
             if name.startswith("early_class_"):
                 assert "references a class before it is available" in actual.stderr, actual.stderr
@@ -286,7 +180,7 @@ def main() -> None:
                 assert "module value is not initialized on this path" in actual.stderr, actual.stderr
             checks += 1
     print(
-        f"Passed {checks} module value checks ({len(REJECTED) + len(args.opt_levels)} rejections; optimization levels {args.opt_levels}; ASan={args.sanitize})"
+        f"Passed {checks} module value checks ({len(REJECTED)} rejections; optimization levels {args.opt_levels}; ASan={args.sanitize})"
     )
 
 

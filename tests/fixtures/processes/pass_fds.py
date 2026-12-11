@@ -47,7 +47,7 @@ try:
     except FileNotFoundError as exc:
         report_filename(exc, missing)
     try:
-        subprocess.Popen([missing], pass_fds=())
+        subprocess.Popen([missing], pass_fds=(), close_fds=False)
     except FileNotFoundError as exc:
         report_filename(exc, missing)
 finally:

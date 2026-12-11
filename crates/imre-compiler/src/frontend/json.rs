@@ -95,7 +95,7 @@ pub(super) fn compare(
     } else {
         let parsed = |ty| matches!(ty, Type::JsonRoot | Type::JsonObject | Type::JsonValue);
         if !parsed(left.ty) || !parsed(right.ty) {
-            return Err(invalid().classify(Kind::ScopedObject));
+            return Err(invalid().classify(Kind::UnsupportedRepresentation));
         }
         Expr {
             ty: Type::Bool,
