@@ -12,6 +12,12 @@ use std::ptr::NonNull;
 use allocator_api2::alloc::AllocError;
 use allocator_api2::boxed::Box;
 
+// The low bit tracks a lazily allocated string index. Keeping it in the
+// weak count leaves the size of every allocation (especially short strings)
+// unchanged. Weak counts advance by two, with the usual overflow checks.
+const INDEXED: usize = 1;
+const WEAK_UNIT: usize = 2;
+
 #[repr(C)]
 struct Allocation<T> {
     // The first field is the value pointer exposed to generated code.
@@ -19,6 +25,15 @@ struct Allocation<T> {
     strong: Cell<usize>,
     // Strong owners collectively hold one weak count until the value drops.
     weak: Cell<usize>,
+}
+
+impl<T> Allocation<T> {
+    fn forget_index(&self) {
+        if self.weak.get() & INDEXED != 0 {
+            crate::string_cursor::forget(std::ptr::from_ref(self).addr());
+            self.weak.set(self.weak.get() & !INDEXED);
+        }
+    }
 }
 
 #[repr(transparent)]
@@ -59,7 +74,8 @@ fn empty_slot<T>() -> Result<Box<MaybeUninit<Allocation<T>>>, AllocError> {
 fn release_weak<T>(pointer: NonNull<Allocation<T>>) {
     // SAFETY: the caller transfers a live weak count, including the implicit one.
     let allocation = unsafe { pointer.as_ref() };
-    let count = allocation.weak.get() - 1;
+    let count = allocation.weak.get() - WEAK_UNIT;
+    debug_assert_ne!(count, INDEXED, "last owner must release its string index");
     allocation.weak.set(count);
     if count == 0 {
         if Layout::new::<Allocation<T>>() == Layout::new::<Allocation<crate::Str>>() {
@@ -83,7 +99,7 @@ impl<T> Shared<T> {
         slot.write(Allocation {
             value: UnsafeCell::new(MaybeUninit::new(value)),
             strong: Cell::new(1),
-            weak: Cell::new(1),
+            weak: Cell::new(WEAK_UNIT),
         });
         // SAFETY: write initialized every field above.
         Ok(Self(NonNull::from(Box::leak(unsafe {
@@ -155,7 +171,7 @@ impl<T> Shared<T> {
 
     pub(crate) fn downgrade(this: &Self) -> Weak<T> {
         // SAFETY: this strong owner keeps the allocation live.
-        increment(&unsafe { this.0.as_ref() }.weak, 1);
+        increment(&unsafe { this.0.as_ref() }.weak, WEAK_UNIT);
         Weak(Some(this.0))
     }
 
@@ -166,7 +182,11 @@ impl<T> Shared<T> {
         // Keep the allocation alive while dropping the value, including on unwind.
         let _implicit = Weak(Some(self.0));
         // SAFETY: the last strong owner has exclusive access to the initialized value.
-        unsafe { (*self.0.as_ref().value.get()).assume_init_drop() };
+        unsafe {
+            let allocation = self.0.as_ref();
+            allocation.forget_index();
+            (*allocation.value.get()).assume_init_drop();
+        }
     }
 
     pub(crate) fn try_unwrap(this: Self) -> Result<T, Self> {
@@ -176,6 +196,7 @@ impl<T> Shared<T> {
             return Err(this);
         }
         let this = ManuallyDrop::new(this);
+        allocation.forget_index();
         allocation.strong.set(0);
         // SAFETY: the only strong count is consumed, and weak upgrades now fail.
         let value = unsafe { (*allocation.value.get()).assume_init_read() };
@@ -184,9 +205,16 @@ impl<T> Shared<T> {
     }
 
     pub(crate) fn get_mut(this: &mut Self) -> Option<&mut T> {
+        Self::unique(this, false)
+    }
+
+    fn unique(this: &mut Self, preserve_prefix: bool) -> Option<&mut T> {
         // SAFETY: this owner keeps the counters live.
         let allocation = unsafe { this.0.as_ref() };
-        if allocation.strong.get() == 1 && allocation.weak.get() == 1 {
+        if allocation.strong.get() == 1 && allocation.weak.get() & !INDEXED == WEAK_UNIT {
+            if !preserve_prefix {
+                allocation.forget_index();
+            }
             // SAFETY: there are no other owners or observers that could upgrade.
             Some(unsafe { (*allocation.value.get()).assume_init_mut() })
         } else {
@@ -212,6 +240,20 @@ impl<T> Shared<T> {
             *this = Self::new(value);
         }
         Self::get_mut(this).expect("unique new value owner")
+    }
+}
+
+impl Shared<crate::Str> {
+    pub(crate) fn mark_indexed(&self) {
+        // SAFETY: the strong owner roots the allocation and its counters.
+        let weak = &unsafe { self.0.as_ref() }.weak;
+        weak.set(weak.get() | INDEXED);
+    }
+
+    /// Every byte of the existing prefix must remain intact. All other
+    /// edits must use get_mut, which invalidates the cached offsets.
+    pub(crate) fn get_mut_for_append(this: &mut Self) -> Option<&mut crate::Str> {
+        Self::unique(this, true)
     }
 }
 
@@ -323,7 +365,7 @@ impl<T> Clone for Weak<T> {
     fn clone(&self) -> Self {
         if let Some(pointer) = self.0 {
             // SAFETY: this weak owner keeps the counter live.
-            increment(&unsafe { pointer.as_ref() }.weak, 1);
+            increment(&unsafe { pointer.as_ref() }.weak, WEAK_UNIT);
         }
         Self(self.0)
     }
