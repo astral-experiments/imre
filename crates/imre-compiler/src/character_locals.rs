@@ -227,7 +227,7 @@ mod tests {
     }
 
     #[test]
-    fn only_restarts_cursors_rooted_by_a_stable_parameter() {
+    fn only_restarts_cursors_rooted_by_a_stable_source() {
         for (setup, count) in [("", 1), ("        text = 'replacement'\n", 0)] {
             let source = format!(
                 "def scan(text: str) -> int:\n    score = 0\n    for i in range(3):\n{setup}        for ch in text:\n            score += ord(ch)\n    return score\n"
@@ -246,6 +246,43 @@ mod tests {
             assert_eq!(
                 crate::ir::invariant_string_cursors(function, &private).len(),
                 count
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_scalar_scans_can_promote_only_stable_private_cursors() {
+        for (prefix, pull, eligible) in [
+            (
+                "text = source + 'é'\n    for k in range(n):",
+                "ord(text[i])",
+                true,
+            ),
+            (
+                "for k in range(n):\n        text = source + 'é'",
+                "ord(text[i])",
+                false,
+            ),
+            ("text = source\n    if n:", "ord(text[i])", false),
+            (
+                "text = source\n    for k in range(n):",
+                "len(text[i])",
+                false,
+            ),
+        ] {
+            let source = format!(
+                "def scan(source: str, n: int) -> int:\n    total = 0\n    {prefix}\n        for i in range(len(text)):\n            total += {pull}\n    return total\n"
+            );
+            let llvm = compile(&source, &CompileOptions::default()).unwrap();
+            assert_eq!(
+                llvm.contains("call ptr @imre_decode_scalars("),
+                eligible,
+                "{source}"
+            );
+            assert_eq!(
+                llvm.contains("call void @imre_release_scalars("),
+                eligible,
+                "{source}"
             );
         }
     }
@@ -282,17 +319,28 @@ mod tests {
 
     #[test]
     fn scalarizes_character_comparisons_and_ord_but_preserves_escaping_strings() {
-        for (body, scalar) in [
-            ("score += ord(ch)", true),
-            ("alias = ch\n        score += int(alias == '🙂')", true),
-            ("score += int(ch == needle)", false),
-            ("print(ch)\n        score += ord(ch)", false),
-            ("score += int(ch == 'ab')", false),
+        for (body, scalar, batch) in [
+            ("score += ord(ch)", true, true),
+            ("if '🙂' == ch:\n            score -= 1", true, true),
+            ("score += ord(ch)\n        print(score)", true, false),
+            (
+                "alias = ch\n        score += int(alias == '🙂')",
+                true,
+                false,
+            ),
+            ("score += int(ch == needle)", false, false),
+            ("print(ch)\n        score += ord(ch)", false, false),
+            ("score += int(ch == 'ab')", false, false),
         ] {
             let source = format!(
                 "def scan(text: str, needle: str) -> int:\n    score = 0\n    for ch in text:\n        {body}\n    return score\n"
             );
             let llvm = compile(&source, &CompileOptions::default()).unwrap();
+            assert_eq!(
+                llvm.contains("call i64 @imre_scalar_prefix("),
+                batch,
+                "{source}"
+            );
             assert_eq!(
                 llvm.contains("call i64 @next_utf8_value("),
                 scalar,

@@ -3402,7 +3402,7 @@ pub(crate) fn private_string_cursors(function: &Function) -> Vec<usize> {
         .collect()
 }
 
-/// Find private cursors restarted from a parameter that is rooted throughout the
+/// Find private cursors restarted from a string local that is rooted throughout the
 /// containing loop. Every creation and pull must lie inside that same loop.
 pub(crate) fn invariant_string_cursors(function: &Function, private: &[usize]) -> BTreeSet<usize> {
     let mut result = BTreeSet::new();
@@ -3442,7 +3442,7 @@ pub(crate) fn invariant_string_cursors(function: &Function, private: &[usize]) -
         }
     }
     // Lowering sometimes saves the source before initializing scalar loop counters.
-    fn parameter_source(before: &[Statement], source: usize, stable: &[bool]) -> bool {
+    fn stable_source(before: &[Statement], source: usize, stable: &[bool]) -> bool {
         if stable[source] {
             return true;
         }
@@ -3478,7 +3478,7 @@ pub(crate) fn invariant_string_cursors(function: &Function, private: &[usize]) -
             ) = statement
                 && eligible[*slot]
                 && let ExprKind::Local(source) = args[0].kind
-                && parameter_source(&suite[..index], source, stable)
+                && stable_source(&suite[..index], source, stable)
             {
                 result.insert(*slot);
             }
@@ -3486,10 +3486,9 @@ pub(crate) fn invariant_string_cursors(function: &Function, private: &[usize]) -
         }
     }
     loops(&function.body, &mut |statement, body| {
-        let mut stable = vec![false; function.locals.len()];
-        for &parameter in &function.params {
-            stable[parameter] = function.locals[parameter] == Type::Str;
-        }
+        // Only outermost loops reach here. The first creation still reads
+        // its source normally, so a possibly unbound local cannot be hoisted.
+        let mut stable: Vec<_> = function.locals.iter().map(|&ty| ty == Type::Str).collect();
         walk_writes(std::slice::from_ref(statement), |slot, _| {
             stable[slot] = false
         });

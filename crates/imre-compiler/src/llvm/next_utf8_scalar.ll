@@ -12,11 +12,18 @@ define internal i32 @utf8_continuation(i32 %prefix, ptr %at) alwaysinline {
 ; A private scalar cursor starts on a boundary in rooted, valid UTF-8.
 ; Its leading byte guarantees each continuation load, even at the buffer end.
 ; A raw cursor always consumes exactly one byte, including continuation bytes.
-define internal i64 @next_utf8_value(ptr %next, ptr %end, i1 %raw) alwaysinline {
+define internal i64 @next_utf8_value(ptr %next, ptr %end, i1 %raw, i1 %decoded) alwaysinline {
 entry:
   %current = load ptr, ptr %next
   %more = icmp ne ptr %current, %end
-  br i1 %more, label %read, label %exhausted
+  br i1 %more, label %select_format, label %exhausted
+select_format:
+  br i1 %decoded, label %cached, label %read
+cached:
+  ; Only a promoted scalar cursor borrows this native array of u32.
+  %saved = load i32, ptr %current
+  %after_saved = getelementptr inbounds i32, ptr %current, i64 1
+  br label %done
 read:
   %byte = load i8, ptr %current
   %first = zext i8 %byte to i32
@@ -42,8 +49,8 @@ fourth:
   %after4 = getelementptr inbounds i8, ptr %current, i64 4
   br label %done
 done:
-  %after = phi ptr [%after1, %read], [%after2, %second], [%after3, %third], [%after4, %fourth]
-  %code = phi i32 [%first, %read], [%two, %second], [%three, %third], [%four, %fourth]
+  %after = phi ptr [%after_saved, %cached], [%after1, %read], [%after2, %second], [%after3, %third], [%after4, %fourth]
+  %code = phi i32 [%saved, %cached], [%first, %read], [%two, %second], [%three, %third], [%four, %fourth]
   store ptr %after, ptr %next
   %scalar = zext i32 %code to i64
   %payload = shl nuw nsw i64 %scalar, 1

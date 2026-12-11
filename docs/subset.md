@@ -587,6 +587,13 @@ a UTF-8 cursor when the string and index remain stable. If the loop bound
 could exceed the string length, the first out-of-range read still raises
 `IndexError` where it occurs. A skipped read raises nothing.
 
+When a private cursor restarts after a complete scan of the same string,
+Imre may cache decoded characters for subsequent scans in that function.
+These optional buffers share an 8 MiB process-wide limit. If storage is
+unavailable, the cursor continues to read UTF-8. A loop that sums code
+points or counts a character can process several characters between polls
+for interrupts.
+
 In an enumerated split loop, a guard such as `"TODO" in line` or
 `line.find("TODO") >= 0` can skip materializing nonmatching fields.
 An explicit search offset or a dynamic needle keeps the ordinary search.
