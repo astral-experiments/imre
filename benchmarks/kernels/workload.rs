@@ -58,6 +58,15 @@ fn iterated(size: usize, rounds: usize) -> u64 {
     total
 }
 
+fn count(size: usize, rounds: usize) -> u64 {
+    let text = "xé漢🙂".repeat(size / 4);
+    let mut total = 0;
+    for _ in 0..rounds {
+        total += text.chars().filter(|&c| c == 'x').count() as u64;
+    }
+    total
+}
+
 fn masked(seed: usize, rounds: usize) -> u64 {
     let mut state = seed as u32;
     for _ in 0..rounds {
@@ -75,8 +84,9 @@ fn main() {
         "long_keys" => long_keys(size, rounds),
         "frequency" => frequency(size, rounds),
         "churn" => churn(size, rounds),
-        "indexed" => indexed(size, rounds),
+        "indexed" | "indexed_len" => indexed(size, rounds),
         "iterated" => iterated(size, rounds),
+        "count_indexed" | "count_iterated" => count(size, rounds),
         "masked" => masked(size, rounds),
         "startup" => 0,
         _ => panic!("unknown workload {name}"),

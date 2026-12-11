@@ -579,7 +579,17 @@ String indexing uses an exact `int` and returns a one-code-point string. Negativ
 
 The receiver evaluates first, followed by start, stop and step in source order. All remain owned until the read completes; mutations performed by a bound expression affect the slice's current contents and length. A failed evaluation prevents later expressions and the read itself. The fixed layout does not support slice assignment or deletion, slice objects as user values, or string item assignment.
 
-String loops, comprehensions, and loop-head `enumerate` capture the original immutable string once and advance by code point in linear time. Each yielded character has its own owner; replacing the source binding or field cannot invalidate the iterator or an earlier character. For long strings, `len` and indexing share a cached character count and UTF-8 position. A first length query or distant read can take linear time. Forward and reverse scans reuse nearby positions. Nonlocal reads can lazily build a table with one byte offset per 64 characters. Direct iteration needs no table.
+String loops, comprehensions, and loop-head `enumerate` capture the original immutable string once and advance by code point in linear time. Replacing the source binding or field cannot invalidate the iterator or an earlier character. For long strings, `len` and indexing share a cached character count and UTF-8 position. A first length query or distant read can take linear time. Forward and reverse scans reuse nearby positions. Nonlocal reads can lazily build a table with one byte offset per 64 characters. Direct iteration needs no table.
+
+Imre can keep `ord(text[i])` and comparisons with one-character literals
+as code points. A forward loop starting at zero with a unit step can reuse
+a UTF-8 cursor when the string and index remain stable. If the loop bound
+could exceed the string length, the first out-of-range read still raises
+`IndexError` where it occurs. A skipped read raises nothing.
+
+In an enumerated split loop, a guard such as `"TODO" in line` or
+`line.find("TODO") >= 0` can skip materializing nonmatching fields.
+An explicit search offset or a dynamic needle keeps the ordinary search.
 
 `separator.join(source)` accepts a supported immediate iterable yielding exact strings. The separator evaluates first and remains owned while the source evaluates and is consumed; rebinding its original variable does not change it. Empty input returns an empty string. `text.replace(old, new)` replaces all nonoverlapping occurrences using exact string arguments. An empty `old` inserts `new` at Unicode scalar boundaries, including both ends. The optional integer replacement count can be passed positionally or as `count=`. During explicit checking, a string literal’s `replace` method diagnoses a literal or container display with a fixed non-string class in either string argument. Executables raise a catchable `TypeError` when the call runs. `join` takes its iterable positionally.
 
@@ -1190,6 +1200,11 @@ decorator and value operations, with standard slotted objects and a regular list
 CPython can still observe object identity; programs that do so are outside the contract.
 
 ## Concrete containers and optional values
+
+Append-only tables of integer pairs (`list[list[tuple[int, int]]]`) can
+store pairs inline when all uses of the table and its rows permit it.
+Aliases and direct calls must agree on the layout. An unrelated list of
+the same type can use ordinary storage independently.
 
 An empty tuple or a fixed tuple of homogeneous `str`, `bytes`, `int`, or `bool` supports `in` and `not in`. The needle and all tuple elements evaluate in Python order before the first comparison.
 

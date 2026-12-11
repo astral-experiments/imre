@@ -15032,7 +15032,7 @@ print(choose("x"))
     }
 
     #[test]
-    fn literal_membership_filters_only_the_guarded_split() {
+    fn literal_membership_and_find_presence_filter_the_guarded_split() {
         let llvm = crate::compile(
             include_str!("../../../tests/fixtures/iterator_pipelines/split_matches.py"),
             &crate::CompileOptions::default(),
@@ -15041,8 +15041,33 @@ print(choose("x"))
         assert_eq!(
             llvm.matches("call ptr @imre_str_matching_split_iter(")
                 .count(),
-            1
+            4
         );
+    }
+
+    #[test]
+    fn split_find_filter_requires_literal_whole_field_presence() {
+        let llvm = crate::compile(
+            r#"
+def scan(text: str, needle: str) -> None:
+    for i, field in enumerate(text.split("|")):
+        if field.find("x", -2) >= 0:
+            print(i)
+    for i, field in enumerate(text.split("|")):
+        if field.find("x") >= -1:
+            print(i)
+    for i, field in enumerate(text.split("|")):
+        if field.find(needle) != -1:
+            print(i)
+    for i, field in enumerate(text.split("|")):
+        if text.find("x") > -1:
+            print(i)
+scan("xx|y", "x")
+"#,
+            &crate::CompileOptions::default(),
+        )
+        .unwrap();
+        assert!(!llvm.contains("call ptr @imre_str_matching_split_iter("));
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Keep single-character iteration results as code points when their only uses
+//! Keep single-character iteration and indexing results as code points when their only uses
 //! are comparisons and `ord`. Copying or moving a local preserves its value.
 
 mod indexed;
@@ -27,6 +27,11 @@ fn one_character(expr: &Expr) -> Option<i64> {
     chars.next().is_none().then_some(i64::from(ch as u32))
 }
 
+fn character_get(value: &Expr) -> bool {
+    matches!(&value.kind, ExprKind::Builtin(Builtin::StringGet, args)
+        if args[0].ty == Type::Str)
+}
+
 /// The scalar result of an eager scope is its value after its body has run.
 fn result_slot(expr: &Expr) -> Option<usize> {
     if expr.ty != Type::Str {
@@ -44,19 +49,21 @@ pub(crate) fn specialize(module: &mut Module) {
     if module.source_frames.is_empty() {
         for function in module.functions.iter_mut().chain([&mut module.entry]) {
             specialize_function(function);
+            // Scalar locals now expose ord(text[index]) even through aliases.
+            indexed::specialize(function);
         }
     }
 }
 
 fn specialize_function(function: &mut Function) {
     let mut producers = Vec::new();
-    ir::rewrite_statements(&mut function.body, &mut |stmt| match stmt {
+    ir::walk_statements(&function.body, &mut |stmt| match stmt {
         Statement::IterNext {
             kind: IterNextKind::String,
             key,
             ..
         } => producers.push(*key),
-        Statement::For { .. } => indexed::specialize(stmt, &mut function.locals),
+        Statement::Assign(slot, value) if character_get(value) => producers.push(*slot),
         _ => {}
     });
     if producers.is_empty() {
@@ -78,7 +85,7 @@ fn specialize_function(function: &mut Function) {
             if let Some(source) = result_slot(value) {
                 uses[source].handled_reads += 1;
                 link(&mut uses, *target, source);
-            } else {
+            } else if !character_get(value) {
                 uses[*target].needs_string = true;
             }
         }
@@ -155,6 +162,12 @@ fn specialize_function(function: &mut Function) {
             && scalars[*key]
         {
             *kind = IterNextKind::CodePoint;
+        } else if let Statement::Assign(slot, value) = stmt
+            && scalars[*slot]
+            && character_get(value)
+        {
+            let get = std::mem::replace(value, Expr::integer(0));
+            value.kind = ExprKind::Builtin(Builtin::Ord, vec![get]);
         }
     });
     ir::walk_expressions_mut(&mut function.body, &mut |expr| match &mut expr.kind {

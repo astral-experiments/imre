@@ -18,6 +18,10 @@ shared = SimpleNamespace(**runpy.run_path(str(HERE.parent / "benchmark.py")))
 PY = HERE / "workload.py"
 RS = HERE / "workload.rs"
 ORDERS = list(permutations(("cpython", "imre", "rust")))
+SCANS = (
+    ("indexed", "indexed_len", "iterated"),
+    ("count_indexed", "count_iterated"),
+)
 
 
 def cases(smoke):
@@ -27,8 +31,9 @@ def cases(smoke):
     yield "frequency", 4096, 2 if smoke else 512
     for size in (4, 1024 if smoke else 32_768):
         yield "churn", size, 32 if smoke else 65_536
-    for kernel in ("indexed", "iterated"):
-        yield kernel, 128 if smoke else 65_536, 2 if smoke else 64
+    for group in SCANS:
+        for kernel in group:
+            yield kernel, 128 if smoke else 65_536, 2 if smoke else 64
     yield "masked", 12345, 37 if smoke else 4_194_304
 
 
@@ -152,6 +157,10 @@ def main():
         report["cases"] = [
             measure(commands, case, args.samples) for case in cases(args.smoke)
         ]
+    checksums = {case["kernel"]: case["checksum"] for case in report["cases"]}
+    for group in SCANS:
+        if len({checksums[name] for name in group}) != 1:
+            raise ValueError(f"Equivalent scans differ: {group}")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with args.output.open("x") as stream:
         json.dump(report, stream, indent=2)

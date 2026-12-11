@@ -36,7 +36,8 @@ inputs only check correctness. No timings are pass/fail thresholds.
 The runner pins itself and its children to the first permitted CPU, or one
 chosen with `--cpu`. For each case it warms up all three programs once, then
 measures all six execution orders. Each program runs twice in each position.
-Use `--samples 12` for two cycles. Checksums must match CPython on every run.
+Use `--samples 12` for two cycles. Checksums must match CPython on every run
+and agree across equivalent spellings of each Unicode scan.
 JSON includes raw wall times in nanoseconds, medians, order, tool versions,
 CPU, revision, dirty status, and source and build hashes. Check the sample
 spread before interpreting small differences.
@@ -47,7 +48,8 @@ spread before interpreting small differences.
 | `long_keys` | Update eight distinct strings with a common prefix. Width doubles from 512 to 2,048 bytes as passes double from 65,536 to 262,144. Each pass updates every key. |
 | `frequency` | Count 4,096 short strings over 512 passes. Equal words appear in separate allocations. |
 | `churn` | Populate 4 or 32,768 integer keys, delete down to four, then replace the oldest survivor with a fresh key 65,536 times. Both cases include setup and produce the same checksum. |
-| `indexed`, `iterated` | Sum code points over 64 scans of 65,536 characters spanning one to four UTF-8 bytes. The indexed scan is sequential. Rust builds a `Vec<char>` once for indexing and uses `.chars()` for iteration. |
+| `indexed`, `indexed_len`, `iterated` | Sum code points over 64 scans of 65,536 characters spanning one to four UTF-8 bytes. Python uses `range(size)`, `range(len(text))` or direct iteration. Rust builds a `Vec<char>` once for both indexed cases and uses `.chars()` for iteration. |
+| `count_indexed`, `count_iterated` | Count `"x"` in a repeating `"xé漢🙂"` pattern with the same scan size. Python compares `text[i]` or the current character. Both use the same Rust reference, which filters `.chars()`. |
 | `masked` | Advance a 32-bit linear congruential generator 4,194,304 times. The Python mask corresponds to Rust wrapping arithmetic. |
 
 In `long_keys`, Python reuses the exact string objects stored in the dictionary.

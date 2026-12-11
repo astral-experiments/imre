@@ -39,6 +39,38 @@ pub(super) fn byte_split(iterable: &Expr) -> Option<(&Expr, u8)> {
     matches!(&limit.kind, ExprKind::Int(n) if n == "-1").then_some((text, byte))
 }
 
+/// A skipped field must fail the guard without any observable evaluation.
+fn substring_guard(test: &ast::ExprCompare) -> Option<(&ast::ExprStringLiteral, &ast::ExprName)> {
+    let ([left, right], [op]) = (test.operands.as_ref(), test.ops.as_ref()) else {
+        return None;
+    };
+    if *op == ast::CmpOp::In {
+        return Some((left.as_string_literal_expr()?, right.as_name_expr()?));
+    }
+
+    // A whole-field find returns -1 or a nonnegative position.
+    let (literal, expected) = match (op, right) {
+        (ast::CmpOp::GtE, _) => (right, 0),
+        (ast::CmpOp::NotEq | ast::CmpOp::Gt, ast::Expr::UnaryOp(n)) if n.op == UnaryOp::USub => {
+            (n.operand.as_ref(), 1)
+        }
+        _ => return None,
+    };
+    if !matches!(&literal.as_number_literal_expr()?.value, ast::Number::Int(n) if n.as_i64() == Some(expected))
+    {
+        return None;
+    }
+    let call = left.as_call_expr()?;
+    let method = call.func.as_attribute_expr()?;
+    let [ast::Expr::StringLiteral(needle)] = call.arguments.args.as_ref() else {
+        return None;
+    };
+    if method.attr.as_str() != "find" || !call.arguments.keywords.is_empty() {
+        return None;
+    }
+    Some((needle, method.value.as_name_expr()?))
+}
+
 /// One native index test and step, used by both ordinary loops and resumable pulls.
 pub(super) struct IndexedPull {
     pub(super) slot: usize,
@@ -633,7 +665,7 @@ impl<'s> Checker<'s> {
             && self.resolve(receiver) == Some(Binding::Intrinsic(Intrinsic::Chain))
     }
 
-    /// Only the literal membership test runs for a skipped field.
+    /// Only the literal substring test runs for a skipped field.
     pub(super) fn split_guard<'a>(&self, loop_: &'a ast::StmtFor) -> Option<&'a str> {
         let Some([ast::Expr::Name(index), ast::Expr::Name(field)]) =
             pattern_elements(&loop_.target)
@@ -646,10 +678,7 @@ impl<'s> Checker<'s> {
         let ast::Expr::Compare(test) = &*guard.test else {
             return None;
         };
-        let [ast::Expr::StringLiteral(needle), ast::Expr::Name(subject)] = test.operands.as_ref()
-        else {
-            return None;
-        };
+        let (needle, subject) = substring_guard(test)?;
         (index.id != field.id
             && self
                 .names
@@ -660,7 +689,6 @@ impl<'s> Checker<'s> {
                 .get(field.id.as_str())
                 .is_none_or(|&slot| self.local(slot).ty == Type::Str)
             && guard.elif_else_clauses.is_empty()
-            && test.ops.as_ref() == [ast::CmpOp::In]
             && subject.id == field.id
             && {
                 let writes = narrowing::assigned_names(&guard.body);
