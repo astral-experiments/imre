@@ -85,18 +85,23 @@ impl Emitter<'_, '_> {
             (Some(_), [update]) => (*key, update),
             // A direct character loop stops on exhaustion and publishes the
             // last successful pull in its visible target.
-            (
-                None,
-                [
-                    Statement::If(test, yes, no),
-                    Statement::Move(target, src),
-                    update,
-                ],
-            ) if matches!(test.kind, ExprKind::Local(slot) if slot == *ready)
-                && yes.is_empty()
-                && matches!(no.as_slice(), [Statement::Exhaust])
-                && src == key =>
+            (None, [Statement::If(test, yes, no), binding @ .., update])
+                if matches!(test.kind, ExprKind::Local(slot) if slot == *ready)
+                    && yes.is_empty()
+                    && matches!(no.as_slice(), [Statement::Exhaust]) =>
             {
+                let target = match binding {
+                    [Statement::Move(target, src)] if src == key => target,
+                    [Statement::Assign(target, value), Statement::Clear(src)]
+                        if src == key && matches!(value.kind, ExprKind::Local(s) if s == *key) =>
+                    {
+                        target
+                    }
+                    _ => return,
+                };
+                if target == key {
+                    return;
+                }
                 (*target, update)
             }
             _ => return,
