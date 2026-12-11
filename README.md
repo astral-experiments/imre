@@ -121,6 +121,8 @@ indexed scans and direct iteration over a Unicode string run in linear time.
 Use `for char in text` when the index is unnecessary to avoid building
 [character offset metadata](docs/subset.md#conditional-expressions-and-sequence-access).
 
+[Kernel benchmarks](benchmarks/kernels/README.md) track dictionary, Unicode and
+integer workloads against CPython and optimized Rust on each PR and main build.
 The [application benchmarks](benchmarks/applications/README.md) compare Python
 CLIs with Rust implementations and validate their output. The published
 measurements predate the native-only transition. Run the benchmarks against

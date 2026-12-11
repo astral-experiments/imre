@@ -17,11 +17,12 @@ fn try_integer(hash: usize) -> Result<usize, Error> {
 }
 
 /// # Safety
-/// The caller roots one immutable native string.
+/// The caller roots a live immutable native string owner.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn imre_string_hash(value: *const Str) -> usize {
     // SAFETY: the caller keeps the string alive for the complete read.
-    integer(crate::python_hash::text(unsafe { &*value }) as usize)
+    let owner = ManuallyDrop::new(unsafe { StrOwner::from_raw(value) });
+    integer(crate::string_cache::python_hash(&owner) as usize)
 }
 
 /// # Safety

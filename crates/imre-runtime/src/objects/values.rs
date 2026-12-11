@@ -292,7 +292,7 @@ unsafe fn scalar_equal(left: usize, right: usize, kind: WordKind) -> bool {
             12 => super::annotations::equal(left, right),
             0 | 1 | 10 => left == right,
             2 => integer_equal(left, right),
-            3 | 11 => *(left as *const Str) == *(right as *const Str),
+            3 | 11 => left == right || *(left as *const Str) == *(right as *const Str),
             4 => {
                 if left == right {
                     return true;

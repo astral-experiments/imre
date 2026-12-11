@@ -27,6 +27,10 @@ def option(present: bool) -> str | None:
 
 def main() -> None:
     table: dict[tuple[str, int], str] = {}
+    label = "界" * 1024
+    table[(label, 7)] = "found"
+    print(table[(label, 7)], table.get(("界界" * 512, 7), "missing"), (label, 8) in table)
+    del table[(label, 7)]
     parts = [name(len(table))]
     print(table.get((parts[0], replace(parts)), fill(table, name(0))))
     print((name(0), 1000000000000000000000000) in table)

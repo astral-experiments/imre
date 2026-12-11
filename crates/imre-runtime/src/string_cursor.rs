@@ -1,8 +1,6 @@
 //! Translate Python character indices to UTF-8 offsets on each long string.
 
-use std::cell::RefCell;
-
-use crate::StrOwner;
+use crate::{StrOwner, string_cache::indexed};
 
 pub(crate) const MIN_BYTES: usize = 256;
 // One machine word per block, allocated only for nonlocal access.
@@ -14,37 +12,8 @@ struct Position {
     byte: usize,
 }
 
-// Shared owners are single-threaded. The allocation address stays stable
-// until the last strong owner drops or unwraps the string. The owner removes
-// its entry before either operation, and before permitting arbitrary edits.
-thread_local! {
-    static INDICES: RefCell<hashbrown::HashMap<usize, Cursor>> = RefCell::default();
-}
-
-fn indexed<T>(text: &StrOwner, f: impl FnOnce(&mut Cursor) -> T) -> T {
-    INDICES.with_borrow_mut(|indices| {
-        let key = StrOwner::as_ptr(text).addr();
-        let cursor = indices.entry(key).or_insert_with(|| {
-            text.mark_indexed();
-            Cursor::default()
-        });
-        f(cursor)
-    })
-}
-
-pub(crate) fn forget(key: usize) {
-    // Other TLS destructors can release owners after the index table is gone.
-    let _ = INDICES.try_with(|indices| {
-        let mut indices = indices.borrow_mut();
-        indices.remove(&key);
-        if indices.capacity() > 64 && indices.len() < indices.capacity() / 4 {
-            indices.shrink_to_fit();
-        }
-    });
-}
-
 #[derive(Default)]
-struct Cursor {
+pub(crate) struct Cursor {
     // Furthest known boundary. All offsets survive an append, even if it moves
     // the buffer. Arbitrary mutation discards the entire index.
     counted: Position,
@@ -202,33 +171,6 @@ pub(crate) fn find(text: &StrOwner, needle: &str, start: usize) -> Option<usize>
 mod tests {
     use super::*;
     use crate::Str;
-
-    #[test]
-    fn index_lives_only_as_long_as_the_value_even_with_weak_observers() {
-        for unwrap in [false, true] {
-            let text = StrOwner::new(Str::from("é".repeat(MIN_BYTES)));
-            let key = StrOwner::as_ptr(&text).addr();
-            let present = || INDICES.with_borrow(|indices| indices.contains_key(&key));
-            assert_eq!(character(&text, -1), Some('é'));
-            assert!(!present());
-            let alias = text.clone();
-            assert_eq!(length(&alias), MIN_BYTES);
-            drop(alias);
-            assert!(present());
-            let observer = StrOwner::downgrade(&text);
-            assert!(StrOwner::ptr_eq(
-                &text,
-                &observer.clone().upgrade().unwrap()
-            ));
-            if unwrap {
-                assert!(StrOwner::try_unwrap(text).is_ok());
-            } else {
-                drop(text);
-            }
-            assert!(observer.upgrade().is_none());
-            assert!(!present());
-        }
-    }
 
     #[test]
     fn interleaved_scans_walk_linear_prefixes_without_checkpoints() {

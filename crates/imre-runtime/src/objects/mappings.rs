@@ -152,7 +152,16 @@ unsafe fn hash_tuple<H: Hasher>(value: *const usize, state: &mut H) -> Result<()
                 match raw & !NULLABLE {
                     0 | 1 | 10 => word.hash(state),
                     2 => IntKey::borrow(word).hash(state),
-                    3 => (&*(word as *const Str)).hash(state),
+                    3 => {
+                        let text = StrOwner::borrow(word);
+                        if text.len() < crate::string_cache::MIN_HASH_BYTES {
+                            text.hash(state);
+                        } else {
+                            // Delimit a digest from inline UTF-8 fields.
+                            state.write_u8(0xfe);
+                            text.table_hash().hash(state);
+                        }
+                    }
                     5 => ObjectKey::borrow(word).hash(state),
                     6 => {
                         if index + 1 < layout.length {
@@ -250,13 +259,15 @@ impl InfallibleKey for StrOwner {
     }
 
     fn table_hash(&self) -> u64 {
-        string_hash(self.as_str())
+        crate::string_cache::table_hash(self, string_hash)
     }
 }
 
 /// Pack four through eight UTF-8 bytes into one keyed hash input. The 0xff
 /// terminator cannot occur in UTF-8, so different short strings stay distinct.
 fn string_hash(key: &str) -> u64 {
+    #[cfg(test)]
+    tests::HASHED_BYTES.set(tests::HASHED_BYTES.get() + key.len());
     let bytes = key.as_bytes();
     let shift = bytes.len().wrapping_sub(4);
     if shift <= 4 {
@@ -605,6 +616,19 @@ impl<K: ScalarKey, V: Copy> Table<K, V> {
             Cursors::Oldest(position) => *position = 0,
         }
         self.entries.retain(Option::is_some);
+        // Clearing a nonempty index writes every bucket's control byte. After
+        // a large deletion, repeated small compactions must not pay that peak
+        // cost. Count physical buckets since capacity() excludes tombstones.
+        let buckets = self.index.num_buckets();
+        let live = self.entries.len();
+        if buckets > 64 && live < buckets / 8 {
+            // Leave room for regrowth. If shrinking fails, the original index
+            // still fits every surviving entry after clear().
+            let mut smaller = HashTable::new();
+            if smaller.try_reserve(2 * live, |_| unreachable!()).is_ok() {
+                self.index = smaller;
+            }
+        }
         self.index.clear();
         let entries = &self.entries;
         for (position, entry) in entries.iter().enumerate() {
@@ -1142,12 +1166,11 @@ impl Mapping {
         let Tables::Str(table) = &self.tables else {
             return None;
         };
-        // SAFETY: the table and the lookup key are both exact strings under live borrows.
-        unsafe {
-            table
-                .lookup(std::ptr::from_ref(key) as usize)
-                .map(|e| self.value_kind.acquire(e.value))
-        }
+        // Logging can pass a stack string. Only native owners may cache hashes.
+        let index = table.position(string_hash(key), key)?;
+        let word = table.entries[index].as_ref().unwrap().value;
+        // SAFETY: the table owns this value under its homogeneous descriptor.
+        Some(unsafe { self.value_kind.acquire(word) })
     }
 
     /// Look up an integer through an object view without reading a string-key
@@ -4433,6 +4456,86 @@ mod tests {
             while step(same_size).unwrap().is_some() {}
             imre_object_release(same_size);
             imre_object_release(set);
+        }
+    }
+
+    thread_local! {
+        pub(super) static HASHED_BYTES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[test]
+    fn repeated_probes_hash_each_long_owner_once() {
+        for size in [64, 512, 4096] {
+            let key = StrOwner::new(Str::from("x".repeat(size)));
+            let absent = StrOwner::new(Str::from("é".repeat(size)));
+            HASHED_BYTES.set(0);
+            // SAFETY: both owners root exact string keys. Values are tagged
+            // immediate integers, and the dictionary stays live for all probes.
+            unsafe {
+                let owner = crate::ObjectOwner::from_raw(imre_dict_new(3, 2));
+                let dict = crate::ObjectOwner::as_ptr(&owner);
+                for _ in 0..size {
+                    imre_dict_set(dict, key.word(), integer(7));
+                    assert_eq!(imre_dict_contains(dict, absent.word()), 0);
+                    assert_eq!(imre_dict_get(dict, key.word()), integer(7));
+                }
+            }
+            assert_eq!(HASHED_BYTES.get(), key.len() + absent.len());
+        }
+    }
+
+    #[test]
+    fn default_updates_hash_once_on_miss_and_hit() {
+        let key = StrOwner::new(Str::new("one"));
+        HASHED_BYTES.set(0);
+        // SAFETY: the dictionary and key are rooted, and both integers are immediate.
+        unsafe {
+            let owner = crate::ObjectOwner::from_raw(imre_dict_new(3, 2));
+            let dict = crate::ObjectOwner::as_ptr(&owner);
+            for n in 1..=2 {
+                accumulate::imre_dict_accumulate_default(
+                    dict,
+                    key.word(),
+                    integer(5),
+                    integer(1),
+                    0,
+                );
+                assert_eq!(HASHED_BYTES.get(), n * key.len());
+            }
+            assert_eq!(imre_dict_get(dict, key.word()), integer(7));
+        }
+    }
+
+    #[test]
+    fn churn_after_large_deletions_compacts_a_small_index() {
+        for peak in [1024, 16_384] {
+            let mut table = Table::<usize, usize>::new();
+            assert!(table.reserve(peak).is_ok());
+            let reserved = table.index.num_buckets();
+            for key in 0..peak {
+                assert!(matches!(table.insert(key, key), Ok(None)));
+            }
+            assert_eq!(table.index.num_buckets(), reserved);
+            let cursor = table.iterator_position();
+            cursor.set(peak - 2);
+            for key in 0..peak - 4 {
+                assert!(matches!(table.remove(&key), Ok(Some(_))));
+            }
+            // Keep the first three entries and repeatedly replace the last.
+            for key in peak..peak + 128 {
+                assert!(matches!(table.remove(&(key - 1)), Ok(Some(_))));
+                assert!(matches!(table.insert(key, key), Ok(None)));
+                if key >= peak + 32 {
+                    assert!(table.index.num_buckets() <= 64);
+                }
+            }
+            let expected = [peak - 4, peak - 3, peak - 2, peak + 127];
+            assert!(table.entries.iter().flatten().map(|e| e.key).eq(expected));
+            assert_eq!(cursor.get(), 2);
+            for key in expected {
+                let position = table.position(HASHER.hash_one(key), &key).unwrap();
+                assert_eq!(table.entries[position].as_ref().unwrap().value, key);
+            }
         }
     }
 }

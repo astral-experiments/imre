@@ -269,7 +269,9 @@ impl Emitter<'_, '_> {
     }
 
     pub(super) fn store_item(&mut self, order: ItemOrder, table: &Expr, key: &Expr, value: &Expr) {
-        if self.copy_item(table, key, value) {
+        if self.copy_item(table, key, value)
+            || (order == ItemOrder::Assignment && self.accumulate_default_item(table, key, value))
+        {
             return;
         }
         let buffer = self.fixed_int_buffer_slot(table);

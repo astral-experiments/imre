@@ -11,6 +11,10 @@ class Totals:
 def check_typed_counts() -> None:
     a = Totals()
     b = Totals()
+    counts: Counter[str] = Counter()
+    key = "missing"
+    counts[key] = counts.get(key, 17) - 1
+    print(counts[key])
     print(a.counts["missing"])
     print(len(a.counts))
     print(a.counts.get("missing") is None)

@@ -46,14 +46,10 @@ impl Levels {
     }
 
     fn number(&self, name: &Str) -> Option<Int> {
-        // SAFETY: the registry and caller root the dictionary and its exact string key.
-        unsafe {
-            lookup(
-                crate::ObjectOwner::as_ptr(&self.names),
-                std::ptr::from_ref(name) as usize,
-            )
-        }
-        .map(|value| Int(value.into_word()))
+        // SAFETY: the registry owns a string-key dictionary. The name may
+        // be a borrowed configuration value without a native string owner.
+        unsafe { self.names.0.with(|s| s.dictionary().logging_key(name)) }
+            .map(|value| Int(value.into_word()))
     }
 }
 
