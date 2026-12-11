@@ -1,89 +1,200 @@
-//! Pack append-only tables of integer pairs after checking every use of the
-//! table and row types. Ordinary list and tuple identity remains observable in
-//! the general lowering. An unsupported use abandons the whole transformation.
+//! Pack append-only tables of integer pairs. Locals sharing a table or
+//! borrowing its rows must agree on storage, including across direct calls.
+//! Validate and commit each connected group independently.
+use std::collections::{BTreeSet, HashMap, HashSet};
+
 use crate::ir::{
     self, Builtin, ChildMut, Expr, ExprKind, Module, PairTableOp as Op, Statement, Type,
 };
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Place {
+    Local(usize, usize),
+    Result(usize),
+}
+
+fn source(id: usize, value: &Expr, table: Type) -> Option<Place> {
+    match &value.kind {
+        ExprKind::Local(slot) => Some(Place::Local(id, *slot)),
+        ExprKind::Call(target, _) => Some(Place::Result(*target)),
+        ExprKind::Scope { value, .. } => source(id, value, table),
+        _ => row_at(value, table).and_then(|(receiver, _)| source(id, receiver, table)),
+    }
+}
+
+#[derive(Default)]
+struct Flow {
+    links: HashMap<Place, Vec<Place>>,
+    builds: Vec<Place>,
+    callers: HashMap<usize, BTreeSet<usize>>,
+    indirect: HashSet<usize>,
+}
+
+impl Flow {
+    fn discover(module: &Module, table: Type, row: Type) -> Self {
+        let relevant = |ty| ty == table || ty == row;
+        let mut flow = Flow::default();
+        for (id, f) in module.functions.iter().chain([&module.entry]).enumerate() {
+            ir::walk_nodes(&f.body, &mut |node, _| match node {
+                ir::Node::Statement(Statement::Move(dst, src)) if relevant(f.locals[*dst]) => {
+                    flow.link(Place::Local(id, *dst), Place::Local(id, *src));
+                }
+                ir::Node::Statement(Statement::Assign(dst, value)) if relevant(value.ty) => {
+                    flow.store(Place::Local(id, *dst), id, value, table);
+                }
+                ir::Node::Statement(Statement::Return(value)) if relevant(value.ty) => {
+                    flow.store(Place::Result(id), id, value, table);
+                }
+                ir::Node::Expression(expr) => match &expr.kind {
+                    ExprKind::Call(target, args)
+                        if relevant(expr.ty) || args.values.iter().any(|v| relevant(v.ty)) =>
+                    {
+                        flow.callers.entry(*target).or_default().insert(id);
+                        for (&slot, &arg) in
+                            module.functions[*target].params.iter().zip(&args.order)
+                        {
+                            let value = &args.values[arg];
+                            if relevant(value.ty) {
+                                flow.store(Place::Local(*target, slot), id, value, table);
+                            }
+                        }
+                    }
+                    ExprKind::Callable { function, .. }
+                    | ExprKind::Construct {
+                        initializer: function,
+                        ..
+                    }
+                    | ExprKind::Builtin(Builtin::StaticFunction(function), _)
+                    | ExprKind::Builtin(
+                        Builtin::Process(
+                            ir::ProcessOperation::Coroutine { function, .. }
+                            | ir::ProcessOperation::ContextNew { function },
+                            _,
+                        ),
+                        _,
+                    ) => {
+                        flow.indirect.insert(*function);
+                        // A memoizing callable can expose its original through __wrapped__.
+                        flow.indirect
+                            .extend(module.types.original_cache_body(*function));
+                    }
+                    _ => {}
+                },
+                _ => {}
+            });
+        }
+
+        flow
+    }
+
+    fn link(&mut self, a: Place, b: Place) {
+        self.links.entry(a).or_default().push(b);
+        self.links.entry(b).or_default().push(a);
+    }
+
+    /// Discover only supported transfers. The rewrite rejects all other
+    /// producers of a selected slot and all other consumers of selected values.
+    fn store(&mut self, dst: Place, id: usize, mut value: &Expr, table: Type) {
+        while let ExprKind::Scope { value: inner, .. } = &value.kind {
+            value = inner;
+        }
+        if let Some(src) = source(id, value, table) {
+            self.link(dst, src);
+        } else if value.ty == table && matches!(&value.kind, ExprKind::List(v) if v.is_empty()) {
+            self.builds.push(dst);
+        }
+    }
+}
+
 pub(crate) fn specialize(module: &mut Module) {
-    let functions = || module.functions.iter().chain([&module.entry]);
-    let Some((table, row)) = functions().flat_map(|f| &f.locals).find_map(|&table| {
+    let functions = module.functions.iter().chain([&module.entry]);
+    let Some((table, row)) = functions.flat_map(|f| &f.locals).find_map(|&table| {
         let row = module.types.element(table)?;
         let pair = module.types.element(row)?;
-        (module.types.fields(pair)?.as_slice() == [Type::Int, Type::Int]).then_some((table, row))
+        (matches!(table, Type::List(_))
+            && matches!(row, Type::List(_))
+            && module.types.is_plain_tuple(pair)
+            && module.types.fields(pair)?.as_slice() == [Type::Int, Type::Int])
+        .then_some((table, row))
     }) else {
         return;
     };
-    let relevant = |ty| ty == table || ty == row;
-    if module
-        .globals
-        .iter()
-        .chain(module.class_fields.iter().flatten())
-        .copied()
-        .any(relevant)
-    {
-        return;
-    }
-    let signatures: Vec<_> = module
-        .functions
-        .iter()
-        .map(|f| f.params.iter().any(|&s| relevant(f.locals[s])) || relevant(f.returns))
-        .collect();
-    let mut changes = Vec::new();
-    let mut builds = 0;
-    for (id, f) in functions().enumerate() {
-        let mut touched = f.locals.iter().copied().any(relevant) || relevant(f.returns);
-        let mut indirect = false;
-        let mut readonly = true;
-        ir::walk_expressions(&f.body, &mut |expr| {
-            touched |= relevant(expr.ty);
-            match &expr.kind {
-                ExprKind::Builtin(Builtin::Append, args) if relevant(args[0].ty) => {
-                    readonly = false
-                }
-                ExprKind::Call(_, args) if args.values.iter().any(|arg| relevant(arg.ty)) => {
-                    readonly = false
-                }
-                ExprKind::Invoke { .. } => readonly = false,
-                _ => {}
-            }
-            match expr.kind {
-                ExprKind::Callable { function, .. }
-                | ExprKind::Builtin(Builtin::StaticFunction(function), _) => {
-                    indirect |= signatures[function];
-                }
-                _ => {}
-            }
-        });
-        if indirect || f.returns == row || f.params.iter().any(|&s| f.locals[s] == row) {
-            return;
-        }
-        if !touched {
+    let flow = Flow::discover(module, table, row);
+    let mut visited = HashSet::new();
+    for &build in &flow.builds {
+        if visited.contains(&build) {
             continue;
         }
-        let mut f = f.clone();
+        let mut selected = HashSet::new();
+        let mut pending = vec![build];
+        while let Some(place) = pending.pop() {
+            if selected.insert(place)
+                && let Some(links) = flow.links.get(&place)
+            {
+                pending.extend(links);
+            }
+        }
+        visited.extend(selected.iter().copied());
+        rewrite_group(module, &flow, &selected, table, row);
+    }
+}
+
+fn rewrite_group(
+    module: &mut Module,
+    flow: &Flow,
+    selected: &HashSet<Place>,
+    table: Type,
+    row: Type,
+) {
+    let mut touched = BTreeSet::new();
+    for &place in selected {
+        let (Place::Local(id, _) | Place::Result(id)) = place;
+        touched.insert(id);
+        let f = module.functions.get(id).unwrap_or(&module.entry);
+        let ty = match place {
+            Place::Local(_, slot) if f.params.contains(&slot) => f.locals[slot],
+            Place::Local(..) => continue,
+            Place::Result(_) => f.returns,
+        };
+        // The row index + owner pair cannot cross a function boundary. Table
+        // parameters and results require every caller to use the packed layout.
+        if ty != table || flow.indirect.contains(&id) {
+            return;
+        }
+        if let Some(callers) = flow.callers.get(&id) {
+            touched.extend(callers);
+        }
+    }
+    let mut changes = Vec::new();
+    for id in touched {
+        let mut f = module.functions.get(id).unwrap_or(&module.entry).clone();
         let mut pass = Rewrite {
+            module,
+            selected,
+            id,
             table,
             row,
-            readonly,
+            readonly: true,
             owners: vec![None; f.locals.len()],
             locals: &mut f.locals,
-            builds: 0,
         };
+        ir::walk_expressions(&f.body, &mut |expr| {
+            if let ExprKind::Builtin(Builtin::Append, args) = &expr.kind {
+                pass.readonly &= !pass.packed(&args[0]);
+            } else if let ExprKind::Call(_, args) = &expr.kind {
+                pass.readonly &= !args.values.iter().any(|arg| pass.packed(arg));
+            }
+        });
         for slot in 0..pass.owners.len() {
-            if pass.locals[slot] == row {
+            if pass.locals[slot] == row && pass.selected_slot(slot) {
                 pass.owners[slot] = Some(pass.temp(table));
                 pass.locals[slot] = Type::Int;
             }
         }
-        if pass.suite(&mut f.body, f.returns).is_none() {
+        if pass.suite(&mut f.body).is_none() {
             return;
         }
-        builds += pass.builds;
         changes.push((id, f));
-    }
-    if builds == 0 {
-        return;
     }
     for (id, f) in changes {
         if id == module.functions.len() {
@@ -102,7 +213,9 @@ struct Rewrite<'a> {
     row: Type,
     owners: Vec<Option<usize>>,
     locals: &'a mut Vec<Type>,
-    builds: usize,
+    id: usize,
+    module: &'a Module,
+    selected: &'a HashSet<Place>,
 }
 
 fn call(op: Op, args: Vec<Expr>, ty: Type) -> Expr {
@@ -131,6 +244,16 @@ fn local(value: &Expr) -> Option<usize> {
 }
 
 impl Rewrite<'_> {
+    fn selected_slot(&self, slot: usize) -> bool {
+        self.selected.contains(&Place::Local(self.id, slot))
+    }
+
+    fn packed(&self, value: &Expr) -> bool {
+        (value.ty == self.table || value.ty == self.row)
+            && source(self.id, value, self.table)
+                .is_some_and(|place| self.selected.contains(&place))
+    }
+
     fn temp(&mut self, ty: Type) -> usize {
         let slot = self.locals.len();
         self.locals.push(ty);
@@ -150,7 +273,7 @@ impl Rewrite<'_> {
         );
     }
 
-    fn suite(&mut self, body: &mut Vec<Statement>, returns: Type) -> Option<()> {
+    fn suite(&mut self, body: &mut Vec<Statement>) -> Option<()> {
         let mut i = 0;
         while i < body.len() {
             if let Some(replacement) = self.unpack(&body[i..]) {
@@ -163,8 +286,8 @@ impl Rewrite<'_> {
                 Statement::Assign(slot, value) if self.owner(*slot).is_some() => {
                     let (receiver, at) = row_at(value, self.table)?;
                     let (mut receiver, mut at) = (receiver.clone(), at.clone());
-                    self.expression(&mut receiver, true, returns)?;
-                    self.expression(&mut at, false, returns)?;
+                    self.expression(&mut receiver, true)?;
+                    self.expression(&mut at, false)?;
                     let temp = self.temp(self.table);
                     let owner = self.owner(*slot)?;
                     // Keep the original receiver through index evaluation and commit both
@@ -190,10 +313,10 @@ impl Rewrite<'_> {
                     };
                 }
                 Statement::Assign(slot, value) => {
-                    self.expression(value, self.locals[*slot] == self.table, returns)?
+                    self.expression(value, self.selected_slot(*slot))?
                 }
                 Statement::Return(value) => {
-                    self.expression(value, returns == self.table, returns)?
+                    self.expression(value, self.selected.contains(&Place::Result(self.id)))?
                 }
                 Statement::Clear(slot) if self.owner(*slot).is_some() => {
                     *statement = Statement::Scope {
@@ -202,7 +325,9 @@ impl Rewrite<'_> {
                     };
                 }
                 Statement::Move(dst, src)
-                    if self.owner(*dst).is_some() || self.owner(*src).is_some() =>
+                    if self.owner(*dst).is_some()
+                        || self.owner(*src).is_some()
+                        || self.selected_slot(*dst) != self.selected_slot(*src) =>
                 {
                     return None;
                 }
@@ -215,7 +340,7 @@ impl Rewrite<'_> {
                 } if [Some(*iterator), Some(*key), *value, Some(*ready)]
                     .into_iter()
                     .flatten()
-                    .any(|s| self.owner(s).is_some() || self.locals[s] == self.table) =>
+                    .any(|s| self.selected_slot(s)) =>
                 {
                     return None;
                 }
@@ -227,8 +352,8 @@ impl Rewrite<'_> {
                     ir::statement_children_mut(statement, |child| {
                         if ok.is_some() {
                             ok = match child {
-                                ChildMut::Expression(v) => self.expression(v, false, returns),
-                                ChildMut::Suite(b) => self.suite(b, returns),
+                                ChildMut::Expression(v) => self.expression(v, false),
+                                ChildMut::Suite(b) => self.suite(b),
                             }
                         }
                     });
@@ -291,22 +416,27 @@ impl Rewrite<'_> {
         ])
     }
 
-    fn expression(&mut self, value: &mut Expr, allow_table: bool, returns: Type) -> Option<()> {
-        if value.ty == self.row || (value.ty == self.table && !allow_table) {
+    fn expression(&mut self, value: &mut Expr, expect_packed: bool) -> Option<()> {
+        if (expect_packed && value.ty != self.table) || (!expect_packed && self.packed(value)) {
             return None;
         }
         match &mut value.kind {
-            ExprKind::Local(_) if value.ty == self.table => return Some(()),
-            ExprKind::List(items) if value.ty == self.table && items.is_empty() => {
-                self.builds += 1;
+            ExprKind::Local(slot) if expect_packed => {
+                return self.selected_slot(*slot).then_some(());
+            }
+            ExprKind::List(items) if expect_packed && items.is_empty() => {
                 *value = call(Op::New, Vec::new(), self.table);
                 return Some(());
             }
-            ExprKind::Call(_, args) => {
-                // This is a direct call to checked IR in the same module. Both
-                // caller and callee must pass this proof before either is changed.
-                for arg in &mut args.values {
-                    self.expression(arg, arg.ty == self.table, returns)?;
+            ExprKind::Call(target, args) => {
+                if expect_packed != self.selected.contains(&Place::Result(*target)) {
+                    return None;
+                }
+                // Inspect the binding permutation without reordering evaluation.
+                let module = self.module;
+                for (&slot, &index) in module.functions[*target].params.iter().zip(&args.order) {
+                    let packed = self.selected.contains(&Place::Local(*target, slot));
+                    self.expression(&mut args.values[index], packed)?;
                 }
                 return Some(());
             }
@@ -316,23 +446,23 @@ impl Rewrite<'_> {
                 clear,
             } => {
                 self.clear(clear);
-                self.suite(body, returns)?;
-                return self.expression(result, allow_table, returns);
+                self.suite(body)?;
+                return self.expression(result, expect_packed);
             }
             ExprKind::Builtin(Builtin::Append, args) => {
                 let [receiver, item] = args.as_mut_slice() else {
                     return None;
                 };
-                if receiver.ty == self.table {
+                if receiver.ty == self.table && self.packed(receiver) {
                     if !matches!(&item.kind, ExprKind::List(v) if v.is_empty() && item.ty == self.row)
                     {
                         return None;
                     }
-                    self.expression(receiver, true, returns)?;
+                    self.expression(receiver, true)?;
                     *value = call(Op::AddRow, vec![receiver.clone()], Type::None);
                     return Some(());
                 }
-                if receiver.ty == self.row {
+                if receiver.ty == self.row && self.packed(receiver) {
                     let ExprKind::Tuple(fields) = &mut item.kind else {
                         return None;
                     };
@@ -341,10 +471,10 @@ impl Rewrite<'_> {
                     };
                     let (source, index) = row_at(receiver, self.table)?;
                     let (mut source, mut index) = (source.clone(), index.clone());
-                    self.expression(&mut source, true, returns)?;
-                    self.expression(&mut index, false, returns)?;
-                    self.expression(x, false, returns)?;
-                    self.expression(y, false, returns)?;
+                    self.expression(&mut source, true)?;
+                    self.expression(&mut index, false)?;
+                    self.expression(x, false)?;
+                    self.expression(y, false)?;
                     let direct = local(&source).is_some_and(|slot| {
                         [&index, &*x, &*y]
                             .into_iter()
@@ -373,12 +503,12 @@ impl Rewrite<'_> {
                 let [source] = args.as_mut_slice() else {
                     return None;
                 };
-                if source.ty == self.table {
-                    self.expression(source, true, returns)?;
+                if source.ty == self.table && self.packed(source) {
+                    self.expression(source, true)?;
                     *value = call(Op::Len, vec![source.clone()], Type::Int);
                     return Some(());
                 }
-                if source.ty == self.row {
+                if source.ty == self.row && self.packed(source) {
                     let r = local(source)?;
                     *value = call(
                         if self.readonly {
@@ -395,20 +525,23 @@ impl Rewrite<'_> {
                     return Some(());
                 }
             }
-            ExprKind::Bind(slot, _)
-                if self.owner(*slot).is_some() || self.locals[*slot] == self.table =>
+            ExprKind::BooleanValue(_, _, _, Some(predicate))
+                if self.selected_slot(predicate.receiver) =>
             {
+                return None;
+            }
+            ExprKind::Bind(slot, _) if self.selected_slot(*slot) => {
                 return None;
             }
             _ => {}
         }
-        if value.ty == self.table {
+        if expect_packed {
             return None;
         }
         let mut ok = Some(());
         ir::children_mut(value, |child| {
             if ok.is_some() {
-                ok = self.expression(child, false, returns);
+                ok = self.expression(child, false);
             }
         });
         ok
@@ -417,10 +550,98 @@ impl Rewrite<'_> {
 
 #[cfg(test)]
 mod tests {
+    fn compile(source: &str) -> String {
+        crate::compile(source, &crate::CompileOptions::default()).unwrap()
+    }
+
+    #[test]
+    fn independent_rows_can_be_unused_or_live_across_calls() {
+        let source = r#"
+def count(row: list[tuple[int, int]]) -> int:
+    return len(row)
+
+def read(table: list[list[tuple[int, int]]]) -> int:
+    scratch: list[tuple[int, int]] = []
+    scratch.append((3, 4))
+    total = count(scratch)
+    for a, b in table[0]:
+        total += a + b
+    return total
+
+def main() -> None:
+    unused: list[tuple[int, int]] = []
+    table: list[list[tuple[int, int]]] = []
+    table.append([])
+    table[0].append((1, 2))
+    print(read(table))
+main()
+"#;
+        let llvm = compile(source);
+        assert_eq!(llvm.matches("call ptr @imre_pair_table_new(").count(), 1);
+        assert!(llvm.contains("call i64 @imre_pair_table_view("));
+        // An ordinary row can cross this boundary, but a packed row cannot.
+        let escaped = source.replace(
+            "total = count(scratch)",
+            "total = count(scratch)\n    if total > 0:\n        total += count(table[0])",
+        );
+        assert!(!compile(&escaped).contains("call ptr @imre_pair_table_new("));
+    }
+
+    #[test]
+    fn a_shared_parameter_links_only_its_own_callers_and_aliases() {
+        let source = r#"
+def use(left: list[list[tuple[int, int]]], right: list[list[tuple[int, int]]]) -> int:
+    saved = right[0]
+    print(saved is right[0])
+    return len(left)
+
+def main() -> None:
+    a: list[list[tuple[int, int]]] = []
+    b: list[list[tuple[int, int]]] = []
+    alias = a
+    alias.append([])
+    b.append([])
+    print(use(right=b, left=a))
+main()
+"#;
+        assert_eq!(
+            compile(source)
+                .matches("call ptr @imre_pair_table_new(")
+                .count(),
+            1
+        );
+        let joined = source.replace(
+            "print(use(right=b, left=a))",
+            "print(use(right=b, left=a))\n    print(use(b, alias))",
+        );
+        assert!(!compile(&joined).contains("call ptr @imre_pair_table_new("));
+        let shared_row = source.replace("b.append([])", "b.append(alias[0])");
+        assert!(!compile(&shared_row).contains("call ptr @imre_pair_table_new("));
+    }
+
+    #[test]
+    fn an_indirect_caller_keeps_the_result_layout_ordinary() {
+        let source = r#"
+from typing import Callable
+
+def fresh() -> list[list[tuple[int, int]]]:
+    table: list[list[tuple[int, int]]] = []
+    table.append([])
+    return table
+
+def indirect(make: Callable[[], list[list[tuple[int, int]]]]) -> int:
+    return len(make())
+
+def main() -> None:
+    table = fresh()
+    print(len(table), indirect(fresh))
+main()
+"#;
+        assert!(!compile(source).contains("call ptr @imre_pair_table_new("));
+    }
+
     #[test]
     fn escaping_rows_keep_normal_identity_and_readers_use_a_stable_view() {
-        let compile =
-            |source: &str| crate::compile(source, &crate::CompileOptions::default()).unwrap();
         let packed = compile(include_str!(
             "../../../tests/fixtures/containers/packed_pair_table.py"
         ));

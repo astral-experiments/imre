@@ -58,3 +58,54 @@ def long_indices(text: str, other: str) -> None:
 
 # Equal UTF-8 byte lengths, different character counts and boundaries.
 long_indices("é🦊a中e\u0301" * 1025, "界中🙂界" * 1025)
+
+
+def bounded(text: str, bound: int, stop: int, read_until: int) -> None:
+    visited: list[int] = []
+    score = 0
+    try:
+        for i in range(bound):
+            visited.append(i)
+            if i == stop:
+                break
+            if i < read_until:
+                if i % 2 == 0:
+                    score += ord(text[i])
+                elif "界" == text[i]:
+                    score += 1
+                char = text[i]
+                if char != "a":
+                    score += ord(char)
+    except IndexError as error:
+        print(str(error))
+    print(visited, score)
+
+
+def escaped(text: str, bound: int) -> list[str]:
+    chars: list[str] = []
+    for i in range(bound):
+        char = text[i]
+        text = "zé🙂"
+        chars.append(char)
+        print(ord(char), text[i] == "é")
+    return chars
+
+
+bounded("a界🦊", 2, -1, 2)
+bounded("a界🦊", 6, 3, 6)
+bounded("a界🦊", 6, -1, 3)
+bounded("a界🦊", 6, -1, 6)
+bounded("a界", 6, -1, 6)
+print(escaped("a界🦊", 3))
+
+
+def dead_read(flag: bool, size: int) -> None:
+    if flag:
+        text = "x"
+    for i in range(size):
+        break
+        print(ord(text[i]))
+
+
+dead_read(False, 0)
+dead_read(False, 1)

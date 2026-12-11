@@ -161,8 +161,25 @@ pub unsafe extern "C" fn imre_str_get(value: *const Str, at: usize) -> *const St
     StrOwner::into_raw(owned_string(character.encode_utf8(&mut [0; 4])))
 }
 
-/// Shares Unicode indexing and exact failure messages between owned strings and
-/// caller-buffer fragments.
+/// Return a tagged ordinal for ord(value[at]), or raw zero with a pending error.
+/// Even U+0000 has a nonzero tagged representation.
+///
+/// # Safety
+/// The caller roots a native string owner and a canonical integer index.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn imre_str_get_codepoint(value: *const Str, at: usize) -> usize {
+    // SAFETY: the caller roots the immutable string. No count is consumed.
+    let owner = std::mem::ManuallyDrop::new(unsafe { StrOwner::from_raw(value) });
+    // SAFETY: the caller roots the canonical integer throughout conversion.
+    let at = unsafe { Int::borrow(at) };
+    match string_character(&owner, &at) {
+        Ok(ch) => Int::from_usize(ch as usize).into_raw(),
+        Err(error) => error.returning(0),
+    }
+}
+
+/// Share Unicode indexing and exact failure messages across owned characters,
+/// caller-buffer fragments and ordinal reads.
 pub(super) fn string_character(value: &StrOwner, at: &Int) -> Result<char> {
     let at = crate::decode_index(at).map_err(|_| {
         Error::new(
@@ -1024,14 +1041,26 @@ mod tests {
                     let result =
                         StrOwner::from_raw(imre_str_get(StrOwner::as_ptr(&source), integer(index)));
                     assert_eq!(result.as_str(), expected);
+                    let code = imre_str_get_codepoint(StrOwner::as_ptr(&source), integer(index));
+                    assert_eq!(code, integer(expected.chars().next().unwrap() as i64));
                 }
             }
             for at in [6, -7] {
                 assert!(imre_str_get(StrOwner::as_ptr(&source), integer(at)).is_null());
                 clear_error(Kind::IndexError, "string index out of range");
+                assert_eq!(
+                    imre_str_get_codepoint(StrOwner::as_ptr(&source), integer(at)),
+                    0
+                );
+                clear_error(Kind::IndexError, "string index out of range");
             }
             let huge = Int::new(BigInt::from(1_u8) << 400_u32);
             assert!(imre_str_get(StrOwner::as_ptr(&source), huge.0).is_null());
+            clear_error(
+                Kind::IndexError,
+                "cannot fit 'int' into an index-sized integer",
+            );
+            assert_eq!(imre_str_get_codepoint(StrOwner::as_ptr(&source), huge.0), 0);
             clear_error(
                 Kind::IndexError,
                 "cannot fit 'int' into an index-sized integer",

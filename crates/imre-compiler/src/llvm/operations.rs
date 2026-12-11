@@ -288,6 +288,13 @@ impl Emitter<'_, '_> {
     }
 
     fn emit_builtin(&mut self, op: &Builtin, args: &[Expr], returns: Type) -> Value {
+        if let (Builtin::Ord, [character]) = (op, args)
+            && let ExprKind::Builtin(get @ Builtin::StringGet, operands) = &character.kind
+        {
+            // Preserve subscript evaluation order, operand roots and error cleanup.
+            // The result type requests the scalar without materializing a string.
+            return self.subscript(get, operands, Type::Int);
+        }
         match op {
             Builtin::ListGet(_)
             | Builtin::TupleGet

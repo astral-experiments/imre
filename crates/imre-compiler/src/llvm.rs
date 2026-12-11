@@ -9722,6 +9722,14 @@ impl Emitter<'_, '_> {
                 ));
                 self.unpack_word(word, returns)
             }
+            Type::Str if returns == Type::Int => Value {
+                ty: Type::Int,
+                operand: self.checked_int_list_word(format!(
+                    "call i64 @imre_str_get_codepoint(ptr {}, i64 {})",
+                    table.operand, index.operand
+                )),
+                small_integer: true,
+            },
             Type::Str => self.call("imre_str_get", Type::Str, &[table, index]),
             Type::Bytes => {
                 // Successful bytes are canonical tagged integers in 1..=511;
@@ -11250,6 +11258,7 @@ declare ptr @imre_regex_finditer_positions(ptr, ptr)
 declare i32 @imre_regex_present(ptr, i64, i32)
 declare i64 @imre_regex_bound(ptr, i64, i32, i32)
 declare ptr @imre_str_get(ptr, i64)
+declare i64 @imre_str_get_codepoint(ptr, i64)
 declare ptr @imre_module_parent_prefix(ptr)
 declare i64 @imre_module_cache_from_origin(i64, ptr)
 declare void @imre_cache_paths_init(i32)
@@ -12415,6 +12424,28 @@ print(show("x"))
                 .contains(&format!("icmp eq ptr {result}, null"))
         );
         assert!(!lines.any(|line| line.contains(&pattern)));
+    }
+
+    #[test]
+    fn indexed_ord_checks_the_scalar_result_without_allocating_a_character() {
+        let llvm = compile(
+            "def code(text: str, at: int) -> int:\n    return ord(text[at])\n",
+            &CompileOptions::default(),
+        )
+        .unwrap();
+        let mut lines = llvm.lines();
+        let call = lines
+            .find(|line| line.contains("call i64 @imre_str_get_codepoint("))
+            .unwrap();
+        let result = call.trim().split_once(" = ").unwrap().0;
+        assert!(
+            lines
+                .next()
+                .unwrap()
+                .contains(&format!("icmp eq i64 {result}, 0"))
+        );
+        assert!(!llvm.contains("call ptr @imre_str_get("));
+        assert!(!llvm.contains("call i64 @imre_ord("));
     }
 
     #[test]

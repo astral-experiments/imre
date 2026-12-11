@@ -41,12 +41,41 @@ def indexed(size: int, rounds: int) -> int:
     return total
 
 
+def indexed_len(size: int, rounds: int) -> int:
+    text = "aé漢🙂" * (size // 4)
+    total = 0
+    for _ in range(rounds):
+        for i in range(len(text)):
+            total += ord(text[i])
+    return total
+
+
 def iterated(size: int, rounds: int) -> int:
     text = "aé漢🙂" * (size // 4)
     total = 0
     for _ in range(rounds):
         for char in text:
             total += ord(char)
+    return total
+
+
+def count_indexed(size: int, rounds: int) -> int:
+    text = "xé漢🙂" * (size // 4)
+    total = 0
+    for _ in range(rounds):
+        for i in range(len(text)):
+            if text[i] == "x":
+                total += 1
+    return total
+
+
+def count_iterated(size: int, rounds: int) -> int:
+    text = "xé漢🙂" * (size // 4)
+    total = 0
+    for _ in range(rounds):
+        for char in text:
+            if char == "x":
+                total += 1
     return total
 
 
@@ -68,8 +97,14 @@ elif name == "churn":
     print(churn(size, rounds))
 elif name == "indexed":
     print(indexed(size, rounds))
+elif name == "indexed_len":
+    print(indexed_len(size, rounds))
 elif name == "iterated":
     print(iterated(size, rounds))
+elif name == "count_indexed":
+    print(count_indexed(size, rounds))
+elif name == "count_iterated":
+    print(count_iterated(size, rounds))
 elif name == "masked":
     print(masked(size, rounds))
 elif name == "startup":
