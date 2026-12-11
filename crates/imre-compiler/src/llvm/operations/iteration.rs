@@ -213,6 +213,7 @@ impl Emitter<'_, '_> {
                 }
             },
             |this, edges, ()| {
+                this.histogram_prefix(test, body, &edges.step);
                 this.loops.push(NativeLoop {
                     target: LoopTarget {
                         edges: edges.clone(),

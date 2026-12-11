@@ -1201,6 +1201,11 @@ CPython can still observe object identity; programs that do so are outside the c
 
 ## Concrete containers and optional values
 
+A loop counting strings from a list into a dictionary can update several
+entries in one native call. The keys are processed in order. If a count
+needs arbitrary precision or a subscription is missing, the ordinary
+update resumes at that key with all previous writes visible.
+
 Append-only tables of integer pairs (`list[list[tuple[int, int]]]`) can
 store pairs inline when all uses of the table and its rows permit it.
 Aliases and direct calls must agree on the layout. An unrelated list of
