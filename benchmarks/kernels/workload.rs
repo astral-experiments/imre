@@ -23,6 +23,18 @@ fn frequency(size: usize, rounds: usize) -> u64 {
     counts.values().map(|count| count * count).sum()
 }
 
+fn frequency_unique(size: usize, rounds: usize) -> u64 {
+    let words: Vec<_> = (0..size).map(|i| format!("東京/{i}")).collect();
+    let mut counts = HashMap::<&str, u64>::new();
+    for step in 0..rounds {
+        let delta = 1 + (step % 7) as u64;
+        for word in &words {
+            *counts.entry(word.as_str()).or_default() += delta;
+        }
+    }
+    counts.values().map(|count| count * count).sum()
+}
+
 fn churn(size: usize, rounds: usize) -> u64 {
     let mut items: HashMap<_, _> = (0..size).map(|i| (i, i as u64)).collect();
     for i in 4..size {
@@ -75,6 +87,15 @@ fn masked(seed: usize, rounds: usize) -> u64 {
     state as u64
 }
 
+fn masked_xor(seed: usize, rounds: usize) -> u64 {
+    let mut state = seed as u64;
+    for _ in 0..rounds {
+        let factor = state.wrapping_mul(4).wrapping_add(1);
+        state = (state.wrapping_mul(factor).wrapping_add(1) ^ 0x5A5A5A58) & 0xFFFFFFFFFFFF;
+    }
+    state
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let name = args.next().unwrap();
@@ -83,11 +104,13 @@ fn main() {
     let result = match name.as_str() {
         "long_keys" => long_keys(size, rounds),
         "frequency" => frequency(size, rounds),
+        "frequency_unique" => frequency_unique(size, rounds),
         "churn" => churn(size, rounds),
         "indexed" | "indexed_len" => indexed(size, rounds),
         "iterated" => iterated(size, rounds),
         "count_indexed" | "count_iterated" => count(size, rounds),
-        "masked" => masked(size, rounds),
+        "masked" | "masked_commuted" => masked(size, rounds),
+        "masked_xor" => masked_xor(size, rounds),
         "startup" => 0,
         _ => panic!("unknown workload {name}"),
     };
