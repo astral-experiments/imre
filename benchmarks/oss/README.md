@@ -100,7 +100,8 @@ Each sample uses a fresh temporary `IMRE_CACHE_DIR` and three timed steps.
 
 Unexpected cache events or incorrect output fail the run. The filesystem
 cache is left warm. The table reports wall medians and the JSON records the
-samples under `latency_ns`. Compare the cached run with CPython to see if
+samples under `latency_ns` and the standalone binary size in `executable_bytes`.
+Compare the cached run with CPython to see if
 launching through Imre saves time. The standalone payback calculation uses
 the separate `--no-cache` build and direct executable timings.
 

@@ -61,7 +61,12 @@ def main():
         ok(cli("build"), MISS)
         assert cache.stat().st_mode & 0o777 == 0o700
         record, = cache.glob("*.json")
+        image = cache / json.loads(record.read_bytes())["executable"]
+        assert not image.samefile(root / "build-output")
         ok(cli("run"), HIT, expected("alpha"))
+        assert image.stat().st_nlink == 1
+        ok(cli("build"), HIT)
+        assert not image.samefile(root / "build-output")
         checks.append("A default build warmed run through XDG_CACHE_HOME")
         records = set(cache.glob("*.json"))
         alternate = project / "alternate.py"

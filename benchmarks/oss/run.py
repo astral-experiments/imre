@@ -231,6 +231,7 @@ def measure(args, spec, work, cache):
             calls=len(job.calls),
             outputs=job.outputs,
             compile_ns=compile_ns,
+            executable_bytes=binary.stat().st_size,
             wall_ns=wall,
             **metadata,
         )
@@ -272,12 +273,21 @@ def report(result):
         print(
             "Wall medians in ms. The edit adds one line of output to a temporary copy.\n"
         )
-        print("| Job | CPython | Empty cache build | Cached run | Edit + run |")
-        print("|---|---:|---:|---:|---:|")
+        print(
+            "| Job | CPython | Empty cache build | Cached run | Edit + run | Binary MiB |"
+        )
+        print("|---|---:|---:|---:|---:|---:|")
         for job in cli:
-            timings = [job["wall_ns"]["cpython"], *job["latency_ns"].values()]
-            values = " | ".join(f"{median(samples) / 1e6:.2f}" for samples in timings)
-            print(f"| {job['name']} | {values} |")
+            cp = median(job["wall_ns"]["cpython"]) / 1e6
+            cold, hot, edit = (
+                median(job["latency_ns"][key]) / 1e6
+                for key in ("cold_build", "cached_run", "edit_run")
+            )
+            cached = f"{hot:.2f}" if hot < cp else f"**{hot:.2f} (no speedup)**"
+            print(
+                f"| {job['name']} | {cp:.2f} | {cold:.2f} | {cached} | {edit:.2f} | "
+                f"{job['executable_bytes'] / 2**20:.2f} |"
+            )
     elif any(job["name"] in LATENCY for job in result["jobs"]):
         print("\nCLI latency skipped because the Clang override disables caching.")
     graphs = [job for job in result["jobs"] if "rust" in job["wall_ns"]]
