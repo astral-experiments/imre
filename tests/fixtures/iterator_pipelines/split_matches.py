@@ -47,3 +47,21 @@ for sample in ["", "no hit", "||", "éé||x|", "|x|é|ü|éé", "un|deux", "é|l
     find_fields(sample)
 find_fields("a|ßé|b")
 unfiltered("é||", "")
+
+
+def project(text: str) -> None:
+    fields = text.split("|")
+    text = "rebound"
+    if len(fields) > 10:
+        print(fields[10], len(fields), fields[0])
+    else:
+        print(fields[1], text)
+    fields = text.split()
+    print(len(fields), fields[0])
+
+
+for row in ["", "🌲", "a||z", "|" * 10, "Ω" + "|" * 10 + "é🌲" + "|" * 40]:
+    try:
+        project(row)
+    except IndexError:
+        print("short row")

@@ -644,7 +644,7 @@ fn whitespace_parts<'a>(
 }
 
 /// A one-byte UTF-8 separator is ASCII, so each match is a scalar boundary.
-fn byte_parts<'a>(
+pub(super) fn byte_parts<'a>(
     source: &'a str,
     separator: u8,
     limit: usize,

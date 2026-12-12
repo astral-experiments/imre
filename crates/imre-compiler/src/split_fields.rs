@@ -17,7 +17,7 @@ pub(crate) fn specialize(module: &mut Module) {
             if let ExprKind::Local(slot) = value.kind {
                 reads[slot] += 1;
             }
-            splits |= split(value);
+            splits |= split(value) || value.byte_split().is_some();
         });
         if !splits {
             continue;
@@ -28,8 +28,8 @@ pub(crate) fn specialize(module: &mut Module) {
             writes[slot] += 1;
         }
         let mut masks = vec![0u8; reads.len()];
-        capture(&mut function.body, &mut |slot, following| {
-            if writes[slot] != 1 || reads[slot] == 0 {
+        capture(&mut function.body, &mut |slot, value, following| {
+            if !split(value) || writes[slot] != 1 || reads[slot] == 0 {
                 return None;
             }
             let (count, mask) = nearby_fields(following, slot);
@@ -137,13 +137,15 @@ fn nearby_fields(body: &[Statement], slot: usize) -> (usize, u8) {
     (count, mask)
 }
 
-fn capture(body: &mut [Statement], private: &mut impl FnMut(usize, &[Statement]) -> Option<u8>) {
+fn capture(
+    body: &mut [Statement],
+    private: &mut impl FnMut(usize, &Expr, &[Statement]) -> Option<u8>,
+) {
     let mut remaining = body;
     while let Some((statement, rest)) = remaining.split_first_mut() {
         remaining = rest;
         if let Statement::Assign(slot, value) = statement
-            && split(value)
-            && let Some(mask) = private(*slot, remaining)
+            && let Some(mask) = private(*slot, value, remaining)
             && let ExprKind::Builtin(_, inputs) = &mut value.kind
         {
             let source = inputs.pop().unwrap();
