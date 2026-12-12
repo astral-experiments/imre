@@ -6921,7 +6921,6 @@ impl Emitter<'_, '_> {
                         }
                     }
                     Op::Capability => call(self, "imre_string_io_capable"),
-                    Op::Readlines => call(self, "imre_string_io_readlines"),
                     Op::New => call(self, "imre_string_io"),
                     Op::Value => call(self, "imre_string_io_value"),
                     Op::Read => call(self, "imre_string_io_read"),
@@ -7031,6 +7030,11 @@ impl Emitter<'_, '_> {
                 self.call("imre_bytes_validate_utf8", Type::Bytes, &[&args[0].value])
             }
             Builtin::TextRead => self.call("imre_text_read", Type::Str, &[&args[0].value]),
+            Builtin::TextReadlines => self.call(
+                "imre_text_readlines",
+                returns,
+                &[&args[0].value, &args[1].value],
+            ),
             Builtin::TextWrite => self.call(
                 "imre_text_write",
                 Type::Int,
@@ -10801,7 +10805,6 @@ declare ptr @imre_bytes_io_value(ptr)
 declare ptr @imre_string_io(i64, i64)
 declare i64 @imre_string_io_newlines(ptr, ptr, ptr)
 declare i1 @imre_string_io_capable(ptr)
-declare ptr @imre_string_io_readlines(ptr, i64)
 declare ptr @imre_string_io_value(ptr)
 declare ptr @imre_string_io_read(ptr, i64, i1)
 declare i64 @imre_string_io_seek(ptr, i64, i64)
@@ -11212,6 +11215,7 @@ declare ptr @imre_text_metadata(ptr, i32)
 declare i32 @imre_text_enter(ptr)
 declare ptr @imre_text_read(ptr)
 declare ptr @imre_text_readline(ptr)
+declare ptr @imre_text_readlines(ptr, i64)
 declare ptr @imre_text_readline_inline(ptr, ptr)
 declare void @imre_span_prepare_int_fields(ptr, i64, ptr, i32) nounwind
 declare i64 @imre_span_split_int_field(ptr, i64, i32)

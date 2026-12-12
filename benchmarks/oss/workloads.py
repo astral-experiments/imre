@@ -16,6 +16,20 @@ class Job:
     calls: list[list[str]]
     outputs: dict[str, str]
     stdin: Path | None = None
+    in_place: tuple[Path, bytes] | None = None
+
+
+def cmake_keywords(work):
+    # The generated CMake.qhp is not checked in. Recreate the keyword
+    # section from the command and variable manuals used to build it.
+    lines = ['<QtHelpProject version="1.0">', "<filterSection>", "<keywords>"]
+    for manual in ("cmake-commands.7.rst", "cmake-variables.7.rst"):
+        text = (work / manual).read_text(encoding="utf-8")
+        for kind, name in re.findall(r"^   /(command|variable)/([\w-]+)$", text, re.M):
+            ref = f"{kind}/{name}.html#{kind}:{name}"
+            lines.append(f'    <keyword name="{kind}" ref="{ref}"/>')
+    lines.extend(["</keywords>", "</filterSection>", "</QtHelpProject>"])
+    return ("\n".join(lines) + "\n").encode()
 
 
 def transcripts(source, dest):
@@ -49,8 +63,19 @@ def prepare(spec, work, cache):
     for item in spec.get("input", []):
         path = cache.raw(item["source"], item["sha256"])
         shutil.copyfile(path, work / Path(item["source"]).name)
-    job = Job(name, [[]], {"stdout": spec["stdout"]})
-    if name == "espnet":
+    outputs = {"stdout": spec.get("stdout", sha256(b"").hexdigest())}
+    outputs.update(spec.get("files", {}))
+    job = Job(name, [[]], outputs)
+    if name == "binaryen":
+        job.calls = [["optimize-instructions-mvp.wast"]]
+    elif name == "llvm":
+        job.calls = [
+            [f"--format={fmt}", "lto.exports", fmt] for fmt in ("linux", "mac", "win")
+        ]
+    elif name == "cmake":
+        job.calls = [["."]]
+        job.in_place = work / "CMake.qhp", cmake_keywords(work)
+    elif name == "espnet":
         job.stdin = work / "transcripts.txt"
         transcripts(work / "transcripts.csv", job.stdin)
     elif name == "vg":

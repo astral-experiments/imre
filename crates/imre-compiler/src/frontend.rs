@@ -13149,10 +13149,15 @@ impl<'a> Checker<'a> {
             if receiver.ty == Type::TextOutput {
                 return self.text_output_method(receiver, attribute, call);
             }
+            if matches!(receiver.ty, Type::TextIO | Type::StringIO)
+                && attribute.attr.as_str() == "readlines"
+            {
+                return self.text_readlines(receiver, call);
+            }
             if receiver.ty == Type::StringIO
                 && matches!(
                     attribute.attr.as_str(),
-                    "getvalue" | "read" | "readline" | "readlines" | "seek" | "tell" | "truncate"
+                    "getvalue" | "read" | "readline" | "seek" | "tell" | "truncate"
                 )
             {
                 return self.string_io_method(receiver, attribute.attr.as_str(), call);
@@ -13232,6 +13237,9 @@ impl<'a> Checker<'a> {
                     ("tell", 0) if binary => (Builtin::BinaryTell, Type::Int),
                     ("getvalue", 0) if binary => (Builtin::BytesIoValue, Type::Bytes),
                     ("readline", 0) => (Builtin::FileReadline, data_type),
+                    ("writelines", 1) if !binary => {
+                        return self.text_writelines(receiver, &call.arguments.args[0]);
+                    }
                     ("write", 1) => (
                         if binary {
                             Builtin::BinaryWrite
@@ -13250,7 +13258,7 @@ impl<'a> Checker<'a> {
                             &format!(
                                 "{}: {}",
                                 attribute.attr,
-                                "supported file methods are read(), binary read(size), readline(), write(data), flush(), and close()"
+                                "supported file methods are read(), binary read(size), readline(), text readlines([hint]), write(data), text writelines(lines), flush(), and close()"
                             ),
                         ));
                     }

@@ -823,6 +823,7 @@ impl Builtin {
             | Self::TextFlush
             | Self::TextOpen(_)
             | Self::TextRead
+            | Self::TextReadlines
             | Self::TextWrite
             | Self::TomlKeys => Contract::new(true, Unknown),
             Self::Repeat
@@ -1620,6 +1621,7 @@ pub(crate) fn runtime_call_may_raise(name: &str) -> bool {
                 | "imre_text_enter"
                 | "imre_text_read"
                 | "imre_text_readline"
+                | "imre_text_readlines"
                 | "imre_text_write"
                 | "imre_text_output_write"
                 | "imre_text_flush"
@@ -1628,7 +1630,6 @@ pub(crate) fn runtime_call_may_raise(name: &str) -> bool {
                 | "imre_string_io"
                 | "imre_string_io_newlines"
                 | "imre_string_io_capable"
-                | "imre_string_io_readlines"
                 | "imre_string_io_value"
                 | "imre_string_io_read"
                 | "imre_string_io_seek"

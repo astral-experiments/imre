@@ -7,12 +7,14 @@ task = "Convert a file to a named C string array."
 blocker = "text files"
 
 [[script]]
+workload = "cmake"
 source = "Kitware/CMake/ee515b2aa837ce9ccbd067b345625323b9149b51/Utilities/Sphinx/create_identifiers.py"
 sha256 = "6a38280700d94611704649489296b4155723747b6b98ff3ff0953f9e352e7eb3"
 task = "Add cross-reference IDs to the generated CMake Qt Help project."
 blocker = "text files"
 
 [[script]]
+workload = "binaryen"
 source = "WebAssembly/binaryen/64ba23996a10e229d46e41eb37736a55af87f79a/scripts/strip_local_names.py"
 sha256 = "9045707213b356896804f878c4ee5f7ff8bfcc55b3956de8500324bc03130b6b"
 task = "Strip local names from WebAssembly text for structural diffs."
@@ -67,6 +69,7 @@ task = "Generate the LLDB source language enum from DWARF declarations."
 blocker = "text files"
 
 [[script]]
+workload = "llvm"
 source = "llvm/llvm-project/3623fe661ae35c6c80ac221f14d85be76aa870f1/llvm/utils/gn/build/symbol_exports.py"
 sha256 = "44307892d9ea40ebb0ac0bebb932a1e1195672448ded64dd075c51ac52813fef"
 task = "Convert a list of symbols into a Linux version script, Darwin export list or Windows definition file."

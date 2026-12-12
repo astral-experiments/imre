@@ -284,6 +284,35 @@ impl FileState {
         self.input()?.text_line()
     }
 
+    fn readlines(&mut self, hint: isize) -> Result<crate::ObjectOwner> {
+        // IOBase checks for a closed stream even on StringIO, whose own
+        // readline() uses a slightly different diagnostic.
+        self.stream()?;
+        let mut lines = super::Words::new(3);
+        let mut read = 0;
+        loop {
+            let line = self.readline()?;
+            if line.is_empty() {
+                break;
+            }
+            // A positive hint stops after the first line that takes the
+            // character count strictly over the limit, including newlines.
+            if hint > 0 {
+                read += line.chars().count();
+            }
+            lines
+                .values
+                .try_reserve(1)
+                .map_err(|_| Error::allocation())?;
+            let line = StrOwner::try_new(line).map_err(|_| Error::allocation())?;
+            lines.values.push(StrOwner::into_raw(line) as usize);
+            if hint > 0 && read > hint as usize {
+                break;
+            }
+        }
+        Ok(lines.into_object())
+    }
+
     fn input(&mut self) -> Result<&mut Input> {
         if self.kind == FileKind::BinaryWrite {
             return Err(Error::new(Kind::UnsupportedOperation, "read"));
@@ -1062,6 +1091,22 @@ pub unsafe extern "C" fn imre_text_readline(value: *const Object) -> *const Str 
         result.map(|text| StrOwner::into_raw(StrOwner::new(text))),
         std::ptr::null(),
     )
+}
+
+/// # Safety
+/// Root the text stream and the optional integer hint (zero denotes None).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn imre_text_readlines(file: *const Object, hint: usize) -> *const Object {
+    // SAFETY: Check the index-sized hint before accessing the rooted stream.
+    let result = unsafe {
+        let hint = if hint == 0 {
+            Ok(0)
+        } else {
+            super::bytes::native_size(&Int::borrow(hint))
+        };
+        hint.and_then(|n| object(file).0.with_mut(|s| s.file_mut().readlines(n)))
+    };
+    finish(result.map(crate::ObjectOwner::into_raw), std::ptr::null())
 }
 
 #[repr(C)]
