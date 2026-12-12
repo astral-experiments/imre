@@ -1,5 +1,7 @@
 # Benchmarks
 
+The [upstream Python suite](oss/README.md) measures unchanged scripts from open-source projects and tracks which other scripts Imre can compile.
+
 The [native kernels](kernels/README.md) compare dictionary, Unicode and integer operations across Imre, CPython and optimized Rust.
 
 The [application benchmarks](applications/README.md) compare Imre, Rust and CPython on developer tools and road routing. Published samples are historical and predate the native-only compiler.

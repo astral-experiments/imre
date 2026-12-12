@@ -849,6 +849,23 @@ impl Expr {
         Some((*reverse, args.as_slice().try_into().ok()?))
     }
 
+    /// The immutable input and the exact byte consumed by the field cursor.
+    pub(crate) fn byte_split(&self) -> Option<(&Expr, u8)> {
+        let (false, [text, separator, limit]) = self.split_operands()? else {
+            return None;
+        };
+        let ExprKind::Present(separator) = &separator.kind else {
+            return None;
+        };
+        let ExprKind::Str(separator) = &separator.kind else {
+            return None;
+        };
+        let [byte] = *separator.as_bytes() else {
+            return None;
+        };
+        matches!(&limit.kind, ExprKind::Int(n) if n == "-1").then_some((text, byte))
+    }
+
     /// A single explicit split whose immediately selected field is its prefix
     /// (`split(sep, 1)[0]`) or its suffix (`rsplit(sep, 1)[-1]`).
     pub(crate) fn selected_split_args(&self, index: &Self) -> Option<(bool, [&Self; 2])> {
@@ -1874,7 +1891,7 @@ pub(crate) enum Builtin {
     /// Prepare small decimal fields from one private immutable split source.
     SplitIntSource(u8),
     SplitIntCached(u32, Box<SplitFieldOrigins>),
-    SplitTextSource(u8),
+    SplitTextSource(u8, Option<u8>),
     SplitTextLen,
     SplitTextField(u8, Option<Box<FixedOrigin>>),
     SplitLines,

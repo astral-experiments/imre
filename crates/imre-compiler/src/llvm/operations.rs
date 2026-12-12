@@ -524,11 +524,11 @@ impl Emitter<'_, '_> {
             self.store(slot, &value);
             return None;
         }
-        if let ExprKind::Builtin(Builtin::SplitTextSource(fields), args) = &expression.kind {
+        if let ExprKind::Builtin(Builtin::SplitTextSource(fields, byte), args) = &expression.kind {
             let value = self.expr(&args[0]);
             self.line(format!(
-                "call void @imre_str_field_spans(ptr {}, ptr %text_fields{slot}, i32 {fields})",
-                value.operand
+                "call void @imre_str_field_spans(ptr {}, ptr %text_fields{slot}, i32 {fields}, i32 {})",
+                value.operand, byte.map_or(-1, i32::from)
             ));
             self.store(slot, &value);
             return None;
