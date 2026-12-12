@@ -5,13 +5,14 @@
 On Linux with CPython 3.14.5, Clang 18 and the repository's Rust toolchain, run
 
 ```sh
-cargo build --release --locked -p imre-compiler -p imre-runtime
+cargo build --release --locked -p imre-compiler -p imre-runtime-jemalloc
 python3.14 benchmarks/applications/upstream.py \
-  --compiler target/release/imre --runtime target/release/libimre_runtime.a \
+  --compiler target/release/imre --runtime target/release/libimre_runtime_jemalloc.a \
   --clang clang-18 --output upstream.json
 ```
 
-Imre and CPython use the same pinned upstream source. Every engine must pass
+CI publishes the results in the `native-applications` artifact and links Imre
+with the jemalloc runtime. Imre and CPython use the same pinned upstream source. Every engine must pass
 the controls and produce the expected output on every run. A missing dependency,
 compilation error or output mismatch stops the benchmark.
 

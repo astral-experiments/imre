@@ -285,6 +285,7 @@ def main():
             [a.clang, "--version"], text=True
         ).splitlines()[0],
         "compiler_sha256": sha256(a.compiler),
+        "runtime_archive": a.runtime.name,
         "runtime_sha256": sha256(a.runtime),
         "applications": rows,
     }
