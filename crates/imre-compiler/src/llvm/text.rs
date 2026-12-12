@@ -302,7 +302,7 @@ impl Emitter<'_, '_> {
                     word
                 }
             }
-            TextOperation::ParseQsl => {
+            TextOperation::ParseQuery => {
                 let query = self.optional_object_pointer(&args[0].value);
                 let bytes = i32::from(
                     self.module
@@ -328,9 +328,13 @@ impl Emitter<'_, '_> {
                 } else {
                     "null".into()
                 };
-                let pair = self.module.types.element(returns).unwrap();
-                let layout = self.output.record_layout(pair);
-                self.checked_instruction(format!("call ptr @imre_parse_qsl(ptr {query}, i32 {bytes}, i32 {keep}, i32 {strict}, ptr {encoding}, ptr {errors}, i64 {max}, ptr {separator}, i32 {separator_bytes}, ptr @{layout})"))
+                let layout = if let Some(pair) = self.module.types.element(returns) {
+                    format!("@{}", self.output.record_layout(pair))
+                } else {
+                    debug_assert!(matches!(returns, Type::Dict(_)));
+                    "null".into()
+                };
+                self.checked_instruction(format!("call ptr @imre_parse_query(ptr {query}, i32 {bytes}, i32 {keep}, i32 {strict}, ptr {encoding}, ptr {errors}, i64 {max}, ptr {separator}, i32 {separator_bytes}, ptr {layout})"))
             }
             TextOperation::UrlSplit => {
                 let bytes = i32::from(args[0].value.ty == Type::Bytes);

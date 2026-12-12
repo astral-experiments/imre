@@ -442,7 +442,11 @@ impl<'a> Visitor<'a> for References<'_> {
 impl SourceGraph {
     /// A direct comparison of the module name with the main namespace.
     pub(crate) fn imported_main_guard(&self, module: ModuleId, stmt: &ast::Stmt) -> bool {
-        if module == self.entry || self.modules[module].bindings.contains_key("__name__") {
+        module != self.entry && self.main_guard(module, stmt)
+    }
+
+    pub(crate) fn main_guard(&self, module: ModuleId, stmt: &ast::Stmt) -> bool {
+        if self.modules[module].bindings.contains_key("__name__") {
             return false;
         }
         let ast::Stmt::If(branch) = stmt else {

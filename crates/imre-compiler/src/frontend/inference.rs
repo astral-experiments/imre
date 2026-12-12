@@ -10,20 +10,32 @@ use super::*;
 /// An element inserted into a local container and its direct iteration source, when known.
 struct Insertion<'a> {
     value: &'a ast::Expr,
+    index: Option<&'a ast::Expr>,
     for_loop: Option<&'a ast::StmtFor>,
     class: Option<usize>,
 }
 
-fn insertion_operand<'a>(stmt: &'a ast::Stmt, name: &str, method: &str) -> Option<&'a ast::Expr> {
+fn insertion_operand<'a>(
+    stmt: &'a ast::Stmt,
+    name: &str,
+    method: &str,
+    indexed: bool,
+) -> Option<(&'a ast::Expr, Option<&'a ast::Expr>)> {
     let call = stmt.as_expr_stmt()?.value.as_call_expr()?;
     let attr = call.func.as_attribute_expr()?;
     let [value] = call.arguments.args.as_ref() else {
         return None;
     };
+    let (owner, index) = if indexed {
+        let sub = attr.value.as_subscript_expr()?;
+        (&sub.value, Some(sub.slice.as_ref()))
+    } else {
+        (&attr.value, None)
+    };
     (attr.attr.as_str() == method
-        && attr.value.as_name_expr()?.id.as_str() == name
+        && owner.as_name_expr()?.id.as_str() == name
         && call.arguments.keywords.is_empty())
-    .then_some(value)
+    .then_some((value, index))
 }
 
 /// Direct class appends may share a declared base across ordinary if/for
@@ -32,12 +44,14 @@ fn first_insertion<'ast>(
     checker: &Checker<'_>,
     name: &str,
     method: &str,
+    indexed: bool,
     statements: &'ast [ast::Stmt],
 ) -> Option<Insertion<'ast>> {
     struct Appends<'checker, 'graph, 'name, 'ast> {
         checker: &'checker Checker<'graph>,
         name: &'name str,
         method: &'name str,
+        indexed: bool,
         insertion: Option<Insertion<'ast>>,
         original_class: Option<usize>,
         for_loop: Option<&'ast ast::StmtFor>,
@@ -68,15 +82,17 @@ fn first_insertion<'ast>(
                 let [heap, item] = call.arguments.args.as_ref() else {
                     return None;
                 };
-                (self.method == "append"
+                (!self.indexed
+                    && self.method == "append"
                     && heap.as_name_expr()?.id.as_str() == self.name
                     && matches!(
                         self.checker.resolve(&call.func),
                         Some(Binding::Intrinsic(Intrinsic::Heap(ir::Heap::Push, _)))
                     ))
-                .then_some(item)
+                .then_some((item, None))
             };
-            if let Some(value) = insertion_operand(stmt, self.name, self.method).or_else(heap_item)
+            if let Some((value, index)) =
+                insertion_operand(stmt, self.name, self.method, self.indexed).or_else(heap_item)
             {
                 self.visit_expr(value);
                 if self.insertion.is_some() && !self.widen {
@@ -98,6 +114,7 @@ fn first_insertion<'ast>(
                     self.original_class = class;
                     self.insertion = Some(Insertion {
                         value,
+                        index,
                         for_loop: self.for_loop,
                         class,
                     });
@@ -133,10 +150,11 @@ fn first_insertion<'ast>(
         checker,
         name,
         method,
+        indexed,
         insertion: None,
         original_class: None,
         for_loop: None,
-        widen: method == "append",
+        widen: !indexed && method == "append",
     };
     appends.visit_body(statements);
     appends.insertion
@@ -228,6 +246,52 @@ impl Checker<'_> {
         Some(self.types.dict(key, value))
     }
 
+    /// Supply context for a list defaultdict or comprehension of empty lists from an indexed
+    /// append. Like other storage hints, the normal checker verifies all writes.
+    pub(super) fn inserted_nested_list(
+        &self,
+        name: &str,
+        default_list: bool,
+        later: &[ast::Stmt],
+    ) -> Option<Type> {
+        let insertion = first_insertion(self, name, "append", true, later)?;
+        let scalar = |value: &ast::Expr| {
+            self.graph
+                .session
+                .scalar_type(self.module, value)
+                .or_else(|| {
+                    let item = value.as_name_expr()?;
+                    if let Some(&slot) = self.names.get(item.id.as_str()) {
+                        return Some(self.locals[slot]);
+                    }
+                    let loop_ = insertion.for_loop?;
+                    let source = match loop_.target.as_ref() {
+                        ast::Expr::Name(target) if target.id == item.id => loop_.iter.as_ref(),
+                        ast::Expr::Tuple(targets) => {
+                            let zip = loop_.iter.as_call_expr()?;
+                            if !self.unshadowed_builtin(&zip.func, "zip") {
+                                return None;
+                            }
+                            let index = targets.elts.iter().position(|t| {
+                                t.as_name_expr().is_some_and(|name| name.id == item.id)
+                            })?;
+                            zip.arguments.args.get(index)?
+                        }
+                        _ => return None,
+                    };
+                    let &slot = self.names.get(source.as_name_expr()?.id.as_str())?;
+                    self.types.element(self.locals[slot])
+                })
+        };
+        let bucket = self.types.list(scalar(insertion.value)?);
+        if default_list {
+            let key = scalar(insertion.index?).filter(|&ty| self.types.hashable_key(ty))?;
+            Some(self.types.default_list_dict(key, bucket))
+        } else {
+            Some(self.types.list(bucket))
+        }
+    }
+
     /// A concrete insertion can determine the layout of a fresh list or set. A set
     /// filled from an exact text iterator can also use its inferred element type.
     pub(super) fn inserted_element(
@@ -236,7 +300,31 @@ impl Checker<'_> {
         set: bool,
         later: &[ast::Stmt],
     ) -> Option<Type> {
-        let insertion = first_insertion(self, name, if set { "add" } else { "append" }, later)?;
+        // A fresh list replaced by the result of a text read has no append
+        // sites. The subsequent checked assignment still validates the layout.
+        if !set
+            && let Some(ast::Stmt::With(block)) = later.first()
+            && let Some(ast::Stmt::Assign(store)) = block.body.first()
+            && matches!(&store.targets[..], [ast::Expr::Name(n)] if n.id == name)
+            && let Some(call) = store.value.as_call_expr()
+            && let Some(attr) = call.func.as_attribute_expr()
+            && attr.attr.as_str() == "readlines"
+            && let Some(stream) = attr.value.as_name_expr()
+            && block.items.iter().any(|item| {
+                item.optional_vars
+                    .as_deref()
+                    .and_then(ast::Expr::as_name_expr)
+                    .is_some_and(|v| v.id == stream.id)
+                    && item
+                        .context_expr
+                        .as_call_expr()
+                        .is_some_and(|ctor| self.unshadowed_builtin(&ctor.func, "open"))
+            })
+        {
+            return Some(Type::Str);
+        }
+        let insertion =
+            first_insertion(self, name, if set { "add" } else { "append" }, false, later)?;
         if let Some(class) = insertion.class {
             return Some(Type::Class(class));
         }

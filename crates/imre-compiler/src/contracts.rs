@@ -210,7 +210,7 @@ impl Builtin {
                     | TextOperation::UrlQuotePlus
                     | TextOperation::UrlUnquote
                     | TextOperation::UrlJoin
-                    | TextOperation::ParseQsl
+                    | TextOperation::ParseQuery
                     | TextOperation::UrlSplit
                     | TextOperation::UrlProperty(_)
                     | TextOperation::UrlGetUrl
@@ -275,6 +275,8 @@ impl Builtin {
                     | PathOperation::WriteUnion { .. }
                     | PathOperation::WriteTypeError
                     | PathOperation::WriteBytes
+                    | PathOperation::Makedirs
+                    | PathOperation::DiskUsage
                     | PathOperation::Stat { .. }
                     | PathOperation::CheckStatPath
                     | PathOperation::Mkdir
@@ -487,6 +489,7 @@ impl Builtin {
             | Self::DecodeLatin1
             | Self::FloatDivmod
             | Self::BytesHex
+            | Self::BytesInterpolate
             | Self::UrlsafeB64encode
             | Self::Base64Translate
             | Self::BinasciiAsciiInput
@@ -544,6 +547,9 @@ impl Builtin {
             | Self::RecordCopy
             | Self::JsonDecode(_)
             | Self::CsvReader { .. }
+            | Self::CsvWriter { .. }
+            | Self::CsvWriteRow
+            | Self::CsvWriteRows
             | Self::FormatCursor { .. }
             | Self::CsvNext { .. }
             | Self::JsonEncode(_)
@@ -579,6 +585,7 @@ impl Builtin {
             | Self::Slice
             | Self::StringFormat(_)
             | Self::RegexCollect { .. }
+            | Self::RegexFullMatch
             | Self::RegexSub(_)
             | Self::UnittestCompilePattern
             | Self::RegexSearch(_)
@@ -675,6 +682,7 @@ impl Builtin {
             | Self::LiteralStringView
             | Self::RStrip
             | Self::RegexCompile { .. }
+            | Self::RegexEscape
             | Self::RegexFlags
             | Self::RegexSpelling
             | Self::Split
@@ -756,6 +764,8 @@ impl Builtin {
             | Self::DictGatherStrInt
             | Self::FileReadline
             | Self::GzipOpen
+            | Self::GzipBytes { .. }
+            | Self::BinaryStruct { .. }
             | Self::BytesIo
             | Self::StringIo(_)
             | Self::WeakProxyNew
@@ -896,6 +906,7 @@ impl Builtin {
             | Self::SplitLinesIter
             | Self::StringIter
             | Self::StringReverseIter
+            | Self::RegexPurge
             | Self::TextClosed => Contract::new(false, Unknown),
             Self::CounterMath { .. }
             | Self::CounterMostCommon
@@ -1562,6 +1573,7 @@ pub(crate) fn runtime_call_may_raise(name: &str) -> bool {
                 | "imre_optional_str_concat"
                 | "imre_str_concat"
                 | "imre_bytes_concat"
+                | "imre_bytes_interpolate"
                 | "imre_bytes_repeat"
                 | "imre_counter_update"
                 | "imre_dict_update"
@@ -1631,6 +1643,9 @@ pub(crate) fn runtime_call_may_raise(name: &str) -> bool {
                 | "imre_binary_read_size"
                 | "imre_binary_readline"
                 | "imre_gzip_open"
+                | "imre_struct_pack"
+                | "imre_struct_unpack"
+                | "imre_csv_write_row"
                 | "imre_binary_write"
                 | "imre_print_bool"
                 | "imre_print_none"

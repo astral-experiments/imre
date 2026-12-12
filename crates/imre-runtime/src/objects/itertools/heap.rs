@@ -102,8 +102,19 @@ pub unsafe extern "C" fn imre_heap_mutate(
     // SAFETY: incoming and stored words have the checked representation.
     // Swaps preserve ownership and the result transfers the removed owner.
     let result = unsafe {
+        // An ordinary list write can bypass heapify. Detect an unordered
+        // comparison on the sift path without rescanning the entire heap.
+        let invalid = std::cell::Cell::new(false);
         let less = |a, b| {
-            let order = compare(kind, a, b);
+            let order = if kind == 6 {
+                let Some(order) = values::tuple_order(a as *const usize, b as *const usize) else {
+                    invalid.set(true);
+                    return false;
+                };
+                order
+            } else {
+                compare(kind, a, b)
+            };
             if max == 0 {
                 order.is_lt()
             } else {
@@ -124,6 +135,18 @@ pub unsafe extern "C" fn imre_heap_mutate(
             object(list.cast()).0.with_mut(|storage| {
                 let words = storage.sequence_mut()?;
                 words.check_kind(kind);
+                if kind == 6 {
+                    if op == Heap::Heapify {
+                        values::check_priorities(&words.values)?;
+                    } else {
+                        if let Some(root) = words.values.first() {
+                            values::check_priorities(std::slice::from_ref(root))?;
+                        }
+                        if op != Heap::Pop {
+                            values::check_priorities(&[item])?;
+                        }
+                    }
+                }
                 let out = mutate(
                     &mut words.values,
                     op,
@@ -131,6 +154,12 @@ pub unsafe extern "C" fn imre_heap_mutate(
                     |a, b| less(*a, *b),
                 )?;
                 words.update_header();
+                if invalid.get() {
+                    if let Some(word) = out {
+                        WordKind::new(kind).release(word);
+                    }
+                    return Err(values::nan_priority());
+                }
                 Ok(out.unwrap_or(0))
             })
         }

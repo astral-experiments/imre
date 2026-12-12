@@ -13,6 +13,7 @@ mod args;
 mod asyncio;
 pub(crate) mod base32;
 mod base85;
+mod binary_struct;
 mod binascii;
 mod boxed_values;
 pub(crate) mod builtin_module_names;
@@ -194,6 +195,7 @@ enum Storage {
     ModuleNamespace(Rc<errno::Registry>),
     ModuleMember(errno::Member),
     CsvReader(Box<csv::Reader>),
+    CsvWriter(Box<csv::Writer>),
     CodecInfo(codecs::Codec),
     CodecWriterClass(codecs::writer::WriterClass),
     CodecWriter(allocator_api2::boxed::Box<codecs::writer::Writer>),
@@ -966,10 +968,67 @@ pub unsafe extern "C" fn imre_int_str_part_into(
     // SAFETY: the input is rooted. The returned owner keeps the string alive
     // while the caller uses the descriptor.
     let owner = unsafe { super::imre_int_str(value) };
+    // SAFETY: the descriptor is writable. Transfer ownership or the error sentinel.
+    unsafe { owned_part(owner, part) }
+}
+
+/// Contribute a signed, zero-padded hexadecimal field to the string builder.
+/// Small integers use the same scratch span as decimal fields.
+///
+/// # Safety
+/// The integer, 40-byte buffer and descriptor obey imre_int_str_part_into's
+/// contract. The compiler bounds width to 40 and upper is zero or one.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn imre_int_hex_part_into(
+    value: usize,
+    width: u32,
+    upper: u32,
+    buffer: *mut u8,
+    part: *mut StringPart,
+) -> *const Str {
+    // SAFETY: the compiler roots the integer until the call returns.
+    if let Some(n) = unsafe { Int::borrow(value) }.as_small() {
+        let alphabet = if upper == 0 {
+            b"0123456789abcdef"
+        } else {
+            b"0123456789ABCDEF"
+        };
+        let mut bits = n.unsigned_abs();
+        let sign = usize::from(n < 0);
+        let digits = ((u64::BITS - bits.leading_zeros()).max(1) as usize).div_ceil(4);
+        let length = (digits + sign).max(width as usize);
+        // SAFETY: at most 16 digits plus sign, padded to at most 40 bytes.
+        // Each byte of the published span is initialized exactly once.
+        unsafe {
+            for i in (sign..length).rev() {
+                buffer.add(i).write(alphabet[(bits & 15) as usize]);
+                bits >>= 4;
+            }
+            if sign != 0 {
+                buffer.write(b'-');
+            }
+            part.write(StringPart {
+                data: buffer,
+                length,
+            });
+        }
+        return std::ptr::null();
+    }
+    let mut spec = Str::from("0");
+    spec.push_str(itoa::Buffer::new().format(width));
+    spec.push(if upper == 0 { 'x' } else { 'X' });
+    // SAFETY: the integer is rooted, the spec lives through the conversion
+    // and the caller's writable descriptor receives the returned owner.
+    unsafe { owned_part(scalar_format::imre_format_scalar(2, value, &spec), part) }
+}
+
+/// # Safety
+/// part is writable and owner is a transferred string or a pending error.
+unsafe fn owned_part(owner: *const Str, part: *mut StringPart) -> *const Str {
     if owner.is_null() {
         return std::ptr::without_provenance(1);
     }
-    // SAFETY: the descriptor is writable and disjoint from the integer.
+    // SAFETY: the caller provides a writable descriptor.
     unsafe {
         part.write(StringPart {
             data: owner.cast(),

@@ -62,10 +62,15 @@ fn repeated_join(parts: &Expr) -> Option<Expr> {
     None
 }
 
-#[derive(Clone, Copy)]
-struct SortCallback {
-    slot: usize,
-    declaration: Option<TypeDeclaration>,
+enum SortCallback {
+    Value {
+        slot: usize,
+        declaration: Option<TypeDeclaration>,
+    },
+    Immediate {
+        item: usize,
+        key: Expr,
+    },
 }
 
 fn replace_arguments(call: &ast::ExprCall) -> Option<(&ast::Expr, &ast::Expr, Option<&ast::Expr>)> {
@@ -131,39 +136,6 @@ fn local_key_union(expr: &Expr, dictionaries: &mut Vec<Expr>) -> bool {
         }
         _ => false,
     }
-}
-
-/// Rewrite only automatic, unadorned fields; the existing keyword formatter
-/// will unescape literal braces and render the selected scalar values.
-fn positional_template(mut rest: &str, arguments: usize) -> Option<String> {
-    let mut template = String::new();
-    let mut used = 0;
-    let mut literal_chars = 0;
-    while let Some(at) = rest.find(['{', '}']) {
-        let (literal, field) = rest.split_at(at);
-        template.push_str(literal);
-        literal_chars += literal.chars().count();
-        let (pair, tail) = field.split_at_checked(2)?;
-        match pair {
-            "{{" | "}}" => {
-                template.push_str(pair);
-                literal_chars += 1;
-            }
-            "{}" if used < arguments => {
-                template.push_str(&format!("{{arg{used}}}"));
-                used += 1;
-            }
-            _ => return None,
-        }
-        rest = tail;
-    }
-    // CPython can retain the template or a field owner and interns short results.
-    // A field plus two literal characters always produces a fresh result.
-    if used == 0 || literal_chars + rest.chars().count() < 2 {
-        return None;
-    }
-    template.push_str(rest);
-    Some(template)
 }
 
 impl Checker<'_> {
@@ -379,11 +351,9 @@ impl Checker<'_> {
             self.sortable_key(pulled, call)
                 .inspect_err(|_| self.forget_pull_writes(&input))?;
         }
-        let object_key = callback.is_some_and(|SortCallback { slot, .. }| {
-            self.types
-                .signature(self.locals[slot])
-                .is_some_and(|(parameters, _)| parameters.as_slice() == [Type::ObjectValue])
-        });
+        let object_key = matches!(callback, Some(SortCallback::Value { slot, .. })
+            if self.types.signature(self.locals[slot])
+                .is_some_and(|(parameters, _)| parameters.as_slice() == [Type::ObjectValue]));
         let (storage, keys) = if element == Some(Type::ObjectValue)
             && pulled == Type::Str
             && (callback.is_none() || object_key)
@@ -673,7 +643,17 @@ impl Checker<'_> {
         let mut reverse = Expr::boolean(false);
         for keyword in &call.arguments.keywords {
             let value = match keyword.arg.as_ref().unwrap().as_str() {
-                "key" => self.sort_callback(&keyword.value, element)?,
+                "key" => {
+                    if let ast::Expr::Lambda(lambda) = &keyword.value {
+                        let item = self.hidden(element);
+                        clear.push(item);
+                        // Read captured locals on each key call, after exhausting the input.
+                        let key = self.immediate_lambda(lambda, vec![self.local(item)])?;
+                        callback = Some(SortCallback::Immediate { item, key });
+                        continue;
+                    }
+                    self.sort_callback(&keyword.value, element)?
+                }
                 "reverse" => self.expr_expected(&keyword.value, Type::Bool)?,
                 _ => unreachable!("keyword names were checked"),
             };
@@ -691,7 +671,7 @@ impl Checker<'_> {
                 } else {
                     None
                 };
-                callback = Some(SortCallback { slot, declaration });
+                callback = Some(SortCallback::Value { slot, declaration });
             }
             body.push(Statement::Assign(slot, value));
         }
@@ -709,7 +689,7 @@ impl Checker<'_> {
         clear: &mut Vec<usize>,
     ) -> Result<(), String> {
         let element = self.types.element(self.locals[result]).unwrap();
-        if let Some(SortCallback { slot, .. }) = callback
+        if let Some(SortCallback::Value { slot, .. }) = callback
             && let Type::CmpKey(frame, _) = self.locals[slot]
         {
             body.push(Statement::Expr(self.sort_cmp_key(
@@ -722,18 +702,12 @@ impl Checker<'_> {
             )?));
             return Ok(());
         }
-        let (source, mut operands) = if let Some(SortCallback {
-            slot: callback,
-            declaration,
-        }) = callback
-        {
-            let (parameters, key) = self.types.signature(self.locals[callback]).unwrap();
-            let [parameter] = parameters.as_slice() else {
-                return Err(error(
-                    self.source,
-                    call,
-                    "sorted key requires one positional parameter",
-                ));
+        let (source, mut operands) = if let Some(callback) = callback {
+            let key = match &callback {
+                SortCallback::Value { slot, .. } => {
+                    self.types.signature(self.locals[*slot]).unwrap().1
+                }
+                SortCallback::Immediate { key, .. } => key.ty,
             };
             self.sortable_key(key, call)?;
             let key_list = self.types.list(key);
@@ -753,21 +727,40 @@ impl Checker<'_> {
                 },
                 call,
                 |checker, value| {
-                    let key = Expr {
-                        ty: key,
-                        kind: ExprKind::Invoke {
-                            callable: Box::new(checker.local(callback)),
-                            args: ir::CallArgs::positional(vec![
-                                checker.coerce(value, *parameter, call).map_err(|error| {
-                                    error.expected_from(declaration, call.range())
-                                })?,
-                            ]),
-                        },
+                    let mut steps = Vec::new();
+                    let key = match &callback {
+                        SortCallback::Immediate { item, key } => {
+                            steps.push(Statement::Assign(*item, value));
+                            key.clone()
+                        }
+                        SortCallback::Value { slot, declaration } => {
+                            let (parameters, _) =
+                                checker.types.signature(checker.locals[*slot]).unwrap();
+                            let [parameter] = parameters.as_slice() else {
+                                return Err(error(
+                                    checker.source,
+                                    call,
+                                    "sorted key requires one positional parameter",
+                                ));
+                            };
+                            Expr {
+                                ty: key,
+                                kind: ExprKind::Invoke {
+                                    callable: Box::new(checker.local(*slot)),
+                                    args: ir::CallArgs::positional(vec![
+                                        checker.coerce(value, *parameter, call).map_err(
+                                            |error| error.expected_from(*declaration, call.range()),
+                                        )?,
+                                    ]),
+                                },
+                            }
+                        }
                     };
-                    Ok(vec![Statement::Expr(Expr {
+                    steps.push(Statement::Expr(Expr {
                         ty: Type::None,
                         kind: ExprKind::Builtin(Builtin::Append, vec![checker.local(keys), key]),
-                    })])
+                    }));
+                    Ok(steps)
                 },
             )?);
             (
@@ -860,9 +853,7 @@ impl Checker<'_> {
 
     /// Learn the callback input from the already checked iterable.
     fn sort_callback(&mut self, expression: &ast::Expr, input: Type) -> Result<Expr, String> {
-        let value = if let ast::Expr::Lambda(lambda) = expression {
-            self.lambda_value(lambda, Some(vec![input]), None)?
-        } else if let Some(Binding::Definition(definition)) = self.resolve(expression)
+        let value = if let Some(Binding::Definition(definition)) = self.resolve(expression)
             && let Some(signature) = self.functions.get(&definition).cloned()
         {
             if signature.params.len() == 1
@@ -898,7 +889,7 @@ impl Checker<'_> {
             Err(error(
                 self.source,
                 node,
-                "sorted keys require int, bool, str, bytes, or fixed tuples of ordered scalar fields",
+                "sorted keys require int, bool, str, bytes, or fixed tuples of ordered scalar fields. Float fields are supported only in flat tuples",
             ))
         }
     }
@@ -1030,39 +1021,22 @@ impl Checker<'_> {
     /// arguments. Integer conversion stays in the runtime formatter.
     pub(super) fn string_format_call(
         &mut self,
-        mut receiver: Expr,
+        receiver: Expr,
         call: &ast::ExprCall,
         method: &ast::ExprAttribute,
     ) -> Result<Expr, String> {
-        let mut fields = Vec::with_capacity(call.arguments.len());
         calls::reject_unpacking(call, self.source)?;
         if !call.arguments.args.is_empty() {
-            let template = match &*method.value {
-                ast::Expr::StringLiteral(s) if call.arguments.keywords.is_empty() => {
-                    positional_template(s.value.to_str(), call.arguments.args.len())
-                }
-                _ => None,
-            };
-            let Some(template) = template else {
+            let ast::Expr::StringLiteral(template) = &*method.value else {
                 return Err(error(
                     self.source,
                     call,
-                    "str.format requires named arguments",
+                    "positional str.format requires a literal template",
                 ));
             };
-            receiver = unpacking::string(&template);
-            for arg in &call.arguments.args {
-                let value = self.expr(arg)?;
-                if !matches!(value.ty, Type::Int | Type::Str | Type::StrLiteral(_)) {
-                    return Err(error(
-                        self.source,
-                        arg,
-                        "positional str.format requires exact str or int",
-                    ));
-                }
-                fields.push(value);
-            }
+            return self.positional_format(call, template.value.to_str());
         }
+        let mut fields = Vec::with_capacity(call.arguments.len());
         for keyword in &call.arguments.keywords {
             let value = self.expr(&keyword.value)?;
             match value.ty {
@@ -1080,14 +1054,11 @@ impl Checker<'_> {
         let fields = std::iter::once(receiver)
             .chain(fields.into_iter().map(Self::string_value))
             .collect();
-        let layout = (0..call.arguments.args.len())
-            .map(|index| format!("arg{index}"))
-            .chain(
-                call.arguments
-                    .keywords
-                    .iter()
-                    .map(|kw| kw.arg.as_ref().expect("checked keyword").to_string()),
-            )
+        let layout = call
+            .arguments
+            .keywords
+            .iter()
+            .map(|kw| kw.arg.as_ref().expect("checked keyword").to_string())
             .collect();
         Ok(Expr {
             ty: Type::Str,

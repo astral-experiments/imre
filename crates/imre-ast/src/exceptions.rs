@@ -135,6 +135,7 @@ exception_kinds! {
         HError = 72 => "socket.herror",
         ZstdError = 98 => "ZstdError",
         StatisticsError = 99 => "StatisticsError",
+        StructError = 100 => "error",
         LzmaError = 94 => "LZMAError",
         IllegalMonthError = 96 => "IllegalMonthError",
         IllegalWeekdayError = 97 => "IllegalWeekdayError",

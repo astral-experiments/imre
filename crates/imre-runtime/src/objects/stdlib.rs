@@ -548,6 +548,17 @@ pub unsafe extern "C" fn imre_sort_by_keys(
         };
         return super::exceptions::finish(result, ());
     }
+    if key_kind == 6 {
+        // SAFETY: the checked key list roots every tuple with this exact layout.
+        let checked = unsafe {
+            object(keys.cast())
+                .0
+                .with(|storage| super::values::check_priorities(&storage.sequence()?.values))
+        };
+        if let Err(error) = checked {
+            return error.raise();
+        }
+    }
     let mut order = if key_kind == WordKind::OBJECT.raw() {
         // SAFETY: the list roots every JSON view. Only the permutation escapes.
         let order = unsafe {

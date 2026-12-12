@@ -370,6 +370,7 @@ impl Exception {
             Kind::TomlDecodeError => "tomllib.TOMLDecodeError",
             Kind::JsonDecodeError => "json.decoder.JSONDecodeError",
             Kind::StatisticsError => "statistics.StatisticsError",
+            Kind::StructError => "struct.error",
             Kind::CancelledError => "asyncio.exceptions.CancelledError",
             Kind::BadZipFile => "zipfile.BadZipFile",
             Kind::IllegalMonthError => "calendar.IllegalMonthError",
