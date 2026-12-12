@@ -118,43 +118,6 @@ pub(super) enum ReverseSequence {
     Deque,
 }
 
-/// Select the scalar operation for a source-resolved math export.
-pub(super) fn unary_math_operation(member: &'static str) -> Option<Builtin> {
-    Some(match member {
-        "fabs" => Builtin::Abs,
-        "sqrt" => Builtin::FloatUnary("imre_float_sqrt"),
-        "sin" => Builtin::FloatUnary("imre_float_sin"),
-        "cos" => Builtin::FloatUnary("imre_float_cos"),
-        "cbrt" | "erf" => Builtin::FloatUnary(member),
-        "exp2" => Builtin::FloatUnary("imre_float_exp2"),
-        "expm1" => Builtin::FloatUnary("imre_float_expm1"),
-        "gamma" => Builtin::FloatUnary("imre_float_gamma"),
-        "lgamma" => Builtin::FloatUnary("imre_float_lgamma"),
-        "log1p" => Builtin::FloatUnary("imre_float_log1p"),
-        _ => return None,
-    })
-}
-
-/// Lower a unary math operation when the argument has a native numeric representation.
-pub(super) fn unary_float_builtin(builtin: Builtin, value: Expr) -> Option<Expr> {
-    let (builtin, conversion, ty) = match (builtin, value.ty) {
-        // A Python int can have a finite logarithm even when float(int) overflows.
-        (Builtin::FloatUnary("imre_float_log10"), Type::Int | Type::Bool) => {
-            (Builtin::IntLog10, Builtin::Int(None), Type::Int)
-        }
-        (op, Type::Float | Type::Int | Type::Bool) => (op, Builtin::Float(None), Type::Float),
-        _ => return None,
-    };
-    let number = Expr {
-        ty,
-        kind: ExprKind::Builtin(conversion, vec![value]),
-    };
-    Some(Expr {
-        ty: Type::Float,
-        kind: ExprKind::Builtin(builtin, vec![number]),
-    })
-}
-
 /// All leaves must be plain local reads so no later operand can change the
 /// keys captured by an earlier union. Bound the number of membership probes.
 fn local_key_union(expr: &Expr, dictionaries: &mut Vec<Expr>) -> bool {

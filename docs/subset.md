@@ -109,7 +109,56 @@ A local function annotated with `-> tuple` must return one inferred fixed tuple 
 
 `sum(source[, start])`, including `start=`, consumes exact integers and defaults to zero. Its source can be any supported concrete iterable whose yielded values are integers, including fixed tuples such as `divmod(...)`. A fixed tuple or immediate generator may also contain only booleans. Mixing integers and booleans in a fixed tuple requires explicit conversion. For example, `sum(file.passes for file in files)` counts the true values. The generator acquires its outer iterator before `start` runs, then evaluates each projection once. The start and the result are exact, arbitrary-precision integers, including for an empty generator.
 
-`math.prod(source, *, start=1)` consumes an integer iterable in order and multiplies using arbitrary-precision integers. An empty iterable returns the integer start unchanged. A zero factor does not stop iteration or mask an exception from a later element.
+Scalar `math` calls accept concrete numbers. Use `int` or `bool` for integer-only operands.
+`gcd` and `lcm` take any number of positional operands. `isqrt`, integer
+rounding and integer logarithms handle arbitrary-precision inputs. `log`
+accepts a positional base. `frexp` and `modf` return native tuples.
+`isclose` accepts named tolerances and `nextafter` accepts `steps=`.
+Transcendental results depend on the platform math library and may differ
+from CPython in the last bits. These operations require a statically resolved
+function. Unpacking arguments and user-defined numeric conversions are outside
+this subset.
+
+`math.fsum` reduces a native numeric iterable incrementally and retains rounding
+residuals. Intermediate overflow and conflicting infinities raise Python
+exceptions. `math.dist` accepts two numeric lists or tuples and checks their
+dimensions before converting their coordinates. `math.hypot` accepts positional
+numbers or a single unpacked numeric list or tuple.
+
+`math.prod(source, *, start=1)` multiplies integers and floats in order and
+preserves the start's type on empty input. An integer product stays exact until
+the first floating-point factor. For a variable-length float iterable, use
+`start=1.0` when the result must always be a float. A zero factor still
+consumes later items and propagates their exceptions.
+
+Direct `statistics` calls accept a homogeneous integer or float list, or
+a homogeneous tuple literal. This includes `mean`, `fmean`, `geometric_mean`,
+`harmonic_mean`, `median`, `median_low`, `median_high`, `median_grouped`,
+`variance`, `pvariance`, `stdev`, `pstdev`, `mode` and `multimode`.
+Modes also accept string elements. `covariance` and linear `correlation`
+require matching input types. `median_grouped` accepts a float interval.
+`quantiles` accepts an integer `n` and a literal `"exclusive"` or
+`"inclusive"` method. Use float data or an integer literal sequence
+with at least two elements, because a singleton retains its element type.
+
+Integer `mean`, `median`, `variance` and `pvariance`, as well as
+`harmonic_mean`, can return either an integer or a float. The native
+`object` representation preserves the actual scalar for printing and
+equality tests. Use `fmean` when subsequent arithmetic needs a float.
+Medians, quantiles and modes raise `StatisticsError` if the data include
+a NaN, whose ordering and identity are ambiguous. Weights,
+precomputed centers, generators and mixed numeric lists are unsupported.
+
+`heapq` supports all five in-place operations (`heapify`, `heappush`,
+`heappop`, `heapreplace`, `heappushpop`) and their Python 3.14 `_max`
+counterparts on exact lists. Elements may be integers, booleans, strings,
+bytes, floats, or flat tuples of totally ordered fields. For a fresh local
+`queue = []`, a direct `heappush` can establish the element type.
+
+`nsmallest` and `nlargest` use a stable heap of up to `n` candidates.
+`merge` lazily consumes matching lists in order and accepts a boolean
+`reverse`. These operations require a total order, so float elements and
+custom key functions are unsupported.
 
 `map(str, source)` supports scalar values, paths, and records with a checked string conversion. Conversion happens as each item is pulled.
 
@@ -161,9 +210,26 @@ Invalid hunk boundaries raise `unidiff.UnidiffParseError`. These patch objects
 are read-only; mutation, per-line objects, byte inputs, and metadata-only parsing
 are outside this surface.
 
+`itertools.batched(iterable, n, *, strict=False)` creates a native cursor
+over a concrete iterable. A short final tuple is yielded unless strict
+mode raises `ValueError`. `itertools.zip_longest` supports immediate
+consumers and an optional `fillvalue`. Each result column must have a
+native type that represents both its items and the fill value. A source
+that runs out is never advanced again.
+
+`itertools.pairwise`, `compress`, `filterfalse`, `takewhile`, `dropwhile` and
+`starmap` compose directly with loops, comprehensions and reductions. They
+take positional arguments and pull on demand. `starmap` needs fixed tuple
+items and a callback matching the fields. The predicate adapters accept
+`bool` or a typed callback, and `filterfalse` can also take `None`.
+For example, `sum(b - a for a, b in pairwise(samples))` retains the
+previous item without copying the input.
+
 `itertools.groupby(source, key=...)` groups consecutive items with equal keys. In a
 `for key, group` loop, the first statement can iterate over the group with
-`for member in group`, or assign `list(group)` to a separate local. The inner
+`for member in group`, assign `list(group)` to a separate local,
+or use it in a positional argument, as in `print(key, len(list(group)))`.
+Earlier arguments are evaluated before the group is drained. The inner
 loop pulls members on demand. The materialized list can be stored or mutated.
 The grouper name must be fresh and can only be used by that first statement.
 

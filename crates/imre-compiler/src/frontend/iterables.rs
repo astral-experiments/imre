@@ -70,6 +70,13 @@ impl Checker<'_> {
         call: &ast::ExprCall,
         element: Option<Type>,
     ) -> Result<Expr, String> {
+        if self
+            .group_list
+            .as_ref()
+            .is_some_and(|(site, _)| *site == call.range())
+        {
+            return Ok(*self.group_list.take().unwrap().1);
+        }
         self.reject_builtin_keywords(call)?;
         let [source] = call.arguments.args.as_ref() else {
             if call.arguments.args.is_empty() {
@@ -409,6 +416,22 @@ impl Checker<'_> {
         Ok(value)
     }
 
+    /// An immediate reducer can consume the checked fields of a homogeneous
+    /// tuple literal as a private list. Evaluation order stays unchanged.
+    pub(super) fn reduction_operand(&mut self, operand: &ast::Expr) -> Result<Expr, String> {
+        let mut value = self.expr(operand)?;
+        if let ExprKind::Tuple(items) = &mut value.kind {
+            let element = items.first().map_or(Type::Int, |v| v.ty);
+            if matches!(element, Type::Int | Type::Float | Type::Str)
+                && items.iter().all(|v| v.ty == element)
+            {
+                value.ty = self.types.list(element);
+                value.kind = ExprKind::List(std::mem::take(items));
+            }
+        }
+        Ok(value)
+    }
+
     /// Call the shared reducer when the operand storage and successful return type are known.
     pub(super) fn sumprod_call(&mut self, call: &ast::ExprCall) -> Result<Expr, String> {
         let ([left, right], []) = (
@@ -421,19 +444,10 @@ impl Checker<'_> {
                 "checked math.sumprod requires two positional arguments",
             ));
         };
-        let mut operands = [self.expr(left)?, self.expr(right)?];
-        for value in &mut operands {
-            // A literal tuple's fields are already checked in evaluation order. The reducer
-            // consumes these private values immediately, so no tuple identity is observable.
-            if let ExprKind::Tuple(items) = &mut value.kind
-                && let Some(element) = [Type::Int, Type::Float]
-                    .into_iter()
-                    .find(|ty| items.iter().all(|item| item.ty == *ty))
-            {
-                value.ty = self.types.list(element);
-                value.kind = ExprKind::List(std::mem::take(items));
-            }
-        }
+        let mut operands = [
+            self.reduction_operand(left)?,
+            self.reduction_operand(right)?,
+        ];
         let ty = if operands.iter().all(|value| value.ty == Type::ListInt) {
             Type::Int
         } else {
@@ -464,8 +478,8 @@ impl Checker<'_> {
         })
     }
 
-    /// Lowers `math.prod` over exact integers without materializing the source.
-    pub(super) fn integer_product(&mut self, call: &ast::ExprCall) -> Result<Expr, String> {
+    /// Multiply in iteration order, preserving the starting type on empty input.
+    pub(super) fn math_product(&mut self, call: &ast::ExprCall) -> Result<Expr, String> {
         let [source] = call.arguments.args.as_ref() else {
             return Err(error(
                 self.source,
@@ -485,9 +499,26 @@ impl Checker<'_> {
             ));
         }
         let (input, convert) = self.consumer_input(source, None)?;
-        let start = self
-            .integer_fold_start(call)?
-            .unwrap_or_else(|| Expr::integer("1"));
+        let start = match call.arguments.keywords.first() {
+            Some(kw) => self.expr(&kw.value)?,
+            None => Expr::integer("1"),
+        };
+        let floats = !convert
+            && match &input {
+                Iteration::Range(_) => false,
+                Iteration::Prepared(p) => self.locals[p.value] == Type::Float,
+                Iteration::Container { iterable, items } => {
+                    self.types.iteration_element(iterable.ty, *items) == Some(Type::Float)
+                        || self
+                            .types
+                            .fields(iterable.ty)
+                            .is_some_and(|fields| fields.contains(&Type::Float))
+                }
+            };
+        if start.ty == Type::Float || floats {
+            return self.float_product(call, input, start, convert);
+        }
+        self.expect(Type::Int, start.ty, call)?;
         let result = self.hidden(Type::Int);
         self.integer_fold(call, input, start, result, convert, Binary::Multiply)
     }
@@ -575,7 +606,7 @@ impl Checker<'_> {
 
     /// The sealed converter has no user callback or escaping iterator object.
     /// Its input is evaluated now; each conversion stays inside the consumer.
-    fn consumer_input(
+    pub(super) fn consumer_input(
         &mut self,
         expression: &ast::Expr,
         element: Option<Type>,

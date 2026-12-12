@@ -231,6 +231,22 @@ pub(super) unsafe fn compare_int(left: usize, right: usize) -> Ordering {
 }
 
 /// # Safety
+/// Both words are rooted keys of the exact ordered scalar kind.
+pub(super) unsafe fn compare_key(kind: u32, left: usize, right: usize) -> Ordering {
+    // SAFETY: the compiler proves the representation and the caller roots the operands.
+    unsafe {
+        match kind {
+            1 => left.cmp(&right),
+            2 => compare_int(left, right),
+            10 => super::string_enums::compare(left, right),
+            3 => (&*(left as *const Str)).cmp(&*(right as *const Str)),
+            8 => (&*(left as *const Bytes)).cmp(&*(right as *const Bytes)),
+            _ => fail("SystemError", "unsupported sort key representation"),
+        }
+    }
+}
+
+/// # Safety
 /// `keys` is a rooted list with the exact nonnullable scalar element kind.
 /// No mutation or callback overlaps the short immutable storage access.
 unsafe fn key_order(keys: *const (), kind: u32, reverse: bool) -> Option<SmallVec<[usize; 4]>> {
@@ -253,14 +269,7 @@ unsafe fn key_order(keys: *const (), kind: u32, reverse: bool) -> Option<SmallVe
                 return tuple_key_order(&values.values, reverse);
             }
             ordered_indices(values.values.len(), reverse, |left, right| {
-                let (left, right) = (values.values[left], values.values[right]);
-                match kind {
-                    1 => left.cmp(&right),
-                    10 => super::string_enums::compare(left, right),
-                    3 => (&*(left as *const Str)).cmp(&*(right as *const Str)),
-                    8 => (&*(left as *const Bytes)).cmp(&*(right as *const Bytes)),
-                    _ => fail("SystemError", "unsupported sort key representation"),
-                }
+                compare_key(kind, values.values[left], values.values[right])
             })
         })
     }

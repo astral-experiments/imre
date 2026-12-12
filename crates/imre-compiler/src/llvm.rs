@@ -5881,7 +5881,6 @@ impl Emitter<'_, '_> {
             | Builtin::StringReplace
             | Builtin::FloatFormat { .. }
             | Builtin::HexFormat { .. }
-            | Builtin::FloatCopySign
             | Builtin::Abs => self.stdlib_builtin(builtin, &args),
             Builtin::TupleCacheNew => return self.record(returns),
             Builtin::TupleCacheResult => Value {
@@ -7553,6 +7552,65 @@ impl Emitter<'_, '_> {
             Builtin::IntBitCount | Builtin::IntBitLength => {
                 self.integer_bit_query(&args[0].value, matches!(builtin, Builtin::IntBitCount))
             }
+            Builtin::Statistic(op) => {
+                let data = &args[0].value;
+                let item = self.module.types.element(data.ty).unwrap();
+                let kind = representation_kind(item, &self.module.types);
+                let extra = args
+                    .get(1)
+                    .map_or_else(|| "0".to_owned(), |v| self.word(&v.value));
+                let word = self.checked_instruction(format!(
+                    "call i64 @imre_statistic(i32 {}, ptr {}, i32 {kind}, i64 {extra})",
+                    *op as u32, data.operand
+                ));
+                self.decode_word(word, returns)
+            }
+            Builtin::FsumNew => self.call("imre_fsum_new", returns, &[]),
+            Builtin::FsumAdd => {
+                self.void_call("imre_fsum_add", &[&args[0].value, &args[1].value]);
+                none()
+            }
+            Builtin::FsumFinish => self.call("imre_fsum_finish", returns, &[&args[0].value]),
+            Builtin::Fsum | Builtin::Distance => {
+                let point = |arg: &Operand| {
+                    format!(
+                        "ptr {}, i32 {}",
+                        arg.value.operand,
+                        arg.value.ty.word_kind() as u32
+                    )
+                };
+                let a = point(&args[0]);
+                let call = if matches!(builtin, Builtin::Fsum) {
+                    format!("call double @imre_fsum({a})")
+                } else {
+                    let b = args
+                        .get(1)
+                        .map_or_else(|| "ptr null, i32 0".to_owned(), point);
+                    format!("call double @imre_dist({a}, {b})")
+                };
+                Value {
+                    ty: Type::Float,
+                    operand: self.checked_instruction(call),
+                    small_integer: false,
+                }
+            }
+            Builtin::Hypot => {
+                let n = args.len();
+                let coords = self.entry_alloca(format!("[{n} x double]"));
+                for (i, arg) in args.iter().enumerate() {
+                    let x = self.promote_int_to_float(&arg.value);
+                    let ptr = self.instruction(format!(
+                        "getelementptr inbounds double, ptr {coords}, i64 {i}"
+                    ));
+                    self.line(format!("store double {}, ptr {ptr}", x.operand));
+                }
+                Value {
+                    ty: Type::Float,
+                    operand: self
+                        .instruction(format!("call double @imre_hypot(ptr {coords}, i64 {n})")),
+                    small_integer: false,
+                }
+            }
             Builtin::Sumprod if returns == Type::Int => {
                 self.output.local_helper(
                     "imre_tagged_sumprod",
@@ -7599,7 +7657,35 @@ impl Emitter<'_, '_> {
                 }
             }
             Builtin::FloatUnary(symbol) => self.call(symbol, Type::Float, &[&args[0].value]),
-            Builtin::IntLog10 => self.call("imre_int_log10", Type::Float, &[&args[0].value]),
+            Builtin::ScalarMath(op) => {
+                let operands: Vec<_> = args.iter().map(|arg| &arg.value).collect();
+                self.call(op.signature().0, returns, &operands)
+            }
+            Builtin::FrexpMantissa | Builtin::FrexpExponent => {
+                let x = &args[0].value.operand;
+                let pair = self.instruction(format!(
+                    "call {{ double, i32 }} @llvm.frexp.f64.i32(double {x})"
+                ));
+                let index = usize::from(returns == Type::Int);
+                let value =
+                    self.instruction(format!("extractvalue {{ double, i32 }} {pair}, {index}"));
+                if index == 0 {
+                    Value {
+                        ty: returns,
+                        operand: value,
+                        small_integer: false,
+                    }
+                } else {
+                    // For NaN and infinity libm can leave the exponent undefined.
+                    let magnitude =
+                        self.instruction(format!("call double @llvm.fabs.f64(double {x})"));
+                    let finite = self
+                        .instruction(format!("fcmp olt double {magnitude}, 0x7FF0000000000000"));
+                    let exp = self.instruction(format!("select i1 {finite}, i32 {value}, i32 0"));
+                    let wide = self.instruction(format!("sext i32 {exp} to i64"));
+                    self.tag_small(&wide)
+                }
+            }
             Builtin::FloatIsInteger => {
                 let value = &args[0].value.operand;
                 let truncated =
@@ -8026,6 +8112,57 @@ impl Emitter<'_, '_> {
                 )),
                 small_integer: false,
             },
+            Builtin::Heap(ir::Heap::Merge, _) => {
+                let (reverse, sources) = args.split_last().unwrap();
+                let kind = if self.module.types.cursor_element(returns) == Some(Type::Int) {
+                    4
+                } else {
+                    5
+                };
+                let lists = self.entry_alloca(format!("[{} x ptr]", sources.len().max(1)));
+                for (i, arg) in sources.iter().enumerate() {
+                    let slot = self.instruction(format!("getelementptr ptr, ptr {lists}, i64 {i}"));
+                    self.line(format!("store ptr {}, ptr {slot}", arg.value.operand));
+                }
+                let reverse = self.instruction(format!("zext i1 {} to i32", reverse.value.operand));
+                Value {
+                    ty: returns,
+                    operand: self.checked_pointer(format!(
+                        "call ptr @imre_heap_merge(ptr {lists}, i64 {}, i32 {kind}, i32 {reverse})",
+                        sources.len()
+                    )),
+                    small_integer: false,
+                }
+            }
+            Builtin::Heap(ir::Heap::Select, reverse) => {
+                let item = self.module.types.element(returns).unwrap();
+                let kind = representation_kind(item, &self.module.types);
+                Value {
+                    ty: returns,
+                    operand: self.checked_pointer(format!(
+                        "call ptr @imre_heap_select(ptr {}, i32 {kind}, i64 {}, i32 {})",
+                        args[1].value.operand,
+                        args[0].value.operand,
+                        u8::from(*reverse),
+                    )),
+                    small_integer: false,
+                }
+            }
+            Builtin::Heap(op, max) => {
+                let list = &args[0].value;
+                let item = self.module.types.element(list.ty).unwrap();
+                let kind = representation_kind(item, &self.module.types);
+                let word = args
+                    .get(1)
+                    .map_or_else(|| "0".into(), |a| self.word(&a.value));
+                let result = self.checked_instruction(format!(
+                    "call i64 @imre_heap_mutate(ptr {}, i32 {kind}, i64 {word}, i32 {}, i32 {})",
+                    list.operand,
+                    *op as u32,
+                    u8::from(*max)
+                ));
+                self.decode_word(result, returns)
+            }
             Builtin::Combinatorial(op) => {
                 let (parameter, sources) = args.split_last().unwrap();
                 let modes = self.byte_array(
@@ -8065,6 +8202,19 @@ impl Emitter<'_, '_> {
                 Value {
                     ty: returns,
                     operand: self.instruction(format!("call ptr @imre_accumulate_cursor(i32 {mode}, i64 {word}, i32 {kind}, i64 {initial})")),
+                    small_integer: false,
+                }
+            }
+            Builtin::Batched => {
+                let mode = iterable_mode(args[0].value.ty);
+                let source = self.word(&args[0].value);
+                let size = self.word(&args[1].value);
+                let strict = self.instruction(format!("zext i1 {} to i32", args[2].value.operand));
+                Value {
+                    ty: returns,
+                    operand: self.checked_pointer(format!(
+                        "call ptr @imre_batched(i32 {mode}, i64 {source}, i64 {size}, i32 {strict})"
+                    )),
                     small_integer: false,
                 }
             }
@@ -10840,10 +10990,44 @@ declare i64 @imre_int_bit_length(i64)
 declare i64 @imre_int_hash(i64)
 declare double @imre_int_float(i64)
 declare i64 @imre_sumprod_int_lists(ptr, ptr)
+declare double @imre_hypot(ptr, i64)
+declare double @imre_dist(ptr, i32, ptr, i32)
+declare double @imre_fsum(ptr, i32)
+declare ptr @imre_fsum_new()
+declare void @imre_fsum_add(ptr, double)
+declare double @imre_fsum_finish(ptr)
+declare i64 @imre_statistic(i32, ptr, i32, i64)
 declare double @imre_sumprod_float_lists(ptr, ptr)
 declare ptr @imre_sumprod_number_lists(ptr, ptr)
 declare double @imre_float_fmod(double, double)
 declare double @imre_float_acos(double)
+declare double @imre_float_acosh(double)
+declare double @imre_float_atanh(double)
+declare double @imre_float_cosh(double)
+declare double @imre_float_exp(double)
+declare double @imre_float_fraction(double)
+declare double @imre_float_log(double)
+declare double @imre_float_sinh(double)
+declare double @imre_float_tan(double)
+declare double @imre_float_ulp(double)
+declare double @imre_int_log(i64)
+declare double @imre_int_log2(i64)
+declare double @asinh(double)
+declare double @tanh(double)
+declare double @atan2(double, double)
+declare double @nextafter(double, double)
+declare i64 @imre_math_gcd(i64, i64)
+declare i64 @imre_math_lcm(i64, i64)
+declare i64 @imre_math_isqrt(i64)
+declare double @imre_math_fma(double, double, double)
+declare i1 @imre_math_isclose(double, double, double, double)
+declare double @imre_math_ldexp(double, i64)
+declare double @imre_math_next_steps(double, double, i64)
+declare double @imre_math_pow(double, double)
+declare double @imre_math_remainder(double, double)
+declare double @llvm.floor.f64(double)
+declare double @llvm.ceil.f64(double)
+declare { double, i32 } @llvm.frexp.f64.i32(double)
 declare double @imre_float_asin(double)
 declare double @imre_float_sqrt(double)
 declare double @imre_float_sin(double)
@@ -11421,6 +11605,9 @@ declare void @imre_list_extend_unhinted(ptr, i32)
 declare ptr @imre_sort_detach(ptr, i32)
 declare void @imre_sort_restore(ptr, i32, ptr, i32)
 declare void @imre_sort_by_keys(ptr, i32, ptr, i32, i32)
+declare i64 @imre_heap_mutate(ptr, i32, i64, i32, i32)
+declare ptr @imre_heap_select(ptr, i32, i64, i32)
+declare ptr @imre_heap_merge(ptr, i64, i32, i32)
 declare void @imre_sort_keys_by_comparator(ptr, i32, ptr, i32, ptr, ptr, i32, i32, i32)
 declare ptr @imre_str_join(ptr, ptr)
 declare ptr @imre_join_buffer_new(ptr)
@@ -11729,6 +11916,7 @@ declare ptr @imre_tuple_buffer_new()
 declare i32 @imre_tuple_buffer_push(ptr, i32, i64)
 declare ptr @imre_tuple_buffer_finish(ptr)
 declare ptr @imre_cycle(i32, i64)
+declare ptr @imre_batched(i32, i64, i64, i32)
 declare ptr @imre_accumulate_cursor(i32, i64, i32, i64)
 declare ptr @imre_iterable_tuple(i32, i64)
 declare ptr @imre_combinatorial(i32, i64, ptr, ptr, i64)

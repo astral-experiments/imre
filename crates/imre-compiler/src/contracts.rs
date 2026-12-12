@@ -462,6 +462,9 @@ impl Builtin {
                     .is_none_or(|arg| !matches!(arg.ty, Type::Int | Type::Bool)),
                 PreservesLists,
             ),
+            Self::ScalarMath(op) => {
+                Contract::new(runtime_call_may_raise(op.signature().0), PreservesLists)
+            }
             Self::FloatUnary(symbol) => {
                 Contract::new(runtime_call_may_raise(symbol), PreservesLists)
             }
@@ -590,13 +593,19 @@ impl Builtin {
             | Self::StringIntList(_)
             | Self::ListAccumulate
             | Self::Sumprod
+            | Self::Fsum
+            | Self::FsumNew
+            | Self::FsumAdd
+            | Self::FsumFinish
+            | Self::Hypot
+            | Self::Distance
+            | Self::Statistic(_)
             | Self::MathComb
             | Self::MathPerm
             | Self::MathFactorial
             | Self::EnumLookup(_)
             | Self::TomlDecode(_)
             | Self::FloatFmod
-            | Self::IntLog10
             | Self::FloatFormat { .. } => Contract::new(true, PreservesLists),
             Self::Abs
             | Self::DefaultFactoryEnabled
@@ -637,10 +646,11 @@ impl Builtin {
             | Self::IntHash
             | Self::IntFromBytes
             | Self::FloatIsInteger
+            | Self::FrexpMantissa
+            | Self::FrexpExponent
             | Self::FloatDegrees
             | Self::FloatRadians
             | Self::IntSignAsFloat
-            | Self::FloatCopySign
             | Self::IsInstance(_)
             | Self::IsBuiltinSubclass
             | Self::TryDigitSums(_)
@@ -836,6 +846,10 @@ impl Builtin {
             | Self::TextReadlines
             | Self::TextWrite
             | Self::TomlKeys => Contract::new(true, Unknown),
+            Self::Heap(crate::ir::Heap::Select | crate::ir::Heap::Merge, _) => {
+                Contract::new(true, PreservesLists)
+            }
+            Self::Heap(..) => Contract::new(true, Unknown),
             Self::Repeat
             | Self::CursorLengthHint
             | Self::Progression { .. }
@@ -846,6 +860,7 @@ impl Builtin {
             | Self::TupleBufferFinish
             | Self::TupleIndex
             | Self::Combinatorial(_)
+            | Self::Batched
             | Self::Islice
             | Self::Cycle
             | Self::AccumulateCursor => Contract::new(true, PreservesLists),
@@ -1033,6 +1048,21 @@ impl Builtin {
                 signature(&[Type::ListInt], Type::Int)
                     || signature(&[Type::ListInt, Type::Int], Type::Int)
             }
+            Self::Statistic(op) => {
+                crate::frontend::statistics::result(*op, types, args) == Some(result)
+            }
+            Self::Fsum | Self::Distance => {
+                result == Type::Float
+                    && (args.len() == 1 || matches!(self, Self::Distance) && args.len() == 2)
+                    && args.iter().all(|a| types.numeric_sequence(a.ty))
+            }
+            Self::FsumNew => signature(&[], Type::PlainObject),
+            Self::FsumAdd => signature(&[Type::PlainObject, Type::Float], Type::None),
+            Self::FsumFinish => signature(&[Type::PlainObject], Type::Float),
+            Self::Hypot => {
+                result == Type::Float
+                    && args.iter().all(|a| matches!(a.ty, Type::Float | Type::Int))
+            }
             Self::Sumprod => {
                 matches!(args, [left, right] if left.ty == right.ty && match types.element(left.ty) {
                     Some(Type::Int) => result == Type::Int,
@@ -1050,6 +1080,12 @@ impl Builtin {
                 signature(&[Type::Int], Type::Int)
             }
             Self::FloatIsInteger => signature(&[Type::Float], Type::Bool),
+            Self::FrexpMantissa => signature(&[Type::Float], Type::Float),
+            Self::FrexpExponent => signature(&[Type::Float], Type::Int),
+            Self::ScalarMath(op) => {
+                let (_, inputs, output) = op.signature();
+                signature(inputs, output)
+            }
             Self::FloatFmod => {
                 result == Type::Float
                     && args.len() == 2
@@ -1060,7 +1096,7 @@ impl Builtin {
             Self::FloatDegrees | Self::FloatRadians | Self::FloatUnary(_) => {
                 signature(&[Type::Float], Type::Float)
             }
-            Self::IntSignAsFloat | Self::IntLog10 => signature(&[Type::Int], Type::Float),
+            Self::IntSignAsFloat => signature(&[Type::Int], Type::Float),
             Self::PairTable(op) => {
                 use crate::ir::PairTableOp::*;
                 let table = if matches!(op, New) {
@@ -1685,7 +1721,26 @@ pub(crate) fn runtime_call_may_raise(name: &str) -> bool {
                 | "imre_sumprod_int_lists"
                 | "imre_sumprod_float_lists"
                 | "imre_sumprod_number_lists"
+                | "imre_fsum_new"
+                | "imre_fsum_add"
+                | "imre_fsum_finish"
                 | "imre_float_acos"
+                | "imre_float_acosh"
+                | "imre_float_atanh"
+                | "imre_float_cosh"
+                | "imre_float_exp"
+                | "imre_float_log"
+                | "imre_float_sinh"
+                | "imre_float_tan"
+                | "imre_int_log"
+                | "imre_int_log2"
+                | "imre_math_fma"
+                | "imre_math_isclose"
+                | "imre_math_isqrt"
+                | "imre_math_ldexp"
+                | "imre_math_next_steps"
+                | "imre_math_pow"
+                | "imre_math_remainder"
                 | "imre_float_fmod"
                 | "imre_float_asin"
                 | "imre_float_sqrt"

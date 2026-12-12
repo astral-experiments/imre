@@ -1281,6 +1281,8 @@ pub(crate) enum RandomOperation {
     ChoiceRange { secure: bool },
 }
 
+pub(crate) use imre_ast::Heap;
+
 /// Selects an ordering over the pooled inputs of an itertools iterator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -1380,6 +1382,49 @@ pub(crate) enum SortKeys {
     ObjectText,
 }
 
+/// Non-unary or mixed-representation scalar math calls.
+#[derive(Clone, Copy)]
+pub(crate) enum ScalarMath {
+    Atan2,
+    CopySign,
+    Fma,
+    Gcd,
+    IntLog,
+    IntLog2,
+    IntLog10,
+    IsClose,
+    Isqrt,
+    Lcm,
+    Ldexp,
+    NextAfter,
+    NextSteps,
+    Pow,
+    Remainder,
+}
+
+impl ScalarMath {
+    pub(crate) fn signature(self) -> (&'static str, &'static [Type], Type) {
+        use Type::{Bool, Float, Int};
+        match self {
+            Self::Atan2 => ("atan2", &[Float, Float], Float),
+            Self::CopySign => ("llvm.copysign.f64", &[Float, Float], Float),
+            Self::Fma => ("imre_math_fma", &[Float, Float, Float], Float),
+            Self::Gcd => ("imre_math_gcd", &[Int, Int], Int),
+            Self::IntLog => ("imre_int_log", &[Int], Float),
+            Self::IntLog2 => ("imre_int_log2", &[Int], Float),
+            Self::IntLog10 => ("imre_int_log10", &[Int], Float),
+            Self::IsClose => ("imre_math_isclose", &[Float, Float, Float, Float], Bool),
+            Self::Isqrt => ("imre_math_isqrt", &[Int], Int),
+            Self::Lcm => ("imre_math_lcm", &[Int, Int], Int),
+            Self::Ldexp => ("imre_math_ldexp", &[Float, Int], Float),
+            Self::NextAfter => ("nextafter", &[Float, Float], Float),
+            Self::NextSteps => ("imre_math_next_steps", &[Float, Float, Int], Float),
+            Self::Pow => ("imre_math_pow", &[Float, Float], Float),
+            Self::Remainder => ("imre_math_remainder", &[Float, Float], Float),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) enum Builtin {
     /// An indeterminate operand during source checking. Its containing body retains
@@ -1393,6 +1438,8 @@ pub(crate) enum Builtin {
     ByteArrayReverse,
     PairTable(PairTableOp),
     Combinatorial(Combinatorial),
+    Heap(Heap, bool),
+    Batched,
     DecimalIntegerText,
     Random(RandomOperation),
     Linecache(LinecacheOperation, Type, bool),
@@ -1612,8 +1659,17 @@ pub(crate) enum Builtin {
     FloatFmod,
     FloatRadians,
     FloatUnary(&'static str),
+    ScalarMath(ScalarMath),
+    FrexpMantissa,
+    FrexpExponent,
     Sumprod,
-    IntLog10,
+    Fsum,
+    FsumNew,
+    FsumAdd,
+    FsumFinish,
+    Hypot,
+    Distance,
+    Statistic(imre_ast::statistics::Statistic),
     IntSignAsFloat,
     Bool,
     Str,
@@ -1671,7 +1727,6 @@ pub(crate) enum Builtin {
     Len,
     LengthResult(Box<FixedOrigin>),
     Abs,
-    FloatCopySign,
     SortByKeys(SortKeys),
     SortByComparator,
     ListExtendBuffer,

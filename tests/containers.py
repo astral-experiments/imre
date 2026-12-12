@@ -315,6 +315,9 @@ main()
 # Every rejected program must reach the checker. Cycle cases additionally require
 # the ownership-graph diagnostic, rather than an unsupported-annotation rejection.
 REJECTED = {
+    "heap_mismatched_item": 'import heapq\nheapq.heappush([1], "a")\n',
+    "heap_callback": 'import heapq\nprint(heapq.nsmallest(1, [1, 2], key=abs))\n',
+    "heap_merge_mixed": 'import heapq\nprint(list(heapq.merge([1], ["a"])))\n',
     "mixed_elements": 'values = ["text", 1]\nprint(values)\n',
     "deque_ordering": (
         "from collections import deque\n"

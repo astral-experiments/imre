@@ -1829,6 +1829,17 @@ impl Types {
             .then(|| self.optional(payload))
     }
 
+    /// Storage layouts safely borrowed by native numeric reductions.
+    pub(crate) fn numeric_sequence(&self, ty: Type) -> bool {
+        let numeric = |ty| matches!(ty, Type::Int | Type::Float | Type::Bool);
+        match ty {
+            Type::ListInt | Type::List(_) => self.element(ty).is_some_and(numeric),
+            Type::Tuple(_) => self.fields(ty).unwrap().into_iter().all(numeric),
+            Type::VarTuple(_) => self.var_tuple_element(ty).is_some_and(numeric),
+            _ => false,
+        }
+    }
+
     /// The element contract for an ordinary container or mapping view.
     pub(crate) fn iteration_element(&self, ty: Type, items: bool) -> Option<Type> {
         self.indexed_element(ty)

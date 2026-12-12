@@ -78,6 +78,8 @@ pub(crate) mod stdio;
 use sorted_split_fields::SortedSplitFields;
 mod stdlib;
 pub(crate) use stdlib::format_fixed_float;
+mod math_reductions;
+mod statistics;
 mod string_enums;
 mod structs;
 mod sumprod;
@@ -160,6 +162,7 @@ enum Storage {
     StrDescriptor(u32),
     Sequence(Words),
     JoinBuffer(allocator_api2::boxed::Box<join_buffer::JoinBuffer>),
+    FloatSum(math_reductions::Sum),
     Deque(Box<deque::Deque>),
     DequeIterator(deque::DequeIterator),
     Dictionary(mappings::TableOwner<mappings::Mapping>),
