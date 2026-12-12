@@ -156,12 +156,15 @@ def link(source, label):
 
 
 def report(result):
-    print("## Upstream Python scripts\n")
+    print("## Upstream Python scripts")
     if result["jobs"]:
         print(
-            "Fresh-process wall medians. Payback is in complete jobs, including one uncached build.\n"
+            "\nWall medians include process startup and I/O. Header generators run serially. "
+            "Payback counts jobs needed to cover one uncached build.\n"
         )
-        print("| Job | Calls | CPython ms | Imre ms | Speedup | Compile ms | Payback |")
+        print(
+            "| Job | Calls | CPython ms | Imre ms | CPython / Imre | Compile ms | Payback |"
+        )
         print("|---|---:|---:|---:|---:|---:|---:|")
         for job in result["jobs"]:
             cp = median(job["wall_ns"]["cpython"])
@@ -170,12 +173,14 @@ def report(result):
             payback = math.ceil(cost / (cp - native)) if cp > native else "—"
             speed = f"{cp / native:.2f}×"
             if native > cp:
-                speed = f"**{speed} slower than CPython**"
+                speed = f"**{speed} (slower than CPython)**"
             print(
                 f"| {link(job['source'], job['name'])} | {job['calls']} | "
                 f"{cp / 1e6:.2f} | {native / 1e6:.2f} | {speed} | {cost / 1e6:.0f} | {payback} |"
             )
     rows = result["survey"]
+    if not rows:
+        return
     counts = Counter(r["blocker"] for r in rows)
     accepted = sum(r["default"] is None or r["reachable"] is None for r in rows)
     print(
@@ -184,11 +189,14 @@ def report(result):
     )
     print("### First blockers on the Milestone 7 baseline\n")
     print(", ".join(f"{key} ({n})" for key, n in counts.most_common()))
-    print("\n| Script | Default check today | Reachable only |")
+    print("\n<details><summary>Current compiler diagnostics</summary>\n")
+    print("| Script | Default check | Reachable only |")
     print("|---|---|---|")
     for row in rows:
         source = row["source"]
         title = f"{source.split('/')[1]}/{Path(source).name}"
+        if row["default"]:
+            source += "#L" + row["default"].split(":", 1)[0]
         first, second = (
             html.escape(row[k]).replace("|", "&#124;") if row[k] else "**Passed**"
             for k in ("default", "reachable")
@@ -196,9 +204,11 @@ def report(result):
         print(
             f"| {link(source, title)} | {first} | {second if second != first else 'Same'} |"
         )
+    print("\n</details>")
 
 
 def main():
+    specs = tomllib.loads((HERE / "workloads.toml").read_text())["script"]
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--compiler", default="target/release/imre")
     p.add_argument(
@@ -207,7 +217,11 @@ def main():
     p.add_argument("--clang", default="clang-18")
     p.add_argument("--cpu", type=int)
     p.add_argument("--samples", type=int, default=6)
-    p.add_argument(
+    subset = p.add_mutually_exclusive_group()
+    subset.add_argument(
+        "--workload", choices=[s["name"] for s in specs], help="Only run this script"
+    )
+    subset.add_argument(
         "--survey-only",
         action="store_true",
         help="Only check previously blocked scripts",
@@ -237,19 +251,23 @@ def main():
         python=sys.version,
         compiler_sha256=sha256(Path(args.compiler)),
         jobs=[],
+        survey=[],
         harness_sha256={
             f.name: sha256(f) for f in HERE.iterdir() if f.suffix in (".toml", ".py")
         },
     )
-    with tempfile.TemporaryDirectory() as tmp:
-        result["survey"] = survey.run(args.compiler, Path(tmp), cache.raw)
+    if not args.workload:
+        with tempfile.TemporaryDirectory() as tmp:
+            result["survey"] = survey.run(args.compiler, Path(tmp), cache.raw)
     if not args.survey_only:
         args.clang = executable(args.clang)
         result["clang"] = subprocess.check_output(
             [args.clang, "--version"], text=True
         ).splitlines()[0]
         result["runtime_sha256"] = sha256(args.runtime)
-        for spec in tomllib.loads((HERE / "workloads.toml").read_text())["script"]:
+        for spec in specs:
+            if args.workload and args.workload != spec["name"]:
+                continue
             with tempfile.TemporaryDirectory() as tmp:
                 result["jobs"].extend(measure(args, spec, Path(tmp), cache))
     with args.output.open("x") as out:

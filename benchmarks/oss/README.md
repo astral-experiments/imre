@@ -12,9 +12,10 @@ collection and say little about Python projects in general.
 cargo build --workspace --release --locked
 python3.14 benchmarks/oss/run.py --output benchmarks/local/oss.json
 python3.14 benchmarks/oss/run.py --offline --survey-only --output benchmarks/local/checks.json
+python3.14 benchmarks/oss/run.py --workload sra-tools --output benchmarks/local/sra.json
 ```
 
-Use a new output path each time. The first run needs curl and GitHub access
+Use a new output path each time. The first full run needs curl and GitHub access
 (about 115 MiB). The runner caches and verifies the downloads, including both
 GPU source archives, in `benchmarks/local/oss`. Use `--cache DIR` to share
 the files between revisions. A changed checksum stops the run, even offline.
