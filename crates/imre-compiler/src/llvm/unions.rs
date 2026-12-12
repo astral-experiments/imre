@@ -120,10 +120,6 @@ impl Emitter<'_, '_> {
                     self.module.types.sequence_union_element(value.ty),
                     Some(Type::Int)
                 );
-                self.output.local_helper(
-                    "imre_union_into_int_list",
-                    "declare i64 @imre_union_into_int_list(i64)\n",
-                );
                 self.instruction(format!(
                     "call i64 @imre_union_into_int_list(i64 {})",
                     value.operand

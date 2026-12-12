@@ -472,12 +472,13 @@ impl Cache {
             None
         };
         // A unit's full IR captures entry-specific codegen decisions. Identical
-        // IR can share an object across invocations using the same native tools.
+        // IR can share an object within the same mode and native toolchain.
         // Pre-policy objects and executables may contain registered code.
         let object_inputs = serde_json::to_vec(&(
             3,
             (env::consts::ARCH, env::consts::OS),
             opt.to_str()?,
+            options.plain_native,
             path.to_str()?,
             Stamp::read(&env::current_exe().ok()?)?,
             &runtime,

@@ -891,57 +891,6 @@ pub unsafe extern "C" fn imre_str_get_part(
     1
 }
 
-/// Formats one integer at its expression position without allocating for small
-/// values. Null means the fragment borrows `buffer`; otherwise the result owns
-/// the fallback string referenced by `part`. A pending digit-limit error means `part`
-/// is uninitialized. No outcome consumes `value`.
-///
-/// # Safety
-/// `value` is a rooted canonical integer for this call. `buffer` points to 20
-/// writable bytes, and `part` to one aligned writable descriptor; they do not
-/// overlap each other or any borrowed input. Keep the written span immutable,
-/// or the returned string rooted, until the fragment's concatenation finishes.
-/// The returned nullable owner must be released once. Allocation failure is fatal.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn imre_int_str_part(
-    value: usize,
-    buffer: *mut u8,
-    part: *mut StringPart,
-) -> *const Str {
-    // SAFETY: the caller roots this integer throughout formatting.
-    let borrowed = unsafe { Int::borrow(value) };
-    if let Some(value) = borrowed.as_small() {
-        let mut formatted = itoa::Buffer::new();
-        let formatted = formatted.format(value);
-        // SAFETY: every i64 decimal spelling fits 20 bytes. The caller's scratch
-        // and descriptor are writable and disjoint from this local formatter.
-        unsafe {
-            std::ptr::copy_nonoverlapping(formatted.as_ptr(), buffer, formatted.len());
-            part.write(StringPart {
-                data: buffer,
-                length: formatted.len(),
-            });
-        }
-        std::ptr::null()
-    } else {
-        // SAFETY: the input is still rooted; this conversion returns an independent
-        // string owner and performs arbitrary-precision formatting exactly once.
-        let result = unsafe { super::imre_int_str(value) };
-        if result.is_null() {
-            return result;
-        }
-        // SAFETY: the caller provides a writable descriptor, and the returned
-        // owner keeps its immutable Str allocation alive for concatenation.
-        unsafe {
-            part.write(StringPart {
-                data: result.cast(),
-                length: usize::MAX,
-            });
-        }
-        result
-    }
-}
-
 /// Formats directly into the caller's scratch space. Returns null for borrowed
 /// digits, an owned string for boxed integers, or address one on a digit-limit error.
 ///
@@ -972,13 +921,20 @@ pub unsafe extern "C" fn imre_int_str_part_into(
         }
         return std::ptr::null();
     }
-    // SAFETY: the boxed conversion shares the original digit-limit and ownership contract.
-    let owner = unsafe { imre_int_str_part(value, buffer, part) };
+    // SAFETY: the input is rooted. The returned owner keeps the string alive
+    // while the caller uses the descriptor.
+    let owner = unsafe { super::imre_int_str(value) };
     if owner.is_null() {
-        std::ptr::without_provenance(1)
-    } else {
-        owner
+        return std::ptr::without_provenance(1);
     }
+    // SAFETY: the descriptor is writable and disjoint from the integer.
+    unsafe {
+        part.write(StringPart {
+            data: owner.cast(),
+            length: usize::MAX,
+        });
+    }
+    owner
 }
 
 /// Joins already evaluated fragments into one owned string without intermediate
@@ -1891,24 +1847,21 @@ mod tests {
                 let owner = unsafe { Shared::<crate::HeapInt>::acquire_word(integer.0) };
                 Some(Shared::downgrade(&owner))
             };
-            let mut buffer = [0xcc_u8; 22];
-            let scratch = buffer[1..21].as_mut_ptr();
+            let mut buffer = [0xcc_u8; 42];
+            let scratch = buffer[1..41].as_mut_ptr();
             let mut part = MaybeUninit::<StringPart>::uninit();
             // SAFETY: the integer is rooted, and these disjoint caller allocations
-            // provide 20 writable bytes and one aligned descriptor.
-            let owner = unsafe { imre_int_str_part(integer.0, scratch, part.as_mut_ptr()) };
+            // provide 40 writable bytes and one aligned descriptor.
+            let owner = unsafe { imre_int_str_part_into(integer.0, scratch, part.as_mut_ptr()) };
+            assert_ne!(owner, std::ptr::without_provenance(1));
             // SAFETY: both successful helper paths initialize the descriptor.
             let part = unsafe { part.assume_init() };
             assert_eq!(owner.is_null(), small);
-            assert_eq!((buffer[0], buffer[21]), (0xcc, 0xcc));
+            assert_eq!((buffer[0], buffer[41]), (0xcc, 0xcc));
             let owner = if small {
-                assert_eq!(part.data, scratch.cast_const());
-                assert_eq!(part.length, expected.len());
-                assert_eq!(
-                    std::str::from_utf8(&buffer[1..1 + part.length]).unwrap(),
-                    expected
-                );
-                assert!(buffer[1 + part.length..21].iter().all(|byte| *byte == 0xcc));
+                let start = part.data.addr() - buffer.as_ptr().addr();
+                assert!(start >= 1 && start + part.length <= 41);
+                assert_eq!(&buffer[start..start + part.length], expected.as_bytes());
                 None
             } else {
                 assert_eq!(part.data, owner.cast());

@@ -104,7 +104,10 @@ impl Checker<'_> {
                 self.expect(expected, args.element, source)
                     .map_err(|_| self.unsupported_builtin("itertools.accumulate", scan))?;
             }
-            if args.source.ty == Type::ListInt && args.function.ty == Type::None {
+            if !self.graph.plain_native
+                && args.source.ty == Type::ListInt
+                && args.function.ty == Type::None
+            {
                 let mut operands = vec![args.source];
                 operands.extend(args.initial);
                 return Ok(args.scope.finish(Expr {
@@ -115,7 +118,8 @@ impl Checker<'_> {
             let input = self.prepare_accumulate(scan, args)?;
             return self.collect_list(Iteration::Prepared(input), false, element, call);
         }
-        if element.is_none_or(|ty| ty == Type::Int)
+        if !self.graph.plain_native
+            && element.is_none_or(|ty| ty == Type::Int)
             && let ast::Expr::Name(name) = source
             && let Some(&slot) = self.names.get(name.id.as_str())
             && self.types.cursor_element(self.locals[slot]) == Some(Type::Int)
@@ -135,7 +139,8 @@ impl Checker<'_> {
             }
             return Ok(diff);
         }
-        if let ast::Expr::Generator(generator) = source
+        if !self.graph.plain_native
+            && let ast::Expr::Generator(generator) = source
             && let Some(filtered) = self.string_list_filter(
                 &imre_ast::comprehension::Plan::generator(generator),
                 element,
@@ -150,13 +155,14 @@ impl Checker<'_> {
             | ExpansionSource::Iteration(Iteration::Container {
                 iterable,
                 items: false,
-            }) if match mapped {
-                Some(_) => iterable.ty == Type::Str && element.is_none_or(|ty| ty == Type::Int),
-                None => {
-                    self.types.element(iterable.ty) == Some(Type::Str)
-                        && element.is_none_or(|ty| ty == Type::Str)
-                }
-            } =>
+            }) if !self.graph.plain_native
+                && match mapped {
+                    Some(_) => iterable.ty == Type::Str && element.is_none_or(|ty| ty == Type::Int),
+                    None => {
+                        self.types.element(iterable.ty) == Some(Type::Str)
+                            && element.is_none_or(|ty| ty == Type::Str)
+                    }
+                } =>
             {
                 let (ty, operation) = if mapped.is_some() {
                     (
@@ -331,7 +337,9 @@ impl Checker<'_> {
                 self.mapping_values_iteration(view, method, receiver)?
             });
         }
-        if let ast::Expr::ListComp(display) = source {
+        if !self.graph.plain_native
+            && let ast::Expr::ListComp(display) = source
+        {
             // The exact integer reduction preserves the order of the eager comprehension.
             let plan = imre_ast::comprehension::Plan::new(
                 &display.generators,
@@ -369,7 +377,9 @@ impl Checker<'_> {
                 return self.integer_fold(call, input, start, result, convert, Binary::Add);
             }
         };
-        if let ExprKind::Builtin(Builtin::Slice, arguments) = iterable.kind {
+        if !self.graph.plain_native
+            && let ExprKind::Builtin(Builtin::Slice, arguments) = iterable.kind
+        {
             // Capture the slice's numeric snapshot before evaluating
             // `start`, which may mutate or replace the original list.
             // Exact integer addition has no observable intermediate work.

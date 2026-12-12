@@ -74,7 +74,7 @@ pub(super) unsafe fn acquire(mode: u32, source: usize) -> crate::ObjectOwner {
         let pointer = match mode {
             0 => return crate::ObjectOwner::acquire_word(source),
             1 => sequences::imre_str_iter(source as *const Str),
-            2 => bytes::imre_bytes_iter(source as *const Bytes),
+            2 => bytes::iter(source as *const Bytes),
             3..=5 => {
                 let owner = WordKind::new(mode + 1).acquire(source);
                 return adapter(Adapter::Sequence(Sequence::new(owner)));

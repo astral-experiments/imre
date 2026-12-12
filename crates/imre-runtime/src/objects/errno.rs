@@ -598,12 +598,7 @@ pub unsafe extern "C" fn imre_errno_member_contains(
 
 /// # Safety
 /// Root a dynamic module attribute and the exact integer, str, or second attribute.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn imre_errno_member_equal(
-    left: *const Object,
-    kind: u32,
-    word: usize,
-) -> u32 {
+pub(super) unsafe fn member_equal(left: *const Object, kind: u32, word: usize) -> u32 {
     let a = with_member(left, Clone::clone);
     let eq = if kind == 16 {
         with_member(word as *const Object, |b| a.equal_member(b))

@@ -557,7 +557,8 @@ impl Checker<'_> {
         let mut input = self.input(&display.clauses[0])?;
         // A Python iterator owns its pulls and method dispatch. Only a plain
         // container can supply the exact operand required by a bulk filter.
-        if let Collector::Display(expected) = collector
+        if !self.graph.plain_native
+            && let Collector::Display(expected) = collector
             && let Iteration::Container {
                 iterable,
                 items: false,
@@ -585,7 +586,8 @@ impl Checker<'_> {
                 self.enter_comprehension(display.collect_target_names::<Vec<_>>()),
             )
         };
-        let gather_input = if matches!(collector, Collector::Display(_))
+        let gather_input = if !self.graph.plain_native
+            && matches!(collector, Collector::Display(_))
             && matches!(display.output, Output::List(_))
             && matches!(display.clauses, [clause] if clause.ifs.is_empty())
             && let Iteration::Container {

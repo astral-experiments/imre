@@ -521,7 +521,7 @@ print(apply(increment, 4))
             body.contains("call i64 @fn_0(") && body.contains("call i64 @fn_1("),
             "{body}"
         );
-        assert!(!body.contains("@imre_record_new"), "{body}");
+        assert!(!body.contains("@imre_record_try_new"), "{body}");
     }
 
     #[test]

@@ -6,9 +6,8 @@ mod handles;
 #[cfg(test)]
 mod tests;
 
-use crate::objects::exceptions::{
-    imre_error_pending, imre_error_set, imre_error_take, imre_exception_release,
-};
+use crate::objects::exceptions::{imre_error_pending, imre_error_set, imre_error_take};
+use crate::objects::imre_object_release;
 use crate::{Error, Kind};
 use handles::{Boxed, Owned, argument_tuple, clear_tuple_cache, release_arguments};
 use smallvec::SmallVec;
@@ -184,7 +183,7 @@ extern "C" fn imre_extension_clear() {
     // consumes the reference that kept the original error alive across free hooks.
     unsafe {
         imre_error_set(pending);
-        imre_exception_release(pending);
+        imre_object_release(pending);
     }
     CURRENT.with_borrow_mut(Option::take);
 }

@@ -1,7 +1,3 @@
-declare void @imre_byte_output_reserve_window(ptr, i64, i64, i64, i64, ptr)
-declare i32 @imre_byte_output_grow_window(ptr, i64, i64, i64, ptr)
-declare ptr @imre_byte_output_finish_window(ptr, ptr)
-
 ; The caller owns the private buffer. Its scoped alias shares this cursor.
 ; Count is a compile-time constant of one or two. A single append passes the
 ; tagged zero as its second word so that it contributes no invalid bits.

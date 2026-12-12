@@ -37,6 +37,7 @@ impl IntRange {
 /// Expression identities remain valid while the analyzed functions are borrowed.
 /// Missing facts, including unreachable or arbitrary-precision expressions, must
 /// use the ordinary checked lowering path.
+#[derive(Default)]
 pub(crate) struct RangeFacts<'ir> {
     intervals: IntegerFacts,
     cursors: HashMap<*const Statement, Interval>,
@@ -44,6 +45,7 @@ pub(crate) struct RangeFacts<'ir> {
     ir: PhantomData<&'ir Function>,
 }
 
+#[derive(Default)]
 pub(crate) struct IntegerFacts(HashMap<*const Expr, Interval>);
 
 impl IntegerFacts {

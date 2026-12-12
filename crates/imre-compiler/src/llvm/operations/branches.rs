@@ -234,7 +234,9 @@ impl Emitter<'_, '_> {
     }
 
     pub(super) fn conditional_value(&mut self, test: &Expr, yes: &Expr, no: &Expr) -> Value {
-        if let Some(value) = self.absolute_choice(test, yes, no) {
+        if !self.plain_native
+            && let Some(value) = self.absolute_choice(test, yes, no)
+        {
             return value;
         }
         self.select_value(
@@ -256,7 +258,9 @@ impl Emitter<'_, '_> {
                 let owned = self.own_operand(value);
                 Some(self.selected_operand(owned, expr.ty, truth))
             }
-            ExprKind::Boolean(and, values) => self.boolean_specialization(*and, values),
+            ExprKind::Boolean(and, values) if !self.plain_native => {
+                self.boolean_specialization(*and, values)
+            }
             _ => None,
         }
     }

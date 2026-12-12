@@ -309,6 +309,7 @@ impl BuildOptions {
                 Some("-v" | "--verbose") => self.verbosity = Verbosity::Verbose,
                 Some("--no-cache") => self.no_cache = true,
                 Some("--whole-program") => self.whole_program = true,
+                Some("--plain-native") => self.compile.plain_native = true,
                 Some("--entry-profile") => {
                     self.compile.entry_profile = Some(value()?.into());
                     self.compile.reachable_only = true;
@@ -418,6 +419,21 @@ fn environment_flags() -> Result<Vec<OsString>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_native_is_an_opt_in_codegen_mode() {
+        for command in ["build", "run", "check"] {
+            let mut options = BuildOptions::initial();
+            assert!(!options.compile.plain_native);
+            let mut args = ["main.py", "--plain-native"]
+                .map(OsString::from)
+                .into_iter();
+            let result = options.read(OsStr::new(command), &mut args, true);
+            assert_eq!(result.is_ok(), command != "check");
+            assert_eq!(options.compile.plain_native, command != "check");
+            assert_eq!(options.optimization, DEFAULT_NATIVE_OPT_LEVEL);
+        }
+    }
 
     #[test]
     fn watch_is_a_check_option() {

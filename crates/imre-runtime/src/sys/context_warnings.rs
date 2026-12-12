@@ -4,8 +4,7 @@ use std::sync::OnceLock;
 static CONTEXT_AWARE_WARNINGS: OnceLock<bool> = OnceLock::new();
 
 /// A Python launcher passes its validated setting; a standalone ELF selects it at startup.
-#[unsafe(no_mangle)]
-pub extern "C" fn imre_context_warnings_init(selected: i32) {
+pub(super) fn init(selected: i32) {
     CONTEXT_AWARE_WARNINGS.get_or_init(|| {
         if selected >= 0 {
             return selected != 0;

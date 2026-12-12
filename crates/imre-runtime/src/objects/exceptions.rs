@@ -83,14 +83,11 @@ struct ExceptionDetails {
 }
 
 #[derive(Clone)]
-pub(crate) enum RaiseOrigin {
-    Line(StrOwner, u64),
-    Frame {
-        file: &'static str,
-        name: &'static str,
-        line: u32,
-        span: Option<[u32; 3]>,
-    },
+struct RaiseOrigin {
+    file: &'static str,
+    name: &'static str,
+    line: u32,
+    span: Option<[u32; 3]>,
 }
 
 type Formatter = unsafe extern "C" fn(*const usize) -> *const Str;
@@ -1826,7 +1823,7 @@ pub unsafe extern "C" fn imre_system_exit_code_equal(
             } else {
                 (if kind == 17 { 5 } else { kind }, word)
             };
-            return super::errno::imre_errno_member_equal(value, other, payload);
+            return super::errno::member_equal(value, other, payload);
         }
         if kind == 17 {
             return u32::from(super::boxed_values::equal(
@@ -1841,11 +1838,7 @@ pub unsafe extern "C" fn imre_system_exit_code_equal(
             if other.raw() == 5 {
                 return 0;
             }
-            return super::errno::imre_errno_member_equal(
-                word as *const Object,
-                other.raw(),
-                payload,
-            );
+            return super::errno::member_equal(word as *const Object, other.raw(), payload);
         }
     }
     // SAFETY: both code views and all inferred scalar arguments remain rooted.
@@ -2259,22 +2252,6 @@ pub unsafe extern "C" fn imre_exception_new(kind: u32, message: *const Str) -> *
     crate::ObjectOwner::into_raw(new_exception(kind, payload))
 }
 
-/// # Safety
-/// `value` is a rooted exception or null; acquires one additional reference.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn imre_exception_retain(value: *const Object) {
-    // SAFETY: exceptions use the ordinary Object ownership representation.
-    unsafe { super::imre_object_retain(value) };
-}
-
-/// # Safety
-/// Consumes one owned exception reference, or accepts null during cleanup.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn imre_exception_release(value: *const Object) {
-    // SAFETY: exceptions use the ordinary Object ownership representation.
-    unsafe { super::imre_object_release(value) };
-}
-
 /// The compiler emits only known builtin IDs. Use the same hierarchy as a catch.
 #[unsafe(no_mangle)]
 pub extern "C" fn imre_builtin_exception_subclass(child: u32, parent: u32) -> bool {
@@ -2373,34 +2350,9 @@ pub unsafe extern "C" fn imre_exception_name(value: *const Object) -> *const Str
     finish(crate::checked_owned_str(name), std::ptr::null())
 }
 
-/// Record a Python raise site without changing the exception's message or identity.
-///
-/// # Safety
-/// Both inputs are live borrowed Imre values. The result owns an additional
-/// reference to the same exception.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn imre_exception_with_origin(
-    value: *const Object,
-    filename: *const Str,
-    line: u64,
-) -> *const Object {
-    // SAFETY: both input owners outlive this call. A stored filename owns its reference.
-    unsafe {
-        object(value).0.with_mut(|storage| {
-            let Storage::Exception(exception) = storage else {
-                fail("SystemError", "expected an exception object");
-            };
-            crate::imre_str_retain(filename);
-            exception.push_origin(RaiseOrigin::Line(StrOwner::from_raw(filename), line));
-        });
-        imre_exception_retain(value);
-    }
-    value
-}
-
 /// Append a checked operation to the exception that failed. A null value selects the
-/// pending exception as a fixed call unwinds. An explicit raise returns the same owner
-/// as `imre_exception_with_origin`.
+/// pending exception as a fixed call unwinds. An explicit raise returns an additional
+/// owned reference to the original exception.
 ///
 /// # Safety
 /// A non-null value borrows a live exception. File and name are process-lifetime UTF-8
@@ -2443,7 +2395,7 @@ pub unsafe extern "C" fn imre_exception_at_frame(
                         return;
                     }
                 }
-                exception.push_origin(RaiseOrigin::Frame {
+                exception.push_origin(RaiseOrigin {
                     file,
                     name,
                     line,
@@ -2462,7 +2414,7 @@ pub unsafe extern "C" fn imre_exception_at_frame(
         // SAFETY: the explicit raise borrows a live exception and returns an additional owner.
         unsafe {
             record(object(value));
-            imre_exception_retain(value);
+            super::imre_object_retain(value);
         }
     }
     value
@@ -2490,7 +2442,7 @@ pub unsafe extern "C" fn imre_exception_with_cause(
             debug_assert!(exception.cause().is_none() && !exception.suppress_context);
             exception.set_explicit_cause(cause);
         });
-        imre_exception_retain(value);
+        super::imre_object_retain(value);
     }
     value
 }
@@ -2602,12 +2554,6 @@ pub extern "C" fn imre_finish_unhandled(report: &UnhandledExit) -> i32 {
     } else {
         report.status
     }
-}
-
-/// Report and finish in one call for callers that have already performed cleanup.
-#[unsafe(no_mangle)]
-pub extern "C" fn imre_error_unhandled() -> i32 {
-    imre_finish_unhandled(&report_unhandled())
 }
 
 fn report_unhandled() -> UnhandledExit {
@@ -3128,7 +3074,7 @@ mod tests {
             let raised = take_error(Kind::ValueError);
             assert_eq!(message(&raised).as_str(), "outer");
             drop(raised);
-            imre_exception_release(imre_exception_swap_active(std::ptr::null()));
+            crate::objects::imre_object_release(imre_exception_swap_active(std::ptr::null()));
         }
         assert!(weak_outer.upgrade().is_none());
         assert!(weak_text.upgrade().is_none());
@@ -3173,11 +3119,11 @@ mod tests {
             assert!(imre_exception_swap_active(crate::ObjectOwner::as_ptr(&reported)).is_null());
         }
         drop(reported);
-        assert_eq!(imre_error_unhandled(), 1);
+        assert_eq!(imre_finish_unhandled(&report_unhandled()), 1);
         assert!(weak_reported.upgrade().is_none());
         assert_eq!(imre_error_pending(), 0);
         assert!(imre_exception_current().is_null());
-        assert_eq!(imre_error_unhandled(), 0);
+        assert_eq!(imre_finish_unhandled(&report_unhandled()), 0);
         for _ in 0..2 {
             imre_exception_reraise();
             assert_eq!(
@@ -3429,7 +3375,7 @@ mod tests {
             Payload::Exit(Some(code_word)),
         )));
 
-        assert_eq!(imre_error_unhandled(), 1);
+        assert_eq!(imre_finish_unhandled(&report_unhandled()), 1);
         assert_eq!(imre_error_pending(), 0);
     }
 }

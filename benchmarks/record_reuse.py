@@ -41,14 +41,15 @@ print(rotate(10000, argv[1] == "shared"))
 COUNTER = r"""
 #include <stdio.h>
 
-extern void *__real_imre_record_new(const void *);
+extern void *__real_imre_record_try_new_sized(const void *, size_t);
 extern void *__real_imre_record_try_new(const void *);
 extern void *__real_imre_record_try_cached_result(const void *);
 static unsigned fresh, reused, in_cached_result;
 
-void *__wrap_imre_record_new(const void *descriptor) {
-    if (!in_cached_result) fresh++;
-    return __real_imre_record_new(descriptor);
+void *__wrap_imre_record_try_new_sized(const void *descriptor, size_t words) {
+    void *result = __real_imre_record_try_new_sized(descriptor, words);
+    if (result && !in_cached_result) fresh++;
+    return result;
 }
 
 void *__wrap_imre_record_try_new(const void *descriptor) {
@@ -96,7 +97,7 @@ def main() -> None:
             args.compiler.resolve(), "build", source, "-o", binary,
             "--runtime", args.runtime.resolve(), "--clang", args.clang,
             "--no-cache", "--whole-program", "-q",
-            "-C", f"link-arg={obj}", "-C", "link-arg=-Wl,--wrap=imre_record_new",
+            "-C", f"link-arg={obj}", "-C", "link-arg=-Wl,--wrap=imre_record_try_new_sized",
             "-C", "link-arg=-Wl,--wrap=imre_record_try_new",
             "-C", "link-arg=-Wl,--wrap=imre_record_try_cached_result",
         ], check=True)

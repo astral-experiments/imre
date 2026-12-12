@@ -127,6 +127,9 @@ impl Emitter<'_, '_> {
         builtin: &Builtin,
         expressions: &[Expr],
     ) -> Option<Value> {
+        if self.plain_native {
+            return None;
+        }
         let (fields, unquote) = match (builtin, expressions) {
             (Builtin::ListGet(_), args) => (args, false),
             (Builtin::Text(TextOperation::Unquote), [arg]) => match &arg.kind {

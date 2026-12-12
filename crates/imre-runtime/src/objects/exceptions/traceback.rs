@@ -6,37 +6,6 @@ use icu_properties::{CodePointMapData, props::EastAsianWidth};
 
 use super::RaiseOrigin;
 
-struct Frame<'a> {
-    file: &'a str,
-    name: Option<&'a str>,
-    line: u64,
-    span: Option<[u32; 3]>,
-}
-
-impl<'a> From<&'a RaiseOrigin> for Frame<'a> {
-    fn from(origin: &'a RaiseOrigin) -> Self {
-        match origin {
-            RaiseOrigin::Line(file, line) => Self {
-                file,
-                name: None,
-                line: *line,
-                span: None,
-            },
-            RaiseOrigin::Frame {
-                file,
-                name,
-                line,
-                span,
-            } => Self {
-                file,
-                name: Some(name),
-                line: u64::from(*line),
-                span: *span,
-            },
-        }
-    }
-}
-
 fn display_width(text: &str) -> usize {
     if text.is_ascii() {
         return text.len();
@@ -50,13 +19,13 @@ fn display_width(text: &str) -> usize {
         .sum()
 }
 
-impl<'a> Frame<'a> {
-    fn render(&self, sources: &mut HashMap<&'a str, Option<String>>, out: &mut impl Write) {
-        let _ = write!(out, "  File \"{}\", line {}", self.file, self.line);
-        if let Some(name) = self.name {
-            let _ = write!(out, ", in {name}");
-        }
-        let _ = writeln!(out);
+impl RaiseOrigin {
+    fn render(&self, sources: &mut HashMap<&'static str, Option<String>>, out: &mut impl Write) {
+        let _ = writeln!(
+            out,
+            "  File \"{}\", line {}, in {}",
+            self.file, self.line, self.name
+        );
         if self.file.starts_with('<') && self.file.ends_with('>') {
             return;
         }
@@ -104,14 +73,11 @@ pub(super) fn write_raise_origins(origins: &[RaiseOrigin], out: &mut impl Write)
     }
     let _ = writeln!(out, "Traceback (most recent call last):");
     let mut sources = HashMap::new();
-    let mut frames = origins.iter().rev().map(Frame::from).peekable();
+    let mut frames = origins.iter().rev().peekable();
     while let Some(first) = frames.next() {
         first.render(&mut sources, out);
-        let same = |next: &Frame<'_>| {
-            first.name.is_some()
-                && next.file == first.file
-                && next.name == first.name
-                && next.line == first.line
+        let same = |next: &&RaiseOrigin| {
+            next.file == first.file && next.name == first.name && next.line == first.line
         };
         let mut count = 1;
         while let Some(frame) = frames.next_if(same) {
@@ -137,7 +103,7 @@ mod tests {
 
     #[test]
     fn native_tracebacks_collapse_recursive_frames() {
-        let frame = RaiseOrigin::Frame {
+        let frame = RaiseOrigin {
             file: "<example>",
             name: "recur",
             line: 7,
@@ -157,9 +123,9 @@ mod tests {
     #[test]
     fn traceback_columns_use_byte_offsets_and_display_width() {
         let mut sources = HashMap::from([("app.py", Some("  界 = x[0]\n".to_owned()))]);
-        let site = Frame {
+        let site = RaiseOrigin {
             file: "app.py",
-            name: None,
+            name: "main",
             line: 1,
             span: Some([8, 9, 12]),
         };
@@ -167,7 +133,7 @@ mod tests {
         site.render(&mut sources, &mut bytes);
         assert_eq!(
             String::from_utf8(bytes).unwrap(),
-            "  File \"app.py\", line 1\n    界 = x[0]\n         ~^^^\n"
+            "  File \"app.py\", line 1, in main\n    界 = x[0]\n         ~^^^\n"
         );
     }
 }

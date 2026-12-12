@@ -20,7 +20,7 @@ fn take_matches(kind: Kind) -> bool {
     // SAFETY: take transferred one owned exception.
     unsafe {
         let matches = imre_exception_matches(pending, kind as u32) != 0;
-        imre_exception_release(pending);
+        imre_object_release(pending);
         matches
     }
 }
@@ -77,8 +77,8 @@ fn nested_checked_entry_borrows_the_module_until_outer_cleanup() {
     assert_eq!(after, original);
     // SAFETY: each take transferred its own reference to the same exception.
     unsafe {
-        imre_exception_release(after);
-        imre_exception_release(original);
+        imre_object_release(after);
+        imre_object_release(original);
     }
     assert_eq!(RELEASED.get(), 1);
     assert!(imre_extension_enter());
@@ -108,8 +108,8 @@ fn c_results_obey_the_pending_exception_contract() {
         let cause = imre_exception_cause(error);
         assert!(!cause.is_null());
         assert_ne!(imre_exception_matches(cause, Kind::ValueError as u32), 0);
-        imre_exception_release(cause);
-        imre_exception_release(error);
+        imre_object_release(cause);
+        imre_object_release(error);
     }
 }
 

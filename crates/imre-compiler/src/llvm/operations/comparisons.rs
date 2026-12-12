@@ -69,7 +69,9 @@ impl Emitter<'_, '_> {
     }
 
     pub(super) fn comparisons(&mut self, values: &[Expr], ops: &[CmpOp]) -> Value {
-        if let Some(result) = self.specialized_comparison(values, ops) {
+        if !self.plain_native
+            && let Some(result) = self.specialized_comparison(values, ops)
+        {
             return result;
         }
         let immediate = ops.len() == 1

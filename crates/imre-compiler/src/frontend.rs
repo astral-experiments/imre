@@ -1553,10 +1553,12 @@ fn lower_body(
     checker.interactive_names = module.is_doctest_case() && definition.name.as_str() == "_run_case";
     let mut params = Vec::new();
     checker.bind_function_signature(definition, signature, |slot| params.push(slot))?;
-    checker.joined_lines = joined_lines::find(&definition.body);
-    checker.consuming_lists = consuming_lists::find(&definition.body, |func| {
-        checker.unshadowed_builtin(func, "sorted")
-    });
+    if !checker.graph.plain_native {
+        checker.joined_lines = joined_lines::find(&definition.body);
+        checker.consuming_lists = consuming_lists::find(&definition.body, |func| {
+            checker.unshadowed_builtin(func, "sorted")
+        });
+    }
     let statements = checker.function_statements(definition);
     let mut cannot_return = false;
     let (mut body, falls_through) = if module.archive.is_some() {
@@ -5153,11 +5155,15 @@ impl<'a> Checker<'a> {
             && self.resolve(&call.func) == Some(Binding::Intrinsic(Intrinsic::GroupBy))
         {
             return self.groupby_iteration(loop_, call);
-        } else if let Some(fields) = self.prepared_split_iteration(&loop_.iter)? {
+        } else if !self.graph.plain_native
+            && let Some(fields) = self.prepared_split_iteration(&loop_.iter)?
+        {
             fields
         } else if let Some(items) = self.environ_items_loop(&loop_.iter)? {
             items
-        } else if let Some((counter, item, iterable)) = self.unpacked_list_enumeration(loop_)? {
+        } else if !self.graph.plain_native
+            && let Some((counter, item, iterable)) = self.unpacked_list_enumeration(loop_)?
+        {
             index = Some(counter);
             target = item;
             Iteration::Container {
@@ -5201,7 +5207,9 @@ impl<'a> Checker<'a> {
                 .collect::<Option<Vec<_>>>()
         {
             item_strings = Some(self.types.string_literal(strings));
-            if let ExprKind::List(values) = &mut iterable.kind {
+            if !self.graph.plain_native
+                && let ExprKind::List(values) = &mut iterable.kind
+            {
                 // A fresh list of string literals can use the same tuple iteration.
                 iterable.ty = self.types.tuple(vec![Type::Str; values.len()]);
                 iterable.kind = ExprKind::Tuple(std::mem::take(values));
@@ -5469,7 +5477,7 @@ impl<'a> Checker<'a> {
             Expr {
                 kind: ExprKind::Builtin(Builtin::Encode, mut args),
                 ..
-            } => (args.pop().expect("encode receiver"), true),
+            } if !self.graph.plain_native => (args.pop().expect("encode receiver"), true),
             iterable => (iterable, false),
         };
         let indexed = mapping.is_none()
@@ -5754,7 +5762,8 @@ impl<'a> Checker<'a> {
             self.reachable = reachable && falls_through;
             let sum = zip_sums::rhs(statement);
             self.zip_sum_rhs = sum.filter(|_| {
-                self.inference.is_none()
+                !self.graph.plain_native
+                    && self.inference.is_none()
                     && (previous_sum || statements.get(index + 1).and_then(zip_sums::rhs).is_some())
             });
             previous_sum = sum.is_some();
@@ -9220,7 +9229,10 @@ impl<'a> Checker<'a> {
                     });
                 }
                 let mut values = self.numeric_union_comparison(values);
-                if let Some(result) = text::slice_equality(self.types, &mut values, &compare.ops) {
+                if !self.graph.plain_native
+                    && let Some(result) =
+                        text::slice_equality(self.types, &mut values, &compare.ops)
+                {
                     return Ok(result);
                 }
                 if let Some(result) =
@@ -15068,6 +15080,35 @@ scan("xx|y", "x")
         )
         .unwrap();
         assert!(!llvm.contains("call ptr @imre_str_matching_split_iter("));
+    }
+
+    #[test]
+    fn plain_native_keeps_intermediate_containers() {
+        let source = r#"
+def scan(text: str, mapping: dict[str, int]) -> int:
+    for i, line in enumerate(text.split("\n")):
+        if "match" in line:
+            print(i)
+    print(text[:3] == text)
+    values = [mapping[ch] for ch in text]
+    return sum(values[1:])
+"#;
+        for plain_native in [false, true] {
+            let options = crate::CompileOptions {
+                plain_native,
+                ..Default::default()
+            };
+            let llvm = crate::compile(source, &options).unwrap();
+            for fused in [
+                "call ptr @imre_str_matching_split_iter(",
+                "call i32 @imre_str_slice_equal(",
+                "call ptr @imre_dict_gather_str_int(",
+                "call i64 @imre_list_slice_sum(",
+            ] {
+                assert_eq!(llvm.contains(fused), !plain_native, "{fused}");
+            }
+            assert_eq!(llvm.contains("call ptr @imre_str_split("), plain_native);
+        }
     }
 
     #[test]

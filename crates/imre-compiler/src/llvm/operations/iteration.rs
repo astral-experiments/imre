@@ -76,9 +76,11 @@ impl Emitter<'_, '_> {
         } else {
             self.label()
         };
-        self.uniform_append(body, &args, target, cursor, &exhausted);
-        if unit_step {
-            self.uniform_indexed_sum(body, target, cursor, &args, &exhausted);
+        if !self.plain_native {
+            self.uniform_append(body, &args, target, cursor, &exhausted);
+            if unit_step {
+                self.uniform_indexed_sum(body, target, cursor, &args, &exhausted);
+            }
         }
         self.branch(&zero.operand, &fail, &condition);
         self.start(&fail);
@@ -101,7 +103,7 @@ impl Emitter<'_, '_> {
         ));
         self.branch(&test, &body_label, &exhausted);
         self.start(&body_label);
-        if unit_step {
+        if unit_step && !self.plain_native {
             self.advance_affine(body, target, cursor, stop);
             self.advance_scalar_sum(body, Some([target, cursor, stop]));
         }
@@ -121,7 +123,7 @@ impl Emitter<'_, '_> {
         self.block(body);
         self.loops.pop();
         if !self.body.terminated {
-            if unit_step {
+            if unit_step && !self.plain_native {
                 self.batch_modular_writes(body, target, cursor, stop);
                 if small_cursor {
                     self.masked_recurrence(body, target, cursor, stop);
@@ -200,7 +202,9 @@ impl Emitter<'_, '_> {
         let raw_subtotal = self.raw_subtotal(body);
         self.loop_region(
             |this, edges| {
-                if this.struct_run_loop(test, body, &edges.step, &edges.exhausted) {
+                if !this.plain_native
+                    && this.struct_run_loop(test, body, &edges.step, &edges.exhausted)
+                {
                     return;
                 }
                 this.jump_open(&edges.step);
@@ -214,10 +218,12 @@ impl Emitter<'_, '_> {
                 }
             },
             |this, edges, ()| {
-                if crate::ir::control::boolean_literal(test) == Some(true) {
-                    this.advance_scalar_sum(body, None);
+                if !this.plain_native {
+                    if crate::ir::control::boolean_literal(test) == Some(true) {
+                        this.advance_scalar_sum(body, None);
+                    }
+                    this.histogram_prefix(test, body, &edges.step);
                 }
-                this.histogram_prefix(test, body, &edges.step);
                 this.loops.push(NativeLoop {
                     target: LoopTarget {
                         edges: edges.clone(),
@@ -251,7 +257,7 @@ impl Emitter<'_, '_> {
         let nonnegative = self.nonnegative_index(key);
         let table = self.operand(table);
         let key = self.operand(key);
-        if self.accumulate_int_item(&table.value, &key.value, op, rhs) {
+        if !self.plain_native && self.accumulate_int_item(&table.value, &key.value, op, rhs) {
             self.release_operand(&key);
             self.release_operand(&table);
             return;
@@ -277,8 +283,10 @@ impl Emitter<'_, '_> {
     }
 
     pub(super) fn store_item(&mut self, order: ItemOrder, table: &Expr, key: &Expr, value: &Expr) {
-        if self.copy_item(table, key, value)
-            || (order == ItemOrder::Assignment && self.accumulate_default_item(table, key, value))
+        if !self.plain_native
+            && (self.copy_item(table, key, value)
+                || (order == ItemOrder::Assignment
+                    && self.accumulate_default_item(table, key, value)))
         {
             return;
         }

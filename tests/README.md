@@ -18,10 +18,27 @@ rejections separately. Every suite writes its own log. To narrow a run, use
 `--suites differential classes` before `--` or `--opt-levels 3` after it.
 Give each run a new log directory.
 
+When O0 is selected, `tests/differential.py` also builds with
+`--plain-native --opt-level 0` to bypass optional Imre optimizations.
+It compares the programs in `tests/programs`, runtime errors and selected
+specialization and ownership fixtures. Exit status and stdout must match
+CPython. All native variants must also agree on stderr, including any
+traceback frames. For rejected programs both build modes must reproduce
+the `imre check` diagnostic and leave no executable. To test a new
+optimization, add its fixture path to `SPECIALIZATIONS` in that suite.
+
 The [Linux workflow](../.github/workflows/ci.yml) also exercises sockets,
 linking, the build cache, extension wheels, and application examples. It shows
 how to rebuild the runtime and run the same suites with AddressSanitizer or
 ThinLTO.
+
+Add every private runtime declaration in `llvm::write_declarations`, even for
+optional optimizations. [The ABI check](runtime_abi.py) compares this inventory
+with rustc's LLVM definitions in both directions on x86-64 Linux. It checks
+scalar signatures and global storage. CI also checks that both release
+archives export these symbols. Pointee layouts, ownership, call sites,
+target-specific extension attributes and the separate `Python.h` interface
+require independent tests.
 
 For a new operation, add a differential fixture to the relevant suite. If it
 has no native implementation, test the refusal and its diagnostic. For

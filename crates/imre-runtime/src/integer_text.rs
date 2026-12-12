@@ -113,8 +113,7 @@ fn parse_radix_digits(
 }
 
 /// Record the interpreter setting before any user code can change the environment.
-#[unsafe(no_mangle)]
-pub extern "C" fn imre_integer_digits_init(isolated: u32) {
+pub(crate) fn init(isolated: u32) {
     let configured = if isolated != 0 {
         DEFAULT_DIGITS
     } else {
