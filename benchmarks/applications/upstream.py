@@ -12,7 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from itertools import permutations
+from itertools import combinations, permutations
 from pathlib import Path
 from statistics import median
 
@@ -194,9 +194,10 @@ def uv(a, work):
     release_index = work / "index.ndjson"
     output = work / "download-metadata.json"
     release_index.touch()
+    cmds["rust_grouped"] = [*cmds["rust"], "--grouped"]
     for engine, cmd in cmds.items():
         cmd.append(release_index)
-        if engine == "rust":
+        if engine in ("rust", "rust_grouped"):
             cmd.append(output)
         checked_run(cmd, work, hashlib.sha256(b"{}\n").hexdigest(), output)
     with gzip.open(archive) as src, release_index.open("wb") as dst:
@@ -211,6 +212,10 @@ def measure(cmds, expected, output, work, launcher, samples):
     peaks = {}
     metrics = work / "metrics"
     orders = list(permutations(cmds))
+    if len(cmds) == 4:
+        # Run the 12 even permutations first. Each engine appears three times
+        # in each position, and the original three still visit all six orders twice.
+        orders.sort(key=lambda order: sum(a > b for a, b in combinations(order, 2)) % 2)
     # Use the discarded warmup for RSS. wait4 observes only the fresh child.
     for n in range(-1, samples):
         for engine in orders[max(0, n) % len(orders)]:
@@ -225,7 +230,7 @@ def measure(cmds, expected, output, work, launcher, samples):
     wall = {engine: median(values) for engine, values in times.items()}
     speedup = wall["cpython"] / wall["imre"]
     ratio = wall["imre"] / wall["rust"]
-    return {
+    result = {
         "samples_ns": times,
         "median_ns": wall,
         "peak_rss_kib": peaks,
@@ -234,15 +239,19 @@ def measure(cmds, expected, output, work, launcher, samples):
         "rust_ratio": ratio,
         "goal_met": speedup >= 5 and ratio <= 1.5,
     }
+    if "rust_grouped" in wall:
+        result["rust_grouped_ratio"] = wall["imre"] / wall["rust_grouped"]
+    return result
 
 
 def report(rows):
+    engines = ("cpython", "imre", "rust")
     print(
         "| App | CPython ms | Imre ms | Rust ms | CPython / Imre ≥5 | Imre / Rust ≤1.5 | Goal |"
     )
     print("|---|---:|---:|---:|---:|---:|---|")
     for name, row in rows.items():
-        times = " | ".join(f"{ns / 1e6:.2f}" for ns in row["median_ns"].values())
+        times = " | ".join(f"{row['median_ns'][k] / 1e6:.2f}" for k in engines)
         status = "met" if row["goal_met"] else "missed"
         print(
             f"| {name} | {times} | {row['cpython_speedup']:.2f} | {row['rust_ratio']:.2f} | {status} |"
@@ -253,9 +262,17 @@ def report(rows):
     )
     print("|---|---:|---:|---:|---:|---:|---:|")
     for name, row in rows.items():
-        rss = " | ".join(f"{kib / 1024:.2f}" for kib in row["peak_rss_kib"].values())
+        rss = " | ".join(f"{row['peak_rss_kib'][k] / 1024:.2f}" for k in engines)
         size = " | ".join(f"{n / 2**20:.2f}" for n in row["binary_bytes"].values())
         print(f"| {name} | {rss} | {row['compile_ns'] / 1e9:.2f} | {size} |")
+    uv = rows["uv"]
+    print(
+        "\nThe separate grouped uv Rust run took "
+        f"{uv['median_ns']['rust_grouped'] / 1e6:.2f} ms with "
+        f"{uv['peak_rss_kib']['rust_grouped'] / 1024:.2f} MiB peak RSS. "
+        f"Imre took {uv['rust_grouped_ratio']:.2f}× that time. "
+        "The goal above uses streaming Rust."
+    )
 
 
 def main():

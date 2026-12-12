@@ -25,14 +25,21 @@ compilation error or output mismatch stops the benchmark.
   wheel bundled with CPython 3.14.5. Use `--wheel` to specify another copy.
   All engines must identify a damaged member before verifying the original.
 - **uv** runs the unchanged CPython download finder and renderer with an
-  offline client. All three engines read the same uncompressed release index
+  offline client. All runs read the same uncompressed release index
   of 58,721 artifacts. The runner checks an empty index first, then removes
   the previous output and verifies the 3,440,812-byte JSON file after each
   run. Network access, decompression and the other Python finders are outside
   the measurement. The Rust reference streams rows, caches normalized target
-  information and discards lower-priority builds as it goes. The original
-  Python finder keeps the candidates until it has read the whole index.
-  These algorithm choices affect both elapsed time and peak RSS.
+  information and discards lower-priority builds as it goes.
+
+For uv, the same Rust binary also runs with `--grouped`. Like the Python
+finder, it reads the entire index, normalizes each candidate independently
+and groups candidates by version before selecting winners. It formats the
+download keys passed to disabled debug calls. Both Rust modes use typed
+JSON records, compute priorities during normalization and share a renderer.
+The extra run shows how the selection algorithm and eager key formatting
+affect time and memory. The JSON records it as `rust_grouped`. Only the
+streaming Rust run counts toward the performance goal.
 
 The runner verifies source and fixture hashes, builds each Rust reference with
 `cargo build --locked --release`, and times one Imre build with `--no-cache
@@ -42,8 +49,10 @@ and runtime. Binary sizes include any debug information left by the build.
 The runner pins the CLI processes to one CPU (`--cpu` to choose). A small
 Linux launcher records peak RSS with `wait4` on a discarded warmup, then
 measures wall time from spawn to exit on fresh processes. CPython can cache
-imported modules. Twelve samples per engine cover all six execution orders
-twice. The JSON records raw times, medians, RSS in KiB and build identities.
+imported modules. Twelve samples per engine cover all six orders of the
+three primary engines twice. For uv, each of the four runs occupies each
+position three times. The JSON records raw times, medians, RSS in KiB and
+build identities.
 Each application meets the goal if its median is at least 5× faster than
 CPython and takes at most 1.5× the Rust time. Misses are reported individually.
 
