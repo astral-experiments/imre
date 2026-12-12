@@ -905,6 +905,15 @@ impl Builtin {
             _ => false,
         };
         let valid = match self {
+            Self::SortByComparator => {
+                result == Type::None
+                    && matches!(args, [values, keys, comparator, reverse]
+                        if types.element(values.ty).is_some()
+                            && reverse.ty == Type::Bool
+                            && types.element(keys.ty).is_some_and(|key|
+                                types.signature(comparator.ty).is_some_and(|(params, returns)|
+                                    params == [key, key] && matches!(returns, Type::Int | Type::Bool | Type::Float))))
+            }
             Self::SortByKeys(SortKeys::ObjectText) => {
                 result == Type::None
                     && matches!(args, [values, reverse]
@@ -915,7 +924,7 @@ impl Builtin {
                 result == Type::None
                     && matches!(args, [values, keys, reverse]
                         if types.element(values.ty).is_some()
-                            && types.element(keys.ty).is_some_and(|ty| types.ordered_key(ty))
+                            && types.element(keys.ty).is_some_and(|ty| types.sortable_key(ty))
                             && reverse.ty == Type::Bool)
             }
             Self::RecordCopy => matches!(result, Type::Class(_)) && signature(&[result], result),
@@ -1377,6 +1386,7 @@ pub(crate) fn runtime_call_may_raise(name: &str) -> bool {
                 | "imre_int_negative_pow"
                 | "imre_patch_parse"
                 | "imre_json_index"
+                | "imre_json_slice"
                 | "imre_json_decoder_decode"
                 | "imre_exception_args"
                 | "imre_exception_message"

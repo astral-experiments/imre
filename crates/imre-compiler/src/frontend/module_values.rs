@@ -722,12 +722,16 @@ fn class_data_type(ty: Type, types: &Types) -> bool {
         | Type::Str
         | Type::Bytes
         | Type::IntEnum(_)
+        | Type::StrEnum(_)
+        | Type::RegexPattern
+        | Type::FrozenStrings
         | Type::ListInt => true,
+        Type::Class(_) => types.hashable_key(ty),
         Type::List(_) => types.element(ty).is_some_and(|t| class_data_type(t, types)),
         Type::Set(_) => types
             .set_element(ty)
             .is_some_and(|t| class_data_type(t, types)),
-        Type::Tuple(_) if types.tuple_origin(ty).is_none() => types
+        Type::Tuple(_) => types
             .fields(ty)
             .is_some_and(|fields| fields.into_iter().all(|t| class_data_type(t, types))),
         Type::Optional(_) => types.payload(ty).is_some_and(|t| class_data_type(t, types)),
@@ -828,7 +832,15 @@ impl Initialization {
                     });
                 }
             }
-            if module.type_guards.binary_search(&index).is_ok()
+            if checker.graph.reachable_only()
+                && checker.graph.imported_main_guard(checker.module, statement)
+            {
+                continue;
+            }
+            // Module-level PEP 695 alias bodies are lazy. Annotations use
+            // their resolved type, and reading an alias object stays unsupported.
+            if matches!(statement, ast::Stmt::TypeAlias(a) if a.type_params.is_none())
+                || module.type_guards.binary_search(&index).is_ok()
                 || local_functions::type_variable(checker.graph, checker.module, statement)
             {
                 continue;
@@ -996,10 +1008,7 @@ impl Initialization {
                 let falls_through = checker.statement(statement, Some(&mut body))?;
                 // An imported module's __main__ block must type-check, but it
                 // cannot read definitions that are still being initialized.
-                if checker.module != checker.graph.entry
-                    && !module.bindings.contains_key("__name__")
-                    && main_guard(statement)
-                {
+                if checker.graph.imported_main_guard(checker.module, statement) {
                     checker.class_reads.get_mut().clear();
                     body.truncate(start);
                     continue;
@@ -1142,22 +1151,6 @@ impl ModuleValues {
         }
         Ok(())
     }
-}
-
-/// A direct comparison of the module name with the main namespace.
-pub(super) fn main_guard(stmt: &ast::Stmt) -> bool {
-    let ast::Stmt::If(branch) = stmt else {
-        return false;
-    };
-    let ast::Expr::Compare(test) = branch.test.as_ref() else {
-        return false;
-    };
-    branch.elif_else_clauses.is_empty()
-        && matches!(test.ops.as_ref(), [ast::CmpOp::Eq])
-        && matches!(test.operands.as_ref(),
-            [ast::Expr::Name(name), ast::Expr::StringLiteral(text)]
-            | [ast::Expr::StringLiteral(text), ast::Expr::Name(name)]
-            if name.id == "__name__" && text.value.to_str() == "__main__")
 }
 
 fn collect(

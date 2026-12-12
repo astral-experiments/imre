@@ -7,10 +7,12 @@ impl Emitter<'_, '_> {
         match builtin {
             Builtin::SortByComparator => {
                 let list = &args[0].value;
-                let callable = &args[1].value;
+                let keys = &args[1].value;
+                let key = self.module.types.element(keys.ty).unwrap();
+                let callable = &args[2].value;
                 let element = self.module.types.element(list.ty).unwrap();
                 let (_, returns) = self.module.types.signature(callable.ty).unwrap();
-                let abi = match element.llvm_type() {
+                let abi = match key.llvm_type() {
                     LlvmType::I8 => 0,
                     LlvmType::I1 => 1,
                     LlvmType::I64 => 2,
@@ -18,13 +20,14 @@ impl Emitter<'_, '_> {
                     LlvmType::Double => 7,
                 };
                 // Resource parameters take an owner, as in transfer_call_operands.
-                let abi = abi | (u32::from(self.resource_types.contains(&element)) << 8);
+                let abi = abi | (u32::from(self.resource_types.contains(&key)) << 8);
                 let target = self.instruction(format!("load ptr, ptr {}", callable.operand));
                 let context = self.callable_context_slot(callable);
                 let context = self.instruction(format!("load ptr, ptr {context}"));
-                let reverse = self.instruction(format!("zext i1 {} to i32", args[2].value.operand));
-                self.checked_line(format!("call void @imre_sort_by_comparator(ptr {}, i32 {}, ptr {target}, ptr {context}, i32 {abi}, i32 {}, i32 {reverse})",
-                    list.operand, representation_kind(element, &self.module.types), representation_kind(returns, &self.module.types)));
+                let reverse = self.instruction(format!("zext i1 {} to i32", args[3].value.operand));
+                self.checked_line(format!("call void @imre_sort_keys_by_comparator(ptr {}, i32 {}, ptr {}, i32 {}, ptr {target}, ptr {context}, i32 {abi}, i32 {}, i32 {reverse})",
+                    list.operand, representation_kind(element, &self.module.types),
+                    keys.operand, representation_kind(key, &self.module.types), representation_kind(returns, &self.module.types)));
                 none()
             }
             Builtin::SortByKeys(source) => {

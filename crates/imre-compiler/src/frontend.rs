@@ -664,6 +664,7 @@ fn lower_graph(
     typing::collect_sites(graph, &types);
     namedtuples::collect(graph, &types)?;
     let mut declarations = Classes::collect(graph)?;
+    namedtuples::typed_layouts(graph, &mut declarations, &types)?;
     let (mut classes, mut initializer_defaults) = ClassInfo::new(graph, &types, &mut declarations)?;
     dataclass_values::validate(&classes, graph, &types)?;
     let mut signatures = HashMap::new();
@@ -1812,6 +1813,12 @@ fn signature(
                 ));
             }
             Some(receiver)
+        } else if matches!(function.name.as_str(), "__lt__" | "__gt__")
+            && receiver.is_some()
+            && index == 1
+            && annotation.is_none()
+        {
+            receiver
         } else {
             annotation.map(|value| {
                     if let ast::Expr::Subscript(sequence) = value
@@ -2891,6 +2898,7 @@ struct Checker<'a> {
     regex_fields: HashMap<usize, HashMap<String, usize>>,
     joined_lines: joined_lines::Plan,
     consuming_lists: consuming_lists::Plan,
+    json_rows: HashSet<TextRange>,
     /// Stored fields known to be present at the current read, by receiver slot and field index.
     present_fields: Vec<(usize, usize)>,
     caught_exceptions: Vec<CaughtException>,
@@ -3012,6 +3020,7 @@ impl<'a> Checker<'a> {
             regex_fields: HashMap::new(),
             joined_lines: joined_lines::Plan::default(),
             consuming_lists: consuming_lists::Plan::default(),
+            json_rows: HashSet::new(),
             present_fields: Vec::new(),
             caught_exceptions: Vec::new(),
             returns: Type::None,
@@ -3140,6 +3149,7 @@ impl<'a> Checker<'a> {
             }
             bound(slot);
         }
+        self.json_rows = self.private_json_rows(definition);
         Ok(())
     }
 
@@ -3163,7 +3173,11 @@ impl<'a> Checker<'a> {
         default: Option<&Expr>,
     ) -> Result<usize, String> {
         let name = parameter.name().as_str();
-        let slot = if self.initializing || self.parameter_shadows_builtin(name) {
+        let import = matches!(
+            self.graph.modules[self.module].bindings.get(name),
+            Some(Binding::IntrinsicModule(_))
+        );
+        let slot = if self.initializing || import || self.parameter_shadows_builtin(name) {
             // The parameter shadows the module-level spelling for reads and calls.
             let slot = self.hidden(ty);
             self.names.insert(name.to_owned(), slot);
@@ -4724,8 +4738,10 @@ impl<'a> Checker<'a> {
         if let Some(fields) = self.types.fields(receiver.ty) {
             return self.fixed_tuple_slice(receiver, &fields, slice);
         }
-        if !matches!(receiver.ty, Type::Str | Type::Bytes)
-            && self.types.element(receiver.ty).is_none()
+        if !matches!(
+            receiver.ty,
+            Type::Str | Type::Bytes | Type::JsonRoot | Type::JsonValue
+        ) && self.types.element(receiver.ty).is_none()
         {
             return Err(error(
                 self.source,
@@ -4925,6 +4941,9 @@ impl<'a> Checker<'a> {
         expected: Option<(Type, Type)>,
         declaration: Option<TypeDeclaration>,
     ) -> Result<Expr, String> {
+        if self.json_rows.contains(&dict.range()) {
+            return self.json_row(dict);
+        }
         if dict.items.iter().any(|item| item.key.is_none()) {
             return self.expanded_dictionary(dict, expected);
         }
@@ -7960,7 +7979,7 @@ impl<'a> Checker<'a> {
             .then_some(operation)
     }
 
-    fn unsupported_comparison(&self, expression: &ast::Expr, left: Type, right: Type) -> Failure {
+    fn unsupported_comparison(&self, expression: &impl Ranged, left: Type, right: Type) -> Failure {
         if left == Type::Unrepresented || right == Type::Unrepresented {
             self.unsupported_builtin("comparing Python objects", expression)
         } else {
@@ -9389,6 +9408,17 @@ impl<'a> Checker<'a> {
                 {
                     values = values.into_iter().map(Self::enum_integer).collect();
                 }
+                if let [op @ (ast::CmpOp::Lt | ast::CmpOp::Gt)] = compare.ops.as_ref()
+                    && values[0].ty == values[1].ty
+                    && matches!(values[0].ty, Type::Class(_) | Type::Tuple(_))
+                    && !self.types.ordered_key(values[0].ty)
+                {
+                    let mut scope = calls::ArgumentScope::default();
+                    let left = scope.hold(self, values.remove(0));
+                    let right = scope.hold(self, values.remove(0));
+                    let result = self.record_order(left, right, *op, expression)?;
+                    return Ok(scope.finish(result));
+                }
                 for (&op, pair) in compare.ops.iter().zip(values.windows(2)) {
                     let (ty, right) = (pair[0].ty, pair[1].ty);
                     if matches!(
@@ -9719,6 +9749,9 @@ impl<'a> Checker<'a> {
                     Type::Document(_) => self.document_map(list),
                     _ => list,
                 };
+                if let ast::Expr::Slice(slice) = &*subscript.slice {
+                    return self.slice(list, slice);
+                }
                 if matches!(list.ty, Type::JsonRoot | Type::JsonValue | Type::JsonObject) {
                     let ast::Expr::StringLiteral(key) = subscript.slice.as_ref() else {
                         let index = self.expr(&subscript.slice)?;
@@ -9741,9 +9774,6 @@ impl<'a> Checker<'a> {
                         Some(key.value.to_string()),
                         None,
                     ));
-                }
-                if let ast::Expr::Slice(slice) = &*subscript.slice {
-                    return self.slice(list, slice);
                 }
                 if matches!(list.ty, Type::Str | Type::Bytes) {
                     let index = self.expr_expected(&subscript.slice, Type::Int)?;
@@ -11107,7 +11137,13 @@ impl<'a> Checker<'a> {
         key_view: Option<&mut bool>,
         receiver: Option<Expr>,
     ) -> Result<Expr, String> {
-        if let Some((origin, declaration)) = self.namedtuple_factory(binding) {
+        let tuple_binding = if self.is_class_receiver(&call.func) {
+            self.class
+                .map(|id| Binding::Definition(self.classes.declarations.definitions[id].definition))
+        } else {
+            binding
+        };
+        if let Some((origin, declaration)) = self.namedtuple_factory(tuple_binding) {
             return self.namedtuple_call(origin, &declaration, call);
         }
         if binding == Some(Binding::Intrinsic(Intrinsic::NamedTuple))
@@ -12505,6 +12541,9 @@ impl<'a> Checker<'a> {
             return self.simple_exception(call, kind);
         }
         if let Some(binding) = binding {
+            if binding == Binding::Intrinsic(Intrinsic::AsDict) {
+                return self.scalar_asdict(call);
+            }
             if binding == Binding::Intrinsic(Intrinsic::BuiltinsPrint) {
                 return self.named_builtin_call(call, "print");
             }
@@ -12727,6 +12766,11 @@ impl<'a> Checker<'a> {
                         },
                     );
                 }
+                return self.class_method_call(call, attribute, class, Some(receiver));
+            }
+            if let Some(class) = self.tuple_class(receiver.ty)
+                && self.classes.methods[class].contains_key(attribute.attr.as_str())
+            {
                 return self.class_method_call(call, attribute, class, Some(receiver));
             }
             if let Type::IntEnum(class) | Type::StrEnum(class) | Type::Enum(class) = receiver.ty
@@ -13022,17 +13066,23 @@ impl<'a> Checker<'a> {
             {
                 return self.translate_method(Self::string_value(receiver), call);
             }
-            if receiver.ty == Type::Str {
+            if matches!(receiver.ty, Type::Str | Type::JsonRoot | Type::JsonValue) {
                 match attribute.attr.as_str() {
-                    "join" => return self.join_call(receiver, call),
-                    "replace" => {
+                    "join" if receiver.ty == Type::Str => return self.join_call(receiver, call),
+                    "replace" if receiver.ty == Type::Str => {
                         let value = self.replace_call(receiver, call)?;
                         return Ok(value);
                     }
                     "split" | "rsplit" | "strip" | "lstrip" | "rstrip" | "startswith"
                     | "endswith" | "find" | "partition" => {
-                        let value = self.text_method(receiver, attribute.attr.as_str(), call)?;
-                        return Ok(value);
+                        let name = attribute.attr.as_str();
+                        let receiver = if receiver.ty == Type::Str {
+                            receiver
+                        } else {
+                            // Only a string in the JSON domain has these methods.
+                            json::select(receiver, Type::Str, None, Some(unpacking::string(name)))
+                        };
+                        return self.text_method(receiver, name, call);
                     }
                     _ => {}
                 }
@@ -13531,9 +13581,7 @@ impl<'a> Checker<'a> {
                 }
                 "pop" if call.arguments.args.is_empty() => (Builtin::Pop, element),
                 "clear" if call.arguments.args.is_empty() => (Builtin::ListClear, Type::None),
-                "index" => {
-                    return Err(self.unsupported_builtin("list.index", call));
-                }
+                "index" => return self.list_index(receiver, element, call),
                 _ => {
                     return Err(error(
                         self.source,
@@ -14020,6 +14068,30 @@ impl<'a> Checker<'a> {
             && value.ty == Type::FrozenStrings
         {
             return Ok(value.clone());
+        }
+        // Exact string hashing and equality cannot execute user code.
+        // Freeze a set display in one pass without building a mutable set.
+        if name == "frozenset"
+            && let [
+                Expr {
+                    kind:
+                        ExprKind::Set {
+                            element: Type::Str,
+                            values,
+                        },
+                    ..
+                },
+            ] = args.as_slice()
+            && values.iter().all(|value| value.ty == Type::Str)
+        {
+            let strings = Expr {
+                ty: self.types.list(Type::Str),
+                kind: ExprKind::List(values.clone()),
+            };
+            return Ok(Expr {
+                ty: Type::FrozenStrings,
+                kind: ExprKind::Builtin(Builtin::FreezeStrings, vec![strings]),
+            });
         }
         if name == "frozenset"
             && args.len() == 1

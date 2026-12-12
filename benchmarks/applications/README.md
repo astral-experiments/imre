@@ -1,5 +1,54 @@
 # Application benchmarks
 
+## Native upstream programs
+
+On Linux with CPython 3.14.5, Clang 18 and the repository's Rust toolchain, run
+
+```sh
+cargo build --release --locked -p imre-compiler -p imre-runtime-jemalloc
+python3.14 benchmarks/applications/upstream.py \
+  --compiler target/release/imre --runtime target/release/libimre_runtime_jemalloc.a \
+  --clang clang-18 --output upstream.json
+```
+
+CI publishes the results in the `native-applications` artifact and links Imre
+with the jemalloc runtime. Imre and CPython use the same pinned upstream source. Every engine must pass
+the controls and produce the expected output on every run. A missing dependency,
+compilation error or output mismatch stops the benchmark.
+
+- **Ruff** runs the original `conformance.py` CLI. The runner reconstructs the
+  group list from the 146 archived filenames. Each engine reads the suite
+  and launches two identical replay scripts to read saved ty diagnostics.
+  It checks the unchanged report first, then times the changed GitHub report
+  including all 109,259 bytes on stdout. This excludes type checking.
+- **PyPA installer** calls `WheelFile.validate_record()` on the pip 26.1.1
+  wheel bundled with CPython 3.14.5. Use `--wheel` to specify another copy.
+  All engines must identify a damaged member before verifying the original.
+- **uv** runs the unchanged CPython download finder and renderer with an
+  offline client. All three engines read the same uncompressed release index
+  of 58,721 artifacts. The runner checks an empty index first, then removes
+  the previous output and verifies the 3,440,812-byte JSON file after each
+  run. Network access, decompression and the other Python finders are outside
+  the measurement. The Rust reference streams rows, caches normalized target
+  information and discards lower-priority builds as it goes. The original
+  Python finder keeps the candidates until it has read the whole index.
+  These algorithm choices affect both elapsed time and peak RSS.
+
+The runner verifies source and fixture hashes, builds each Rust reference with
+`cargo build --locked --release`, and times one Imre build with `--no-cache
+--opt-level 3 --reachable-only`. Build time excludes compiling the toolchain
+and runtime. Binary sizes include any debug information left by the build.
+
+The runner pins the CLI processes to one CPU (`--cpu` to choose). A small
+Linux launcher records peak RSS with `wait4` on a discarded warmup, then
+measures wall time from spawn to exit on fresh processes. CPython can cache
+imported modules. Twelve samples per engine cover all six execution orders
+twice. The JSON records raw times, medians, RSS in KiB and build identities.
+Each application meets the goal if its median is at least 5× faster than
+CPython and takes at most 1.5× the Rust time. Misses are reported individually.
+
+## Historical workloads
+
 Each CLI starts a fresh process, reads its inputs and writes its result. Imre and CPython run the same Python source. The Rust references implement the same workloads.
 
 | Workload | Input and output checked on every timed run |
@@ -41,7 +90,7 @@ Across 36 paired wheel-verification rounds, sharing the ZIP read buffer cut Imre
 
 The compiler and runtime come from `d76cbc867`. Rust uses release builds. The catalog, router and conformance reporter use ThinLTO and one codegen unit. The Imre router links its runtime with ThinLTO. Imre parses integer fields directly from the input text and stores rows of up to four integer pairs inline.
 
-## Reproduce
+## Reproduce historical results
 
 From the repository root on Linux, use CPython 3.14.5, clang 18 and an available CPU. The published run used Rust 1.99.0-dev (Ohm). Set `CARGO_BUILD_BUILD_DIR` to a separate shared Ohm build directory.
 

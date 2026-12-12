@@ -37,6 +37,14 @@ with opened() as stream:
     print(stream.read())
 """,
     "typing_member": "from typing import Any\nvalue: Any = 1",
+    "parameter_shadow": """
+        import sys
+
+        def f(sys: int) -> int:
+            return sys
+
+        print(f(42), len(sys.argv) > 0)
+    """,
     "whole_regular_file": """
         with open("large.bin", "wb") as output:
             output.write(b"a" * 262144)
@@ -702,7 +710,7 @@ REJECTED = {
     "io_unknown_member": "from io import TextCapture\nTextCapture()",
     "string_io_binary_input": "from io import StringIO\nStringIO(b'input')",
     "alias_rebind": 'from sys import argv\nargv = ["replacement"]',
-    "parameter_shadow": "import sys\ndef f(sys: int) -> int:\n    return sys",
+    "shadowed_module_member": "import sys\ndef f(sys: int) -> int:\n    return len(sys.argv)",
     "optional_access": "from typing import TextIO\nstream: TextIO | None = None\nstream.read()",
     "with_uninitialized": 'if False:\n    with open("input.txt", "r", encoding="utf-8") as stream:\n        pass\nprint(stream.closed)',
 }

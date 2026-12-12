@@ -13,7 +13,7 @@ use super::{Bytes, Error, Kind, List, Object, Storage, StorageCell, Str, Words, 
 
 /// Sorts original indices instead of moving key owners. Reversing comparison,
 /// rather than the finished sequence, preserves the order of equal keys.
-fn ordered_indices(
+pub(super) fn ordered_indices(
     length: usize,
     reverse: bool,
     compare: impl Fn(usize, usize) -> Ordering,
@@ -477,7 +477,8 @@ pub unsafe extern "C" fn imre_sort_restore(
 /// # Safety
 /// Both pointers are rooted exact lists of equal length with the supplied kinds;
 /// Kind 2 denotes List, all others a Sequence Object. Keys are ordered scalars or
-/// immutable tuples whose fields have a compiler-proved total order.
+/// immutable tuples whose fields have a compiler-proved total order. Object
+/// keys are exact JSON views whose scalar domain is checked here.
 /// Values own each element independently and cannot be accessed reentrantly.
 /// When both pointers name one list, element_kind describes its storage. An
 /// object list may supply exact string keys through its rooted element boxes.
@@ -538,10 +539,26 @@ pub unsafe extern "C" fn imre_sort_by_keys(
         };
         return super::exceptions::finish(result, ());
     }
-    // SAFETY: both exact list owners remain rooted throughout this operation.
-    let Some(mut order) = (unsafe { key_order(keys, key_kind, reverse != 0) }) else {
-        super::exceptions::sequence_allocation_failed();
-        return;
+    let mut order = if key_kind == WordKind::OBJECT.raw() {
+        // SAFETY: the list roots every JSON view. Only the permutation escapes.
+        let order = unsafe {
+            object(keys.cast()).0.with(|storage| {
+                let keys = storage.sequence()?;
+                keys.check_kind(key_kind);
+                super::json::readonly::key_order(&keys.values, reverse != 0)
+            })
+        };
+        match order {
+            Ok(order) => order,
+            Err(error) => return error.raise(),
+        }
+    } else {
+        // SAFETY: both exact list owners remain rooted throughout this operation.
+        let Some(order) = (unsafe { key_order(keys, key_kind, reverse != 0) }) else {
+            super::exceptions::sequence_allocation_failed();
+            return;
+        };
+        order
     };
     // SAFETY: all immutable key storage borrows have ended.
     unsafe { apply_order(values, element_kind, &mut order) };

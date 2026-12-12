@@ -350,7 +350,7 @@ impl Checker<'_> {
             let start = self.integer_fold_start(call)?;
             return Ok(add_start(subtotal, start));
         }
-        let generator = matches!(source, ast::Expr::Generator(_));
+        let infer_elements = matches!(source, ast::Expr::Generator(_) | ast::Expr::Tuple(_));
         let mut zip_sum = None;
         let (input, convert) = if let Some(input) = method_input {
             (input, false)
@@ -360,7 +360,7 @@ impl Checker<'_> {
             let input = self.generator_input(generator, None, Some(&mut zip_sum), None)?;
             (Iteration::Prepared(input), false)
         } else {
-            self.consumer_input(source, (!generator).then_some(Type::Int))?
+            self.consumer_input(source, (!infer_elements).then_some(Type::Int))?
         };
         let start = self.integer_fold_start(call)?;
         let iterable = match input {
@@ -494,27 +494,28 @@ impl Checker<'_> {
         convert: bool,
         operation: Binary,
     ) -> Result<Expr, String> {
-        let accept_bool = matches!(operation, Binary::Multiply)
-            || matches!(call.arguments.args[0], ast::Expr::Generator(_));
-        let mut body = Vec::new();
-        let mut clear = vec![result];
-        let fixed_tuple = matches!(
-            &input,
+        let tuple = match &input {
             Iteration::Container {
                 iterable,
                 items: false,
-            } if matches!(iterable.ty, Type::Tuple(_))
-        );
+            } if matches!(iterable.ty, Type::Tuple(_)) => Some(iterable.ty),
+            _ => None,
+        };
+        let accept_bool = matches!(operation, Binary::Multiply)
+            || matches!(call.arguments.args[0], ast::Expr::Generator(_))
+            || tuple.and_then(|ty| self.types.homogeneous_tuple_element(ty)) == Some(Type::Bool);
+        let mut body = Vec::new();
+        let mut clear = vec![result];
         // Fixed-tuple expansion already captures its source before running
         // `start`. A second aggregate capture would hide its projection-only
         // use from tuple scalar replacement, forcing a temporary allocation.
-        let input = if fixed_tuple {
+        let input = if tuple.is_some() {
             input
         } else {
             self.capture_consumer_input(input, &mut body, &mut clear)
         };
         let initialize = Statement::Assign(result, start);
-        let after = if convert || fixed_tuple {
+        let after = if convert || tuple.is_some() {
             vec![initialize]
         } else {
             body.push(initialize);
