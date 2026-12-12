@@ -191,39 +191,57 @@ impl Emitter<'_, '_> {
         self.int_buffers.insert(slot, (data, len));
     }
 
-    /// The backing storage is stable. Normalize uncommon indices at the
-    /// original subscript, using the same bounds and overflow errors as a list.
-    fn int_buffer_address(&mut self, slot: usize, index: &Value) -> String {
+    /// A valid list index necessarily fits a tagged integer: even the longest
+    /// Vec of words has fewer than 2^61 elements. Normalize negative indices
+    /// before the bounds check so every rejected word takes the error edge.
+    fn int_buffer_address(&mut self, slot: usize, index: &Value, nonnegative: bool) -> String {
         let (data, len) = self.int_buffers[&slot].clone();
         let word = self.word(index);
-        let tag = self.instruction(format!("trunc i64 {word} to i1"));
-        let at = self.instruction(format!("lshr i64 {word}, 1"));
-        let within = self.instruction(format!("icmp ult i64 {at}, {len}"));
-        let valid = self.instruction(format!("and i1 {tag}, {within}"));
-        let (fast, slow, done) = (self.body.current.clone(), self.label(), self.label());
-        self.branch(&valid, &done, &slow);
-        self.start(&slow);
-        let normalized = self.checked_int_list_word(format!(
+        let at = if nonnegative {
+            self.index_word(index, true)
+        } else {
+            let raw = self.instruction(format!("ashr i64 {word}, 1"));
+            let negative = self.instruction(format!("icmp slt i64 {raw}, 0"));
+            let shift = self.instruction(format!("select i1 {negative}, i64 {len}, i64 0"));
+            self.instruction(format!("add nsw i64 {raw}, {shift}"))
+        };
+        let mut valid = self.instruction(format!("icmp ult i64 {at}, {len}"));
+        if !index.small_integer {
+            let tag = self.instruction(format!("trunc i64 {word} to i1"));
+            valid = self.instruction(format!("and i1 {tag}, {valid}"));
+        }
+        let (read, error) = (self.label(), self.label());
+        self.body.conditional(&valid, &read, &error, Some(true));
+        self.start(&error);
+        // Keep the original diagnostic (including oversized indices) and
+        // source location. No runtime call or join on the successful edge.
+        self.line(format!(
             "call i64 @imre_list_view_index(i64 {word}, i64 {len})"
         ));
-        let other = self.instruction(format!("lshr i64 {normalized}, 1"));
-        let fallback = self.body.current.clone();
-        self.jump(&done);
-        self.start(&done);
-        let i = self.instruction(format!("phi i64 [{at}, %{fast}], [{other}, %{fallback}]"));
-        self.instruction(format!("getelementptr inbounds i64, ptr {data}, i64 {i}"))
+        self.propagate_pending(None);
+        self.start(&read);
+        self.instruction(format!("getelementptr inbounds i64, ptr {data}, i64 {at}"))
+    }
+
+    pub(super) fn int_buffer_borrow(
+        &mut self,
+        slot: usize,
+        at: &Value,
+        nonnegative: bool,
+    ) -> Value {
+        let address = self.int_buffer_address(slot, at, nonnegative);
+        let word = self.instruction(format!("load i64, ptr {address}"));
+        self.decode_word(word, Type::Int)
     }
 
     pub(super) fn fixed_int_get(&mut self, slot: usize, at: &Value) -> Value {
-        let address = self.int_buffer_address(slot, at);
-        let word = self.instruction(format!("load i64, ptr {address}"));
-        let value = self.decode_word(word, Type::Int);
+        let value = self.int_buffer_borrow(slot, at, false);
         self.retain(&value);
         value
     }
 
     pub(super) fn fixed_int_set(&mut self, slot: usize, at: &Value, value: &Value) {
-        let address = self.int_buffer_address(slot, at);
+        let address = self.int_buffer_address(slot, at, false);
         let word = self.word(value);
         self.replace_int_word(&address, &word);
     }
@@ -257,36 +275,6 @@ impl Emitter<'_, '_> {
         previous
     }
 
-    /// The slow edge preserves the original checked operation and error. A
-    /// returned word is still borrowed only for the original comparison.
-    pub(super) fn int_buffer_borrow(
-        &mut self,
-        slot: usize,
-        list: &Value,
-        index: &Value,
-    ) -> Option<Value> {
-        let (data, len) = self.int_buffers.get(&slot)?.clone();
-        let at = self.index_word(index, true);
-        let within = self.instruction(format!("icmp ult i64 {at}, {len}"));
-        let (read, slow, done) = (self.label(), self.label(), self.label());
-        self.branch(&within, &read, &slow);
-        self.start(&read);
-        let value = self.load_list_word(&data, &at);
-        self.jump(&done);
-        self.start(&slow);
-        let other = self.checked_int_list_word(format!(
-            "call i64 @imre_list_borrow_index(ptr {}, i64 {at})",
-            list.operand
-        ));
-        let fallback = self.body.current.clone();
-        self.jump(&done);
-        self.start(&done);
-        let word = self.instruction(format!(
-            "phi i64 [{value}, %{read}], [{other}, %{fallback}]"
-        ));
-        Some(self.decode_word(word, Type::Int))
-    }
-
     /// Immediate-to-immediate copies bypass reference counting. Invalid indices
     /// use the original source-before-destination check and leave the loop.
     pub(super) fn int_buffer_copy(
@@ -304,21 +292,28 @@ impl Emitter<'_, '_> {
         let source_ok = self.instruction(format!("icmp ult i64 {from}, {len}"));
         let target_ok = self.instruction(format!("icmp ult i64 {to}, {len}"));
         let both = self.instruction(format!("and i1 {source_ok}, {target_ok}"));
-        let (read, write, owners, slow, done) = (
+        let (read, write, owners, error, done) = (
             self.label(),
             self.label(),
             self.label(),
             self.label(),
             self.label(),
         );
-        self.branch(&both, &read, &slow);
+        self.body.conditional(&both, &read, &error, Some(true));
+        self.start(&error);
+        self.line(format!(
+            "call i32 @imre_list_copy_index(ptr {}, i64 {to}, i64 {from})",
+            list.operand
+        ));
+        self.propagate_pending(None);
         self.start(&read);
         let value = self.load_list_word(&data, &from);
         let address = self.instruction(format!("getelementptr inbounds i64, ptr {data}, i64 {to}"));
         let old = self.instruction(format!("load i64, ptr {address}"));
         let tags = self.instruction(format!("and i64 {old}, {value}"));
         let immediate = self.instruction(format!("trunc i64 {tags} to i1"));
-        self.branch(&immediate, &write, &owners);
+        self.body
+            .conditional(&immediate, &write, &owners, Some(true));
         self.start(&write);
         self.line(format!("store i64 {value}, ptr {address}"));
         self.jump(&done);
@@ -328,12 +323,6 @@ impl Emitter<'_, '_> {
         self.line(format!("call void @imre_int_retain(i64 {value})"));
         self.line(format!("store i64 {value}, ptr {address}"));
         self.line(format!("call void @imre_int_release(i64 {old})"));
-        self.jump(&done);
-        self.start(&slow);
-        self.checked_status(format!(
-            "call i32 @imre_list_copy_index(ptr {}, i64 {to}, i64 {from})",
-            list.operand
-        ));
         self.jump(&done);
         self.start(&done);
         true

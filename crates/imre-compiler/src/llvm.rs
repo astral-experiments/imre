@@ -1191,8 +1191,13 @@ impl Emitter<'_, '_> {
     fn check_failed_at(&mut self, failed: &str, origin: Option<&ir::FixedOrigin>) {
         let (error, success) = (self.label(), self.label());
         self.body.conditional(failed, &error, &success, Some(false));
-        let temporaries = self.temporaries.clone();
         self.start(&error);
+        self.propagate_pending(origin);
+        self.start(&success);
+    }
+
+    fn propagate_pending(&mut self, origin: Option<&ir::FixedOrigin>) {
+        let temporaries = self.temporaries.clone();
         // Cleanup may emit another checked operation. Its failures have their
         // own source and cannot inherit the operation that entered cleanup.
         let active = self.fault_origin.take();
@@ -1208,7 +1213,6 @@ impl Emitter<'_, '_> {
             self.release(value);
         }
         self.route(Completion::Error);
-        self.start(&success);
         self.temporaries = temporaries;
         self.fault_origin = active;
     }
@@ -1904,6 +1908,9 @@ impl Emitter<'_, '_> {
     /// pointer guard preserves the original length read on every unequal value,
     /// including a cleared alias; no hidden-slot liveness assumption is needed.
     fn snapshot_length(&mut self, slot: usize, receiver: &Value) -> Option<Value> {
+        if let Some((_, len)) = self.int_buffers.get(&slot) {
+            return Some(self.tag_small(&len.clone()));
+        }
         let root = self.length_roots[slot].unwrap_or(slot);
         let snapshot = self.length_snapshots[root].clone()?;
         if slot == root {
@@ -4164,18 +4171,16 @@ impl Emitter<'_, '_> {
         if let ExprKind::Builtin(op @ Builtin::ListGet(_), args) = &expression.kind
             && let [receiver, index] = args.as_slice()
             && receiver.ty == Type::ListInt
-            && matches!(receiver.kind, ExprKind::Local(_))
-            && self.nonnegative_index(index)
+            && let ExprKind::Local(slot) = receiver.kind
+            && (self.int_buffers.contains_key(&slot) || self.nonnegative_index(index))
         {
+            let nonnegative = self.nonnegative_index(index);
             let list = self.operand(receiver);
             let index = self.operand(index);
-            let ExprKind::Local(slot) = receiver.kind else {
-                unreachable!()
-            };
             let borrowed = self.at_builtin_origin(op, |e| {
-                if let Some(value) = e.int_buffer_borrow(slot, &list.value, &index.value) {
+                if e.int_buffers.contains_key(&slot) {
                     Operand {
-                        value,
+                        value: e.int_buffer_borrow(slot, &index.value, nonnegative),
                         ownership: Ownership::Borrowed,
                     }
                 } else {
@@ -13393,6 +13398,27 @@ def total(text: str) -> int:
         assert!(twice.matches(division).count() > once.matches(division).count());
         assert!(once.contains(drop));
         assert_eq!(once.matches(drop).count(), twice.matches(drop).count());
+    }
+
+    #[test]
+    fn conditional_offsets_require_bounded_operands_and_results() {
+        let bounded = "def next_index(i: int) -> int:\n    if i >= 0 and i < 20:\n        i = 3 + i\n    return i\n";
+        let selected = |ir: &str| {
+            ir.lines()
+                .any(|line| line.contains("select i1") && line.ends_with(", i64 6, i64 0"))
+        };
+        assert!(selected(&function_body(bounded)));
+        assert!(!selected(&function_body(
+            &bounded.replace("20", "4611686018427387903")
+        )));
+        assert!(!selected(&function_body(
+            &bounded.replace("i >= 0 and ", "")
+        )));
+        let plain = CompileOptions {
+            plain_native: true,
+            ..CompileOptions::default()
+        };
+        assert!(!selected(&compile(bounded, &plain).unwrap()));
     }
 
     #[test]

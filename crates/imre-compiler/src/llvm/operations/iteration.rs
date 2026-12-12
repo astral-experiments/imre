@@ -1,6 +1,6 @@
 //! Emit loops, scoped slots, and item updates.
 use super::{Expr, ExprKind, Statement, Value};
-use crate::ir::{Binary, Compare, ItemOrder};
+use crate::ir::{Binary, Compare, ItemOrder, Type};
 use crate::llvm::{Emitter, LoopTarget, NativeLoop, small};
 
 #[derive(Clone)]
@@ -324,6 +324,41 @@ impl Emitter<'_, '_> {
         yes: &[Statement],
         no: &[Statement],
     ) {
+        // Select the offset instead of branching on an unpredictable comparison.
+        // Only the taken edge needs an immediate old and new value. Adding zero
+        // on the other edge preserves even a heap integer's word and ownership.
+        let (last, guards) = match &test.kind {
+            ExprKind::Boolean(true, terms) => terms.split_last().unwrap(),
+            _ => (test, &[][..]),
+        };
+        if !self.plain_native
+            && last.ty == Type::Bool
+            && !crate::ir::control::needs_truth_plan(last)
+            && no.is_empty()
+            && let [Statement::Assign(slot, value)] = yes
+            && let Some((source, offset)) = value.local_integer_offset()
+            && *slot == source
+            && self.locals[*slot] == Type::Int
+            && let ExprKind::Binary(_, left, right) = &value.kind
+            && [value, left, right]
+                .iter()
+                .all(|v| self.ranges.integer(v).is_some())
+        {
+            let done = self.label();
+            for guard in guards {
+                let next = self.label();
+                self.branch_condition(guard, &next, &done);
+                self.start(&next);
+            }
+            let bit = self.test_operand(last);
+            let old = self.borrow_slot(*slot);
+            let delta = self.instruction(format!("select i1 {bit}, i64 {}, i64 0", offset * 2));
+            let next = self.instruction(format!("add nsw i64 {}, {delta}", old.operand));
+            self.line(format!("store i64 {next}, ptr %local{slot}"));
+            self.jump(&done);
+            self.start(&done);
+            return;
+        }
         let facts = self.if_facts(test, yes);
         super::join::choose(
             self,
