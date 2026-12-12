@@ -140,10 +140,12 @@ pub(super) fn bind_assignment<B: PatternBinder>(
     Ok(())
 }
 
-/// A projected fixed tuple or a checked Python pull that owns the source row.
+/// Provenance of temporary storage used to unpack a row.
 pub(super) enum Row {
     Projected(usize),
     Pulled(calls::ArgumentScope),
+    /// The temporary list contains a prefix and cannot report the map's length.
+    Mapped,
 }
 
 /// Only the expression consuming the pull can release its source temporaries.
@@ -463,11 +465,11 @@ impl Checker<'_> {
                     .iter()
                     .any(|element| matches!(element, ast::Expr::Starred(_))))
                 .then_some(elements.len());
-                let value = match self.mapped_unpack(rhs, limit)? {
-                    Some(value) => value,
-                    None => self.unpacking_value(target, rhs)?,
+                let (value, row) = match self.mapped_unpack(rhs, limit)? {
+                    Some(value) => (value, Some(Row::Mapped)),
+                    None => (self.unpacking_value(target, rhs)?, None),
                 };
-                bind_assignment(self, targets, value, output)?;
+                bind_input(self, target, value, row, output)?;
                 return Ok(true);
             }
             let local = target
@@ -1260,6 +1262,8 @@ impl PatternBinder for Checker<'_> {
                 .and_then(|(_, [_, _, limit])| limit.tagged_integer_literal())
                 .and_then(|limit| usize::try_from(limit).ok())
                 .is_some_and(|limit| limit < fixed);
+        let list =
+            matches!(value.ty, Type::ListInt | Type::List(_)) && !matches!(row, Some(Row::Mapped));
         let (captured, mut body) = if let Some(Row::Projected(captured)) = row {
             (captured, Vec::new())
         } else {
@@ -1277,21 +1281,23 @@ impl PatternBinder for Checker<'_> {
                 length,
                 builtin(Type::Int, Builtin::Len, vec![self.local(captured)]),
             ));
+            let with_length = |prefix: String| {
+                concat(
+                    concat(
+                        string(format!("{prefix}, got ")),
+                        builtin(Type::Str, Builtin::Str, vec![self.local(length)]),
+                    ),
+                    string(")"),
+                )
+            };
             if fixed != 0 {
                 let expected = if star.is_some() {
                     format!("at least {fixed}")
                 } else {
                     fixed.to_string()
                 };
-                let message = concat(
-                    concat(
-                        string(format!(
-                            "not enough values to unpack (expected {expected}, got "
-                        )),
-                        builtin(Type::Str, Builtin::Str, vec![self.local(length)]),
-                    ),
-                    string(")"),
-                );
+                let message =
+                    with_length(format!("not enough values to unpack (expected {expected}"));
                 body.push(Statement::If(
                     comparison(self.local(length), Compare::Less, Expr::integer(fixed)),
                     vec![unpack_error(message)],
@@ -1299,11 +1305,15 @@ impl PatternBinder for Checker<'_> {
                 ));
             }
             if star.is_none() && !split_fits {
+                let prefix = format!("too many values to unpack (expected {fixed}");
+                let message = if list {
+                    with_length(prefix)
+                } else {
+                    string(format!("{prefix})"))
+                };
                 body.push(Statement::If(
                     comparison(self.local(length), Compare::Greater, Expr::integer(fixed)),
-                    vec![unpack_error(string(format!(
-                        "too many values to unpack (expected {fixed})"
-                    )))],
+                    vec![unpack_error(message)],
                     Vec::new(),
                 ));
             }

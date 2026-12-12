@@ -65,3 +65,24 @@ for row in ["", "🌲", "a||z", "|" * 10, "Ω" + "|" * 10 + "é🌲" + "|" * 40]
         project(row)
     except IndexError:
         print("short row")
+
+
+def edge(row: str) -> None:
+    i, j = -1, -2
+    try:
+        i, j = [int(x) for x in row.strip("\n").split(" ")]
+    except ValueError as e:
+        print(str(e))
+    print(i, j)
+
+
+for row in [
+    "\n+1_0 -٢\n", "7", "1 2 3", "1 2 3 4 invalid", "1  2", "1 2 ", str(1 << 100) + " 0"
+]:
+    edge(row)
+
+# A map only pulls one extra field before reporting a length mismatch.
+try:
+    a, b = map(int, "1 2 3 4 invalid".split(" "))
+except ValueError as error:
+    print(str(error))

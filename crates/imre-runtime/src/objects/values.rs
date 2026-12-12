@@ -801,6 +801,7 @@ unsafe fn write_repr_with(
                             }
                         }
                         Storage::Set(set) => {
+                            let set = set.full().map_err(|_| std::fmt::Error)?;
                             format_entry(owner, set.repr_entry(output, position)?, &mut pending)
                         }
                         Storage::Json(value) => {

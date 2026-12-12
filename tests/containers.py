@@ -422,6 +422,9 @@ print(point(), value("wrong"))
     "set_bool_int_membership": "values = {1}\nprint(True in values)\n",
     "set_add_arity": "values = {1}\nvalues.add(2, 3)\n",
     "set_discard_arity": "values = {1}\nvalues.discard()\n",
+    "set_update_mismatched": 'values = {1}\nvalues.update({"two"})\n',
+    "set_update_iterable": "values = {1}\nvalues.update([2])\n",
+    "set_update_arity": "values = {1}\nvalues.update({2}, {3})\n",
     "set_add_keyword": "values = {1}\nvalues.add(element=2)\n",
     "set_copy_wrong_return": """\
 def copy_names(values: set[int]) -> set[str]:

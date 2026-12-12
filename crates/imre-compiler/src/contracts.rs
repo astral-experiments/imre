@@ -79,12 +79,14 @@ impl Builtin {
                 }
             }
             Self::SplitIntSource(_)
-            | Self::SplitTextSource(..)
+            | Self::SplitTextSource { .. }
+            | Self::SplitTextGap(..)
             | Self::SplitTextLen
             | Self::StringSliceEqual => Contract::new(false, PreservesLists),
             Self::SplitTextField(..) => Contract::new(true, PreservesLists),
             Self::StringTupleContains => Contract::new(false, PreservesLists),
             Self::SplitIntField(..)
+            | Self::SplitIntList { .. }
             | Self::SplitIntCached(..)
             | Self::StringListNonempty
             | Self::StringListContains
@@ -512,6 +514,9 @@ impl Builtin {
             | Self::FreezeStrings
             | Self::SetAdd
             | Self::SetDiscard
+            | Self::SetUpdate
+            | Self::SetIter
+            | Self::SortedIntSet
             | Self::CounterUpdate
             | Self::DictUpdate
             | Self::BindSourceKeywords
@@ -866,7 +871,6 @@ impl Builtin {
             | Self::ListPresent
             | Self::DequeClear
             | Self::DequeReverse
-            | Self::SetIter
             | Self::MatchingSplitIter(_)
             | Self::SortedSplitByteIter(_)
             | Self::SplitByteIter(_)
@@ -907,6 +911,10 @@ impl Builtin {
             _ => false,
         };
         let valid = match self {
+            Self::SortedIntSet => matches!(args, [source]
+                if types.set_element(source.ty) == Some(Type::Int) && result == Type::ListInt),
+            Self::SetUpdate => matches!(args, [receiver, source]
+                if matches!(receiver.ty, Type::Set(_)) && source.ty == receiver.ty && result == Type::None),
             Self::SortByComparator => {
                 result == Type::None
                     && matches!(args, [values, keys, comparator, reverse]
@@ -1079,7 +1087,11 @@ impl Builtin {
             Self::SplitIntSource(mask) => {
                 mask.count_ones() >= 2 && signature(&[Type::Str], Type::Str)
             }
-            Self::SplitTextSource(count, byte) => {
+            Self::SplitTextSource {
+                fields: count,
+                byte,
+                ..
+            } => {
                 byte.is_none_or(|b| b.is_ascii())
                     && (1..=16).contains(count)
                     && signature(&[Type::Str], Type::Str)
@@ -1092,6 +1104,13 @@ impl Builtin {
                         ..
                     }]
                 ) && signature(&[Type::Str], Type::Int)
+            }
+            Self::SplitTextGap(left, right) => {
+                *left <= 16
+                    && *right <= 16
+                    && (*right == 0 || left < right)
+                    && signature(&[Type::Str], Type::Str)
+                    && matches!(args[0].kind, ExprKind::Local(_))
             }
             Self::SplitTextField(i, _) => {
                 *i < 16
@@ -1116,6 +1135,11 @@ impl Builtin {
                     && signature(&[Type::Str], Type::Int)
             }
             Self::SplitIntField(..) => signature(&[Type::Str], Type::Int),
+            Self::SplitIntList { sep, strip, .. } => {
+                sep.is_ascii()
+                    && strip.is_none_or(|b| b.is_ascii())
+                    && signature(&[Type::Str], Type::ListInt)
+            }
             Self::MatchingSplitIter(_) => {
                 signature(&[Type::Str, Type::Str, Type::Int], Type::Iterator)
             }

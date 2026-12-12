@@ -129,6 +129,91 @@ fn first_insertion<'ast>(
 }
 
 impl Checker<'_> {
+    pub(super) fn empty_constructor(&self, value: &ast::Expr, name: &str) -> bool {
+        value.as_call_expr().is_some_and(|call| {
+            call.arguments.is_empty() && self.unshadowed_builtin(&call.func, name)
+        })
+    }
+
+    /// Use the first indexed store as context for an unannotated dictionary.
+    /// A nested empty set also needs an element from an indexed `add`.
+    /// These are layout hints only: every key, value and later write still
+    /// passes through the normal checker before lowering.
+    pub(super) fn inserted_mapping(&self, name: &str, later: &[ast::Stmt]) -> Option<Type> {
+        struct Uses<'a, 'graph, 'ast> {
+            checker: &'a Checker<'graph>,
+            name: &'a str,
+            store: Option<(&'ast ast::Expr, &'ast ast::Expr)>,
+            added: Option<&'ast ast::Expr>,
+            done: bool,
+        }
+        impl<'ast> Visitor<'ast> for Uses<'_, '_, 'ast> {
+            fn visit_body(&mut self, body: &'ast [ast::Stmt]) {
+                for stmt in body {
+                    if self.done {
+                        break;
+                    }
+                    self.visit_stmt(stmt);
+                }
+            }
+            fn visit_stmt(&mut self, stmt: &'ast ast::Stmt) {
+                let indexed = |expr: &'ast ast::Expr| {
+                    expr.as_subscript_expr()
+                        .filter(|sub| sub.value.as_name_expr().is_some_and(|n| n.id == self.name))
+                };
+                match stmt {
+                    ast::Stmt::FunctionDef(_) | ast::Stmt::ClassDef(_) => {}
+                    ast::Stmt::Assign(a) => {
+                        if a.targets
+                            .iter()
+                            .any(|t| t.as_name_expr().is_some_and(|n| n.id == self.name))
+                        {
+                            self.done = true;
+                        } else if self.store.is_none()
+                            && let [target] = a.targets.as_slice()
+                            && let Some(sub) = indexed(target)
+                        {
+                            self.store = Some((&sub.slice, &a.value));
+                            self.done = !self.checker.empty_constructor(&a.value, "set");
+                        }
+                    }
+                    ast::Stmt::Expr(expr) if self.store.is_some() => {
+                        if let Some(call) = expr.value.as_call_expr()
+                            && let Some(attr) = call.func.as_attribute_expr()
+                            && attr.attr.as_str() == "add"
+                            && indexed(&attr.value).is_some()
+                            && let [item] = call.arguments.args.as_slice()
+                            && call.arguments.keywords.is_empty()
+                        {
+                            self.added = Some(item);
+                            self.done = true;
+                        }
+                    }
+                    _ => walk_stmt(self, stmt),
+                }
+            }
+            fn visit_expr(&mut self, _: &'ast ast::Expr) {}
+        }
+        let mut uses = Uses {
+            checker: self,
+            name,
+            store: None,
+            added: None,
+            done: false,
+        };
+        uses.visit_body(later);
+        let (key, value) = uses.store?;
+        let scalar = |expr| self.graph.session.scalar_type(self.module, expr);
+        let hashable = |expr| scalar(expr).filter(|&ty| self.types.hashable_key(ty));
+        let key = hashable(key)?;
+        let value = if self.empty_constructor(value, "set") {
+            self.types.set(hashable(uses.added?)?)
+        } else {
+            scalar(value)?
+        };
+        Some(self.types.dict(key, value))
+    }
+
     /// A concrete insertion can determine the layout of a fresh list or set. A set
     /// filled from an exact text iterator can also use its inferred element type.
     pub(super) fn inserted_element(

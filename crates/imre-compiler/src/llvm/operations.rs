@@ -304,6 +304,19 @@ impl Emitter<'_, '_> {
 
     fn emit_builtin(&mut self, op: &Builtin, args: &[Expr], returns: Type) -> Value {
         if !self.plain_native
+            && let (Builtin::Print, [line]) = (op, args)
+            && let ExprKind::Builtin(Builtin::FormatJoin, parts) = &line.kind
+        {
+            let (scratch, count, owners) = self.concat_parts(parts.iter().collect());
+            self.checked_status(format!(
+                "call i32 @imre_print_parts(ptr {scratch}, i64 {count})"
+            ));
+            for owner in &owners {
+                self.release_operand(owner);
+            }
+            return none();
+        }
+        if !self.plain_native
             && let (Builtin::Ord, [character]) = (op, args)
             && let ExprKind::Builtin(get @ Builtin::StringGet, operands) = &character.kind
         {
@@ -524,10 +537,18 @@ impl Emitter<'_, '_> {
             self.store(slot, &value);
             return None;
         }
-        if let ExprKind::Builtin(Builtin::SplitTextSource(fields, byte), args) = &expression.kind {
+        if let ExprKind::Builtin(
+            Builtin::SplitTextSource {
+                fields,
+                byte,
+                count_all,
+            },
+            args,
+        ) = &expression.kind
+        {
             let value = self.expr(&args[0]);
             self.line(format!(
-                "call void @imre_str_field_spans(ptr {}, ptr %text_fields{slot}, i32 {fields}, i32 {})",
+                "call void @imre_str_field_spans(ptr {}, ptr %text_fields{slot}, i32 {fields}, i32 {}, i1 {count_all})",
                 value.operand, byte.map_or(-1, i32::from)
             ));
             self.store(slot, &value);

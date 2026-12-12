@@ -296,6 +296,20 @@ impl Checker<'_> {
             _ => element,
         };
         let input = self.expansion_input(&call.arguments.args[0], input_hint)?;
+        if !self.graph.plain_native
+            && call.arguments.keywords.is_empty()
+            && element.is_none_or(|ty| ty == Type::Int)
+            && let Iteration::Container {
+                iterable,
+                items: false,
+            } = &input
+            && self.types.set_element(iterable.ty) == Some(Type::Int)
+        {
+            return Ok(Expr {
+                ty: Type::ListInt,
+                kind: ExprKind::Builtin(Builtin::SortedIntSet, vec![iterable.clone()]),
+            });
+        }
         if call.arguments.keywords.is_empty()
             && element.is_none_or(|ty| ty == Type::Str)
             && let Iteration::Container {

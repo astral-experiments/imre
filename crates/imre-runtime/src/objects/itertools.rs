@@ -327,7 +327,10 @@ pub unsafe extern "C" fn imre_islice(
         return Error::new(Kind::ValueError, message).returning(std::ptr::null());
     }
     // SAFETY: the caller roots the exact source through validation and acquisition.
-    let source = unsafe { sources::acquire(mode, source) };
+    let source = match unsafe { sources::acquire(mode, source) } {
+        Ok(source) => source,
+        Err(error) => return error.returning(std::ptr::null()),
+    };
     crate::ObjectOwner::into_raw(adapter(Adapter::Slice(Slice {
         source: RefCell::new(Some(source)),
         position: Cell::new(0),
@@ -578,7 +581,10 @@ impl Cycle {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn imre_cycle(mode: u32, source: usize) -> *const Object {
     // SAFETY: the caller provides the exact representation until acquisition completes.
-    let source = unsafe { sources::acquire(mode, source) };
+    let source = match unsafe { sources::acquire(mode, source) } {
+        Ok(source) => source,
+        Err(error) => return error.returning(std::ptr::null()),
+    };
     crate::ObjectOwner::into_raw(adapter(Adapter::Cycle(Cycle {
         source: RefCell::new(Some(source)),
         saved: RefCell::new(Vec::new()),
