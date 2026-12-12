@@ -1,7 +1,7 @@
 //! Keep the incremental decoder and unread text with the process's standard input.
 use super::encoding;
-use crate::Result;
 use crate::objects::{Codec, errno_error};
+use crate::{Result, Str};
 use std::io::{self, Read};
 use std::sync::{LazyLock, Mutex};
 
@@ -80,9 +80,8 @@ impl Input {
         Ok(())
     }
 
-    fn line(&mut self, reader: &mut impl Read) -> Result<String> {
-        let settings = encoding::settings(false, None);
-        let mut line = String::new();
+    fn line(&mut self) -> Result<Str> {
+        let mut line = Str::default();
         // A terminal can produce EOF for a single read and supply another line later.
         self.eof = false;
         loop {
@@ -97,12 +96,12 @@ impl Input {
             if self.eof {
                 return Ok(line);
             }
-            self.fill(reader, settings)?;
+            self.fill(&mut io::stdin().lock(), encoding::settings(false, None))?;
         }
     }
 }
 
-pub(crate) fn read_input_line() -> Result<String> {
+pub(crate) fn read_input_line() -> Result<Str> {
     let mut input = INPUT.lock().unwrap_or_else(|poison| poison.into_inner());
-    input.line(&mut io::stdin().lock())
+    input.line()
 }

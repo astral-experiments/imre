@@ -35,7 +35,6 @@
 mod extensions;
 mod floats;
 mod format_grammar;
-mod input;
 mod shared;
 #[cfg(unix)]
 mod signals;
@@ -1849,10 +1848,10 @@ fn parse_decimal_int_with_limit(original: &str, limit: u32) -> Result<Option<Int
         .map_err(|_| Error::allocation())
 }
 
-fn finish_input(line: Result<String>) -> *const Str {
+fn finish_input(line: Result<Str>) -> *const Str {
     finish(
         line.and_then(|line| {
-            StrOwner::try_new(Str::from(line))
+            StrOwner::try_new(line)
                 .map(StrOwner::into_raw)
                 .map_err(|_| Error::allocation())
         }),
@@ -1862,7 +1861,7 @@ fn finish_input(line: Result<String>) -> *const Str {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn imre_input() -> *const Str {
-    finish_input(objects::stdio::input(None))
+    finish_input(objects::stdio::input())
 }
 
 /// Return an owned TextIO to the compiler's temporary scope before str(prompt).
