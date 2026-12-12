@@ -350,7 +350,7 @@ impl Checker<'_> {
             let start = self.integer_fold_start(call)?;
             return Ok(add_start(subtotal, start));
         }
-        let generator = matches!(source, ast::Expr::Generator(_));
+        let infer_elements = matches!(source, ast::Expr::Generator(_) | ast::Expr::Tuple(_));
         let mut zip_sum = None;
         let (input, convert) = if let Some(input) = method_input {
             (input, false)
@@ -360,7 +360,7 @@ impl Checker<'_> {
             let input = self.generator_input(generator, None, Some(&mut zip_sum), None)?;
             (Iteration::Prepared(input), false)
         } else {
-            self.consumer_input(source, (!generator).then_some(Type::Int))?
+            self.consumer_input(source, (!infer_elements).then_some(Type::Int))?
         };
         let start = self.integer_fold_start(call)?;
         let iterable = match input {
@@ -522,7 +522,7 @@ impl Checker<'_> {
         };
         body.extend(
             self.expand_items_after(input, call, after, |checker, value| {
-                let as_int = convert || (accept_bool && value.ty == Type::Bool);
+                let as_int = convert || ((accept_bool || fixed_tuple) && value.ty == Type::Bool);
                 let value = checker.consumer_value(value, as_int, call)?;
                 checker.expect(Type::Int, value.ty, call)?;
                 Ok(vec![Statement::Assign(

@@ -700,6 +700,12 @@ impl Types {
         }
     }
 
+    /// A top-level JSON key is shape-checked before sorting. JSON members
+    /// inside tuples cannot use the tuple comparator's statically proven order.
+    pub(crate) fn sortable_key(&self, ty: Type) -> bool {
+        ty == Type::JsonValue || self.ordered_key(ty)
+    }
+
     /// A sealed total order permits native stable sorting without comparison
     /// callbacks. Nullable fields and floats are excluded because they need
     /// fallible comparisons or Python's observable boxed-NaN identity.

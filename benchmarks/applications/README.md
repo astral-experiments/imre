@@ -23,6 +23,15 @@ compilation error or output mismatch stops the benchmark.
 - **PyPA installer** calls `WheelFile.validate_record()` on the pip 26.1.1
   wheel bundled with CPython 3.14.5. Use `--wheel` to specify another copy.
   All engines must identify a damaged member before verifying the original.
+- **uv** runs the unchanged CPython download finder and renderer with an
+  offline client. All three engines read the same uncompressed release index
+  of 58,721 artifacts. The runner checks an empty index first, then removes
+  the previous output and verifies the 3,440,812-byte JSON file after each
+  run. Network access, decompression and the other Python finders are outside
+  the measurement. The Rust reference streams rows, caches normalized target
+  information and discards lower-priority builds as it goes. The original
+  Python finder keeps the candidates until it has read the whole index.
+  These algorithm choices affect both elapsed time and peak RSS.
 
 The runner verifies source and fixture hashes, builds each Rust reference with
 `cargo build --locked --release`, and times one Imre build with `--no-cache

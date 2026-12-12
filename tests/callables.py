@@ -11,6 +11,18 @@ IMPORT = "from typing import Callable\n"
 FUNCTION = "def identity(value: int) -> int:\n    return value\n"
 
 REJECTED = {
+    "bare_tuple_scalar": (
+        "def run() -> None:\n"
+        "    def key(n: int) -> tuple: return n\n"
+        "    print(sorted([2, 1], key=key))\nrun()\n"
+    ),
+    "bare_tuple_inconsistent": (
+        "def run() -> None:\n"
+        "    def key(n: int) -> tuple:\n"
+        "        if n: return (n,)\n"
+        "        return (1, 2)\n"
+        "    print(sorted([2, 1], key=key))\nrun()\n"
+    ),
     "redefined_first_return": (
         'def f(n: int) -> int:\n    return "bad"\n'
         'old = f\ndef f(n: int) -> int:\n    return n\nprint(old(1), f(1))\n'

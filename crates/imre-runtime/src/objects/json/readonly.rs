@@ -13,6 +13,8 @@ mod keys;
 mod values;
 mod writer;
 
+pub(in crate::objects) use values::key_order;
+
 use std::cell::Cell;
 use std::fmt;
 use std::rc::Rc;
@@ -369,16 +371,19 @@ impl View {
                 items,
             )));
         }
-        Self::children(&self.nodes, children)
+        Self::children(&self.nodes, children.iter().copied())
     }
 
-    fn children(nodes: &Nodes, children: &[usize]) -> Result<*const Object, Error> {
+    fn children(
+        nodes: &Nodes,
+        children: impl ExactSizeIterator<Item = usize>,
+    ) -> Result<*const Object, Error> {
         let mut result = Words::new(5);
         result
             .values
             .try_reserve_exact(children.len())
             .map_err(|_| Error::allocation())?;
-        for &index in children {
+        for index in children {
             let child = Self {
                 nodes: nodes.child(),
                 index,
@@ -430,7 +435,7 @@ impl View {
                 let items = if index == self.index {
                     self.array(children)
                 } else {
-                    Self::children(&self.nodes, children)
+                    Self::children(&self.nodes, children.iter().copied())
                 }?;
                 Ok(items as usize)
             }
@@ -446,6 +451,14 @@ impl View {
                     value.to_bits() as usize
                 })
             }
+            (2, _) if literal.is_some() => Err(Error::new(
+                Kind::AttributeError,
+                format!(
+                    "'{}' object has no attribute '{}'",
+                    node.kind(),
+                    literal.unwrap()
+                ),
+            )),
             (1..=3 | 5..=8, _) => {
                 let expected = [
                     "", "dict", "str", "int", "", "list", "list", "bool", "float",
@@ -574,44 +587,32 @@ fn push_node(
         b't' => Node::Bool(true),
         b'f' => Node::Bool(false),
         b'n' => Node::Null,
-        _ => number(source.token(raw)).into(),
+        _ => number(source.token(raw)),
     };
     let index = nodes.len();
     push(nodes, node, source.refused)?;
     Ok(index)
 }
 
-pub(crate) enum JsonNumber {
-    Integer(Int),
-    Float(f64),
-}
-
-impl From<JsonNumber> for Node {
-    fn from(number: JsonNumber) -> Self {
-        match number {
-            JsonNumber::Integer(value) => Self::Integer(value),
-            JsonNumber::Float(value) if value.is_nan() => Self::ConstantNan,
-            JsonNumber::Float(value) => Self::Float(value),
-        }
-    }
-}
-
-fn number(raw: &str) -> JsonNumber {
+fn number(raw: &str) -> Node {
     match raw {
-        "NaN" => JsonNumber::Float(f64::NAN),
-        "Infinity" => JsonNumber::Float(f64::INFINITY),
-        "-Infinity" => JsonNumber::Float(f64::NEG_INFINITY),
+        "NaN" => Node::ConstantNan,
+        "Infinity" => Node::Float(f64::INFINITY),
+        "-Infinity" => Node::Float(f64::NEG_INFINITY),
         _ if raw.contains(['.', 'e', 'E']) => {
-            JsonNumber::Float(raw.parse().expect("validated JSON float"))
+            Node::Float(raw.parse().expect("validated JSON float"))
         }
-        _ => JsonNumber::Integer(raw.parse::<i64>().ok().and_then(Int::small).unwrap_or_else(
-            || {
-                Int::new(
-                    num_bigint::BigInt::parse_bytes(raw.as_bytes(), 10)
-                        .expect("validated JSON integer"),
-                )
-            },
-        )),
+        _ => Node::Integer(
+            raw.parse::<i64>()
+                .ok()
+                .and_then(Int::small)
+                .unwrap_or_else(|| {
+                    Int::new(
+                        num_bigint::BigInt::parse_bytes(raw.as_bytes(), 10)
+                            .expect("validated JSON integer"),
+                    )
+                }),
+        ),
     }
 }
 
@@ -772,10 +773,15 @@ pub(super) fn loads(
     text: &str,
     owner: impl FnOnce() -> Option<StrOwner>,
 ) -> Result<*const Object, Error> {
-    if check_depth(text).is_err()
-        || has_long_digit_run(text, crate::integer_text::decimal_digit_limit() as usize)
-    {
-        return deep::loads(text, owner);
+    match check_depth(text) {
+        // No lazy descendants. Build in postorder, scanning each field
+        // once instead of reparsing a raw span at each nesting level.
+        Ok(Some(hint)) => return deep::loads(text, owner, hint),
+        Err(_) => return deep::loads(text, owner, Default::default()),
+        Ok(None) => {}
+    }
+    if has_long_digit_run(text, crate::integer_text::decimal_digit_limit() as usize) {
+        return deep::loads(text, owner, Default::default());
     }
     let keys = KeyMemo::default();
     let refused = Cell::new(false);
@@ -835,7 +841,7 @@ pub unsafe extern "C" fn imre_json_loads(text: *const Str) -> *const Object {
 }
 
 /// # Safety
-/// The caller roots the JSON handle and any comparison string. The compiler
+/// The caller roots the JSON handle and any comparison string or method name. The compiler
 /// supplies one complete immutable length-prefixed path and the exact result mode.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn imre_json_select(
@@ -1149,6 +1155,68 @@ pub unsafe extern "C" fn imre_json_len(value: *const Object) -> usize {
         })
     };
     finish(result, 0)
+}
+
+/// # Safety
+/// The JSON receiver and its nullable integer slice bounds remain rooted.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn imre_json_slice(
+    value: *const Object,
+    start: usize,
+    stop: usize,
+    step: usize,
+) -> *const Object {
+    use crate::objects::sequences::{SliceIndices, imre_seq_slice, imre_str_slice};
+
+    // SAFETY: only independent string, list or view owners escape the borrow.
+    let result = unsafe {
+        with_view(value, |view| {
+            let view = view.try_resolved(view.index)?.0;
+            let sliced = match &view.nodes[view.index] {
+                Node::String(text) => {
+                    let ptr = imre_str_slice(text.as_ref(), start, stop, step);
+                    if ptr.is_null() {
+                        return Ok(std::ptr::null()); // The slice already raised.
+                    }
+                    View::single(Node::String(StrOwner::from_raw(ptr)))
+                }
+                Node::Array(children) => {
+                    // A projected root list may have changed since parsing.
+                    // Nested arrays need views only for the selected children.
+                    let ptr = if let Some(items) = view.nodes.root_items() {
+                        imre_seq_slice(crate::ObjectOwner::as_ptr(items), start, stop, step)
+                    } else {
+                        let slice = SliceIndices::new(children.len(), start, stop, step)?;
+                        View::children(&view.nodes, slice.map(|i| children[i]))?
+                    };
+                    if ptr.is_null() {
+                        return Ok(std::ptr::null());
+                    }
+                    let items = crate::ObjectOwner::from_raw(ptr);
+                    let nodes = Rc::new(vec![Node::Array(Vec::new())]);
+                    View {
+                        nodes: if view.nodes.deep() {
+                            Nodes::DeepRoot(nodes, items)
+                        } else {
+                            Nodes::Root(nodes, items)
+                        },
+                        index: 0,
+                    }
+                }
+                node => {
+                    return Err(Error::new(
+                        Kind::TypeError,
+                        format!(
+                            "JSON slicing requires a string or list, got {}",
+                            node.kind()
+                        ),
+                    ));
+                }
+            };
+            View::try_handle(Storage::Json(sliced))
+        })
+    };
+    finish(result, std::ptr::null())
 }
 
 /// # Safety

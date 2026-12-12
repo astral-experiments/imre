@@ -2,6 +2,7 @@
 
 import argparse
 import ensurepip
+import gzip
 import hashlib
 import json
 import os
@@ -25,6 +26,7 @@ from benchmark import pin_cpu, sha256
 
 ENV = dict(os.environ, PYTHONHASHSEED="0", CONFORMANCE_SUITE_COMMIT=captures.REVISION)
 ENV.pop("PYTHONDONTWRITEBYTECODE", None)
+CATALOG_SHA = "753cd906307c1b4f830e9348703e0110ba38fddd97293780f146f78f0ed9a3f6"
 PIP_SHA = "99cb1c2899893b075ff56e4ed0af55669a955b49ad7fb8d8603ecdaf4ed653fb"
 REPORT_SHA = "d344028e110af50b714d5c6ce775848386168a91035fbeb2d3742e68b4946780"
 UNCHANGED_SHA = "a4a923171a0f8f6d3488bfa738ef997dfe5cea0b613b522e34f7a837a756e169"
@@ -35,13 +37,19 @@ def check(actual, expected, context):
         raise ValueError(f"{context}: expected {expected}, got {actual}")
 
 
-def checked_run(cmd, work, expected):
+def checked_run(cmd, work, expected, output=None):
+    if output:
+        output.unlink(missing_ok=True)
     result = subprocess.run(
         cmd, check=False, cwd=work, env=ENV, capture_output=True, timeout=120
     )
     if result.returncode or result.stderr:
         raise RuntimeError(f"{cmd}: exit {result.returncode}, stderr {result.stderr!r}")
-    check(hashlib.sha256(result.stdout).hexdigest(), expected, cmd)
+    if output:
+        check(result.stdout, b"", cmd)
+        check(sha256(output), expected, cmd)
+    else:
+        check(hashlib.sha256(result.stdout).hexdigest(), expected, cmd)
 
 
 def build(a, work, source, crate, name):
@@ -67,7 +75,7 @@ def build(a, work, source, crate, name):
     start = time.perf_counter_ns()
     subprocess.run(
         [
-            a.compiler,
+            a.compiler.resolve(),
             "build",
             source,
             "--module-root",
@@ -129,7 +137,7 @@ def ruff(a, work):
         checked_run([*cmd, "./old"], work, UNCHANGED_SHA)
         cmd.append("./new")
     info.update(revision=pin["revision"], fixture_sha256=captures.ARCHIVE_SHA256)
-    return cmds, REPORT_SHA, info
+    return cmds, REPORT_SHA, None, info
 
 
 def installer(a, work):
@@ -161,10 +169,44 @@ def installer(a, work):
         revision=captures.read(example / "UPSTREAM.json")["commit"],
         fixture_sha256=PIP_SHA,
     )
-    return cmds, hashlib.sha256(b"").hexdigest(), info
+    return cmds, hashlib.sha256(b"").hexdigest(), None, info
 
 
-def measure(cmds, expected, work, launcher, samples):
+def uv(a, work):
+    example = EXAMPLES / "python_catalog"
+    source = example / "upstream/fetch-download-metadata.py"
+    pin = captures.read(source.parent / "UPSTREAM.json")
+    check(sha256(source), pin["files"][source.name], source)
+    shutil.copyfile(source, work / "catalog.py")
+    for name in ("main.py", "httpx.py"):
+        shutil.copyfile(HERE / "uv" / name, work / name)
+    cmds, info = build(
+        a,
+        work,
+        work / "main.py",
+        BENCH / "reference/python_catalog",
+        "python-catalog-reference",
+    )
+    sample = example / "sample"
+    archive = sample / "python-build-standalone.ndjson.gz"
+    provenance = captures.read(sample / "provenance.json")
+    check(sha256(archive), provenance["gzip_sha256"], archive)
+    release_index = work / "index.ndjson"
+    output = work / "download-metadata.json"
+    release_index.touch()
+    for engine, cmd in cmds.items():
+        cmd.append(release_index)
+        if engine == "rust":
+            cmd.append(output)
+        checked_run(cmd, work, hashlib.sha256(b"{}\n").hexdigest(), output)
+    with gzip.open(archive) as src, release_index.open("wb") as dst:
+        shutil.copyfileobj(src, dst)
+    check(sha256(release_index), provenance["sha256"], release_index)
+    info.update(revision=pin["revision"], fixture_sha256=provenance["sha256"])
+    return cmds, CATALOG_SHA, output, info
+
+
+def measure(cmds, expected, output, work, launcher, samples):
     times = {engine: [] for engine in cmds}
     peaks = {}
     metrics = work / "metrics"
@@ -172,7 +214,7 @@ def measure(cmds, expected, work, launcher, samples):
     # Use the discarded warmup for RSS. wait4 observes only the fresh child.
     for n in range(-1, samples):
         for engine in orders[max(0, n) % len(orders)]:
-            checked_run([launcher, metrics, *cmds[engine]], work, expected)
+            checked_run([launcher, metrics, *cmds[engine]], work, expected, output)
             ns, kib = map(int, metrics.read_text().split())
             if ns <= 0 or kib <= 0:
                 raise ValueError(f"invalid process metrics for {engine}")
@@ -254,15 +296,15 @@ def main():
             check=True,
         )
         cases = {}
-        for prepare in (ruff, installer):
+        for prepare in (ruff, installer, uv):
             work = base / prepare.__name__
             work.mkdir()
             cases[work] = prepare(a, work)
         result["cpu"] = pin_cpu(a.cpu)
-        for work, (cmds, expected, info) in cases.items():
+        for work, (cmds, expected, output, info) in cases.items():
             rows[work.name] = {
                 **info,
-                **measure(cmds, expected, work, launcher, a.samples),
+                **measure(cmds, expected, output, work, launcher, a.samples),
             }
     a.output.write_text(json.dumps(result, indent=2) + "\n")
     report(rows)

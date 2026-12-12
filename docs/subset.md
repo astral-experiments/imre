@@ -42,7 +42,7 @@ and binding keyword defaults remain unsupported.
 | Conditions | Truth tests for every supported concrete type; operand-returning `and`/`or`, boolean `not`, and short-circuit evaluation; conditional expressions `yes if condition else no`; assignment expressions `(name := value)`; local optional narrowing |
 | Integers | Arbitrary precision; `+`, `-`, `*`, `//`, `%`, `&`, `\|`, `^`, `<<`, `>>`, and `divmod`; `/` returns a correctly rounded float; unary `+`/`-`/`~` and `abs`; all six value comparisons, including chains |
 | Floats | Binary64 literals and exact storage; `+`, `-`, `*`, `/`, `//`, `%`; unary signs and `abs`; all six comparisons; mixed integer arithmetic and exact mixed comparisons; explicit numeric/string conversions |
-| Lists | One exact element type, including nested containers and classes; literals and starred displays, `list()` and `list(iterable)`, stable `sorted` with scalar or fixed-tuple keys, shallow concatenation, repetition, and slicing, checked negative indexing, indexed assignment, iteration, `append(value)`, `extend(source)`, `pop()`, `len(...)`; alias-visible mutation |
+| Lists | One exact element type, including nested containers and classes; literals and starred displays, `list()` and `list(iterable)`, stable `sorted` and `list.sort` with scalar, record or fixed-tuple keys, shallow concatenation, repetition, and slicing, checked negative indexing, indexed assignment, iteration, `append(value)`, `extend(source)`, `pop()`, `len(...)`; alias-visible mutation |
 | Dictionaries | Exact `int`, `str`, string enum, `bytes`, `Path`, or immutable fixed-tuple keys and one concrete value type; literals and `**` displays, contextual `dict()`, lookup/write/delete, numeric augmented writes, `in`/`not in`, `get`, `setdefault(key[, value])`, `len`, and insertion-ordered key/items iteration |
 | Sets | Exact `int`, `str`, string enum, `bytes`, `Path`, or immutable fixed-tuple elements; literals and `*` displays, contextual `set()`, `add`, `discard`, `in`/`not in`, `len`, and iteration with unspecified order |
 | Comprehensions | Eager list, dictionary, and set comprehensions; immediately consumed generator expressions; nested `for` clauses and truth-tested filters; isolated target bindings |
@@ -91,7 +91,11 @@ string is a build error. Mutable aliases must agree on element storage.
 
 `in` and `not in` support integer and string lists. An integer needle may be optional: a subprocess return code of `None` is absent from `[0, 1]`. Integer membership uses value equality, including for integers too large to fit in a machine word.
 
-`sorted(source, key=callback, reverse=condition)` returns a fresh list. Both keywords are optional. `key=None` compares the elements themselves, and `reverse` defaults to false and requires an exact `bool`. Keys may be exact integers, booleans, strings, string enums, bytes, or fixed tuples recursively containing those scalar types. Tuple fields whose exact type is `None` are also allowed; nullable fields, floats, mutable containers, and records are not. Every key has the same concrete shape, and tuples compare lexicographically. Input and keyword expressions evaluate in source order, then the source is fully materialized before any key callback runs. Each key is evaluated once in input order. Sorting is stable in both directions, so equal keys retain their input order even with `reverse=True`. A callback may mutate the original source or its elements and may raise. The copy already contains all input elements when the first callback runs.
+`items.index(value)` returns the first matching position or raises `ValueError`.
+It accepts one argument on lists of ordered scalars or fixed tuples of ordered scalars.
+A local function annotated with `-> tuple` must return one inferred fixed tuple layout.
+
+`sorted(source, key=callback, reverse=condition)` returns a fresh list. Both keywords are optional. `key=None` compares the elements themselves, and `reverse` defaults to false and requires an exact `bool`. Keys may be exact integers, booleans, strings, string enums, bytes, or fixed tuples recursively containing those scalar types. A sealed record with a native `__lt__` returning `bool` may serve as a key. Tuples may also contain immutable ordered records and fields whose exact type is `None`. Nullable fields, floats and mutable containers are unsupported. Every key has the same concrete shape, and tuples compare lexicographically. Input and keyword expressions evaluate in source order, then the source is fully materialized before any key callback runs. Each key is evaluated once in input order. Sorting is stable in both directions, so equal keys retain their input order even with `reverse=True`. A callback may mutate the original source or its elements and may raise. The copy already contains all input elements when the first callback runs.
 
 `values.sort(key=callback, reverse=condition)` accepts the same keys and updates the list in place. It returns `None`. Aliases observe the new order. During key evaluation the list appears empty until a callback adds elements. If a key raises, the list regains its original membership and order and the exception propagates. If keys succeed after a callback appends to the list, the sorted original elements are restored and the sort raises `ValueError`.
 
@@ -257,6 +261,18 @@ caller inserts into the public `memo` dictionary. A saved `json.loads` function 
 checked as `dict[str, Any]` yields its actual string keys in insertion order;
 sorting those keys preserves their owners.
 
+Parsed strings and arrays support slicing. Parsed strings also support
+`partition`, `split`, `rsplit`, `strip`, `lstrip`, `rstrip`, `startswith`,
+`endswith`, and `find`. Using one of these methods on another JSON kind
+raises `AttributeError` before the arguments are evaluated.
+
+A parsed JSON value can serve as a sort key, as in
+`sorted(document["rows"], key=lambda row: row["name"])`. If comparisons
+are needed, the keys must be all strings or all numbers. Numeric comparison
+includes booleans and retains integer precision when comparing with floats.
+NaN, containers, null, and mixed strings and numbers raise `TypeError`.
+Equal keys keep their original order, including in reverse sorts.
+
 `json.dumps(value)` returns a string and `json.dump(value, stream)` writes to
 a text stream. Both accept scalar values, typed lists, tuples, dictionaries
 with string or integer keys, and parsed documents. Fresh nested list and dict
@@ -267,6 +283,14 @@ compares dictionary keys before converting them to JSON strings.
 Defaults match Python's separators, escaping and nonfinite number spellings.
 Dynamic hooks, arbitrary mapping keys, and general `Any` remain outside this
 boundary.
+
+`dataclasses.asdict(instance)` can snapshot an exact dataclass with string,
+integer, boolean, float or nullable scalar fields. Nested mutable fields and
+custom factories are unsupported. A string-keyed JSON object can mix this
+snapshot with scalar fields, including `StrEnum` members. The display must
+go directly to the encoder or into a local dictionary used only to collect
+and encode those rows. A Python reader could observe the enum's identity,
+so an alias or another use of the dictionary prevents this conversion.
 
 An array selected into `list[dict[str, Any]]` exposes read-only row views that
 can outlive the file. The list supports indexing, iteration, concatenation,
@@ -483,6 +507,17 @@ def first_or_zero(values: list[int] | None) -> int:
 A true optional local is narrowed to its payload. A false optional number or container may still be present, so falsity does not prove `None`; use an explicit None check when that distinction matters. Truth testing never changes storage requirements: assigning an integer or container to a `bool` annotation still fails.
 
 A module can declare an immutable tuple class with `collections.namedtuple("Name", fields)`. Supply a literal field-name string, list, or tuple. Constructors accept positional and named fields and starred fixed tuples; field reads, indexing, unpacking, `_fields`, `__match_args__`, tuple equality for compatible immutable layouts, and named `repr` preserve tuple behavior. An annotated parameter or return must infer the corresponding class and a single concrete field layout. Typed lowering accepts this declaration without factory options. When it needs a concrete layout, it must diagnose an unresolved field list such as `Row = namedtuple("Row", sys.argv[1:])` at build time.
+
+A class deriving directly from `typing.NamedTuple` uses its field annotations
+to fix the tuple layout. It can have trailing scalar defaults, instance methods,
+an instance `__str__`, and class methods that construct values with `cls(...)`
+and return `Self`. Recursive layouts and subclasses are unsupported.
+Non-generic module declarations such as `type Label = tuple[str, int]` can be
+used in annotations. Reading the alias object at runtime is unsupported.
+
+Strict comparisons between instances of the same sealed dataclass may call
+`__lt__` or `__gt__` returning `bool`. In a fixed tuple of immutable keys,
+ordering stops at the first unequal field.
 
 ## Assignment and container expansion
 

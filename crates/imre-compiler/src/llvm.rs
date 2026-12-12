@@ -380,6 +380,7 @@ fn emit_program(
     let sanitize = options.address_sanitizer;
     let plain_native = options.plain_native;
     let mut literal_globals = vec![None; module.globals.len()];
+    let mut read_globals = vec![false; module.globals.len()];
     let mut extension_modules = BTreeSet::new();
     let mut uses_regex_positions = false;
     let mut uses_sys_argv = false;
@@ -401,6 +402,7 @@ fn emit_program(
                 Builtin::ExtensionImport(name) => {
                     extension_modules.insert(name.clone());
                 }
+                Builtin::GlobalGet(slot) => read_globals[*slot] = true,
                 Builtin::GlobalSet(slot) => {
                     // A fixed string binding has only one initializer.
                     if let [
@@ -493,6 +495,7 @@ fn emit_program(
         enum_members: Vec::new(),
         http_members: Vec::new(),
         literal_globals,
+        read_globals,
         loops: Vec::new(),
         locals: Vec::new(),
         directory_slot_count: 0,
@@ -764,6 +767,7 @@ struct Emitter<'a, 'units> {
     enum_members: Vec<[usize; 3]>,
     http_members: Vec<Option<(u64, usize, usize)>>,
     literal_globals: Vec<Option<String>>,
+    read_globals: Vec<bool>,
     loops: Vec<NativeLoop>,
     locals: Vec<Type>,
     directory_slot_count: usize,
@@ -4383,6 +4387,17 @@ impl Emitter<'_, '_> {
     }
 
     fn builtin(&mut self, builtin: &Builtin, expressions: &[Expr], returns: Type) -> Value {
+        // Fixed patterns have already passed syntax and engine validation.
+        // An unread binding needs no matcher in the startup literal pool.
+        if let (Builtin::GlobalSet(slot), [value]) = (builtin, expressions)
+            && !self.read_globals[*slot]
+            && matches!(
+                value.kind,
+                ExprKind::Builtin(Builtin::RegexCompile { .. }, _)
+            )
+        {
+            return none();
+        }
         if let Some(v) = self.at_builtin_origin(builtin, |e| e.line_builtin(builtin, expressions)) {
             return v;
         }
@@ -8067,6 +8082,7 @@ impl Emitter<'_, '_> {
                 };
                 self.call(
                     match returns {
+                        Type::JsonRoot | Type::JsonValue => "imre_json_slice",
                         Type::Str => "imre_str_slice",
                         Type::Bytes => "imre_bytes_slice",
                         Type::ListInt => "imre_list_slice",
@@ -10923,6 +10939,7 @@ declare ptr @imre_json_decoder_decode(ptr, ptr)
 declare ptr @imre_json_loads_bytes(ptr)
 declare i64 @imre_json_error_field(ptr, i32)
 declare ptr @imre_json_index(ptr, i64)
+declare ptr @imre_json_slice(ptr, i64, i64, i64)
 declare ptr @imre_json_iter(ptr)
 declare ptr @imre_json_object_keys(ptr)
 declare i64 @imre_json_len(ptr)
@@ -11165,7 +11182,7 @@ declare void @imre_list_extend_unhinted(ptr, i32)
 declare ptr @imre_sort_detach(ptr, i32)
 declare void @imre_sort_restore(ptr, i32, ptr, i32)
 declare void @imre_sort_by_keys(ptr, i32, ptr, i32, i32)
-declare void @imre_sort_by_comparator(ptr, i32, ptr, ptr, i32, i32, i32)
+declare void @imre_sort_keys_by_comparator(ptr, i32, ptr, i32, ptr, ptr, i32, i32, i32)
 declare ptr @imre_str_join(ptr, ptr)
 declare ptr @imre_join_buffer_new(ptr)
 declare i32 @imre_join_buffer_append(ptr, ptr)
@@ -11938,6 +11955,22 @@ update({'a': 2}, {'a': 5}, 'a', 'b')
         let source = "def from_list(xs: list[int]) -> set[int]:\n    return set(xs)\ndef from_bytes(xs: bytes) -> set[int]:\n    return set(xs)\ndef from_text(xs: str) -> set[str]:\n    return set(xs)\nprint(len(from_list([1, 2])), len(from_bytes(b'ab')), len(from_text('abc')))\n";
         let llvm = compile(source, &CompileOptions::default()).unwrap();
         assert_eq!(llvm.matches("call void @imre_set_add(").count(), 3);
+    }
+
+    #[test]
+    fn unread_module_patterns_are_validated_without_building_matchers() {
+        let source = "import re
+IGNORED = re.compile('abc')
+OBSERVED = re.compile('def')
+def seen(text: str) -> bool:
+    return bool(OBSERVED.match(text))
+print(seen('def'))
+";
+        let options = CompileOptions::default();
+        let llvm = compile(source, &options).unwrap();
+        assert_eq!(llvm.matches("call ptr @imre_regex_literal(").count(), 1);
+        let error = compile(&source.replace("'abc'", "'('"), &options).unwrap_err();
+        assert!(error.contains("unclosed group"));
     }
 
     #[test]

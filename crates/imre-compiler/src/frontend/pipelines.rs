@@ -434,6 +434,53 @@ impl ItemCallback<'_, '_> {
 }
 
 impl Checker<'_> {
+    /// Single-argument list.index when equality cannot call user code.
+    pub(super) fn list_index(
+        &mut self,
+        list: Expr,
+        element: Type,
+        call: &ast::ExprCall,
+    ) -> Result<Expr, String> {
+        let [arg] = call.arguments.args.as_slice() else {
+            return Err(self.unsupported_builtin("list.index", call));
+        };
+        if !fixed_positional_arguments(call) || !self.types.ordered_key(element) {
+            return Err(self.unsupported_builtin("list.index", call));
+        }
+        let value = self.expr_expected(arg, element)?;
+        let mut scope = calls::ArgumentScope::default();
+        let list = scope.hold(self, list);
+        let needle = scope.hold(self, Self::enum_text(value));
+        let end = scope.hold(
+            self,
+            Expr {
+                ty: Type::Int,
+                kind: ExprKind::Builtin(Builtin::Len, vec![list.clone()]),
+            },
+        );
+        let cursor = self.hidden(Type::Int);
+        scope.clear.push(cursor);
+        scope.body.push(Statement::Assign(cursor, Expr::integer(0)));
+        let index = self.local(cursor);
+        let item = Expr {
+            ty: element,
+            kind: ExprKind::Builtin(Builtin::ListGet(None), vec![list, index.clone()]),
+        };
+        scope.body.push(Statement::While(
+            compare(Compare::Less, index.clone(), end),
+            vec![
+                Statement::If(
+                    compare(Compare::Equal, Self::enum_text(item), needle),
+                    vec![Statement::Break],
+                    vec![],
+                ),
+                Statement::Assign(cursor, binary(Binary::Add, index.clone(), Expr::integer(1))),
+            ],
+            vec![raise_value_error("list.index(x): x not in list".into())],
+        ));
+        Ok(scope.finish(index))
+    }
+
     /// Generator creation captures arguments now. The first pull runs the body
     /// and acquires the list yielded from; later pulls observe that same list.
     pub(super) fn record_iteration(

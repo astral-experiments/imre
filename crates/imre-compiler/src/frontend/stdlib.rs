@@ -495,7 +495,7 @@ impl Checker<'_> {
         let mut clear = vec![target];
         let (callback, reverse) =
             self.sort_options(call, Self::sort_key(call), element, &mut body, &mut clear)?;
-        if callback.is_some() {
+        if callback.is_some() || self.has_key_order_method(element) {
             let original = self.hidden(ty);
             let completed = self.hidden(Type::Bool);
             clear.extend([original, completed]);
@@ -638,7 +638,7 @@ impl Checker<'_> {
             )?));
             return Ok(());
         }
-        let (source, operands) = if let Some(SortCallback {
+        let (source, mut operands) = if let Some(SortCallback {
             slot: callback,
             declaration,
         }) = callback
@@ -697,15 +697,84 @@ impl Checker<'_> {
             };
             (source, operands)
         };
+        let mut sort = Builtin::SortByKeys(source);
+        if matches!(source, SortKeys::Stored) {
+            let key = self.types.element(operands[1].ty).unwrap();
+            if !self.types.sortable_key(key) {
+                operands.insert(2, self.key_comparator(key, call)?);
+                sort = Builtin::SortByComparator;
+            }
+        }
         body.push(Statement::Expr(Expr {
             ty: Type::None,
-            kind: ExprKind::Builtin(Builtin::SortByKeys(source), operands),
+            kind: ExprKind::Builtin(sort, operands),
         }));
         Ok(())
     }
 
-    /// Learns one callback input from the already checked iterable. Scalar key
-    /// results have a sealed total order, so sorting never invokes user comparison.
+    /// Adapt the native rich comparison to the cmp_to_key convention. The
+    /// sorting loop only needs the sign and must never call the opposite order.
+    fn key_comparator(&mut self, key: Type, at: &impl Ranged) -> Result<Expr, String> {
+        let mut helper = Checker::new(
+            self.graph,
+            self.module,
+            self.functions,
+            self.classes,
+            self.types,
+            self.helpers,
+            self.globals,
+        );
+        let left = helper.hidden(key);
+        let right = helper.hidden(key);
+        let less = helper.record_order(helper.local(left), helper.local(right), CmpOp::Lt, at)?;
+        let result = Expr {
+            ty: Type::Int,
+            kind: ExprKind::Conditional(
+                Box::new(less),
+                Box::new(Expr::integer(-1)),
+                Box::new(Expr::integer(0)),
+            ),
+        };
+        let id = self.helpers.reserve();
+        self.helpers.finish(
+            id,
+            comprehensions::Helper {
+                module: self.module,
+                function: ir::Function {
+                    params: vec![left, right],
+                    returns: Type::Int,
+                    locals: helper.locals,
+                    body: vec![Statement::Return(result)],
+                },
+                calls: helper.calls,
+                class_reads: helper.class_reads.into_inner(),
+                source_frame: false,
+            },
+        );
+        self.calls.insert(id);
+        Ok(Expr {
+            ty: self.types.callable(vec![key, key], Type::Int),
+            kind: ExprKind::Callable {
+                function: id,
+                receiver: None,
+            },
+        })
+    }
+
+    fn has_key_order_method(&self, ty: Type) -> bool {
+        match ty {
+            Type::Class(c) => self.classes.methods[c].contains_key("__lt__"),
+            Type::Tuple(_) => self
+                .types
+                .fields(ty)
+                .unwrap()
+                .into_iter()
+                .any(|f| self.has_key_order_method(f)),
+            _ => false,
+        }
+    }
+
+    /// Learn the callback input from the already checked iterable.
     fn sort_callback(&mut self, expression: &ast::Expr, input: Type) -> Result<Expr, String> {
         let value = if let ast::Expr::Lambda(lambda) = expression {
             self.lambda_value(lambda, Some(vec![input]), None)?
@@ -737,7 +806,7 @@ impl Checker<'_> {
     }
 
     fn sortable_key(&self, ty: Type, node: &impl Ranged) -> Result<(), String> {
-        if self.types.ordered_key(ty) {
+        if self.types.sortable_key(ty) || self.has_key_order_method(ty) {
             Ok(())
         } else if ty == Type::Unrepresented || ty.is_path() {
             Err(self.unsupported_builtin("comparing Python sort keys", node))
@@ -1315,7 +1384,8 @@ impl Checker<'_> {
             return Ok(calendar::format_builtin(name, vec![value]));
         }
         if conversion != ast::ConversionFlag::Repr
-            && matches!(value.ty, Type::Class(_) | Type::CompletedProcess(..))
+            && (matches!(value.ty, Type::Class(_) | Type::CompletedProcess(..))
+                || self.tuple_class(value.ty).is_some())
         {
             return self.record_text(value, field);
         }
@@ -1354,17 +1424,17 @@ impl Checker<'_> {
                 vec![value],
             ));
         }
-        if self.types.payload(value.ty) == Some(Type::Str) {
+        if let Some(ty @ (Type::Str | Type::StrEnum(_))) = self.types.payload(value.ty) {
             let slot = self.hidden(value.ty);
             let local = self.local(slot);
             let absent = Expr {
                 ty: Type::Bool,
                 kind: ExprKind::Builtin(Builtin::IsNone, vec![local.clone()]),
             };
-            let present = Expr {
-                ty: Type::Str,
+            let present = Self::enum_text(Expr {
+                ty,
                 kind: ExprKind::Unwrap(Box::new(local)),
-            };
+            });
             let none = Expr {
                 ty: Type::Str,
                 kind: ExprKind::Str("None".into()),

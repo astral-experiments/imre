@@ -39,6 +39,23 @@ impl<'a> Cursor<'a> {
         if self.peek() == Some(b'"') {
             self.string()?;
         } else {
+            // Avoid constructing a regular expression for integral documents.
+            // JSON allows no leading zero, and a fraction or exponent must
+            // still be consumed by the full grammar below.
+            let bytes = self.source.as_bytes();
+            let mut end = start + usize::from(self.peek() == Some(b'-'));
+            if let Some(digit @ b'0'..=b'9') = bytes.get(end) {
+                end += 1;
+                if *digit != b'0' {
+                    while bytes.get(end).is_some_and(u8::is_ascii_digit) {
+                        end += 1;
+                    }
+                }
+                if !matches!(bytes.get(end), Some(b'.' | b'e' | b'E')) {
+                    self.pos = end;
+                    return Ok(&self.source[start..end]);
+                }
+            }
             static ATOM: LazyLock<Regex> = LazyLock::new(|| {
                 Regex::new(r"^(?:-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|true|false|null|NaN|-?Infinity)").unwrap()
             });
