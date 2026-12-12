@@ -82,6 +82,7 @@ task = "Generate OpenMP device runtime C++ switch cases for different numbers of
 blocker = "text files"
 
 [[script]]
+workload = "graphaligner"
 source = "maickrau/GraphAligner/3c048f29519e9818640332dc5d93b721b4e8547b/scripts/gfa_string_to_int.py"
 sha256 = "e43a5b31b5bf063ed436431f0dd4ac2e9058841e86d17e663c72d2ebaefc6bbb"
 task = "Renumber genome graph segments and links and write the name map."
@@ -100,6 +101,7 @@ task = "Escape multiline text as a C string for inclusion in firmware."
 blocker = "legacy imports"
 
 [[script]]
+workload = "odgi"
 source = "pangenome/odgi/fb43f0817d8f3b81ce854f111d6daed8c4c8cbf4/scripts/adjacencyList2GFA.py"
 sha256 = "4f85eae75be19e3d959b2163155f34887a384ceb68658b275aae1ca98ebc3251"
 task = "Convert an adjacency list into an ordered genome graph in GFA format."
