@@ -171,12 +171,22 @@ impl Emitter<'_, '_> {
         inputs.insert(target, index.clone());
         inputs.insert(state, value);
         let result = tree.emit(self, &inputs);
-        self.line(format!("{updated} = and i64 {result}, {mask}"));
+        // Every Word operation preserves congruence modulo 2^k. For a low
+        // k-bit mask, project only when publishing the batch. Holes in a
+        // sparse mask can affect higher retained bits on the next step.
+        let low_bits = mask & (mask + 1) == 0;
+        let step_mask = if low_bits { -1 } else { mask };
+        self.line(format!("{updated} = and i64 {result}, {step_mask}"));
         self.line(format!("{next} = add nsw i64 {index}, 1"));
         let finished = self.instruction(format!("icmp eq i64 {index}, {end}"));
         self.branch(&finished, &save, &step);
         self.start(&save);
-        let value = self.tag_small(&updated);
+        let raw = if low_bits {
+            self.instruction(format!("and i64 {updated}, {mask}"))
+        } else {
+            updated
+        };
+        let value = self.tag_small(&raw);
         let index = self.tag_small(&end);
         self.store_with_previous_small(state, &value, true);
         self.store_with_previous_small(target, &index, true);
