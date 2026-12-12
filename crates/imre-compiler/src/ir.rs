@@ -603,6 +603,34 @@ pub(crate) struct Function {
 }
 
 impl Function {
+    /// A private definition must have exactly one read and one write over
+    /// the whole function, including handlers, eager scopes and cleanup.
+    pub(crate) fn single_use_locals(&self) -> Vec<bool> {
+        let mut reads = vec![0; self.locals.len()];
+        let mut writes = vec![0; self.locals.len()];
+        for &slot in &self.params {
+            writes[slot] += 1;
+        }
+        walk_nodes(&self.body, &mut |node, _| {
+            if let Node::Expression(Expr {
+                kind: ExprKind::Local(slot),
+                ..
+            })
+            | Node::Statement(
+                Statement::IterNext { iterator: slot, .. } | Statement::Move(_, slot),
+            ) = node
+            {
+                reads[*slot] += 1;
+            }
+            node_writes(node, &mut |slot, _| writes[slot] += 1);
+        });
+        reads
+            .iter()
+            .zip(writes)
+            .map(|(&r, w)| r == 1 && w == 1)
+            .collect()
+    }
+
     /// These slots can change while an earlier operand is still being used.
     /// Comprehension targets stay private; only explicit binding expressions
     /// write into the enclosing source scope.

@@ -77,7 +77,11 @@ impl Emitter<'_, '_> {
             self.label()
         };
         if !self.plain_native {
-            self.reserve_range_keys(body, target, &args);
+            if let Some(table) =
+                crate::ranges::distinct_range_keys(body, target, &self.module.functions)
+            {
+                self.reserve_range_keys(table, &args);
+            }
             self.uniform_append(body, &args, target, cursor, &exhausted);
             if unit_step {
                 self.uniform_indexed_sum(body, target, cursor, &args, &exhausted);
@@ -197,6 +201,17 @@ impl Emitter<'_, '_> {
         if crate::ir::control::boolean_literal(test) == Some(false) {
             self.emit_block(otherwise);
             return;
+        }
+        if !self.plain_native
+            && let Some((table, start, stop, step)) =
+                crate::ranges::counted_while_keys(test, body, &self.module.functions)
+        {
+            let bound = match stop.kind {
+                ExprKind::Local(slot) => self.borrow_slot(slot),
+                _ => small(stop.tagged_integer_literal().unwrap()),
+            };
+            let args = [self.borrow_slot(start), bound, small(step)];
+            self.reserve_range_keys(table, &args);
         }
         let lengths = self.snapshot_loop_lengths(stmt);
         let buffers = self.int_buffer_loop(stmt);

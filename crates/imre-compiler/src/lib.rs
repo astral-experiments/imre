@@ -12,6 +12,7 @@ mod frontend;
 use frontend::phase::Kind as LoweringKind;
 
 mod guarded_text;
+mod integer_updates;
 mod ir;
 mod list_bounds;
 mod list_specialization;
@@ -655,6 +656,8 @@ fn specialize(module: &mut ir::Module) -> Result<Vec<usize>, String> {
     verify_after(module, "record copy scalarization")?;
     tuples::scalarize(module);
     verify_after(module, "tuple scalarization")?;
+    integer_updates::specialize(module);
+    verify_after(module, "private integer forwarding")?;
     character_locals::specialize(module);
     verify_after(module, "character local specialization")?;
     digit_sums::specialize(module);

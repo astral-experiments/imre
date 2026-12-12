@@ -3,24 +3,9 @@ use crate::ir::{Binary, Builtin, DictEntry, Expr, ExprKind, ItemOrder, Statement
 use crate::llvm::{Value, representation_kind};
 
 impl Emitter<'_, '_> {
-    /// A single store keyed by the range index plus a constant visits distinct
-    /// keys. Hint at capacity without moving any Python evaluation out of the loop.
-    pub(super) fn reserve_range_keys(&mut self, body: &[Statement], index: usize, args: &[Value]) {
-        let [Statement::SetItem(_, table, key, value)] = body else {
-            return;
-        };
-        let Some(slot) = local(table) else {
-            return;
-        };
-        if !matches!(table.ty, Type::Dict(_))
-            || key
-                .local_integer_offset()
-                .is_none_or(|(slot, _)| slot != index)
-            || !(matches!(value.kind, ExprKind::Local(_) | ExprKind::Int(_))
-                || value.local_integer_offset().is_some())
-        {
-            return;
-        }
+    /// Borrow the original bounds and destination. Every expression in the
+    /// Python body still runs in its original order.
+    pub(super) fn reserve_range_keys(&mut self, slot: usize, args: &[Value]) {
         let table = self.borrow_slot(slot);
         self.line(format!(
             "call void @imre_dict_reserve_range(ptr {}, i64 {}, i64 {}, i64 {})",
@@ -99,19 +84,12 @@ impl<'a> Histogram<'a> {
         let (table, at, default, delta) = match update {
             Statement::AugmentItem(dict, at, Binary::Add, delta) => (dict, at, None, delta),
             Statement::SetItem(ItemOrder::Assignment, dict, at, value) => {
-                let ExprKind::Binary(Binary::Add, read, delta) = &value.kind else {
+                let (Binary::Add, default, delta) =
+                    crate::integer_updates::dictionary_operands(dict, at, value)?
+                else {
                     return None;
                 };
-                let ExprKind::Builtin(Builtin::DictGetDefault, args) = &read.kind else {
-                    return None;
-                };
-                let [receiver, other, default] = args.as_slice() else {
-                    return None;
-                };
-                if local(receiver)? != local(dict)? || local(other)? != *key {
-                    return None;
-                }
-                (dict, at, Some(default), delta.as_ref())
+                (dict, at, Some(default), delta)
             }
             _ => return None,
         };
@@ -186,11 +164,21 @@ mod tests {
         for (store, hint) in [
             ("d[i] = i", true),
             ("d[i + 5] = 1", true),
+            ("k = i\n        d[k] = i", true),
+            ("k = i - 1\n        v = 2 * i\n        d[k - v] = v", true),
+            ("d[key(i)] = 2 * i", true),
+            ("k = key(1)\n        d[k] = i", false),
+            ("k = i\n        d[i - k] = i", false),
+            ("d[i] = effect(i)", false),
+            ("d = {}\n        d[i] = i", false),
+            ("if i > 4:\n            d[i] = i", false),
             ("d[i % 4] = i", false),
             ("d[i] = d.pop(i)", false),
         ] {
             let source = format!(
-                "def fill(d: dict[int, int], n: int) -> None:\n    for i in range(n, 0, -2):\n        {store}\n"
+                "def key(x: int) -> int:\n    return 2 * x - 1\n\
+                def effect(x: int) -> int:\n    print(x)\n    return x\n\
+                def fill(d: dict[int, int], n: int) -> None:\n    for i in range(n, 0, -2):\n        {store}\n"
             );
             let ir = crate::compile(&source, &crate::CompileOptions::default()).unwrap();
             assert_eq!(
@@ -209,6 +197,29 @@ mod tests {
             assert_eq!(
                 ir.contains("call void @imre_dict_reserve_range"),
                 !plain_native
+            );
+        }
+    }
+
+    #[test]
+    fn reserve_counted_loops_only_for_stable_bounds_and_distinct_steps() {
+        for (guard, update, hint) in [
+            ("i < n", "i += 1", true),
+            ("i > n", "i -= 3", true),
+            ("n > i", "i += 2", true),
+            ("-70 < i", "i -= 3", true),
+            ("i < n", "i -= 1", false),
+            ("i < n", "n -= 1\n        i += 1", false),
+            ("i < n", "i = n", false),
+        ] {
+            let source = format!(
+                "def fill(d: dict[int, int], i: int, n: int) -> None:\n    while {guard}:\n        d[i] = i\n        {update}\n"
+            );
+            let ir = crate::compile(&source, &crate::CompileOptions::default()).unwrap();
+            assert_eq!(
+                ir.contains("call void @imre_dict_reserve_range"),
+                hint,
+                "{guard} {update}"
             );
         }
     }

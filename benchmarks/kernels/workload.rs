@@ -140,7 +140,7 @@ fn main() {
         "frequency" => frequency(size, rounds),
         "frequency_unique" => frequency_unique(size, rounds),
         "frequency_fresh" | "frequency_fresh_split" => frequency_fresh(size),
-        "populate" => populate(size),
+        "populate" | "populate_temp" | "populate_helper" | "populate_while" => populate(size),
         "populate_comp" => populate_comp(size),
         "window" => window(size, rounds),
         "churn" => churn(size, rounds),
@@ -148,7 +148,7 @@ fn main() {
         "iterated" => iterated(size, rounds),
         "count_indexed" | "count_iterated" => count(size, rounds),
         "masked" | "masked_commuted" => masked(size, rounds),
-        "masked_xor" => masked_xor(size, rounds),
+        "masked_xor" | "masked_xor_split" => masked_xor(size, rounds),
         "startup" => 0,
         _ => panic!("unknown workload {name}"),
     };
