@@ -271,7 +271,11 @@ pub(super) fn length(kind: WordKind, word: usize) -> Result<Option<usize>, Error
     unsafe {
         Ok(match kind.raw() {
             3 => Some((&*(word as *const Str)).chars().count()),
-            4 => Some((&*(word as *const crate::List)).0.with(Vec::len)),
+            4 => Some(
+                (&*(word as *const crate::List))
+                    .0
+                    .with(crate::IntWords::len),
+            ),
             5 => {
                 return object(word as *const Object).0.with(|s| match s {
                     Storage::Sequence(v) => v.resolved().map(|v| Some(v.values.len())),

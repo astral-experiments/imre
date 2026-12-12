@@ -266,6 +266,13 @@ unsafe fn key_order(keys: *const (), kind: u32, reverse: bool) -> Option<SmallVe
     }
 }
 
+/// Both lists are rooted, distinct and free of borrows, including raw loop windows.
+unsafe fn swap_int_buffers(list: &List, saved: &List) {
+    list.0.flags.swap(&saved.0.flags);
+    // SAFETY: both buffers are exclusively accessible and travel with their flags.
+    unsafe { std::ptr::swap(list.0.words.0.get(), saved.0.words.0.get()) };
+}
+
 /// Transfers a list's elements to a new owner, leaving its existing aliases
 /// observing an empty list while Python key callbacks execute.
 ///
@@ -274,17 +281,12 @@ unsafe fn key_order(keys: *const (), kind: u32, reverse: bool) -> Option<SmallVe
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn imre_sort_detach(list: *const (), kind: u32) -> *const () {
     if kind == 2 {
-        let Ok(saved) = crate::try_new_list(crate::SORTING_EMPTY.empty()) else {
+        let Ok(saved) = crate::try_new_list(Vec::new()) else {
             return super::Error::allocation().returning(std::ptr::null());
         };
+        saved.0.flags.set(crate::SORTING_EMPTY);
         // SAFETY: the new owner is private and no callback runs during the swap.
-        unsafe {
-            (&*list.cast::<List>()).0.with_mut(|values| {
-                saved
-                    .0
-                    .with_mut(|temporary| std::mem::swap(values, temporary))
-            });
-        }
+        unsafe { swap_int_buffers(&*list.cast::<List>(), &saved) };
         crate::ListOwner::into_raw(saved).cast()
     } else {
         // SAFETY: the descriptor and cached length travel with their owners.
@@ -411,14 +413,9 @@ pub unsafe extern "C" fn imre_list_extend_snapshot(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn imre_list_extend_unhinted(list: *const (), kind: u32) {
     if kind == 2 {
-        // SAFETY: only an unallocated empty marker is replaced.
-        unsafe {
-            (&*list.cast::<List>()).0.with_mut(|values| {
-                if crate::SORTING_EMPTY.is_untouched(values) {
-                    *values = Vec::new();
-                }
-            })
-        };
+        // SAFETY: the caller roots an exact integer list.
+        let flags = unsafe { &(*list.cast::<List>()).0.flags };
+        flags.set(flags.get() & !crate::SORTING_EMPTY);
     } else {
         // SAFETY: the real length stays unchanged at zero.
         unsafe {
@@ -449,13 +446,10 @@ pub unsafe extern "C" fn imre_sort_restore(
     let modified = if kind == 2 {
         // SAFETY: the caller proves distinct handles and no reentrant access.
         unsafe {
-            (&*list.cast::<List>()).0.with_mut(|current| {
-                let modified = !crate::SORTING_EMPTY.is_untouched(current);
-                (&*saved.cast::<List>())
-                    .0
-                    .with_mut(|saved| std::mem::swap(current, saved));
-                modified
-            })
+            let current = &*list.cast::<List>();
+            let modified = current.0.flags.get() & crate::SORTING_EMPTY == 0;
+            swap_int_buffers(current, &*saved.cast::<List>());
+            modified
         }
     } else {
         // SAFETY: the swap transfers all owners and headers without releasing
@@ -1160,11 +1154,7 @@ mod tests {
             let target = crate::new_list(vec![crate::Int(5)]);
             let saved = imre_sort_detach(target.cast(), 2);
             crate::imre_list_reserve_range(target, 1, 17, 3, 1);
-            assert!(
-                (*target)
-                    .0
-                    .with(|values| crate::SORTING_EMPTY.is_untouched(values))
-            );
+            assert_ne!((*target).0.flags.get() & crate::SORTING_EMPTY, 0);
             imre_sort_restore(target.cast(), 2, saved, 1);
             crate::imre_list_release(saved.cast());
             assert_eq!((*target).0.with(|values| values[0].0), 5);
