@@ -1199,6 +1199,43 @@ pub unsafe extern "C" fn imre_text_readline_inline(
     finish(result, std::ptr::null())
 }
 
+/// Read a private line whose consumers only strip whitespace or test for EOF.
+///
+/// # Safety
+/// Root the text file and provide a writable length slot. Mode is the
+/// compiler's strip direction. A failed read leaves the slot untouched.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn imre_text_readline_strip(
+    file: *const Object,
+    length: *mut usize,
+    mode: u32,
+) -> *const Str {
+    use std::borrow::Cow;
+    // SAFETY: copy the trimmed slice before releasing the input buffer.
+    let result = unsafe {
+        object(file).0.with_mut(|s| {
+            s.file_mut().map_line(|text| {
+                let trimmed =
+                    super::text::StripChars::Whitespace.strip(&text, mode != 2, mode != 1);
+                let original = text.len();
+                let len = trimmed.len();
+                let stripped = if trimmed.as_ptr() == text.as_ptr()
+                    && let Cow::Owned(mut owned) = text
+                {
+                    owned.truncate(len);
+                    Str::from(owned)
+                } else {
+                    Str::new(trimmed)
+                };
+                let owner = StrOwner::new(stripped);
+                length.write(original);
+                StrOwner::into_raw(owner)
+            })
+        })
+    };
+    finish(result, std::ptr::null())
+}
+
 /// Writes UTF-8 bytes and returns a canonical Int count of Unicode characters.
 ///
 /// # Safety

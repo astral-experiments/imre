@@ -366,6 +366,7 @@ pub(crate) enum Intrinsic {
     BooleanOptionalAction,
     RawDescriptionHelpFormatter,
     FutureAnnotations,
+    FuturePrintFunction,
     ShallowCopy,
     DeepCopy,
     TypeChecking,
@@ -1172,6 +1173,9 @@ impl IntrinsicModule {
             (Self::ImportlibUtil, "cache_from_source") => Intrinsic::CachePath { reverse: false },
             (Self::ImportlibUtil, "source_from_cache") => Intrinsic::CachePath { reverse: true },
             (Self::Future, "annotations") => Intrinsic::FutureAnnotations,
+            // Python 3 already uses function-call semantics for print. Keep
+            // the name bound so it cannot resolve as a different symbol.
+            (Self::Future, "print_function") => Intrinsic::FuturePrintFunction,
             (Self::Logging, "Formatter") => Intrinsic::LogFormatter,
             (Self::Time, "strptime") => Intrinsic::Named("time.strptime"),
             (Self::Time, "_STRUCT_TM_ITEMS") => Intrinsic::Named("time._STRUCT_TM_ITEMS"),
@@ -6102,6 +6106,42 @@ fn conditional_export_name(statement: &ast::Stmt) -> Option<&str> {
 mod native_tests {
     use super::SourceGraph;
     use std::fs;
+
+    #[test]
+    fn print_function_is_a_future_directive_without_a_runtime_value() {
+        let options = crate::CompileOptions::default();
+        crate::compile(
+            "'docstring'\nfrom __future__ import print_function as feature, annotations\n\
+             from __future__ import print_function as again\nprint(42)\n",
+            &options,
+        )
+        .unwrap();
+        for (source, reason) in [
+            (
+                "import sys\nfrom __future__ import print_function\n",
+                "beginning of the file",
+            ),
+            (
+                "from __future__ import print_function as feature\nprint(feature)\n",
+                "feature object",
+            ),
+            (
+                "from __future__ import print_function\nprint_function()\n",
+                "feature object",
+            ),
+            (
+                "from __future__ import print_function as print\nprint(42)\n",
+                "reserved builtin",
+            ),
+            (
+                "from __future__ import print_function\nprint(annotations)\n",
+                "name is not a local value",
+            ),
+        ] {
+            let error = crate::compile(source, &options).unwrap_err();
+            assert!(error.contains(reason), "{error}");
+        }
+    }
 
     #[test]
     fn installed_archive_precedes_an_intrinsic_without_a_competing_source() {

@@ -8221,6 +8221,13 @@ impl<'a> Checker<'a> {
             return Ok(self.builtin_len());
         }
         let binding = self.resolve(expression);
+        if binding == Some(Binding::Intrinsic(Intrinsic::FuturePrintFunction)) {
+            return Err(self.classified_error(
+                Kind::UnsupportedRepresentation,
+                expression,
+                "the __future__.print_function feature object has no native representation",
+            ));
+        }
         if binding == Some(Binding::Intrinsic(Intrinsic::AttrGetter)) {
             return Err(self.runtime_attrgetter(expression));
         }
@@ -12575,9 +12582,11 @@ impl<'a> Checker<'a> {
             }
             if matches!(
                 binding,
-                Binding::Value(_) | Binding::ImportedValue(..) | Binding::ConditionalValue
-            ) || binding == Binding::Intrinsic(Intrinsic::DefaultDict)
-            {
+                Binding::Value(_)
+                    | Binding::ImportedValue(..)
+                    | Binding::ConditionalValue
+                    | Binding::Intrinsic(Intrinsic::DefaultDict | Intrinsic::FuturePrintFunction)
+            ) {
                 let callable = self.expr(&call.func)?;
                 return self.invoke(call, callable);
             }

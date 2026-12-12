@@ -3,6 +3,65 @@
 use super::*;
 use crate::ir::SortKeys;
 
+/// A private comprehension over range(len(...)) appending an invariant
+/// string can use checked sequence repetition. Keep the length expression
+/// first and require a bound local: even a zero-length repeat reads it.
+fn repeated_join(parts: &Expr) -> Option<Expr> {
+    let ExprKind::Scope { body, value, clear } = &parts.kind else {
+        return None;
+    };
+    let [
+        Statement::Assign(result, list),
+        Statement::Scope { body, .. },
+    ] = body.as_slice()
+    else {
+        return None;
+    };
+    let [
+        Statement::For {
+            target,
+            args,
+            body,
+            orelse,
+            ..
+        },
+    ] = body.as_slice()
+    else {
+        return None;
+    };
+    let n = match args.as_slice() {
+        [n] => n,
+        [start, n] if start.tagged_integer_literal() == Some(0) => n,
+        _ => return None,
+    };
+    // Arbitrary range bounds need not fit Py_ssize_t, even for an empty
+    // range. Native sequence lengths are nonnegative and always fit.
+    if let ExprKind::Builtin(Builtin::Len, input) = &n.kind
+        && matches!(input.as_slice(), [arg] if matches!(arg.ty, Type::Str | Type::Bytes | Type::List(_) | Type::ListInt))
+        && matches!(&list.kind, ExprKind::List(items) if items.is_empty())
+        && matches!(value.kind, ExprKind::Local(i) if i == *result)
+        && clear.contains(result)
+        && clear.contains(target)
+        && orelse.is_empty()
+        && let [Statement::Expr(append)] = body.as_slice()
+        && let ExprKind::Builtin(Builtin::Append, items) = &append.kind
+        && let [out, text] = items.as_slice()
+        && matches!(out.kind, ExprKind::Local(i) if i == *result)
+        && text.ty == Type::Str
+        && matches!(text.kind, ExprKind::Local(i) if !clear.contains(&i))
+    {
+        return Some(Expr {
+            ty: Type::Str,
+            kind: ExprKind::Binary(
+                Binary::Multiply,
+                Box::new(n.clone()),
+                Box::new(text.clone()),
+            ),
+        });
+    }
+    None
+}
+
 #[derive(Clone, Copy)]
 struct SortCallback {
     slot: usize,
@@ -985,6 +1044,19 @@ impl Checker<'_> {
                 (separator, parts)
             }
         };
+        if !self.graph.plain_native
+            && style == JoinStyle::Plain
+            && let ast::Expr::ListComp(comp) = source
+        {
+            if let Some(join) = self.join_set_words(&separator, comp) {
+                return Ok(scope.finish(join));
+            }
+            if matches!(&separator.kind, ExprKind::Str(s) if s.is_empty())
+                && let Some(repeat) = repeated_join(&parts)
+            {
+                return Ok(scope.finish(repeat));
+            }
+        }
         Ok(scope.finish(Expr {
             ty: Type::Str,
             kind: ExprKind::Builtin(Builtin::StringJoin, vec![separator, parts]),
@@ -1655,6 +1727,35 @@ fn numeric_format(specification: &str) -> Option<(u32, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeat_join_only_for_an_invariant_string_and_bounded_count() {
+        let source = "def fill(x: str, s: str, n: int) -> str:\n    return ''.join([x for i in range(0, len(s))])\n";
+        for (src, plain_native, repeated) in [
+            (source.to_owned(), false, true),
+            (source.to_owned(), true, false),
+            (source.replace("0, ", ""), false, true),
+            (source.replace("len(s)", "n"), false, false),
+            (source.replace("[x ", "[str(i) "), false, false),
+            (source.replace("))]", ")) if i]"), false, false),
+            (source.replace("''.join", "':'.join"), false, false),
+            (source.replace("0, ", "1, "), false, false),
+        ] {
+            let opts = crate::CompileOptions {
+                plain_native,
+                ..Default::default()
+            };
+            let llvm = crate::compile(&src, &opts).unwrap();
+            assert_eq!(
+                llvm.contains("call ptr @imre_str_repeat("),
+                repeated,
+                "{src}"
+            );
+            if repeated {
+                assert!(!llvm.contains("call ptr @imre_str_join("));
+            }
+        }
+    }
 
     #[test]
     fn sorted_accepts_the_bound_binary_stream() {

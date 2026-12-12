@@ -608,6 +608,23 @@ pub(crate) fn join_utf8<'a>(
 ) -> Option<Str> {
     let separators = separator.len().checked_mul(count.saturating_sub(1))?;
     let length = separators.checked_add(content_bytes?)?;
+    if length > size_of::<Str>() {
+        // Build long joins in the buffer that CompactString will take over.
+        // Keep the common one-byte separator out of the variable-size copy.
+        let mut result = String::new();
+        result.try_reserve_exact(length).ok()?;
+        for (index, part) in parts.enumerate() {
+            if index != 0 {
+                if let [byte] = separator.as_bytes() {
+                    result.push(char::from(*byte));
+                } else {
+                    result.push_str(separator);
+                }
+            }
+            result.push_str(part);
+        }
+        return Some(Str::from(result));
+    }
     let mut result = Str::try_with_capacity(length).ok()?;
     for (index, part) in parts.enumerate() {
         if index != 0 {

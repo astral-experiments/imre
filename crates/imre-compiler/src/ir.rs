@@ -1923,6 +1923,7 @@ pub(crate) enum Builtin {
     /// Collect characters in a set or below a Unicode scalar threshold. An
     /// optional result represents an empty selection as an absent set.
     FilterCharacterSet(CharacterFilter),
+    JoinSetWords,
     CountAscii(String),
     /// Stable sort by the suffix after a fixed number of Unicode code points.
     StringListSortSuffix(u32),
@@ -2160,6 +2161,8 @@ pub(crate) enum Builtin {
     DictGatherBytesInt,
     DictGetDefault,
     DictSetDefault,
+    /// Insert the proposed integer if absent and return the previous optional value.
+    DictInsertInt,
     /// The stored value type determines optional promotion on successful lookup.
     /// A third argument, when present, already has the flattened result type.
     DictTryGet(Type),
@@ -3146,6 +3149,13 @@ pub(crate) struct RaisedException {
 #[derive(Clone)]
 pub(crate) enum Statement {
     Assign(usize, Expr),
+    /// Snapshot an eager split conversion in private integer slots. Unpack
+    /// guards check the actual length before any user target is bound.
+    UnpackSplitInts {
+        input: Expr,
+        length: usize,
+        items: Vec<usize>,
+    },
     /// Transfers an owned local to another local, resetting its source.
     Move(usize, usize),
     /// Releases an owned temporary and restores its cleanup-safe initial value.
@@ -3204,6 +3214,7 @@ macro_rules! statement_children {
             Statement::Assign(_, value) | Statement::Expr(value) | Statement::Return(value) => {
                 ($expression)(value)
             }
+            Statement::UnpackSplitInts { input, .. } => ($expression)(input),
             Statement::SetItem(order, receiver, index, value) => {
                 order.evaluate(receiver, index, value, $expression);
             }
@@ -3696,6 +3707,12 @@ fn node_writes(node: Node<'_>, visit: &mut impl FnMut(usize, Option<&Expr>)) {
     };
     match statement {
         Statement::Assign(slot, value) => visit(*slot, Some(value)),
+        Statement::UnpackSplitInts { length, items, .. } => {
+            visit(*length, None);
+            for &slot in items {
+                visit(slot, None);
+            }
+        }
         Statement::Clear(slot) => visit(*slot, None),
         Statement::Move(target, source) => {
             visit(*target, None);

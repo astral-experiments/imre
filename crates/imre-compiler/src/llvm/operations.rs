@@ -352,6 +352,13 @@ impl Emitter<'_, '_> {
                 let value = self.expr(expr);
                 self.assign_native(*slot, value, previous_small);
             }
+            Statement::UnpackSplitInts {
+                input,
+                length,
+                items,
+            } => {
+                self.unpack_split_ints(input, *length, items);
+            }
             Statement::AugmentItem(receiver, key, op, rhs) => {
                 self.augment_item(receiver, key, *op, rhs)
             }
@@ -657,7 +664,9 @@ impl Emitter<'_, '_> {
         let grouped = self.integer_assignments(remaining);
         if grouped == 0
             && let [statement, next, ..] = remaining
-            && (self.move_cleared_local(statement, next) || self.append_pair(statement, next))
+            && (self.move_cleared_local(statement, next)
+                || self.append_pair(statement, next)
+                || self.insert_set_member(statement, next))
         {
             2
         } else {

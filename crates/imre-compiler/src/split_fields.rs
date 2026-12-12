@@ -223,6 +223,16 @@ mod tests {
     fn replaces_only_the_private_straight_line_projections() {
         assert_eq!(
             operations(
+                "def row(s: str) -> str:\n    a, b = s.rstrip().split()\n    return a + b\n"
+            ),
+            (0, 0, 0, 1)
+        );
+        assert_eq!(
+            operations("def row(s: str) -> str:\n    a, *b = s.split()\n    return a\n"),
+            (1, 0, 0, 0)
+        );
+        assert_eq!(
+            operations(
                 "def fields(s: str) -> int:\n    f = s.split()\n    return int(f[2]) - int(f[1])\n"
             ),
             (0, 0, 2, 0)
