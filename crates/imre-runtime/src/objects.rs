@@ -231,6 +231,7 @@ enum Storage {
     RegexMatch(regexes::Match),
     RegexBytesMatch(regexes::Match<crate::BytesOwner>),
     Json(json::readonly::View),
+    JsonPredicate(bool),
     JsonEncoder {
         ensure_ascii: bool,
         allow_nan: bool,

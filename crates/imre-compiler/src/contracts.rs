@@ -82,6 +82,7 @@ impl Builtin {
             | Self::SplitTextSource { .. }
             | Self::SplitTextGap(..)
             | Self::SplitTextLen
+            | Self::CountAscii(_)
             | Self::StringSliceEqual => Contract::new(false, PreservesLists),
             Self::SplitTextField(..) => Contract::new(true, PreservesLists),
             Self::StringTupleContains => Contract::new(false, PreservesLists),
@@ -543,6 +544,7 @@ impl Builtin {
             | Self::CsvNext { .. }
             | Self::JsonEncode(_)
             | Self::JsonLoads
+            | Self::JsonLoadsPredicate(..)
             | Self::JsonEmptyObject
             | Self::JsonDecoderDecode
             | Self::JsonEncoderEncode(_)

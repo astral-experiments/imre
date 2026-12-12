@@ -284,6 +284,18 @@ impl FileState {
         self.input()?.text_line()
     }
 
+    pub(super) fn map_line<T>(
+        &mut self,
+        consume: impl FnOnce(std::borrow::Cow<'_, str>) -> T,
+    ) -> Result<T> {
+        if self.kind == FileKind::TextMemory || matches!(self.stream, Some(Stream::ProcessInput)) {
+            return self
+                .readline()
+                .map(|line| consume(std::borrow::Cow::Borrowed(&line)));
+        }
+        self.input()?.map_text_line(consume)
+    }
+
     fn readlines(&mut self, hint: isize) -> Result<crate::ObjectOwner> {
         // IOBase checks for a closed stream even on StringIO, whose own
         // readline() uses a slightly different diagnostic.

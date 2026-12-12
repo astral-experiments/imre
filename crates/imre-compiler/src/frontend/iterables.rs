@@ -296,6 +296,14 @@ impl Checker<'_> {
             ));
         }
         let source = &call.arguments.args[0];
+        if !self.graph.plain_native
+            && call.arguments.args.len() == 1
+            && call.arguments.keywords.is_empty()
+            && let ast::Expr::Generator(generator) = source
+            && let Some(sum) = self.ascii_character_sum(generator)?
+        {
+            return Ok(sum);
+        }
         let mut method_input = None;
         if let ast::Expr::Call(view) = source
             && self.resolve(&view.func).is_none()
@@ -503,6 +511,7 @@ impl Checker<'_> {
         };
         let accept_bool = matches!(operation, Binary::Multiply)
             || matches!(call.arguments.args[0], ast::Expr::Generator(_))
+            || self.named_generators.contains(&call.arguments.args[0])
             || tuple.and_then(|ty| self.types.homogeneous_tuple_element(ty)) == Some(Type::Bool);
         let mut body = Vec::new();
         let mut clear = vec![result];

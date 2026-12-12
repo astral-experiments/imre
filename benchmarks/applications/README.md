@@ -56,6 +56,41 @@ build identities.
 Each application meets the goal if its median is at least 5× faster than
 CPython and takes at most 1.5× the Rust time. Misses are reported individually.
 
+## Streaming reductions
+
+Add `--streams` to the command above to include two small Python programs
+written for this suite. CI includes them in the same artifact under `streams`.
+They use generator expressions on ordinary UTF-8 files. The runner repeats
+each pinned input to measure peak RSS at two sizes, then times the larger file.
+Input preparation is outside the measurement.
+
+- [Diagnostics](diagnostics.py) parses a JSON object per line and counts
+  major findings. The runner serializes all 1,201 complete ty records from
+  Ruff's archived `changed-github/new.json` as compact NDJSON. It uses
+  20 copies for the small file and 160 for the large one. Of 192,160
+  findings, 188,800 are major. [Rust](diagnostics.rs) reuses a line buffer
+  and deserializes just the severity with Serde.
+- [FASTQ](fastq.py) counts G and C bases in the sequence lines of four-line
+  records. The Python generator checks each character. Using `str.count`
+  can be substantially faster on CPython. [Rust](fastq.rs) checks the
+  bytes of each sequence in a reusable UTF-8 line buffer. The runner
+  uses one copy and eight copies of vg's `sim.fq`. The larger
+  file contains 160,000 reads and 10,875,520 G or C bases. The runner
+  uses the [OSS suite](../oss/workloads.toml) pin and cache and downloads
+  the file on a cache miss. Pass `--fastq /path/to/sim.fq` for offline use.
+  Both paths verify the same SHA-256.
+
+Each engine must return zero for empty input and reject malformed JSON
+in an unused field or invalid UTF-8 on a skipped FASTQ line. Every measured
+run checks the exact count. Each stream has four advisory goals.
+
+| Metric | Target |
+| --- | --- |
+| Median speedup over CPython | ≥10× |
+| Median time relative to Rust | ≤1.5× |
+| Peak RSS relative to Rust | ≤8 MiB extra |
+| Increase in Imre peak RSS on 8× the input | ≤2 MiB |
+
 ## Historical workloads
 
 Each CLI starts a fresh process, reads its inputs and writes its result. Imre and CPython run the same Python source. The Rust references implement the same workloads.
