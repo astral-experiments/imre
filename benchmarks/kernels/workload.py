@@ -23,6 +23,19 @@ def frequency(size: int, rounds: int) -> int:
     return total
 
 
+def frequency_unique(size: int, rounds: int) -> int:
+    words = ["東京/" + str(i) for i in range(size)]
+    counts: dict[str, int] = {}
+    for step in range(rounds):
+        delta = 1 + step % 7
+        for word in words:
+            counts[word] = counts.get(word, 0) + delta
+    total = 0
+    for count in counts.values():
+        total += count * count
+    return total
+
+
 def churn(size: int, rounds: int) -> int:
     items = {i: i for i in range(size)}
     for i in range(4, size):
@@ -86,6 +99,20 @@ def masked(seed: int, rounds: int) -> int:
     return state
 
 
+def masked_commuted(seed: int, rounds: int) -> int:
+    state = seed
+    for _ in range(rounds):
+        state = 0xFFFFFFFF & (1013904223 + 1664525 * state)
+    return state
+
+
+def masked_xor(seed: int, rounds: int) -> int:
+    state = seed
+    for _ in range(rounds):
+        state = ((state * (4 * state + 1) + 1) ^ 0x5A5A5A58) & 0xFFFFFFFFFFFF
+    return state
+
+
 name = sys.argv[1]
 size = int(sys.argv[2])
 rounds = int(sys.argv[3])
@@ -93,6 +120,8 @@ if name == "long_keys":
     print(long_keys(size, rounds))
 elif name == "frequency":
     print(frequency(size, rounds))
+elif name == "frequency_unique":
+    print(frequency_unique(size, rounds))
 elif name == "churn":
     print(churn(size, rounds))
 elif name == "indexed":
@@ -107,6 +136,10 @@ elif name == "count_iterated":
     print(count_iterated(size, rounds))
 elif name == "masked":
     print(masked(size, rounds))
+elif name == "masked_commuted":
+    print(masked_commuted(size, rounds))
+elif name == "masked_xor":
+    print(masked_xor(size, rounds))
 elif name == "startup":
     print(0)
 else:

@@ -444,3 +444,52 @@ long_keys("a\0é界🙂")
 owned_values()
 evaluation_order()
 iteration()
+
+
+def histogram(words: list[str], counts: dict[str, int], default: int, delta: int) -> None:
+    word = "unchanged"
+    for word in words:
+        counts[word] = counts.get(word, default) + delta
+    else:
+        print(word, len(counts), sum(counts.values()))
+    print(list(counts)[:4])
+
+
+def histogram_subscription(words: list[str]) -> None:
+    counts = {"a": 0, "b": 1 << 100}
+    key = "unset"
+    try:
+        for key in words:
+            counts[key] += 1
+    except KeyError:
+        print("missing", key)
+    print(counts)
+
+
+histogram([], {}, 0, 1)
+histogram(["a", "b", "c"] * 60, {"a": (1 << 62) - 4}, 3, 1)
+histogram(["a", "b", "c"] * 60, {"b": -(1 << 62) + 3}, 0, -1)
+histogram(["hi"] * 100, {}, 1 << 62, 1 << 64)
+histogram(["", "\0", "é雪🙂", "🙂🙂", "ab\0", "ab", "ab\0\0"] * 32, {}, 1, -3)
+histogram_subscription(["a"] * 100 + ["b", "missing"] + ["a"] * 100)
+
+
+def histogram_collisions(size: int) -> None:
+    keys = ["k" + str(i) for i in range(size)]
+    counts = {key: 10 for key in keys}
+    # Equal sizes and a matching first key cannot prove later identities.
+    keys[1] = keys[2]
+    for key in keys:
+        counts[key] += 7
+    print(counts["k0"], counts["k1"], counts["k2"])
+
+    # Different owners, overlapping hints, and an insertion after deletion.
+    del counts["k1"]
+    words = ["k" + str(i % size) for i in range(3 * size)]
+    for key in words:
+        counts[key] = counts.get(key, 2) + 1
+    print(counts["k1"], counts["k2"], list(counts)[-1])
+    print(all(counts["k" + str(i)] == 20 for i in range(3, size)))
+
+
+histogram_collisions(315)

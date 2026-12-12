@@ -226,6 +226,29 @@ mod tests {
     }
 
     #[test]
+    fn prefix_batches_require_a_pure_scalar_reduction() {
+        for (body, batched) in [
+            ("score -= ord(text[i])", true),
+            ("if text[i] == '界':\n            score += 1", true),
+            ("score = ord(text[i]) + score", true),
+            ("score = ord(text[i]) - score", false),
+            ("score += ord(text[i])\n        print(i)", false),
+            ("score += ord(text[i]) * i", false),
+            ("if i > 0:\n            score += ord(text[i])", false),
+        ] {
+            let source = format!(
+                "def scan(text: str, n: int) -> int:\n    score = 0\n    for i in range(n):\n        {body}\n    return score\n"
+            );
+            let llvm = compile(&source, &CompileOptions::default()).unwrap();
+            assert_eq!(
+                llvm.contains("call i64 @imre_scalar_prefix("),
+                batched,
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
     fn rebinding_either_operand_or_skipping_indices_precludes_cursor_reuse() {
         for (range, edit) in [
             ("n", "text = 'new'"),

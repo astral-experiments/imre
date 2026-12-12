@@ -587,6 +587,13 @@ a UTF-8 cursor when the string and index remain stable. If the loop bound
 could exceed the string length, the first out-of-range read still raises
 `IndexError` where it occurs. A skipped read raises nothing.
 
+When a private cursor restarts after a complete scan of the same string,
+Imre may cache decoded characters for subsequent scans in that function.
+These optional buffers share an 8 MiB process-wide limit. If storage is
+unavailable, the cursor continues to read UTF-8. A loop that sums code
+points or counts a character can process several characters between polls
+for interrupts.
+
 In an enumerated split loop, a guard such as `"TODO" in line` or
 `line.find("TODO") >= 0` can skip materializing nonmatching fields.
 An explicit search offset or a dynamic needle keeps the ordinary search.
@@ -1201,6 +1208,11 @@ CPython can still observe object identity; programs that do so are outside the c
 
 ## Concrete containers and optional values
 
+A loop counting strings from a list into a dictionary can update several
+entries in one native call. The keys are processed in order. If a count
+needs arbitrary precision or a subscription is missing, the ordinary
+update resumes at that key with all previous writes visible.
+
 Append-only tables of integer pairs (`list[list[tuple[int, int]]]`) can
 store pairs inline when all uses of the table and its rows permit it.
 Aliases and direct calls must agree on the layout. An unrelated list of
@@ -1388,6 +1400,15 @@ not. Ordinary f-strings render a `str | None` field as its text or `"None"`.
 Capturing an outer local preserves its value and shared object identity; field and indexed reads still occur where written inside the body. Mutations through aliases retain the existing list/dictionary/set iteration behavior. A failure propagates through normal handlers and finally blocks, releasing the partial result and temporary owners without rolling back earlier user-visible mutations. Eager comprehensions do not expose an iterator, closure, callback, or partially built result. Generator expressions use the separate lazy rules above; other generator functions, async clauses, and user-defined iteration protocols remain unsupported.
 
 ## Ownership and errors
+
+If the result of pure integer arithmetic is masked with a nonnegative
+literal below `2**62`, Imre can compute only the low bits that survive.
+For example, `(x * x + i) & 0xFFFFFFFF` is exact even when the product
+exceeds a machine word. A positive power-of-two remainder admits the same
+optimization. Division and right shifts within the expression can depend
+on high bits and keep their ordinary semantics. In a unit-step range
+loop, a single masked update can keep the accumulator and index unboxed
+between interrupt checks.
 
 Assignment and return expressions produce owned references when their type needs one. Operator and call operands may borrow a direct local only when later expression evaluation cannot replace that binding; earlier operands retain separate owners across assignment expressions. Parameters that can own a file take a reference on entry, so rebinding can close the previous value inside the function. Other unchanged parameters can borrow the caller's root. Owned local slots release their values on exit. A return acquires or transfers ownership even when returning a borrowed parameter. List-element reads generally remain owned across later evaluation; field and tuple reads, optional unwrapping, pops, and computed results are also owned, so mutation cannot invalidate an intermediate value. This also keeps a method receiver alive if later arguments replace its original field. An assignment publishes the replacement before dropping the old value. Ordinary subscript and field assignment evaluate the RHS first; augmented assignment instead captures the target and old value before evaluating its RHS.
 

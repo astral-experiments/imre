@@ -1,5 +1,5 @@
 use super::Emitter;
-use crate::ir::{DictEntry, Type};
+use crate::ir::{Binary, Builtin, DictEntry, Expr, ExprKind, ItemOrder, Statement, Type};
 use crate::llvm::{Value, representation_kind};
 
 impl Emitter<'_, '_> {
@@ -27,5 +27,153 @@ impl Emitter<'_, '_> {
             self.release_operand(&key);
         }
         dict
+    }
+}
+
+/// A complete indexed pull followed by one update and no other effects.
+struct Histogram<'a> {
+    source: usize,
+    cursor: usize,
+    table: usize,
+    default: Option<&'a Expr>,
+    delta: &'a Expr,
+}
+
+fn local(expr: &Expr) -> Option<usize> {
+    match expr.kind {
+        ExprKind::Local(slot) => Some(slot),
+        _ => None,
+    }
+}
+
+impl<'a> Histogram<'a> {
+    fn recognize(test: &Expr, body: &'a [Statement]) -> Option<Self> {
+        let [
+            Statement::Assign(key, item),
+            Statement::Assign(cursor, next),
+            update,
+        ] = body
+        else {
+            return None;
+        };
+        let ExprKind::Builtin(Builtin::SequenceGetInBounds, ops) = &item.kind else {
+            return None;
+        };
+        let [list, index] = ops.as_slice() else {
+            return None;
+        };
+        let source = local(list)?;
+        if item.ty != Type::Str
+            || !matches!(list.ty, Type::List(_))
+            || local(index) != Some(*cursor)
+            || !test.tests_index_before_len(source, *cursor)
+            || next.local_integer_offset() != Some((*cursor, 1))
+        {
+            return None;
+        }
+        let (table, at, default, delta) = match update {
+            Statement::AugmentItem(dict, at, Binary::Add, delta) => (dict, at, None, delta),
+            Statement::SetItem(ItemOrder::Assignment, dict, at, value) => {
+                let ExprKind::Binary(Binary::Add, read, delta) = &value.kind else {
+                    return None;
+                };
+                let ExprKind::Builtin(Builtin::DictGetDefault, args) = &read.kind else {
+                    return None;
+                };
+                let [receiver, other, default] = args.as_slice() else {
+                    return None;
+                };
+                if local(receiver)? != local(dict)? || local(other)? != *key {
+                    return None;
+                }
+                (dict, at, Some(default), delta.as_ref())
+            }
+            _ => return None,
+        };
+        // Local reads here are definitely bound. Neither operand may call
+        // Python, raise, or observe the cursor advancing during the pass.
+        let invariant = |expr: &Expr| {
+            expr.ty == Type::Int
+                && (expr.tagged_integer_literal().is_some()
+                    || local(expr).is_some_and(|slot| slot != *cursor))
+        };
+        if !matches!(table.ty, Type::Dict(_))
+            || local(at)? != *key
+            || !invariant(delta)
+            || default.is_some_and(|value| !invariant(value))
+        {
+            return None;
+        }
+        Some(Self {
+            source,
+            cursor: *cursor,
+            table: local(table)?,
+            default,
+            delta,
+        })
+    }
+}
+
+impl Emitter<'_, '_> {
+    pub(super) fn histogram_prefix(&mut self, test: &Expr, body: &[Statement], repeat: &str) {
+        let Some(plan) = Histogram::recognize(test, body) else {
+            return;
+        };
+        if self.module.types.mapping(self.locals[plan.table]) != Some((Type::Str, Type::Int)) {
+            return;
+        }
+        let mut argument = |expr: &Expr| match local(expr) {
+            Some(slot) => self.borrow_slot(slot).operand,
+            None => super::small(expr.tagged_integer_literal().unwrap()).operand,
+        };
+        let delta = argument(plan.delta);
+        let default = plan.default.map(argument).unwrap_or_else(|| "0".into());
+        let table = self.borrow_slot(plan.table).operand;
+        let list = self.borrow_slot(plan.source).operand;
+        let cursor = self.borrow_slot(plan.cursor).operand;
+        let last = self.instruction(format!(
+            "call i64 @imre_dict_count_strings(ptr {table}, ptr {list}, i64 {cursor}, i64 {default}, i64 {delta})"
+        ));
+        let progress = self.instruction(format!("icmp ne i64 {last}, 0"));
+        self.when(&progress, |e| {
+            // The helper has no observable exits during a successful prefix.
+            // Publish its final key and next cursor before checking for a
+            // signal, exception, or loop exhaustion in the ordinary loop.
+            e.store(
+                plan.cursor,
+                &Value {
+                    ty: Type::Int,
+                    operand: last,
+                    small_integer: true,
+                },
+            );
+            e.emit_statement(&body[0]);
+            e.emit_statement(&body[1]);
+            e.jump(repeat);
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn histograms_batch_only_invariant_increments() {
+        for (update, fused) in [
+            ("counts[k] += 1", true),
+            ("counts[k] = counts.get(k, 0) + delta", true),
+            ("counts[k] = counts.get(k, 0) + len(k)", false),
+            ("counts[k] += delta\n        words.pop()", false),
+            ("counts[k] = counts.get('alternate', 0) + 1", false),
+        ] {
+            let source = format!(
+                "def count(words: list[str], counts: dict[str, int], delta: int) -> None:\n    for k in words:\n        {update}\n"
+            );
+            let llvm = crate::compile(&source, &crate::CompileOptions::default()).unwrap();
+            assert_eq!(
+                llvm.contains("call i64 @imre_dict_count_strings("),
+                fused,
+                "{update}"
+            );
+        }
     }
 }

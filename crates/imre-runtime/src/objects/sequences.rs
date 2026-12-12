@@ -565,6 +565,135 @@ pub unsafe extern "C" fn imre_str_bounds(value: *const Str, end: *mut *const u8)
     }
 }
 
+// Limit optional scan storage across cursors, recursive calls and threads.
+// Relaxed operations account for allocation size only, never publish pointers.
+const MAX_SCALARS: usize = 8 * 1024 * 1024 / size_of::<u32>();
+static LIVE_SCALARS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Try promoting a complete UTF-8 range to an owned, fixed-width scalar array.
+/// On refusal, return null and preserve the original end for streaming.
+///
+/// # Safety
+/// The input range must be rooted, valid UTF-8. A successful result and the
+/// replaced end must be passed exactly once to imre_release_scalars.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn imre_decode_scalars(start: *const u8, end: &mut *const u8) -> *const u32 {
+    use std::sync::atomic::Ordering::Relaxed;
+
+    // SAFETY: both pointers delimit the same live UTF-8 allocation.
+    let bytes = unsafe { end.offset_from_unsigned(start) };
+    if !(128..=4 * MAX_SCALARS).contains(&bytes) {
+        return std::ptr::null();
+    }
+    // SAFETY: the cursor starts at the first byte of its immutable source.
+    let text = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(start, bytes)) };
+    let len = text.chars().count();
+    if len == bytes
+        || LIVE_SCALARS
+            .fetch_update(Relaxed, Relaxed, |live| {
+                (live + len <= MAX_SCALARS).then_some(live + len)
+            })
+            .is_err()
+    {
+        return std::ptr::null();
+    }
+    let mut values = Vec::new();
+    if values.try_reserve_exact(len).is_err() {
+        LIVE_SCALARS.fetch_sub(len, Relaxed);
+        return std::ptr::null();
+    }
+    values.extend(text.chars().map(u32::from));
+    let first = Box::into_raw(values.into_boxed_slice()).cast::<u32>();
+    // SAFETY: this is the one-past pointer for the boxed allocation.
+    *end = unsafe { first.add(len).cast() };
+    first
+}
+
+/// # Safety
+/// Supply the live, nonnull bounds returned by imre_decode_scalars once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn imre_release_scalars(first: *mut u32, end: *const u32) {
+    // SAFETY: the original bounds reconstruct the allocation and boxed slice.
+    unsafe {
+        let len = end.offset_from_unsigned(first);
+        drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+            first, len,
+        )));
+        LIVE_SCALARS.fetch_sub(len, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Sum scalar ordinals (needle -1) or count matches in a bounded prefix.
+/// The caller performs the last iteration normally, including any failed read.
+///
+/// # Safety
+/// next..end is a rooted UTF-8 range, or a live u32 range for a nonnull
+/// decoded buffer. For indexed loops at and stop are canonical integer words
+/// from a unit range. Direct iteration supplies no range cursor.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn imre_scalar_prefix(
+    next: &mut *const u8,
+    end: *const u8,
+    decoded: *const u32,
+    at: Option<&mut usize>,
+    stop: usize,
+    needle: i32,
+) -> usize {
+    // Replace only an immediate cursor, keeping both it and its last step
+    // within the original stop. One chunk leaves at most 4096 pulls per poll.
+    let mut limit = 4095;
+    if let Some(&pos) = at.as_deref() {
+        if pos & stop & 1 == 0 || pos >= stop || stop > isize::MAX as usize {
+            return 1;
+        }
+        limit = limit.min((stop - pos) / 2 - 1);
+    }
+    if limit == 0 || *next == end {
+        return 1;
+    }
+    let project = |value: u32| {
+        if needle < 0 {
+            u64::from(value)
+        } else {
+            u64::from(value == needle as u32)
+        }
+    };
+    // SAFETY: bounds belong to one live allocation of the selected format.
+    let bytes = unsafe { end.offset_from_unsigned(*next) };
+    let (count, consumed, total) = if decoded.is_null() {
+        // SAFETY: every streaming pull stops on a valid UTF-8 boundary.
+        let text =
+            unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(*next, bytes)) };
+        let mut chars = text.chars();
+        chars.next_back();
+        let initial = chars.as_str().len();
+        let mut count = 0;
+        let mut total = 0;
+        for value in chars.by_ref().take(limit) {
+            count += 1;
+            total += project(value as u32);
+        }
+        (count, initial - chars.as_str().len(), total)
+    } else {
+        let count = limit.min((bytes / size_of::<u32>()).saturating_sub(1));
+        // SAFETY: the promoted buffer consists of aligned initialized scalars.
+        let values = unsafe { std::slice::from_raw_parts(next.cast::<u32>(), count) };
+        (
+            count,
+            size_of_val(values),
+            values.iter().copied().map(project).sum(),
+        )
+    };
+    // SAFETY: both paths consume a prefix and retain at least one scalar
+    // whenever the input was nonempty.
+    *next = unsafe { next.add(consumed) };
+    if let Some(pos) = at {
+        *pos += 2 * count;
+    }
+    // 4095 times the largest scalar fits an immediate integer.
+    Int::small(total as i64).unwrap().into_raw()
+}
+
 /// Borrows the complete UTF-8 buffer of a freshly constructed forward cursor.
 ///
 /// # Safety
@@ -746,6 +875,37 @@ mod tests {
         imre_list_append, imre_list_get_index, imre_list_len, imre_list_new, imre_list_set_index,
     };
     use num_bigint::BigInt;
+
+    #[test]
+    fn scalar_storage_is_optional_bounded_and_preserves_every_code_point() {
+        let text = "a\0é界🙂".repeat(64);
+        let bytes = text.as_bytes().as_ptr_range();
+        let mut end = bytes.end;
+        // SAFETY: each UTF-8 slice is rooted and returned bounds stay paired.
+        unsafe {
+            let first = imre_decode_scalars(bytes.start, &mut end);
+            assert!(!first.is_null());
+            let len = end.cast::<u32>().offset_from_unsigned(first);
+            assert!(
+                std::slice::from_raw_parts(first, len)
+                    .iter()
+                    .copied()
+                    .eq(text.chars().map(u32::from))
+            );
+            for declined in [
+                "".to_owned(),
+                "é".to_owned(),
+                "a".repeat(128),
+                "é".repeat(MAX_SCALARS),
+            ] {
+                let bytes = declined.as_bytes().as_ptr_range();
+                let mut last = bytes.end;
+                assert!(imre_decode_scalars(bytes.start, &mut last).is_null());
+                assert_eq!(last, bytes.end);
+            }
+            imre_release_scalars(first.cast_mut(), end.cast());
+        }
+    }
 
     #[test]
     fn forward_string_regions_clip_code_point_bounds() {

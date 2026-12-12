@@ -40,6 +40,7 @@ mod posixpath;
 mod processes;
 mod records;
 mod runtime;
+mod scalar_scans;
 mod socket;
 mod stdlib;
 mod string_enums;
@@ -275,6 +276,13 @@ struct ForwardCursor {
     next: String,
     end: String,
     start: Option<String>,
+    scalars: Option<ScalarCache>,
+}
+
+#[derive(Clone)]
+struct ScalarCache {
+    first: String,
+    tried: String,
 }
 
 /// Range and append-window facts that hold only in the true suite of a native guard.
@@ -2254,6 +2262,7 @@ impl Emitter<'_, '_> {
         let cursors = ir::private_string_cursors(function);
         let invariant = ir::invariant_string_cursors(function, &cursors);
         let mut estimated = BTreeSet::new();
+        let mut raw = BTreeSet::new();
         let mut pair_views = BTreeSet::new();
         let mut field_masks = vec![0_u8; self.locals.len()];
         let mut text_fields = vec![0_u8; self.locals.len()];
@@ -2272,6 +2281,13 @@ impl Emitter<'_, '_> {
                 ExprKind::Builtin(Builtin::SplitTextSource(count), _) => text_fields[*slot] = count,
                 _ => {}
             },
+            ir::Node::Statement(Statement::IterNext {
+                iterator,
+                kind: ir::IterNextKind::Utf8Byte,
+                ..
+            }) => {
+                raw.insert(*iterator);
+            }
             ir::Node::Statement(_) => {}
         });
         for slot in cursors {
@@ -2285,12 +2301,27 @@ impl Emitter<'_, '_> {
             });
             let next = self.entry_alloca("ptr");
             let end = self.entry_alloca("ptr");
-            if estimated.contains(&slot) {
+            let scalars = (start.is_some() && !raw.contains(&slot) && !estimated.contains(&slot))
+                .then(|| {
+                    let first = self.entry_alloca("ptr");
+                    let tried = self.entry_alloca("i1");
+                    writeln!(self.body.entry, "  store ptr null, ptr {first}").unwrap();
+                    writeln!(self.body.entry, "  store i1 false, ptr {tried}").unwrap();
+                    ScalarCache { first, tried }
+                });
+            if estimated.contains(&slot) || scalars.is_some() {
                 writeln!(self.body.entry, "  store ptr null, ptr {next}").unwrap();
                 writeln!(self.body.entry, "  store ptr null, ptr {end}").unwrap();
             }
-            self.forward_cursors
-                .insert(slot, ForwardCursor { next, end, start });
+            self.forward_cursors.insert(
+                slot,
+                ForwardCursor {
+                    next,
+                    end,
+                    start,
+                    scalars,
+                },
+            );
         }
         self.uses_forward_cursors |= !self.forward_cursors.is_empty();
         if self
@@ -2450,6 +2481,20 @@ impl Emitter<'_, '_> {
         } else {
             None
         };
+        // Normal returns and errors share this cleanup. Only promoted
+        // cursors own storage, independent of the original string's lifetime.
+        for cursor in std::mem::take(&mut self.forward_cursors).into_values() {
+            if let Some(cache) = cursor.scalars {
+                let first = self.instruction(format!("load ptr, ptr {}", cache.first));
+                let owned = self.instruction(format!("icmp ne ptr {first}, null"));
+                self.when(&owned, |emitter| {
+                    let end = emitter.instruction(format!("load ptr, ptr {}", cursor.end));
+                    emitter.line(format!(
+                        "call void @imre_release_scalars(ptr {first}, ptr {end})"
+                    ));
+                });
+            }
+        }
         for slot in cleanup_slots {
             let value = self.borrow_slot(slot);
             self.reference(&value, "release");
@@ -2641,10 +2686,15 @@ impl Emitter<'_, '_> {
         true
     }
 
-    /// Restarts a private UTF-8 cursor, caching the full view when a parameter
+    /// Restarts a private UTF-8 cursor, caching the full view when a stable local
     /// owns its bytes across every iteration of the enclosing loop.
     fn assign_forward_cursor(&mut self, slot: usize, expression: &Expr, cursor: ForwardCursor) {
-        let ForwardCursor { next, end, start } = cursor;
+        let ForwardCursor {
+            next,
+            end,
+            start,
+            scalars,
+        } = cursor;
         let restart = start.map(|cache| {
             let previous = self.instruction(format!("load ptr, ptr {cache}"));
             let missing = self.instruction(format!("icmp eq ptr {previous}, null"));
@@ -2667,7 +2717,27 @@ impl Emitter<'_, '_> {
             self.release(&source);
             self.jump(&ready);
             self.start(&ready);
-            let first = self.instruction(format!("load ptr, ptr {cache}"));
+            let mut first = self.instruction(format!("load ptr, ptr {cache}"));
+            if let Some(scalars) = scalars {
+                // Only try conversion on restart after actually consuming the
+                // whole input. Short prefixes and one-off loops allocate nothing.
+                let prev = self.instruction(format!("load ptr, ptr {next}"));
+                let last = self.instruction(format!("load ptr, ptr {end}"));
+                let partial = self.instruction(format!("icmp ne ptr {prev}, {last}"));
+                let tried = self.instruction(format!("load i1, ptr {}", scalars.tried));
+                let skip = self.instruction(format!("or i1 {partial}, {tried}"));
+                let promote = self.instruction(format!("xor i1 {skip}, true"));
+                self.when(&promote, |emitter| {
+                    let data = emitter.instruction(format!(
+                        "call ptr @imre_decode_scalars(ptr {first}, ptr {end})"
+                    ));
+                    emitter.line(format!("store ptr {data}, ptr {}", scalars.first));
+                    emitter.line(format!("store i1 true, ptr {}", scalars.tried));
+                });
+                let data = self.instruction(format!("load ptr, ptr {}", scalars.first));
+                let owned = self.instruction(format!("icmp ne ptr {data}, null"));
+                first = self.instruction(format!("select i1 {owned}, ptr {data}, ptr {first}"));
+            }
             self.line(format!("store ptr {first}, ptr {next}"));
         } else {
             self.line(format!("store ptr {start}, ptr {next}"));
@@ -9043,14 +9113,21 @@ impl Emitter<'_, '_> {
                 let word = if let Some(ForwardCursor {
                     next: next_byte,
                     end,
+                    scalars,
                     ..
                 }) = forward
                 {
                     debug_assert!(kind != ir::IterNextKind::String);
                     let raw = kind == ir::IterNextKind::Utf8Byte;
                     let end = self.instruction(format!("load ptr, ptr {end}"));
+                    let decoded = if let Some(scalars) = scalars {
+                        let first = self.instruction(format!("load ptr, ptr {}", scalars.first));
+                        self.instruction(format!("icmp ne ptr {first}, null"))
+                    } else {
+                        "false".to_owned()
+                    };
                     self.instruction(format!(
-                        "call i64 @next_utf8_value(ptr {next_byte}, ptr {end}, i1 {raw})"
+                        "call i64 @next_utf8_value(ptr {next_byte}, ptr {end}, i1 {raw}, i1 {decoded})"
                     ))
                 } else {
                     let next = match kind {
@@ -10413,6 +10490,7 @@ declare i64 @imre_math_comb(i64, i64)
 declare i64 @imre_math_perm(i64, i64)
 declare i64 @imre_math_factorial(i64)
 declare i64 @imre_int_bit_count(i64)
+declare i64 @imre_int_low_word(i64) nounwind
 declare i64 @imre_int_bit_length(i64)
 declare i64 @imre_int_hash(i64)
 declare double @imre_int_float(i64)
@@ -10882,6 +10960,7 @@ declare i32 @imre_defaultdict_has_factory(ptr)
 declare void @imre_defaultdict_set_factory(ptr, i32, i32)
 declare void @imre_dict_set(ptr, i64, i64)
 declare void @imre_dict_accumulate_int(ptr, i64, i64, i32)
+declare i64 @imre_dict_count_strings(ptr, ptr, i64, i64, i64)
 declare void @imre_dict_accumulate_default(ptr, i64, i64, i64, i32)
 declare void @imre_dict_delete(ptr, i64)
 declare void @imre_dict_clear(ptr)
@@ -10896,6 +10975,9 @@ declare ptr @imre_set_iter(ptr)
 declare i64 @imre_str_iter_next_owned(ptr)
 declare i64 @imre_str_iter_next_codepoint(ptr)
 declare ptr @imre_str_bounds(ptr, ptr)
+declare ptr @imre_decode_scalars(ptr, ptr)
+declare i64 @imre_scalar_prefix(ptr, ptr, ptr, ptr, i64, i32)
+declare void @imre_release_scalars(ptr, ptr)
 declare i64 @imre_utf8_next_non_ascii(ptr, ptr)
 declare i32 @imre_mapping_iter_next(ptr, ptr, ptr)
 declare i64 @imre_split_field_next(ptr)

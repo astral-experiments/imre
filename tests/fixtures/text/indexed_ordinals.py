@@ -109,3 +109,73 @@ def dead_read(flag: bool, size: int) -> None:
 
 dead_read(False, 0)
 dead_read(False, 1)
+
+
+def repeat_scan(text: str, extra: int) -> tuple[int, int]:
+    score = 0
+    i = -1
+    for step in range(5):
+        limit = len(text)
+        if step == 4:
+            limit += extra
+        for i in range(limit):
+            if step == 0 and i == 3:
+                break
+            if (step + i) % 3 == 1:
+                continue
+            score += ord(text[i]) * (step + 1)
+        else:
+            score -= step
+    return score, i
+
+
+for text in ["", "ascii" * 64, "a\0é界🦊" * 64]:
+    for extra in [-5, 0, 4]:
+        try:
+            print(repeat_scan(text, extra))
+        except IndexError as error:
+            print(str(error))
+
+
+def scalar_prefixes(text: str, seed: int) -> None:
+    total = seed
+    hits = seed
+    i = -1
+    for turn in range(3):
+        # Stream, read a decoded prefix, then exhaust the cursor before the range.
+        limit = len(text)
+        if turn == 1:
+            limit -= 3
+        if turn == 2:
+            limit += 1
+        try:
+            for i in range(limit):
+                total -= ord(text[i])
+            else:
+                total += turn
+        except IndexError as error:
+            print(str(error), i, total)
+        print(i, total)
+        for i in range(len(text)):
+            if "界" == text[i]:
+                hits += 1
+        print(hits)
+
+
+scalar_prefixes("", 1)
+scalar_prefixes("🦊A界\0é" * 1639, -(1 << 62))
+scalar_prefixes("界" * 4096, (1 << 62) - 1)
+
+
+def direct_prefixes(text: str) -> None:
+    ch = "?z"[1]
+    total = 0
+    for turn in range(2):
+        for ch in text:
+            total += ord(ch)
+        else:
+            print(turn, ord(ch), total)
+
+
+direct_prefixes("")
+direct_prefixes("é\0界🦊" * 1025)

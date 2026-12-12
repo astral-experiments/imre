@@ -103,6 +103,7 @@ impl Emitter<'_, '_> {
         self.start(&body_label);
         if unit_step {
             self.advance_affine(body, target, cursor, stop);
+            self.advance_scalar_sum(body, Some([target, cursor, stop]));
         }
         let current = self.load(cursor, small_cursor);
         self.store(target, &current);
@@ -122,6 +123,9 @@ impl Emitter<'_, '_> {
         if !self.body.terminated {
             if unit_step {
                 self.batch_modular_writes(body, target, cursor, stop);
+                if small_cursor {
+                    self.masked_recurrence(body, target, cursor, stop);
+                }
             }
             self.jump(&increment);
         }
@@ -210,6 +214,10 @@ impl Emitter<'_, '_> {
                 }
             },
             |this, edges, ()| {
+                if crate::ir::control::boolean_literal(test) == Some(true) {
+                    this.advance_scalar_sum(body, None);
+                }
+                this.histogram_prefix(test, body, &edges.step);
                 this.loops.push(NativeLoop {
                     target: LoopTarget {
                         edges: edges.clone(),

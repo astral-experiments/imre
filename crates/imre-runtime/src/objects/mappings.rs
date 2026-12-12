@@ -263,20 +263,34 @@ impl InfallibleKey for StrOwner {
     }
 }
 
-/// Pack four through eight UTF-8 bytes into one keyed hash input. The 0xff
-/// terminator cannot occur in UTF-8, so different short strings stay distinct.
-fn string_hash(key: &str) -> u64 {
-    #[cfg(test)]
-    tests::HASHED_BYTES.set(tests::HASHED_BYTES.get() + key.len());
-    let bytes = key.as_bytes();
+/// Up to eight UTF-8 bytes fit losslessly into one word. The 0xff
+/// terminator cannot appear in text, even when a key contains NULs.
+#[inline]
+fn packed_key(bytes: &[u8]) -> Option<u64> {
     let shift = bytes.len().wrapping_sub(4);
     if shift <= 4 {
         let first = u32::from_le_bytes(*bytes.first_chunk::<4>().unwrap());
         let last = u32::from_le_bytes(*bytes.last_chunk::<4>().unwrap());
         let suffix = (u64::from(last) | (0xff << 32)) << (shift * 8);
-        HASHER.hash_one(u64::from(first) | suffix)
+        Some(u64::from(first) | suffix)
+    } else if bytes.len() < 4 {
+        Some(
+            bytes
+                .iter()
+                .rev()
+                .fold(0xff, |n, &b| (n << 8) | u64::from(b)),
+        )
     } else {
-        HASHER.hash_one(key)
+        None
+    }
+}
+
+fn string_hash(key: &str) -> u64 {
+    #[cfg(test)]
+    tests::HASHED_BYTES.set(tests::HASHED_BYTES.get() + key.len());
+    match packed_key(key.as_bytes()) {
+        Some(packed) => HASHER.hash_one(packed),
+        None => HASHER.hash_one(key),
     }
 }
 
