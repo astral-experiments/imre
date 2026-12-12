@@ -304,6 +304,43 @@ def arithmetic(value: int) -> None:
     print(value % value)
 
 
+def choose(index: int, values: list[int]) -> int:
+    if 0 <= index and index < 3 and values[index] < values[0]:
+        index += 2
+    if -4 <= index and index <= 4:
+        index = -3 + index
+    return index
+
+
+def fixed_buffer(index: int) -> None:
+    values = [1, 1 << 100]
+    try:
+        if values[index] > values[0]:
+            values[index] = values[0]
+        print(values[index])
+    except IndexError as error:
+        print(str(error))
+    try:
+        values[index] = 7
+    except IndexError as error:
+        print(str(error))
+    words = ["a", "b"]
+    try:
+        words[index] = "x"
+    except IndexError as error:
+        print(str(error))
+    if 0 <= index < 5:
+        # A failed source read takes precedence over a failed store.
+        try:
+            values[index] = values[index]
+        except IndexError as error:
+            print(str(error))
+        try:
+            values[index] = values[0]
+        except IndexError as error:
+            print(str(error))
+
+
 def division() -> None:
     values = [10, 20, 30]
     for dividend in range(-3, 4):
@@ -329,4 +366,26 @@ arithmetic(4611686018427387903)
 arithmetic(-4611686018427387904)
 arithmetic(18446744073709551616)
 arithmetic(-18446744073709551616)
+for position in [-3, -2, -1, 0, 1, 2, 3, 1 << 62, -(1 << 100)]:
+    print(choose(position, [1, 0, 1 << 100]))
+    fixed_buffer(position)
 division()
+
+
+def nested_reads(index: int) -> None:
+    rows = [[1 << 100], [4, 5, 6]]
+    try:
+        rows[index].append(index)
+        print(len(rows[index]), rows[index][-1])
+        tokens = ["٢", "bad"]
+        print(int(tokens[index]))
+    except (IndexError, ValueError) as error:
+        print(str(error))
+
+
+for index in [0, -1, 2, 1 << 90]:
+    nested_reads(index)
+rows = [[1 << 100]]
+# An effectful operand can remove the selected list's last owner.
+rows[0].append(len(rows.pop()))
+print(len(rows))

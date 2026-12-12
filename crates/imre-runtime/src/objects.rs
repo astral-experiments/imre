@@ -368,6 +368,24 @@ pub unsafe extern "C" fn imre_str_list_contains(needle: *const Str, list: *const
 }
 
 /// # Safety
+/// The list holds nonnullable handles, never packed value structs. Keep both
+/// inputs rooted and the selected element live until the caller finishes the
+/// read. Zero signals an indexing or materialization error.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn imre_seq_borrow(value: *const Object, at: usize) -> usize {
+    // SAFETY: the caller roots the index. Only the element word escapes.
+    let result = unsafe {
+        crate::list_subscript_index(&Int::borrow(at)).and_then(|at| {
+            object(value).0.with(|storage| {
+                let words = &storage.sequence()?.values;
+                Ok(words[index(at, words.len())?])
+            })
+        })
+    };
+    finish(result, 0)
+}
+
+/// # Safety
 /// Root a sequence and exact canonical Int index. The result owns one value of
 /// the sequence's declared kind; pending must be checked before interpreting zero.
 #[unsafe(no_mangle)]
@@ -481,7 +499,7 @@ pub unsafe extern "C" fn imre_seq_set(value: *const Object, at: usize, word: usi
         Err(error) => return error.raise(),
     };
     // SAFETY: normalize against the current live row count before changing storage.
-    if unsafe { structs::set_if_packed(value, |len| index(at, len), word) } {
+    if unsafe { structs::set_if_packed(value, |len| crate::assignment_index(at, len), word) } {
         return;
     }
     // SAFETY: the caller roots the checked replacement through acquisition.
@@ -493,7 +511,7 @@ pub unsafe extern "C" fn imre_seq_set(value: *const Object, at: usize, word: usi
     let old = unsafe {
         object(value).0.with_mut(|storage| {
             let values = storage.sequence_mut()?;
-            let at = index(at, values.values.len())?;
+            let at = crate::assignment_index(at, values.values.len())?;
             Ok(OwnedWord::from_owned(
                 std::mem::replace(&mut values.values[at], new.take().unwrap().into_word()),
                 values.kind,
@@ -526,7 +544,10 @@ pub unsafe extern "C" fn imre_seq_set_index(
     let old = unsafe {
         object(value).0.with_mut(|storage| {
             let values = storage.sequence_mut()?;
-            let slot = values.values.get_mut(at).ok_or_else(Error::index)?;
+            let slot = values
+                .values
+                .get_mut(at)
+                .ok_or_else(Error::assignment_index)?;
             Ok(OwnedWord::from_owned(
                 std::mem::replace(slot, new.take().unwrap().into_word()),
                 values.kind,
@@ -806,12 +827,25 @@ pub(crate) fn repeat_str(text: &str, count: &Int) -> Result<Str, Error> {
         .checked_mul(count)
         .filter(|length| *length <= isize::MAX as usize)
         .ok_or_else(|| Error::new(Kind::OverflowError, "repeated string is too long"))?;
-    let mut result =
-        Str::try_with_capacity(length).map_err(|_| Error::new(Kind::MemoryError, ""))?;
-    for _ in 0..count {
-        result.push_str(text);
+    if length <= size_of::<String>() {
+        let mut result = Str::default();
+        for _ in 0..count {
+            result.push_str(text);
+        }
+        return Ok(result);
     }
-    Ok(result)
+    let mut result = String::new();
+    result
+        .try_reserve_exact(length)
+        .map_err(|_| Error::new(Kind::MemoryError, ""))?;
+    result.push_str(text);
+    // Double the initialized prefix. Even the last partial copy contains
+    // whole repetitions, so its end is a UTF-8 boundary.
+    while result.len() < length {
+        let copy = result.len().min(length - result.len());
+        result.extend_from_within(..copy);
+    }
+    Ok(Str::from(result))
 }
 
 /// One borrowed concatenation fragment. `usize::MAX` identifies a rooted Str
@@ -950,6 +984,20 @@ pub unsafe extern "C" fn imre_str_concat_parts(
     parts: *const StringPart,
     count: usize,
 ) -> *const Str {
+    // For two short byte spans (e.g. a literal and formatting scratch),
+    // skip the sizing pass and let the compiler unroll both copies.
+    if count == 2 {
+        // SAFETY: the caller provides two readable descriptors.
+        let pair = unsafe { &*parts.cast::<[StringPart; 2]>() };
+        let length = pair[0].length.saturating_add(pair[1].length);
+        if (1..=size_of::<String>()).contains(&length) {
+            // SAFETY: the sum excludes the handle sentinel and overflow.
+            return match unsafe { copy_parts(pair, length) } {
+                Some(owner) => StrOwner::into_raw(owner),
+                None => Error::allocation().returning(std::ptr::null()),
+            };
+        }
+    }
     // SAFETY: this entry point has the builder's same fragment-lifetime contract.
     finish(
         unsafe { concat_parts(parts, count) }.map(StrOwner::into_raw),
@@ -1241,7 +1289,16 @@ unsafe fn concat_parts(parts: *const StringPart, count: usize) -> Result<StrOwne
     if length == 0 {
         return text::try_owned_string("");
     }
-    let mut result = Str::try_with_capacity(length).map_err(|_| Error::allocation())?;
+    // SAFETY: concat_size checked the total length of these rooted parts.
+    unsafe { copy_parts(parts, length) }.ok_or_else(Error::allocation)
+}
+
+/// # Safety
+/// All descriptors obey `imre_str_concat_parts`'s contract. Their actual
+/// byte lengths must sum to `length`.
+#[inline(always)]
+unsafe fn copy_parts(parts: &[StringPart], length: usize) -> Option<StrOwner> {
+    let mut result = Str::try_with_capacity(length).ok()?;
     {
         // SAFETY: the fresh result has capacity for the checked total. We fill
         // its spare bytes without reading or moving it, then publish length once.
@@ -1265,7 +1322,7 @@ unsafe fn concat_parts(parts: *const StringPart, count: usize) -> Result<StrOwne
     // SAFETY: exactly `length` bytes were initialized within capacity; joining
     // complete UTF-8 fragments preserves UTF-8, including the full-inline case.
     unsafe { result.set_len(length) };
-    StrOwner::try_new(result).map_err(|_| Error::allocation())
+    StrOwner::try_new(result).ok()
 }
 
 /// Removes a trailing set of Unicode scalars, or Python whitespace for null.
@@ -1659,6 +1716,16 @@ mod tests {
     use crate::shared::Shared;
 
     #[test]
+    fn repetition_preserves_whole_utf8_fragments() {
+        for text in ["", "a", "é\0", "🪲", "é漢🙂"] {
+            for n in [0, 1, 3, 6, 8, 24, 25, 257, 4093] {
+                let result = repeat_str(text, &Int::from_usize(n)).ok().unwrap();
+                assert_eq!(result.as_str(), text.repeat(n));
+            }
+        }
+    }
+
+    #[test]
     fn partial_split_releases_earlier_string_owners() {
         let first = StrOwner::new(Str::new("first"));
         let result = split_lines("first\nsecond", |range| {
@@ -1695,6 +1762,7 @@ mod tests {
             for result in [
                 imre_str_concat(StrOwner::as_ptr(&text), StrOwner::as_ptr(&empty)),
                 imre_str_concat(StrOwner::as_ptr(&empty), StrOwner::as_ptr(&text)),
+                imre_str_concat_parts(parts.as_ptr(), 2),
                 imre_str_concat_parts(parts.as_ptr(), parts.len()),
             ] {
                 assert!(StrOwner::ptr_eq(&StrOwner::from_raw(result), &text));
@@ -1722,6 +1790,7 @@ mod tests {
     fn concatenation_initializes_inline_tag_and_heap_boundaries() {
         for (length, ending) in [
             (0, ""),
+            (2, "é"),
             (23, "é"),
             (24, "z"),
             (24, "\0"),
@@ -1774,6 +1843,13 @@ mod tests {
             assert_eq!(StrOwner::as_ptr(&reused), source);
             drop(owned);
             let expected = format!("{padding}{ending}");
+            let pair = [padding.as_str(), ending].map(|s| StringPart {
+                data: s.as_ptr(),
+                length: s.len(),
+            });
+            // SAFETY: both immutable byte spans stay live through the call.
+            let joined = unsafe { StrOwner::from_raw(imre_str_concat_parts(pair.as_ptr(), 2)) };
+            assert_eq!(joined.as_str(), expected);
             assert_eq!(result.len(), length);
             assert_eq!(result.as_str(), expected);
             assert_eq!(result.is_heap_allocated(), length > 24);

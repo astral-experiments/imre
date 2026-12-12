@@ -493,3 +493,27 @@ def histogram_collisions(size: int) -> None:
 
 
 histogram_collisions(315)
+
+
+def fill_range(d: dict[int, int], start: int, stop: int, step: int) -> None:
+    for i in range(start, stop, step):
+        d[i + 1] = i
+
+
+def distinct_ranges() -> None:
+    d: dict[int, int] = {}
+    fill_range(d, 53, -34, -3)
+    # Overwrites must preserve the original positions.
+    fill_range(d, -34, 53, 2)
+    print(d)
+    d.clear()
+    fill_range(d, 12, -3, 1)
+    fill_range(d, 10**30, 10**30 + 20, 1)
+    print(d)
+    try:
+        fill_range(d, 0, 20, 0)
+    except ValueError:
+        print(len(d))
+
+
+distinct_ranges()

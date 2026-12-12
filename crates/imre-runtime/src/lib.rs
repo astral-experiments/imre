@@ -35,7 +35,6 @@
 mod extensions;
 mod floats;
 mod format_grammar;
-mod input;
 mod shared;
 #[cfg(unix)]
 mod signals;
@@ -348,70 +347,71 @@ pub struct List(IntListStorage);
 // The high bit proves that every element is a tagged signed 32-bit integer.
 const ALL_I32_LIST_VALUES: usize = 1 << (usize::BITS - 1);
 
+// A detached list stays observably empty until a callback adds an
+// element, even when a later pop or clear restores the empty contents.
+const SORTING_EMPTY: usize = ALL_I32_LIST_VALUES >> 1;
+const HINT_SLOTS: usize = SORTING_EMPTY - 1;
+// A 56-byte shared header fits three machine words without growing the
+// 64-byte glibc allocation used for a list with a separate buffer.
+const INLINE_INTS: usize = 3;
+type IntWords = smallvec::SmallVec<[Int; INLINE_INTS]>;
+
 struct IntListStorage {
-    words: StorageCell<Vec<Int>>,
+    words: StorageCell<IntWords>,
     flags: Cell<usize>,
 }
 
 impl IntListStorage {
     #[inline(always)]
-    unsafe fn with<R>(&self, read: impl FnOnce(&Vec<Int>) -> R) -> R {
+    unsafe fn with<R>(&self, read: impl FnOnce(&IntWords) -> R) -> R {
         // SAFETY: the caller supplies the nonreentrant storage borrow.
         unsafe { self.words.with(read) }
     }
 
-    unsafe fn with_pair<R>(&self, other: &Self, read: impl FnOnce(&Vec<Int>, &Vec<Int>) -> R) -> R {
+    unsafe fn with_pair<R>(&self, other: &Self, read: impl FnOnce(&IntWords, &IntWords) -> R) -> R {
         // SAFETY: the caller roots both lists through the read.
         unsafe { self.words.with_pair(&other.words, read) }
     }
 
     #[inline(always)]
     /// Every mutation, including one through an alias, ends the width proof.
-    unsafe fn with_mut<R>(&self, write: impl FnOnce(&mut Vec<Int>) -> R) -> R {
+    unsafe fn with_mut<R>(&self, write: impl FnOnce(&mut IntWords) -> R) -> R {
         let flags = self.flags.get();
-        if flags & ALL_I32_LIST_VALUES != 0 {
-            self.flags.set(flags & !ALL_I32_LIST_VALUES);
+        if flags & !HINT_SLOTS == 0 {
+            // SAFETY: the caller supplies the exclusive nonreentrant borrow.
+            return unsafe { self.words.with_mut(write) };
         }
+        self.flags.set(flags & !ALL_I32_LIST_VALUES);
         // SAFETY: the caller supplies the exclusive nonreentrant borrow.
-        unsafe { self.words.with_mut(write) }
+        unsafe {
+            self.words.with_mut(|values| {
+                let result = write(values);
+                if flags & SORTING_EMPTY != 0 && !values.is_empty() {
+                    self.flags.set(self.flags.get() & !SORTING_EMPTY);
+                }
+                result
+            })
+        }
     }
 }
 
 impl List {
     fn new(values: Vec<Int>) -> Self {
         Self(IntListStorage {
-            words: StorageCell::new(values),
+            words: StorageCell::new(IntWords::from_vec(values)),
             flags: Cell::new(0),
         })
     }
 
     fn release_range_hint(&self) {
         let flags = self.0.flags.get();
-        let slots = flags & !ALL_I32_LIST_VALUES;
+        let slots = flags & HINT_SLOTS;
         if slots != 0 {
-            self.0.flags.set(flags & ALL_I32_LIST_VALUES);
+            self.0.flags.set(flags & !HINT_SLOTS);
             let _ = RANGE_HINT_SLOTS.try_with(|used| used.set(used.get() - slots));
         }
     }
 }
-
-// An unallocated Vec never reads, writes, or frees this address. A real push
-// replaces it with an allocation, even if a later pop empties the list again.
-struct SortMarker<T>(T);
-
-impl<T> SortMarker<T> {
-    fn empty(&'static self) -> Vec<T> {
-        let marker = std::ptr::from_ref(&self.0).cast_mut();
-        // SAFETY: a zero-capacity Vec only requires a nonnull pointer aligned for T.
-        unsafe { Vec::from_raw_parts(marker, 0, 0) }
-    }
-
-    fn is_untouched(&self, values: &[T]) -> bool {
-        std::ptr::eq(values.as_ptr(), &self.0)
-    }
-}
-
-static SORTING_EMPTY: SortMarker<Int> = SortMarker(Int(1));
 
 const MAX_REUSED_LIST_CAPACITY: usize = 32_768;
 const MAX_LIVE_RANGE_HINT_SLOTS: usize = 2 * MAX_REUSED_LIST_CAPACITY;
@@ -425,7 +425,7 @@ thread_local! {
     static LIST_BUFFERS: RefCell<[Vec<Int>; 2]> = const {
         RefCell::new([Vec::new(), Vec::new()])
     };
-    // Headers contain neither element owners nor buffer capacity. Only unique
+    // Headers contain neither element owners nor spilled buffers. Only unique
     // allocations without Weak references enter these bounded slots.
     static LIST_HEADERS: RefCell<[Option<ListOwner>; 2]> = const {
         RefCell::new([None, None])
@@ -446,8 +446,8 @@ fn cached_list(values: &mut Vec<Int>) -> Option<ListOwner> {
         .flatten()?;
     let list = ListOwner::get_mut(&mut owner).expect("cached list header is unique");
     let storage = list.0.words.0.get_mut();
-    debug_assert!(storage.is_empty() && storage.capacity() == 0);
-    std::mem::swap(storage, values);
+    debug_assert!(storage.is_empty() && !storage.spilled());
+    *storage = IntWords::from_vec(std::mem::take(values));
     Some(owner)
 }
 
@@ -470,20 +470,23 @@ fn new_list(values: Vec<Int>) -> *const List {
 /// BigInt cleanup and bounded buffer reuse as ordinary List destruction.
 /// `ListOwner::get_mut` excludes Weak observers as well as other strong owners.
 fn recycle_list_header(mut owner: ListOwner) {
-    let Some(list) = ListOwner::get_mut(&mut owner) else {
+    if ListOwner::strong_count(&owner) != 1 {
         return;
-    };
-    drop(std::mem::replace(list, List::new(Vec::new())));
-    let evicted = LIST_HEADERS.try_with(|headers| {
+    }
+    let _ = LIST_HEADERS.try_with(|headers| {
         let Ok(mut headers) = headers.try_borrow_mut() else {
-            return Some(owner);
+            return;
         };
-        let previous = headers[0].replace(owner);
-        std::mem::replace(&mut headers[1], previous)
+        // Bulk destruction needn't clear a header only to evict another one.
+        if headers[1].is_some() {
+            return;
+        }
+        let Some(list) = ListOwner::get_mut(&mut owner) else {
+            return;
+        };
+        *list = List::new(Vec::new());
+        headers[1] = headers[0].replace(owner);
     });
-    // Reentry and TLS destruction fall back to ordinary drop. Empty List::drop
-    // never accesses this header cache, including when cached owners are evicted.
-    drop(evicted);
 }
 
 /// Reuses the smallest suitable empty buffer for a known result size. Limiting
@@ -541,7 +544,7 @@ fn recycle_list_buffer(values: &mut Vec<Int>) {
 
 impl Drop for List {
     /// A producer proof or a tag reduction skips cleanup when every integer is
-    /// immediate. Any BigInt leaves the ordinary Vec drop path responsible for
+    /// immediate. Any BigInt leaves the ordinary drop path responsible for
     /// releasing all owners, including repeated references to the same integer.
     fn drop(&mut self) {
         self.release_range_hint();
@@ -550,10 +553,12 @@ impl Drop for List {
             || values.iter().fold(1_usize, |tags, value| tags & value.0) & 1 != 0
         {
             // SAFETY: a low one bit proves each Int owns no allocation, so its
-            // destructor has no effect. Exclusive List destruction owns the Vec;
+            // destructor has no effect. Exclusive List destruction owns the buffer;
             // clearing its length permits bounded buffer reuse without owners.
             unsafe { values.set_len(0) };
-            recycle_list_buffer(values);
+            if values.spilled() {
+                recycle_list_buffer(&mut std::mem::take(values).into_vec());
+            }
         }
     }
 }
@@ -1849,10 +1854,10 @@ fn parse_decimal_int_with_limit(original: &str, limit: u32) -> Result<Option<Int
         .map_err(|_| Error::allocation())
 }
 
-fn finish_input(line: Result<String>) -> *const Str {
+fn finish_input(line: Result<Str>) -> *const Str {
     finish(
         line.and_then(|line| {
-            StrOwner::try_new(Str::from(line))
+            StrOwner::try_new(line)
                 .map(StrOwner::into_raw)
                 .map_err(|_| Error::allocation())
         }),
@@ -1862,7 +1867,7 @@ fn finish_input(line: Result<String>) -> *const Str {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn imre_input() -> *const Str {
-    finish_input(objects::stdio::input(None))
+    finish_input(objects::stdio::input())
 }
 
 /// Return an owned TextIO to the compiler's temporary scope before str(prompt).
@@ -1981,6 +1986,11 @@ fn index(raw: isize, length: usize) -> Result<usize> {
     normalized_index(raw, length).ok_or_else(Error::index)
 }
 
+#[inline]
+fn assignment_index(raw: isize, length: usize) -> Result<usize> {
+    normalized_index(raw, length).ok_or_else(Error::assignment_index)
+}
+
 /// Returns a bounded fixed-tuple field offset, or sets IndexError before the load.
 ///
 /// # Safety
@@ -2014,7 +2024,7 @@ pub unsafe extern "C" fn imre_list_clear(list: *const List) {
     // SAFETY: no element is destroyed while the storage is borrowed.
     let previous = unsafe {
         list.0.with_mut(|values| {
-            (!SORTING_EMPTY.is_untouched(values)).then(|| std::mem::take(values))
+            (list.0.flags.get() & SORTING_EMPTY == 0).then(|| std::mem::take(values))
         })
     };
     if let Some(mut values) = previous {
@@ -2148,21 +2158,20 @@ pub unsafe extern "C" fn imre_list_data_readonly(list: *const List) -> *const us
     unsafe { (&*(*list).0.words.0.get()).as_ptr().cast() }
 }
 
-/// Normalize an index into a rooted fixed-size integer buffer. Zero denotes
-/// the same pending error as an ordinary list subscript.
+/// Report a proven invalid integer-list index without repeating the bounds check.
 ///
 /// # Safety
-/// The caller roots `word` and passes the length of a live integer list.
+/// The caller roots the index through conversion.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn imre_list_view_index(word: usize, len: usize) -> usize {
+pub unsafe extern "C" fn imre_list_index_error(word: usize, assignment: u32) {
     // SAFETY: converting the rooted integer cannot reenter Python.
     let at = unsafe { Int::borrow(word) };
-    finish(
-        list_subscript_index(&at)
-            .and_then(|at| index(at, len))
-            .map(|i| Int::from_usize(i).into_raw()),
-        0,
-    )
+    match list_subscript_index(&at) {
+        Err(error) => error,
+        Ok(_) if assignment != 0 => Error::assignment_index(),
+        Ok(_) => Error::index(),
+    }
+    .raise();
 }
 
 /// Returns writable integer slots for a compiler-proven fixed-size loop.
@@ -2176,10 +2185,20 @@ pub unsafe extern "C" fn imre_list_update_view(
     list: *const List,
     length: *mut usize,
 ) -> *mut usize {
-    // SAFETY: the short Vec borrow ends before the generated loop. Aliased
-    // lists may be updated through their raw pointers without moving storage.
+    // SAFETY: root and fixed size guarantee a stable address. For inline
+    // storage derive the pointer from the cell, so opening an aliased view
+    // does not invalidate a pointer derived from a temporary exclusive borrow.
     unsafe {
-        (&*list).0.with_mut(|values| {
+        let storage = &(*list).0;
+        let base = storage.words.0.get();
+        if !(*base).spilled() {
+            storage
+                .flags
+                .set(storage.flags.get() & !ALL_I32_LIST_VALUES);
+            length.write((*base).len());
+            return base.with_addr((*base).as_ptr().addr()).cast();
+        }
+        storage.with_mut(|values| {
             length.write(values.len());
             values.as_mut_ptr().cast()
         })
@@ -2201,7 +2220,7 @@ pub unsafe extern "C" fn imre_list_set(list: *const List, at: usize, value: usiz
     // SAFETY: no storage reference escapes this exclusive, nonreentrant access.
     let old = unsafe {
         (&*list).0.with_mut(|list| {
-            let at = index(at, list.len())?;
+            let at = assignment_index(at, list.len())?;
             Ok(std::mem::replace(&mut list[at], (*value).clone()))
         })
     };
@@ -2229,7 +2248,7 @@ pub unsafe extern "C" fn imre_list_set_index(list: *const List, at: usize, value
     // SAFETY: replacement cannot reenter and returns the displaced owner.
     let old = unsafe {
         (&*list).0.with_mut(|list| {
-            let slot = list.get_mut(at).ok_or_else(Error::index)?;
+            let slot = list.get_mut(at).ok_or_else(Error::assignment_index)?;
             Ok(std::mem::replace(slot, (*value).clone()))
         })
     };
@@ -2262,7 +2281,9 @@ pub unsafe extern "C" fn imre_list_copy_index(
     let old = unsafe {
         (&*list).0.with_mut(|list| {
             copied = Some(list.get(source).ok_or_else(Error::index)?.clone());
-            let slot = list.get_mut(destination).ok_or_else(Error::index)?;
+            let slot = list
+                .get_mut(destination)
+                .ok_or_else(Error::assignment_index)?;
             Ok(std::mem::replace(slot, copied.take().unwrap()))
         })
     };
@@ -2278,12 +2299,12 @@ pub unsafe extern "C" fn imre_list_copy_index(
     )
 }
 
-/// Reuse the most recently emptied list buffer for a first append. Charge
+/// Reuse the most recently emptied list buffer for a first spill. Charge
 /// oversized capacity to the same live-slot budget as a loop reservation.
 fn take_initial_list_buffer(hint: &Cell<usize>) -> Vec<Int> {
     RANGE_HINT_SLOTS
         .try_with(|used| {
-            let other = used.get() - hint.get();
+            let other = used.get() - (hint.get() & HINT_SLOTS);
             let available = MAX_LIVE_RANGE_HINT_SLOTS - other;
             // A normal first growth can already take a four- to eight-slot buffer.
             let buffer = take_cached_list_buffer(|buffers| {
@@ -2298,7 +2319,7 @@ fn take_initial_list_buffer(hint: &Cell<usize>) -> Vec<Int> {
                 0
             };
             used.set(other + charge);
-            hint.set(charge);
+            hint.set((hint.get() & SORTING_EMPTY) | charge);
             buffer
         })
         .unwrap_or_default()
@@ -2306,8 +2327,8 @@ fn take_initial_list_buffer(hint: &Cell<usize>) -> Vec<Int> {
 
 /// Grow a full integer list into a cached allocation when one fits its next capacity.
 #[inline(never)]
-fn grow_int_list(list: &mut Vec<Int>, hint: &Cell<usize>) -> bool {
-    let mut buffer = if list.is_empty() {
+fn grow_int_list(list: &mut IntWords, hint: &Cell<usize>) -> bool {
+    let mut buffer = if !list.spilled() {
         take_initial_list_buffer(hint)
     } else {
         take_list_buffer(list.len().saturating_mul(2).max(4))
@@ -2315,15 +2336,26 @@ fn grow_int_list(list: &mut Vec<Int>, hint: &Cell<usize>) -> bool {
     if buffer.capacity() == 0 {
         return list.try_reserve(1).is_ok();
     }
-    buffer.append(list);
-    std::mem::swap(list, &mut buffer);
-    recycle_list_buffer(&mut buffer);
+    buffer.extend(list.drain(..));
+    let old = std::mem::replace(list, IntWords::from_vec(buffer));
+    if old.spilled() {
+        recycle_list_buffer(&mut old.into_vec());
+    }
     true
 }
 
-#[inline]
-fn try_append_int(list: &mut Vec<Int>, value: &Int, hint: &Cell<usize>) -> bool {
-    if list.len() == list.capacity() && !grow_int_list(list, hint) {
+#[inline(always)]
+fn try_append_int(list: &mut IntWords, value: &Int, hint: &Cell<usize>) -> bool {
+    if list.len() < list.capacity() {
+        list.push(value.clone());
+        return true;
+    }
+    append_after_growth(list, value, hint)
+}
+
+#[cold]
+fn append_after_growth(list: &mut IntWords, value: &Int, hint: &Cell<usize>) -> bool {
+    if !grow_int_list(list, hint) {
         objects::exceptions::sequence_allocation_failed();
         return false;
     }
@@ -2550,9 +2582,9 @@ pub unsafe extern "C" fn imre_list_pop(list: *const List) -> usize {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn imre_list_len(list: *const List) -> usize {
     // SAFETY: the rooted list is accessed only for a nonreentrant length read.
-    let length = unsafe { (&*list).0.with(Vec::len) };
+    let length = unsafe { (&*list).0.with(IntWords::len) };
     debug_assert!(length <= MAX_LIST_LEN);
-    // Vec<Int>'s allocation limit guarantees that this is a small integer.
+    // The buffer's allocation limit guarantees that this is a small integer.
     (length << 1) | 1
 }
 
@@ -2873,7 +2905,7 @@ pub unsafe extern "C" fn imre_list_reserve_range(
     // SAFETY: the caller roots the list for this nonreentrant reservation.
     let list = unsafe { &*list };
     let displaced = RANGE_HINT_SLOTS.try_with(|used| {
-        let other_slots = used.get() - (list.0.flags.get() & !ALL_I32_LIST_VALUES);
+        let other_slots = used.get() - (list.0.flags.get() & HINT_SLOTS);
         let available = MAX_LIVE_RANGE_HINT_SLOTS - other_slots;
         if capacity > available {
             return Vec::new();
@@ -2884,7 +2916,7 @@ pub unsafe extern "C" fn imre_list_reserve_range(
             list.0.with_mut(|values| {
                 if !values.is_empty()
                     || values.capacity() >= capacity
-                    || SORTING_EMPTY.is_untouched(values)
+                    || list.0.flags.get() & SORTING_EMPTY != 0
                 {
                     return Vec::new();
                 }
@@ -2898,7 +2930,7 @@ pub unsafe extern "C" fn imre_list_reserve_range(
                 }
                 list.0.flags.set(slots);
                 used.set(other_slots + slots);
-                std::mem::replace(values, buffer)
+                std::mem::replace(values, IntWords::from_vec(buffer)).into_vec()
             })
         }
     });
@@ -3396,7 +3428,7 @@ mod tests {
                     unsafe {
                         header.0.with(|values| {
                             assert!(values.is_empty());
-                            assert_eq!(values.capacity(), 0);
+                            assert!(!values.spilled());
                         });
                     }
                 }
@@ -3427,13 +3459,13 @@ mod tests {
                         .each_ref()
                         .map(|owner| owner.as_ref().map(ListOwner::as_ptr))
                 };
-                assert_eq!(pointers(), [Some(lists[2]), Some(lists[1])]);
+                assert_eq!(pointers(), [Some(lists[1]), Some(lists[0])]);
                 let fresh = imre_list_new();
                 assert!(!pointers().contains(&Some(fresh)));
                 // SAFETY: failed cache borrowing falls back to consuming this
                 // new owner normally, without disturbing the borrowed slots.
                 unsafe { imre_list_release(fresh) };
-                assert_eq!(pointers(), [Some(lists[2]), Some(lists[1])]);
+                assert_eq!(pointers(), [Some(lists[1]), Some(lists[0])]);
             });
         })
         .join()
@@ -3504,6 +3536,7 @@ mod tests {
         let allocation = spare.as_ptr();
         recycle_list_buffer(&mut spare);
 
+        let mut values = IntWords::from_vec(values);
         assert!(try_append_int(
             &mut values,
             &Int::small(4).unwrap(),
@@ -3527,7 +3560,7 @@ mod tests {
     }
 
     #[test]
-    fn first_appends_share_the_live_buffer_budget_with_range_hints() {
+    fn first_spills_share_the_live_buffer_budget_with_range_hints() {
         let cached = || {
             let mut buffer = Vec::with_capacity(MAX_REUSED_LIST_CAPACITY);
             recycle_list_buffer(&mut buffer);
@@ -3542,16 +3575,28 @@ mod tests {
         unsafe {
             imre_list_reserve_range(first, zero.0, stop.0, one.0, 1);
             cached();
-            assert_eq!(imre_list_append(second, one.0), 1);
-            assert_eq!((&*second).0.with(Vec::capacity), MAX_REUSED_LIST_CAPACITY);
+            for _ in 0..=INLINE_INTS {
+                assert_eq!(imre_list_append(second, one.0), 1);
+            }
+            assert_eq!(
+                (&*second).0.with(IntWords::capacity),
+                MAX_REUSED_LIST_CAPACITY
+            );
             assert_eq!(RANGE_HINT_SLOTS.with(Cell::get), MAX_LIVE_RANGE_HINT_SLOTS);
             cached();
-            assert_eq!(imre_list_append(third, one.0), 1);
-            assert!((&*third).0.with(Vec::capacity) <= 8);
+            for _ in 0..=INLINE_INTS {
+                assert_eq!(imre_list_append(third, one.0), 1);
+            }
+            assert!((&*third).0.with(IntWords::capacity) <= 8);
             imre_list_release(first);
             let fourth = imre_list_new();
-            assert_eq!(imre_list_append(fourth, one.0), 1);
-            assert_eq!((&*fourth).0.with(Vec::capacity), MAX_REUSED_LIST_CAPACITY);
+            for _ in 0..=INLINE_INTS {
+                assert_eq!(imre_list_append(fourth, one.0), 1);
+            }
+            assert_eq!(
+                (&*fourth).0.with(IntWords::capacity),
+                MAX_REUSED_LIST_CAPACITY
+            );
             imre_list_release(fourth);
             imre_list_release(second);
             imre_list_release(third);
@@ -4047,12 +4092,21 @@ mod tests {
             for list in [first, second, third] {
                 reserve(list);
             }
-            assert_eq!((&*first).0.with(Vec::capacity), MAX_REUSED_LIST_CAPACITY);
-            assert_eq!((&*second).0.with(Vec::capacity), MAX_REUSED_LIST_CAPACITY);
-            assert_eq!((&*third).0.with(Vec::capacity), 0);
+            assert_eq!(
+                (&*first).0.with(IntWords::capacity),
+                MAX_REUSED_LIST_CAPACITY
+            );
+            assert_eq!(
+                (&*second).0.with(IntWords::capacity),
+                MAX_REUSED_LIST_CAPACITY
+            );
+            assert_eq!((&*third).0.with(IntWords::capacity), INLINE_INTS);
             imre_list_release(first);
             reserve(third);
-            assert_eq!((&*third).0.with(Vec::capacity), MAX_REUSED_LIST_CAPACITY);
+            assert_eq!(
+                (&*third).0.with(IntWords::capacity),
+                MAX_REUSED_LIST_CAPACITY
+            );
             drop(ListOwner::from_raw(second));
             imre_list_release(third);
         }
@@ -4074,20 +4128,20 @@ mod tests {
             imre_list_reserve_range(std::ptr::null(), zero.0, three.0, one.0, 2);
             imre_list_reserve_range(list, zero.0, three.0, zero.0, 2);
             imre_list_reserve_range(list, zero.0, huge.0, one.0, 2);
-            assert_eq!((&*list).0.with(Vec::capacity), 0);
+            assert_eq!((&*list).0.with(IntWords::capacity), INLINE_INTS);
             imre_list_reserve_range(list, three.0, zero.0, negative.0, 2);
-            assert_eq!((&*list).0.with(Vec::capacity), 6);
+            assert_eq!((&*list).0.with(IntWords::capacity), 6);
             assert_eq!(imre_list_len(list), zero.0);
             imre_list_append(list, huge.0);
             imre_list_reserve_range(list, zero.0, maximum.0, one.0, usize::MAX);
-            assert_eq!((&*list).0.with(Vec::capacity), 6);
+            assert_eq!((&*list).0.with(IntWords::capacity), 6);
             assert_eq!(
                 Int::borrow(imre_list_borrow_index(list, 0)).big(),
                 huge.big()
             );
             drop(Int(imre_list_pop(list)));
             imre_list_reserve_range(list, zero.0, maximum.0, one.0, usize::MAX);
-            assert_eq!((&*list).0.with(Vec::capacity), 32_768);
+            assert_eq!((&*list).0.with(IntWords::capacity), 32_768);
             assert_eq!(imre_list_len(list), zero.0);
             assert_eq!(imre_error_pending(), 0);
             imre_list_release(list);

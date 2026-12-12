@@ -664,16 +664,16 @@ pub unsafe extern "C" fn imre_scalar_prefix(
         // SAFETY: every streaming pull stops on a valid UTF-8 boundary.
         let text =
             unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(*next, bytes)) };
-        let mut chars = text.chars();
-        chars.next_back();
-        let initial = chars.as_str().len();
+        // Bounding bytes also bounds scalars. Leave at least the last scalar
+        // for the caller, whose ordinary pull advances even on an empty prefix.
+        let consumed = text.floor_char_boundary(limit.min(bytes - 1));
         let mut count = 0;
         let mut total = 0;
-        for value in chars.by_ref().take(limit) {
+        for value in text[..consumed].chars() {
             count += 1;
             total += project(value as u32);
         }
-        (count, initial - chars.as_str().len(), total)
+        (count, consumed, total)
     } else {
         let count = limit.min((bytes / size_of::<u32>()).saturating_sub(1));
         // SAFETY: the promoted buffer consists of aligned initialized scalars.

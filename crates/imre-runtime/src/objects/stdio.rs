@@ -126,111 +126,73 @@ fn target() -> Option<Binding> {
     }
 }
 
-/// Checked code reads the process decoder and can retain native text files as
-/// output bindings.
-enum InputStream {
-    ProcessInput,
-    Output(ObjectOwner),
+/// Keep the original streams unwrapped until user code can observe or close
+/// them. Input ignores flush errors, including those from closed outputs.
+fn flush_for_input(file: Option<&ObjectOwner>, stderr: bool) {
+    if let Some(file) = file {
+        // SAFETY: the captured stream stays rooted throughout the flush.
+        let _ = unsafe { file.0.with_mut(|s| s.file_mut().flush()) };
+    } else {
+        let _ = crate::sys::flush_standard(stderr);
+    }
 }
 
-struct NativeInput;
-
-impl crate::input::Backend for NativeInput {
-    type Stream = InputStream;
-    type Prompt = crate::StrOwner;
-    type Line = String;
-    type Error = Error;
-
-    fn stream(&mut self, name: crate::input::StreamName) -> Result<Self::Stream, Error> {
-        use crate::input::StreamName;
-        Ok(match name {
-            StreamName::Stdin => InputStream::ProcessInput,
-            StreamName::Stdout => match binding() {
-                Binding::Original => InputStream::Output(original(false)),
-                Binding::File(file) => InputStream::Output(file),
-                Binding::None | Binding::Missing => {
-                    return Err(Error::new(Kind::RuntimeError, "lost sys.stdout"));
-                }
-            },
-            StreamName::Stderr => InputStream::Output(original(true)),
-        })
-    }
-
-    fn flush_ignoring_errors(&mut self, stream: &InputStream) {
-        let InputStream::Output(file) = stream else {
-            unreachable!("input flushes only its output streams");
-        };
-        // SAFETY: the captured native text file stays owned across this call.
-        let _ = unsafe { file.0.with_mut(|storage| storage.file_mut().flush()) };
-    }
-
-    fn write_prompt(&mut self, stream: &InputStream, prompt: crate::StrOwner) -> Result<(), Error> {
-        let InputStream::Output(file) = stream else {
-            unreachable!("input writes its prompt to stdout");
-        };
-        // SAFETY: the destination and the exact native string are owned.
-        unsafe {
-            file.0
-                .with_mut(|s| s.file_mut().write_with(&prompt, || Ok(prompt.clone())))
+fn input_output() -> Result<Option<ObjectOwner>, Error> {
+    let output = match target() {
+        None => None,
+        Some(Binding::File(file)) => Some(file),
+        Some(Binding::Missing | Binding::None) => {
+            return Err(Error::new(Kind::RuntimeError, "lost sys.stdout"));
         }
-    }
-
-    fn read_line(&mut self, stream: &InputStream) -> Result<String, Error> {
-        debug_assert!(matches!(stream, InputStream::ProcessInput));
-        let closed = STDIN.with(|slot| {
-            slot.get().is_some_and(|file| {
-                // SAFETY: the thread-local owner roots the native input file throughout the borrow.
-                unsafe { file.0.with_mut(|storage| storage.file_mut().closed()) }
-            })
-        });
-        if closed {
-            return Err(Error::new(
-                Kind::ValueError,
-                "I/O operation on closed file.",
-            ));
-        }
-        crate::sys::read_input_line()
-    }
-
-    fn last_unit(&self, line: &String) -> Result<Option<u32>, Error> {
-        Ok(line.as_bytes().last().copied().map(u32::from))
-    }
-
-    fn trim_linefeed(&mut self, mut line: String) -> Result<String, Error> {
-        line.pop();
-        Ok(line)
-    }
-
-    fn eof(&self) -> Error {
-        Error::new(Kind::EOFError, "EOF when reading a line")
-    }
-}
-
-pub(crate) fn input(prompt: Option<crate::StrOwner>) -> Result<String, Error> {
-    crate::input::read(&mut NativeInput, prompt)
-}
-
-/// A typed input call can run an ordinary checked __str__ between selection
-/// and writing. Only stdout can be rebound in this representation; the process
-/// input decoder and the permanently owned original stderr stay in place.
-pub(crate) fn select_input_output() -> Result<ObjectOwner, Error> {
-    let streams = crate::input::prepare(&mut NativeInput, None)?;
-    let InputStream::Output(file) = streams.stdout else {
-        unreachable!("stdout is a native text file");
+        Some(Binding::Original) => unreachable!(),
     };
-    Ok(file)
+    STDERR.with(|slot| flush_for_input(slot.get(), true));
+    Ok(output)
+}
+
+fn input_line(file: Option<&ObjectOwner>) -> Result<crate::Str, Error> {
+    flush_for_input(file, false);
+    let closed = STDIN.with(|slot| {
+        slot.get().is_some_and(|file| {
+            // SAFETY: the thread-local owner roots the input file during this check.
+            unsafe { file.0.with_mut(|s| s.file_mut().closed()) }
+        })
+    });
+    if closed {
+        return Err(Error::new(
+            Kind::ValueError,
+            "I/O operation on closed file.",
+        ));
+    }
+    let mut line = crate::sys::read_input_line()?;
+    if line.is_empty() {
+        return Err(Error::new(Kind::EOFError, "EOF when reading a line"));
+    }
+    if line.ends_with('\n') {
+        line.pop();
+    }
+    Ok(line)
+}
+
+pub(crate) fn input() -> Result<crate::Str, Error> {
+    input_line(input_output()?.as_ref())
+}
+
+/// Capture stdout before str(prompt), which may replace the binding.
+pub(crate) fn select_input_output() -> Result<ObjectOwner, Error> {
+    Ok(input_output()?.unwrap_or_else(|| original(false)))
 }
 
 pub(crate) fn input_with_output(
     file: ObjectOwner,
     prompt: crate::StrOwner,
-) -> Result<String, Error> {
-    crate::input::finish(
-        &mut NativeInput,
-        &InputStream::ProcessInput,
-        &InputStream::Output(file),
-        Some(prompt),
-    )
+) -> Result<crate::Str, Error> {
+    // SAFETY: the destination and the exact native string are owned.
+    unsafe {
+        file.0
+            .with_mut(|s| s.file_mut().write_with(&prompt, || Ok(prompt.clone())))?;
+    }
+    input_line(Some(&file))
 }
 
 /// Print to the current binding, retaining a direct string for encoding errors.

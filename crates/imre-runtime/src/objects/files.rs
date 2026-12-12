@@ -279,7 +279,7 @@ impl FileState {
             return self.text_memory()?.read(None, true);
         }
         if matches!(self.stream, Some(Stream::ProcessInput)) {
-            return crate::sys::read_input_line().map(Str::from);
+            return crate::sys::read_input_line();
         }
         self.input()?.text_line()
     }

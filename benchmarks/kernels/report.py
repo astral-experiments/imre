@@ -9,8 +9,8 @@ def comparison_key(record, case):
     # Imre binaries may change. Workload, timing protocol and controls must match.
     hashes = record["sha256"]
     inputs = (
-        (case["sources"], case["stdin_sha256"])
-        if case["kernel"] == "dependency_planner"
+        (case["sources"], case["input_sha256"])
+        if "sources" in case
         else (hashes["python_source"], hashes["rust_source"])
     )
     return json.dumps(
@@ -39,14 +39,53 @@ def baselines(paths):
             report = json.loads(path.read_bytes())
             revision = report["git"]["revision"]
             for case in report["cases"]:
-                ns = case["median_ns"]["imre"]
-                if ns > 0:
-                    matches.setdefault(
-                        comparison_key(report, case), (revision[:12], ns)
-                    )
+                key = comparison_key(report, case)
+                for label, data in (
+                    ("wall", case),
+                    ("execution", case.get("execution")),
+                ):
+                    if data and (ns := data["median_ns"]["imre"]) > 0:
+                        matches.setdefault((label, key), (revision[:12], ns))
         except (OSError, KeyError, TypeError, ValueError):
             continue  # Absent or older format.
     return matches
+
+
+def missed(case, speedup, rust_time):
+    if "sources" in case:
+        minimum, maximum = 1, 1.5
+    elif case["kernel"].startswith(("masked", "indexed", "iterated", "count_")):
+        minimum, maximum = 10, 2
+    else:
+        minimum, maximum = 1, float("inf")
+    names = []
+    if speedup < minimum:
+        names.append("**slower than CPython**" if speedup < 1 else "CPython")
+    if rust_time > maximum:
+        names.append("Rust")
+    return ", ".join(names)
+
+
+def table(current, previous, label):
+    print(
+        "| Workload (size, rounds) | Imre median ms [min, max] | CPython / Imre ↑ | Imre / Rust ↓ | Goals missed | Imre change vs main | Main commit |"
+    )
+    print("|---|---:|---:|---:|---|---:|---|")
+    for case in current["cases"]:
+        data = case if label == "wall" else case.get("execution")
+        if data is None:
+            continue
+        ns = data["median_ns"]
+        samples = data["samples_ns"]["imre"]
+        speedup = ns["cpython"] / ns["imre"]
+        rust_time = ns["imre"] / ns["rust"]
+        ref = previous.get((label, comparison_key(current, case)))
+        change = f"{ns['imre'] / ref[1] - 1:+.1%} | `{ref[0]}`" if ref else "— | —"
+        print(
+            f"| `{case['kernel']}` ({case['size']}, {case['rounds']}) "
+            f"| {ns['imre'] / 1e6:.2f} [{min(samples) / 1e6:.2f}, {max(samples) / 1e6:.2f}] "
+            f"| {speedup:.2f}× | {rust_time:.3g}× | {missed(case, speedup, rust_time)} | {change} |"
+        )
 
 
 def main():
@@ -61,26 +100,22 @@ def main():
     print(
         f"{current['cpu']['model']} · {len(current['sample_orders'])} fresh processes per row and implementation.\n"
     )
-    print(
-        "Ratios above 1× favor Imre. Positive changes mean Imre took longer than on main. "
-        "A dash means no comparable main run. Timings include process startup. "
-        "Differences may reflect host noise. For compute-heavy rows, the goals are "
-        "CPython / Imre ≥ 10× and Rust / Imre ≥ 0.5×.\n"
-    )
-    print(
-        "| Workload (size, rounds) | Imre median ms [min, max] | CPython / Imre | Rust / Imre | Imre change vs main | Main commit |"
-    )
-    print("|---|---:|---:|---:|---:|---|")
-    for case in current["cases"]:
-        ns = case["median_ns"]
-        samples = case["samples_ns"]["imre"]
-        ref = previous.get(comparison_key(current, case))
-        change = f"{ns['imre'] / ref[1] - 1:+.1%} | `{ref[0]}`" if ref else "— | —"
+    if current["smoke"]:
         print(
-            f"| `{case['kernel']}` ({case['size']}, {case['rounds']}) "
-            f"| {ns['imre'] / 1e6:.2f} [{min(samples) / 1e6:.2f}, {max(samples) / 1e6:.2f}] "
-            f"| {ns['cpython'] / ns['imre']:.2f}× | {ns['rust'] / ns['imre']:.2f}× | {change} |"
+            f"Checksums matched on {len(current['cases'])} smoke cases. "
+            "Timing goals are inapplicable."
         )
+        return
+    print(
+        "Every workload should be at least as fast as CPython. For arithmetic and Unicode scans, "
+        "the targets are ≥10× CPython speed and ≤2× Rust time. Applications target ≤1.5× Rust time. "
+        "Positive changes mean Imre took longer than on main. A dash means no comparable main run. "
+        "Differences may reflect host noise.\n"
+    )
+    print("### Kernel execution including input construction\n")
+    table(current, previous, "execution")
+    print("\n### Whole process including startup, input and output\n")
+    table(current, previous, "wall")
 
 
 if __name__ == "__main__":

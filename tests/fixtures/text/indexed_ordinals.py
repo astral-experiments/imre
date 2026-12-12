@@ -163,6 +163,7 @@ def scalar_prefixes(text: str, seed: int) -> None:
 
 
 scalar_prefixes("", 1)
+scalar_prefixes("🦊界", 0)
 scalar_prefixes("🦊A界\0é" * 1639, -(1 << 62))
 scalar_prefixes("界" * 4096, (1 << 62) - 1)
 

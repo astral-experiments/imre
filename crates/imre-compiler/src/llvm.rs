@@ -723,6 +723,11 @@ struct CallSite<'a> {
 enum CheckedFaultOrigin {
     Single(ir::FixedOrigin),
     SplitField(ir::SplitFieldOrigins),
+    CopySource {
+        site: ir::FixedOrigin,
+        list: String,
+        index: String,
+    },
 }
 
 struct Emitter<'a, 'units> {
@@ -1191,8 +1196,13 @@ impl Emitter<'_, '_> {
     fn check_failed_at(&mut self, failed: &str, origin: Option<&ir::FixedOrigin>) {
         let (error, success) = (self.label(), self.label());
         self.body.conditional(failed, &error, &success, Some(false));
-        let temporaries = self.temporaries.clone();
         self.start(&error);
+        self.propagate_pending(origin);
+        self.start(&success);
+    }
+
+    fn propagate_pending(&mut self, origin: Option<&ir::FixedOrigin>) {
+        let temporaries = self.temporaries.clone();
         // Cleanup may emit another checked operation. Its failures have their
         // own source and cannot inherit the operation that entered cleanup.
         let active = self.fault_origin.take();
@@ -1202,13 +1212,25 @@ impl Emitter<'_, '_> {
             match site {
                 CheckedFaultOrigin::Single(origin) => self.attach_pending_frame(origin),
                 CheckedFaultOrigin::SplitField(origins) => self.attach_split_field_frame(origins),
+                CheckedFaultOrigin::CopySource { site, list, index } => {
+                    // A failed copy leaves the list unchanged. Only on this
+                    // edge, distinguish a bad RHS from a failed store. The
+                    // source and length are both nonnegative tagged integers.
+                    let len = self.instruction(format!("call i64 @imre_list_len(ptr {list})"));
+                    let bad = self.instruction(format!("icmp uge i64 {index}, {len}"));
+                    let (read, done) = (self.label(), self.label());
+                    self.branch(&bad, &read, &done);
+                    self.start(&read);
+                    self.attach_pending_frame(site);
+                    self.jump(&done);
+                    self.start(&done);
+                }
             }
         }
         for value in temporaries.iter().rev() {
             self.release(value);
         }
         self.route(Completion::Error);
-        self.start(&success);
         self.temporaries = temporaries;
         self.fault_origin = active;
     }
@@ -1285,6 +1307,29 @@ impl Emitter<'_, '_> {
         Some(match &expression.kind {
             ExprKind::Local(slot) => self.borrow_slot(*slot),
             ExprKind::Call(..) => self.selected_list_field(expression)?,
+            // An inert index cannot replace a field in the receiver. The
+            // selected nonnullable handle already has an owner in the list,
+            // except when reading a packed value struct creates a new record.
+            ExprKind::Builtin(op @ Builtin::ListGet(_), args)
+                if matches!(args[0].ty, Type::List(_))
+                    && matches!(args[1].kind, ExprKind::Local(_) | ExprKind::Int(_))
+                    && matches!(
+                        expression.ty,
+                        Type::Str | Type::ListInt | Type::List(_) | Type::Class(_)
+                    )
+                    && !self.module.types.is_value_struct(expression.ty) =>
+            {
+                let list = self.immediate_projection(&args[0])?;
+                let index = self.operand(&args[1]);
+                let word = self.instruction(format!(
+                    "call i64 @imre_seq_borrow(ptr {}, i64 {})",
+                    list.operand, index.value.operand
+                ));
+                let failed = self.instruction(format!("icmp eq i64 {word}, 0"));
+                self.at_builtin_origin(op, |e| e.check_failed(&failed));
+                self.release_operand(&index);
+                self.decode_word(word, expression.ty)
+            }
             ExprKind::Unwrap(inner)
                 if let ExprKind::Local(slot) = inner.kind
                     && !matches!(expression.ty, Type::Bool | Type::Float) =>
@@ -1904,6 +1949,9 @@ impl Emitter<'_, '_> {
     /// pointer guard preserves the original length read on every unequal value,
     /// including a cleared alias; no hidden-slot liveness assumption is needed.
     fn snapshot_length(&mut self, slot: usize, receiver: &Value) -> Option<Value> {
+        if let Some((_, len)) = self.int_buffers.get(&slot) {
+            return Some(self.tag_small(&len.clone()));
+        }
         let root = self.length_roots[slot].unwrap_or(slot);
         let snapshot = self.length_snapshots[root].clone()?;
         if slot == root {
@@ -4164,18 +4212,16 @@ impl Emitter<'_, '_> {
         if let ExprKind::Builtin(op @ Builtin::ListGet(_), args) = &expression.kind
             && let [receiver, index] = args.as_slice()
             && receiver.ty == Type::ListInt
-            && matches!(receiver.kind, ExprKind::Local(_))
-            && self.nonnegative_index(index)
+            && let ExprKind::Local(slot) = receiver.kind
+            && (self.int_buffers.contains_key(&slot) || self.nonnegative_index(index))
         {
+            let nonnegative = self.nonnegative_index(index);
             let list = self.operand(receiver);
             let index = self.operand(index);
-            let ExprKind::Local(slot) = receiver.kind else {
-                unreachable!()
-            };
             let borrowed = self.at_builtin_origin(op, |e| {
-                if let Some(value) = e.int_buffer_borrow(slot, &list.value, &index.value) {
+                if e.int_buffers.contains_key(&slot) {
                     Operand {
-                        value,
+                        value: e.int_buffer_borrow(slot, &index.value, nonnegative),
                         ownership: Ownership::Borrowed,
                     }
                 } else {
@@ -4511,6 +4557,7 @@ impl Emitter<'_, '_> {
                 {
                     self.read_only_integer_operand(arg)
                 } else if borrow_probe
+                    || (matches!(builtin, Builtin::Int(_)) && expressions.len() == 1)
                     || (index == 0
                         && matches!(
                             builtin,
@@ -9758,7 +9805,7 @@ impl Emitter<'_, '_> {
         if receiver.ty != Type::ListInt || value.ty != Type::Int {
             return false;
         }
-        let ExprKind::Builtin(Builtin::ListGet(_), args) = &value.kind else {
+        let ExprKind::Builtin(Builtin::ListGet(origin), args) = &value.kind else {
             return false;
         };
         let [source_receiver, source] = args.as_slice() else {
@@ -9777,11 +9824,20 @@ impl Emitter<'_, '_> {
         let list = self.operand(source_receiver);
         let source = self.operand(source);
         let destination = self.operand(index);
+        let origin = origin
+            .as_deref()
+            .map(|site| CheckedFaultOrigin::CopySource {
+                site: site.clone(),
+                list: list.value.operand.clone(),
+                index: source.value.operand.clone(),
+            });
+        let parent = std::mem::replace(&mut self.fault_origin, origin);
         if !self.int_buffer_copy(*target, &list.value, &source.value, &destination.value) {
             let from = self.native_index(&source.value);
             let to = self.native_index(&destination.value);
             self.runtime_call(&LIST_COPY_INDEX, [&list.value, &to, &from]);
         }
+        self.fault_origin = parent;
         self.release_operand(&destination);
         self.release_operand(&source);
         self.release_operand(&list);
@@ -10931,6 +10987,7 @@ declare i32 @imre_struct_append(ptr, ptr, ptr)
 declare i32 @imre_struct_list_contains(ptr, ptr) nounwind
 declare ptr @imre_seq_new(i32)
 declare i1 @imre_seq_mock_call_list(ptr, i1) nounwind
+declare i64 @imre_seq_borrow(ptr, i64)
 declare i64 @imre_seq_get(ptr, i64)
 declare void @imre_seq_set(ptr, i64, i64, i32)
 declare i64 @imre_seq_get_index(ptr, i64)
@@ -10957,6 +11014,7 @@ declare i64 @imre_seq_len(ptr) nounwind
 declare i32 @imre_seq_resolve_header(ptr) nounwind
 declare ptr @imre_seq_repeat(ptr, i64)
 declare ptr @imre_dict_new(i32, i32)
+declare void @imre_dict_reserve_range(ptr, i64, i64, i64)
 declare ptr @imre_namespace_wrap(ptr)
 declare ptr @imre_namespace_dict(ptr)
 declare i64 @imre_namespace_get(ptr, ptr)
@@ -11502,7 +11560,7 @@ declare void @imre_list_release(ptr)
 declare i64 @imre_list_borrow_index_proven(ptr, i64) nounwind memory(argmem: read)
 declare ptr @imre_list_data_readonly(ptr) nounwind memory(argmem: read)
 declare ptr @imre_list_update_view(ptr, ptr)
-declare i64 @imre_list_view_index(i64, i64) nounwind
+declare void @imre_list_index_error(i64, i32) nounwind
 {LIST_COPY_INDEX}
 {LIST_APPEND}
 {LIST_APPEND_PAIR}
@@ -12977,6 +13035,24 @@ def handler(a: defaultdict[str, list[int]], b: defaultdict[str, list[int]]) -> l
     }
 
     #[test]
+    fn immediate_checked_reads_borrow_handles_but_escaping_reads_keep_owners() {
+        let parse = function_body(
+            "def parse(values: list[str], i: int) -> int:\n    return int(values[i])\n",
+        );
+        assert!(parse.contains("@imre_seq_borrow("));
+        assert!(!parse.contains("@imre_seq_get("));
+        assert!(!parse.contains("@imre_str_retain("));
+        let append = function_body(
+            "def append(rows: list[list[int]], i: int) -> None:\n    rows[i].append(i)\n",
+        );
+        assert!(append.contains("@imre_seq_borrow("));
+        let mutation = function_body(
+            "def mutate(rows: list[list[int]]) -> None:\n    rows[0].append(len(rows.pop()))\n",
+        );
+        assert!(!mutation.contains("@imre_seq_borrow("));
+    }
+
+    #[test]
     fn proven_sequence_reads_acquire_the_static_element_without_an_error_poll() {
         for (ty, retain) in [
             ("str", Some("@imre_str_retain(")),
@@ -13393,6 +13469,27 @@ def total(text: str) -> int:
         assert!(twice.matches(division).count() > once.matches(division).count());
         assert!(once.contains(drop));
         assert_eq!(once.matches(drop).count(), twice.matches(drop).count());
+    }
+
+    #[test]
+    fn conditional_offsets_require_bounded_operands_and_results() {
+        let bounded = "def next_index(i: int) -> int:\n    if i >= 0 and i < 20:\n        i = 3 + i\n    return i\n";
+        let selected = |ir: &str| {
+            ir.lines()
+                .any(|line| line.contains("select i1") && line.ends_with(", i64 6, i64 0"))
+        };
+        assert!(selected(&function_body(bounded)));
+        assert!(!selected(&function_body(
+            &bounded.replace("20", "4611686018427387903")
+        )));
+        assert!(!selected(&function_body(
+            &bounded.replace("i >= 0 and ", "")
+        )));
+        let plain = CompileOptions {
+            plain_native: true,
+            ..CompileOptions::default()
+        };
+        assert!(!selected(&compile(bounded, &plain).unwrap()));
     }
 
     #[test]

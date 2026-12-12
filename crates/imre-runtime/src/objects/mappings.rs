@@ -31,12 +31,12 @@ pub(super) type StringPairs = Vec<(StrOwner, StrOwner)>;
 pub(crate) struct IntKey(pub(crate) Int);
 
 impl PartialEq for IntKey {
+    #[inline]
     fn eq(&self, other: &Self) -> bool {
-        match (self.0.as_small(), other.0.as_small()) {
-            (Some(a), Some(b)) => a == b,
-            (None, None) => self.0.big() == other.0.big(),
-            _ => false,
-        }
+        self.word() == other.word()
+            || (self.0.as_small().is_none()
+                && other.0.as_small().is_none()
+                && self.0.big() == other.0.big())
     }
 }
 impl Eq for IntKey {}
@@ -231,7 +231,21 @@ trait InfallibleKey: Eq + Hash {
 }
 
 impl InfallibleKey for usize {}
-impl InfallibleKey for IntKey {}
+impl InfallibleKey for IntKey {
+    #[inline]
+    fn table_hash(&self) -> u64 {
+        // An immediate already includes its tag. Feed SipHash one full word
+        // instead of a tag byte and an unaligned payload.
+        if self.0.as_small().is_some() {
+            static KEYS: LazyLock<(u64, u64)> =
+                LazyLock::new(|| (HASHER.hash_one(0_u64), HASHER.hash_one(1_u64)));
+            let (k0, k1) = *KEYS;
+            siphasher::sip::SipHasher13::new_with_keys(k0, k1).hash(&self.word().to_le_bytes())
+        } else {
+            HASHER.hash_one(self)
+        }
+    }
+}
 impl InfallibleKey for ObjectKey {}
 impl InfallibleKey for crate::BytesOwner {}
 
@@ -509,9 +523,28 @@ impl<K: ScalarKey, V: Copy> Table<K, V> {
 
     fn reserve(&mut self, additional: usize) -> Result<(), Error> {
         let entries = &self.entries;
-        self.index
-            .try_reserve(additional, |&i| entries[i].as_ref().unwrap().hash)
-            .map_err(|_| Error::allocation())?;
+        if self.index.len() == entries.len()
+            && additional > self.index.capacity() - entries.len()
+            && entries.len() > self.index.num_buckets() / 2
+        {
+            // Read cached hashes in insertion order. Growing the old index in
+            // bucket order would do a random access for every resident key.
+            // Grow by at least one size even if tombstones consumed capacity.
+            let capacity = self
+                .index
+                .num_buckets()
+                .max(entries.len().saturating_add(additional));
+            let mut index = HashTable::new();
+            index
+                .try_reserve(capacity, |_| unreachable!())
+                .map_err(|_| Error::allocation())?;
+            self.index = index;
+            self.rebuild_index();
+        } else {
+            self.index
+                .try_reserve(additional, |&i| entries[i].as_ref().unwrap().hash)
+                .map_err(|_| Error::allocation())?;
+        }
         self.entries
             .try_reserve(additional)
             .map_err(|_| Error::allocation())
@@ -552,19 +585,46 @@ impl<K: ScalarKey, V: Copy> Table<K, V> {
         // SAFETY: the caller roots an exact key of this table's representation.
         let key = unsafe { K::borrow(word) };
         let hash = key.try_hash().map_err(TableKeyError::into_error)?;
-        if let Some(index) = self
+        // Probe once when neither array needs to grow. HashTable::entry can
+        // allocate, so a full table still uses the fallible insertion path.
+        let position = if self.index.len() < self.index.capacity()
+            && self.entries.len() < self.entries.capacity()
+            && !self.needs_compaction()
+        {
+            let mut error = None;
+            let slot = self.index.entry(
+                hash,
+                Self::key_matches(&self.entries, hash, &key, &mut error),
+                |_| unreachable!(),
+            );
+            if let Some(error) = error {
+                return Err(error.into_error());
+            }
+            match slot {
+                hashbrown::hash_table::Entry::Occupied(slot) => *slot.get(),
+                hashbrown::hash_table::Entry::Vacant(slot) => {
+                    let position = self.entries.len();
+                    let key = (*key).clone();
+                    self.entries.push(Some(Entry { hash, key, value }));
+                    slot.insert(position);
+                    return Ok((value, true));
+                }
+            }
+        } else if let Some(position) = self
             .key_position(hash, &key)
             .map_err(TableKeyError::into_error)?
         {
-            let slot = &mut self.entries[index].as_mut().unwrap().value;
-            let old = *slot;
-            if REPLACE {
-                *slot = value;
-            }
-            return Ok((old, false));
+            position
+        } else {
+            self.insert_absent(hash, (*key).clone(), value)?;
+            return Ok((value, true));
+        };
+        let slot = &mut self.entries[position].as_mut().unwrap().value;
+        let old = *slot;
+        if REPLACE {
+            *slot = value;
         }
-        self.insert_absent(hash, (*key).clone(), value)?;
-        Ok((value, true))
+        Ok((old, false))
     }
 
     /// Transfers the removed key and value so they can drop outside the mutation.
@@ -608,10 +668,20 @@ impl<K: ScalarKey, V: Copy> Table<K, V> {
         Some((key, entry.value))
     }
 
+    #[inline]
+    fn needs_compaction(&self) -> bool {
+        self.entries.len() >= 32 && self.entries.len() - self.index.len() > self.index.len()
+    }
+
+    #[inline]
     fn compact(&mut self) {
-        if self.entries.len() < 32 || self.entries.len() - self.index.len() <= self.index.len() {
-            return;
+        if self.needs_compaction() {
+            self.compact_entries();
         }
+    }
+
+    #[cold]
+    fn compact_entries(&mut self) {
         // Each cursor points just past the last entry it examined. After
         // compaction only the occupied slots in that prefix remain before it.
         match &mut self.cursors {
@@ -644,6 +714,11 @@ impl<K: ScalarKey, V: Copy> Table<K, V> {
             }
         }
         self.index.clear();
+        self.rebuild_index();
+    }
+
+    /// All entries are live and the cleared index has room for them.
+    fn rebuild_index(&mut self) {
         let entries = &self.entries;
         for (position, entry) in entries.iter().enumerate() {
             self.index
@@ -2204,6 +2279,45 @@ pub extern "C" fn imre_dict_new(key_kind: u32, value_kind: u32) -> *const Object
     ))))
 }
 
+/// Best-effort initial capacity for a loop inserting distinct range keys.
+/// Cap at 2^20 entries (about 50 MiB including index buckets).
+///
+/// # Safety
+/// The caller roots the dictionary (or passes null) and captured integer bounds.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn imre_dict_reserve_range(
+    owner: *const Object,
+    start: usize,
+    stop: usize,
+    step: usize,
+) {
+    if owner.is_null() {
+        return;
+    }
+    // SAFETY: the caller roots the range operands and no callbacks run.
+    unsafe {
+        let Some(trips) = crate::small_range_trips(start, stop, step) else {
+            return;
+        };
+        if trips < 16 {
+            return;
+        }
+        object(owner).0.with_mut(|s| {
+            if let Tables::Int(table) = &mut s.dictionary_mut().tables
+                && table.entries.capacity() == 0
+            {
+                // Publish both allocations together. An empty table may already
+                // have live iterator cursors, which must stay attached.
+                let mut reserved = Table::new();
+                if reserved.reserve(trips.min(1 << 20)).is_ok() {
+                    table.index = reserved.index;
+                    table.entries = reserved.entries;
+                }
+            }
+        });
+    }
+}
+
 /// Identify the bound mapping's `OrderedDict` method through a base `dict` view.
 ///
 /// # Safety
@@ -2388,7 +2502,7 @@ pub unsafe extern "C" fn imre_dict_sum_values(mapping: *const Object, start: usi
         let mut total = Int(start);
         object(mapping).0.with(|s| {
             s.dictionary().tables.all(|_, word| {
-                total = Int(crate::imre_int_binary(total.0, word, 0));
+                total = total.add(&Int::borrow(word));
                 true
             })
         });
@@ -3608,6 +3722,37 @@ mod tests {
     }
 
     #[test]
+    fn range_hints_only_reserve_fresh_integer_tables() {
+        let dictionary = imre_dict_new(2, 2);
+        // SAFETY: handles and operands stay rooted during every reservation.
+        unsafe {
+            let capacity = || {
+                object(dictionary).0.with(|s| {
+                    let Tables::Int(table) = &s.dictionary().tables else {
+                        unreachable!()
+                    };
+                    table.entries.capacity().min(table.index.capacity())
+                })
+            };
+            let wide = Int::new(BigInt::from(1_u128 << 100));
+            imre_dict_reserve_range(std::ptr::null(), integer(0), integer(64), integer(1));
+            imre_dict_reserve_range(dictionary, integer(0), wide.0, integer(1));
+            for step in [-1, 0, 10] {
+                imre_dict_reserve_range(dictionary, integer(0), integer(64), integer(step));
+            }
+            assert_eq!(capacity(), 0);
+            imre_dict_reserve_range(dictionary, integer(63), integer(0), integer(-2));
+            let initial = capacity();
+            assert!(initial >= 32);
+            imre_dict_set(dictionary, integer(7), integer(9));
+            imre_dict_reserve_range(dictionary, integer(0), integer(128), integer(1));
+            assert_eq!(capacity(), initial);
+            assert_eq!(imre_dict_get(dictionary, integer(7)), integer(9));
+            imre_object_release(dictionary);
+        }
+    }
+
+    #[test]
     fn cache_eviction_keeps_lru_order_across_compaction() {
         let mut table = Table::<usize, ()>::new();
         for key in 0..2 {
@@ -4051,6 +4196,46 @@ mod tests {
                 );
             }
             assert_eq!(Int(imre_dict_len(dictionary)).as_small(), Some(4));
+            imre_object_release(dictionary);
+        }
+    }
+
+    #[test]
+    fn mixed_integer_keys_keep_order_through_growth_and_sliding_deletions() {
+        fn key(i: i64) -> Int {
+            let n = (i ^ 85) - 1024;
+            match i % 3 {
+                0 => Int::new(BigInt::from(n) << 100),
+                1 => Int::from(n),
+                _ => Int::from(n << 40),
+            }
+        }
+        let dictionary = imre_dict_new(2, 2);
+        // SAFETY: the dictionary holds integer keys and values. Heap keys stay
+        // rooted through each call, and pop transfers an immediate value.
+        unsafe {
+            for i in 0..2048 {
+                if i >= 256 {
+                    let old = i - 256;
+                    assert_eq!(imre_dict_pop(dictionary, key(old).0, 0, 1), integer(old));
+                }
+                imre_dict_set(dictionary, key(i).0, integer(i));
+                assert_eq!(
+                    imre_dict_setdefault(dictionary, key(i).0, integer(-1)),
+                    integer(i)
+                );
+            }
+            object(dictionary).0.with(|storage| {
+                let mapping = storage.dictionary();
+                assert_eq!(mapping.tables.len(), 256);
+                let mut cursor = 0;
+                for i in 1792..2048 {
+                    let (next, stored, value) = mapping.tables.next(cursor).unwrap();
+                    assert!(*IntKey::borrow(stored.word) == IntKey(key(i)));
+                    assert_eq!(value, integer(i));
+                    cursor = next;
+                }
+            });
             imre_object_release(dictionary);
         }
     }

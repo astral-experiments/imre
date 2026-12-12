@@ -86,7 +86,13 @@ impl Emitter<'_, '_> {
         let [target, item] = exprs else {
             unreachable!("checked collection operands")
         };
-        let container = self.operand(target);
+        let container = if target.ty == Type::ListInt
+            && matches!(item.kind, ExprKind::Local(_) | ExprKind::Int(_))
+        {
+            self.immediate_receiver(target)
+        } else {
+            self.operand(target)
+        };
         if matches!(op, Builtin::Append)
             && let Some(row) = self.packed_constructor(item)
         {
@@ -134,7 +140,13 @@ impl Emitter<'_, '_> {
         if let Some(value) = self.selected_split(op, operands) {
             return value;
         }
-        let base = self.operand(base_expr);
+        let base = if matches!(op, Builtin::ListGet(_))
+            && matches!(key_expr.kind, ExprKind::Local(_) | ExprKind::Int(_))
+        {
+            self.immediate_receiver(base_expr)
+        } else {
+            self.operand(base_expr)
+        };
         let key = self.operand(key_expr);
         self.at_builtin_origin(op, |e| {
             let result = if let Some(slot) = e.fixed_int_buffer_slot(base_expr) {

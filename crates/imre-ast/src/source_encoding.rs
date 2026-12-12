@@ -415,7 +415,7 @@ pub fn universal_newlines(mut text: String) -> String {
 
 /// Compact physical CR and CRLF endings in place, even before the encoding is known.
 fn normalize_newlines(bytes: &mut Vec<u8>) {
-    let Some(first) = bytes.iter().position(|&b| b == b'\r') else {
+    let Some(first) = memchr::memchr(b'\r', bytes) else {
         return;
     };
     let mut read = first;
@@ -437,6 +437,17 @@ fn normalize_newlines(bytes: &mut Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn universal_newlines_compacts_mixed_endings_in_place() {
+        let span = "é\n🦀".repeat(100);
+        assert_eq!(universal_newlines(span.clone()), span);
+        let text = format!("{span}\r\n\r\r\n{span}\r{span}\r");
+        let original = text.as_ptr();
+        let normalized = universal_newlines(text);
+        assert_eq!(normalized.as_ptr(), original);
+        assert_eq!(normalized, format!("{span}\n\n\n{span}\n{span}\n"));
+    }
 
     #[test]
     fn compile_input_transfers_the_whole_utf8_buffer() {
