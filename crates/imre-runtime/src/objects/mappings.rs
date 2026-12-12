@@ -2925,9 +2925,9 @@ pub unsafe extern "C" fn imre_dict_setdefault(
 /// Inputs match this dictionary's concrete types and preserve heap acyclicity.
 /// Acquisition precedes mutation, including replacement of the sole stored owner.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn imre_dict_set(value: *const Object, key: usize, word: usize) {
+pub unsafe extern "C" fn imre_dict_set(value: *const Object, key: usize, word: usize) -> u32 {
     // SAFETY: generated arguments obey the native insertion contract.
-    crate::finish(unsafe { dict_set(value, key, word) }, ());
+    crate::finish(unsafe { dict_set(value, key, word) }.map(|()| 1), 0)
 }
 
 /// # Safety

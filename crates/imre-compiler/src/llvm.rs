@@ -879,7 +879,7 @@ impl Emitter<'_, '_> {
         word
     }
 
-    /// Integer-list writes return one on success and zero with a pending error
+    /// Checked writes return one on success and zero with a pending error
     /// on failure. The same clear-pending entry contract as reads applies, and
     /// existing expression owners remain live until this status is checked.
     fn checked_status(&mut self, instruction: impl AsRef<str>) {
@@ -9997,11 +9997,10 @@ impl Emitter<'_, '_> {
         if matches!(list.ty, Type::Dict(_)) {
             let key = self.key_word(index);
             let word = self.word(value);
-            self.line(format!(
-                "call void @imre_dict_set(ptr {}, i64 {key}, i64 {word})",
+            self.checked_status(format!(
+                "call i32 @imre_dict_set(ptr {}, i64 {key}, i64 {word})",
                 list.operand
             ));
-            self.check_error();
             return;
         }
         if list.ty == Type::ListInt {
@@ -11081,7 +11080,7 @@ declare i64 @imre_dict_setdefault(ptr, i64, i64)
 declare i64 @imre_defaultdict_missing(ptr, i64)
 declare i32 @imre_defaultdict_has_factory(ptr)
 declare void @imre_defaultdict_set_factory(ptr, i32, i32)
-declare void @imre_dict_set(ptr, i64, i64)
+declare i32 @imre_dict_set(ptr, i64, i64)
 declare void @imre_dict_accumulate_int(ptr, i64, i64, i32)
 declare i64 @imre_dict_count_strings(ptr, ptr, i64, i64, i64)
 declare void @imre_dict_accumulate_default(ptr, i64, i64, i64, i32)
@@ -12692,7 +12691,18 @@ print(show("x"))
             "from collections import Counter\ndef put(d: dict[int, int]) -> None:\n    d[1] = 3\ndef add(s: set[int]) -> None:\n    s.add(1)\ndef update(a: Counter[int], b: Counter[int]) -> None:\n    a.update(b)\ndef run(d: dict[int, int], s: set[int], c: Counter[int]) -> None:\n    try:\n        put(d)\n        add(s)\n        update(c, c)\n    except MemoryError:\n        pass\n",
             &CompileOptions::default(),
         ).unwrap();
-        for symbol in ["imre_dict_set", "imre_set_add", "imre_counter_update"] {
+        let mut lines = llvm.lines();
+        let call = lines
+            .find(|s| s.contains("call i32 @imre_dict_set("))
+            .unwrap();
+        let status = call.split_whitespace().next().unwrap();
+        assert!(
+            lines
+                .next()
+                .unwrap()
+                .contains(&format!("icmp eq i32 {status}, 0"))
+        );
+        for symbol in ["imre_set_add", "imre_counter_update"] {
             let mut lines = llvm
                 .lines()
                 .skip_while(|line| !line.contains(&format!("call void @{symbol}(")));
