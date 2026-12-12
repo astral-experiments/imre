@@ -1590,6 +1590,11 @@ Use `--no-gc-sections` to keep unused code. On Linux, Imre also enables full REL
 loader can make the global offset table read-only after resolving dynamic symbols at startup.
 Select `-C relro-level=partial` for lazy binding or `-C relro-level=off` to disable RELRO.
 
+Optimized Linux builds discard native debug sections at link time and retain
+symbol names, unwind tables and Python tracebacks. Pass `--keep-debug` to
+retain any debug information in the runtime and extension archives for native
+profilers and debuggers. `--opt-level 0` and `--sanitize` retain it by default.
+
 Pass `-C link-arg=ARG` once for each extra argument to Clang, in command-line order.
 Use Clang's `-Wl,` syntax for linker options. For example, this Linux build writes a link map
 and prints the Clang invocation to standard error.
@@ -1620,7 +1625,9 @@ Debian and Ubuntu can also use the cache with distribution Clang 18 and GNU
 BFD as the system `ld`. Both commands
 reuse the last executable when its sources, import lookups, build options, compiler,
 runtime, and native link inputs are still current. Program arguments and the output
-path can change between invocations.
+path can change between invocations. Imre checks the executable's content
+hash before reuse. `build` makes an independent copy. `run` uses a hard link
+in a private temporary directory when possible and removes it before user code starts.
 
 The Linux releases use the private Clang and LLD 18 in `imre-toolchain/bin`.
 Imre passes the bundled startup objects and libraries to Clang when linking for
@@ -1636,8 +1643,8 @@ on the next invocation.
 
 After a source edit, Imre checks and lowers the entire import graph. It recompiles
 the modules whose emitted LLVM changed and relinks the program. Changing a public
-signature or a shared layout can also recompile a caller. Changing only section GC
-or RELRO relinks with the existing objects. `--verbose-link` performs the link
+signature or a shared layout can also recompile a caller. Changes to section GC,
+debug section retention or RELRO reuse the existing objects. `--verbose-link` performs the link
 even when all the module objects are cached.
 
 Build status goes to stderr. Use `-v` or `--verbose` to see each compiled and
