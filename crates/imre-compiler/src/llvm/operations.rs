@@ -180,7 +180,9 @@ impl Emitter<'_, '_> {
     }
 
     fn binary_expression(&mut self, op: Binary, left: &Expr, right: &Expr, expr: &Expr) -> Value {
-        if let Some(value) = self.specialized_binary(op, left, right, expr) {
+        if !self.plain_native
+            && let Some(value) = self.specialized_binary(op, left, right, expr)
+        {
             return value;
         }
         let a = self.operand(left);
@@ -289,7 +291,8 @@ impl Emitter<'_, '_> {
     }
 
     fn emit_builtin(&mut self, op: &Builtin, args: &[Expr], returns: Type) -> Value {
-        if let (Builtin::Ord, [character]) = (op, args)
+        if !self.plain_native
+            && let (Builtin::Ord, [character]) = (op, args)
             && let ExprKind::Builtin(get @ Builtin::StringGet, operands) = &character.kind
         {
             // Preserve subscript evaluation order, operand roots and error cleanup.
@@ -542,6 +545,9 @@ impl Emitter<'_, '_> {
             self.store_borrowed(slot, &value);
             return None;
         }
+        if self.plain_native {
+            return Some(false);
+        }
         if self.concat_assign(slot, expression) {
             return None;
         }
@@ -612,6 +618,9 @@ impl Emitter<'_, '_> {
     }
 
     fn fused_statements(&mut self, remaining: &[Statement]) -> usize {
+        if self.plain_native {
+            return 0;
+        }
         let grouped = self.integer_assignments(remaining);
         if grouped == 0
             && let [statement, next, ..] = remaining

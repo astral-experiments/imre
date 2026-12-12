@@ -186,7 +186,7 @@ impl Checker<'_> {
         mut output: Option<&mut Vec<Statement>>,
     ) -> Result<bool, String> {
         self.collect_local_definitions(stmts)?;
-        if self.returns != Type::Bool {
+        if self.graph.plain_native || self.returns != Type::Bool {
             return self.lower_function_block(stmts, output, Some(definition));
         }
         let Some((at, a, b, answers)) = tail(self, stmts) else {

@@ -30,7 +30,9 @@ proofs fail, the compiler can still emit checked arithmetic or retain a
 reference. For example, a value read from a list must stay alive across a
 callback that might remove it.
 
-Imre runs specialization before LLVM optimization, including at `--opt-level 0`.
+By default Imre specializes its IR even at `--opt-level 0`. For differential
+testing, `--plain-native` skips optional Imre specializations while keeping
+native lowering. The LLVM optimization level is independent.
 Debug builds and builds using the `verify-ir` feature run the
 [IR verifier](../crates/imre-compiler/src/verify.rs) after specialization passes.
 It checks types and operation shapes. It does not validate the proofs behind

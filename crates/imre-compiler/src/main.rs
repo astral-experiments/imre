@@ -43,6 +43,7 @@ Build options:
   --extension-path DIRECTORY  Search for Python modules or native extensions (repeatable)
   --site-packages DIRECTORY   Search an installed site and its declarative .pth paths (repeatable)
   --clang CLANG  --opt-level 0|1|2|3  --sanitize  --no-cache  --whole-program
+  --plain-native           Skip optional Imre specializations for testing (independent of --opt-level)
   -q, --quiet              Suppress build status
   -v, --verbose            Show individual module decisions
   --target TRIPLE  --lto-linker PATH  --allocator system|jemalloc

@@ -93,6 +93,8 @@ pub struct CompileOptions {
     pub entry_profile: Option<PathBuf>,
     /// Limit native lowering to definitions a closed entry program can use.
     pub reachable_only: bool,
+    /// Disable optional Imre specializations for native differential testing.
+    pub plain_native: bool,
     /// Marks generated functions for LLVM's AddressSanitizer pass.
     pub address_sanitizer: bool,
     /// The base interpreter's installed filesystem standard library, when present.
@@ -177,6 +179,7 @@ pub fn compile(source: &str, options: &CompileOptions) -> Result<String, String>
     let options = CompileOptions {
         target_os: options.target_os,
         reachable_only: options.reachable_only,
+        plain_native: options.plain_native,
         address_sanitizer: options.address_sanitizer,
         ..Default::default()
     };
@@ -349,6 +352,9 @@ fn process_program(
         }
     };
     site_probes.record(&mut graph.inputs);
+    graph.plain_native = options.plain_native;
+    // Incremental lowering caches can contain already-specialized bodies.
+    let cache = cache.filter(|_| !options.plain_native);
     let mut fixed = checked_lower_with(&mut graph, cache)?;
     let (module, owners) = &mut fixed.ir;
     let program = callables::layouts(module, std::mem::take(&mut fixed.callables))?;
@@ -356,10 +362,12 @@ fn process_program(
     let Some(output) = output else {
         return Ok(graph.inputs);
     };
-    for original in specialize(module)? {
-        owners.push(owners[original]);
+    if !options.plain_native {
+        for original in specialize(module)? {
+            owners.push(owners[original]);
+        }
     }
-    output.emit_fixed(&graph, &mut fixed, options.address_sanitizer, program);
+    output.emit_fixed(&graph, &mut fixed, options, program);
     Ok(match entry {
         ProgramEntry::Source(_) => SourceInputs::default(),
         ProgramEntry::File(..) => output
@@ -752,6 +760,44 @@ impl DiskSource {
 #[cfg(test)]
 mod tests {
     use super::{CompileOptions, compile};
+
+    #[test]
+    fn plain_native_keeps_scalar_arithmetic_and_checked_subscripts() {
+        let source = r#"
+def compute(x: int, text: str, words: list[str], n: int) -> int:
+    for i in range(n):
+        x = (x * x + i) & 65535
+    for i in range(len(text)):
+        x += ord(text[i])
+    counts: dict[str, int] = {}
+    for word in words:
+        counts[word] = counts.get(word, 0) + 1
+    return x + len(counts)
+"#;
+        for plain_native in [false, true] {
+            let options = CompileOptions {
+                plain_native,
+                ..CompileOptions::default()
+            };
+            let llvm = compile(source, &options).unwrap();
+            for specialized in [
+                "%masked_state",
+                "call i64 @low_word(",
+                "call i64 @imre_scalar_prefix(",
+                "call i64 @imre_dict_count_strings(",
+                "call void @imre_dict_accumulate_default(",
+            ] {
+                assert_eq!(llvm.contains(specialized), !plain_native, "{specialized}");
+            }
+            for checked in [
+                "call i64 @int_mul(",
+                "call ptr @imre_str_get(",
+                "call i64 @imre_ord(",
+            ] {
+                assert_eq!(llvm.contains(checked), plain_native, "{checked}");
+            }
+        }
+    }
 
     #[test]
     fn rejects_builtin_subclasses_at_the_base_expression() {

@@ -2538,6 +2538,7 @@ pub(crate) struct SourceGraph {
     pub(crate) filesystem_roots: Box<[PathBuf]>,
     pub(crate) command_startup: Option<(crate::CommandFlags, String)>,
     pub(crate) virtual_command: bool,
+    pub(crate) plain_native: bool,
     pub(crate) empty_keywords: empty_keywords::EmptyKeywords,
     /// Import proofs belong to source resolution and survive representation changes.
     checked_builtin_imports: Vec<(ModuleId, TextRange)>,
@@ -4055,6 +4056,7 @@ impl<'a> Loader<'a> {
                 .transpose()?
                 .unwrap_or_default(),
             mutable_builtin_len: false,
+            plain_native: false,
             reachable: None,
             entry_filename,
             inputs: self.inputs,

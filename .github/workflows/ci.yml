@@ -176,7 +176,7 @@ jobs:
             env -i HOME="$RUNNER_TEMP" PATH=/usr/bin:/bin python3 "tests/$suite.py" --compiler target/release/imre
           done
           python3 tests/python_cli.py --compiler target/release/imre
-      - name: Check native programs, refusals, and CPython parity at O0 and O3
+      - name: Compare plain and optimized native programs with CPython and check refusals
         env:
           IMREFLAGS: --no-cache
         run: |

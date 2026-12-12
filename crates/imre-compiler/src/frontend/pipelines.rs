@@ -667,6 +667,9 @@ impl<'s> Checker<'s> {
 
     /// Only the literal substring test runs for a skipped field.
     pub(super) fn split_guard<'a>(&self, loop_: &'a ast::StmtFor) -> Option<&'a str> {
+        if self.graph.plain_native {
+            return None;
+        }
         let Some([ast::Expr::Name(index), ast::Expr::Name(field)]) =
             pattern_elements(&loop_.target)
         else {
@@ -1388,6 +1391,9 @@ impl<'s> Checker<'s> {
     /// Capture the immutable receiver once, before evaluating an enumerate start.
     /// The fresh split list is unobservable at these direct iteration sites.
     pub(super) fn fuse_split(&mut self, input: Iteration) -> Iteration {
+        if self.graph.plain_native {
+            return input;
+        }
         let (builtin, args) = if let Some((text, byte)) = byte_split_source(&input) {
             (Builtin::SplitByteIter(byte), vec![text.clone()])
         } else if let Iteration::Container {

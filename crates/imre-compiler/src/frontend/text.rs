@@ -401,7 +401,7 @@ impl Checker<'_> {
                             ],
                         )
                     }
-                    ExprKind::Builtin(Builtin::Decode, bytes) => {
+                    ExprKind::Builtin(Builtin::Decode, bytes) if !self.graph.plain_native => {
                         ExprKind::Builtin(Builtin::DecodeSplitLines, bytes)
                     }
                     _ => ExprKind::Builtin(Builtin::SplitLines, vec![receiver]),

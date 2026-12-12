@@ -280,7 +280,9 @@ impl Checker<'_> {
                 "sorted requires one positional iterable",
             ));
         }
-        if let Some(sorted) = self.string_list_sorted_suffix(call, element)? {
+        if !self.graph.plain_native
+            && let Some(sorted) = self.string_list_sorted_suffix(call, element)?
+        {
             return Ok(sorted);
         }
         let mut body = Vec::new();

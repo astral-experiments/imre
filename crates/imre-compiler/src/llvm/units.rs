@@ -356,10 +356,10 @@ impl<'units> Output<'units> {
         mut self,
         module: &Module,
         ranges: &RangeFacts<'_>,
-        sanitize: bool,
+        options: &crate::CompileOptions,
         program: crate::callables::Layouts,
     ) {
-        emit_program(module, ranges, sanitize, &mut self, program);
+        emit_program(module, ranges, options, &mut self, program);
         for (integers, unit) in self.integers.into_iter().zip(self.units.iter_mut()) {
             integers.write(&mut unit.llvm_ir);
             unit.llvm_ir.insert_str(0, &self.common);
@@ -372,7 +372,7 @@ impl crate::ProgramOutput {
         &mut self,
         graph: &crate::modules::SourceGraph,
         fixed: &mut crate::FixedProgram,
-        sanitize: bool,
+        options: &crate::CompileOptions,
         program: crate::callables::Layouts,
     ) {
         let (module, owners) = &fixed.ir;
@@ -396,8 +396,12 @@ impl crate::ProgramOutput {
             })
             .collect();
         let output = Output::new(owners.iter().copied(), &mut units, entry.0, split);
-        let ranges = crate::ranges::analyze(module);
-        output.emit(module, &ranges, sanitize, program);
+        let ranges = if options.plain_native {
+            RangeFacts::default()
+        } else {
+            crate::ranges::analyze(module)
+        };
+        output.emit(module, &ranges, options, program);
         self.compilation.units = units;
     }
 }

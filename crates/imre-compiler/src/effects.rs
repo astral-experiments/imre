@@ -11,6 +11,7 @@ use crate::callables::Targets;
 use crate::ir::{Expr, ExprKind, Module, Statement, Type};
 use ruff_python_ast::CmpOp;
 
+#[derive(Default)]
 pub(crate) struct ExceptionEffects {
     functions: Vec<bool>,
 }

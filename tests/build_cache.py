@@ -197,8 +197,10 @@ def main():
         checks.append("Materializing a hit preserved a dangling output symlink and wrote its target")
         ok(cli("build", "--opt-level", "0"), MISS)
         ok(cli("run", "--opt-level", "0"), HIT, expected("alpha"))
+        ok(cli("build", "--plain-native"), MISS)
+        ok(cli("run", "--plain-native"), HIT, expected("alpha"))
         ok(cli("run", "--allocator", "system"), HIT, expected("alpha"))
-        checks.append("Optimization levels have distinct entries and explicit system allocator matched its default")
+        checks.append("Plain and optimized builds have distinct entries and explicit system allocator matched its default")
         if compiler.with_name("libimre_runtime_jemalloc.a").is_file():
             ok(cli("run", "--allocator", "jemalloc"), MISS, expected("alpha"))
             ok(cli("run", "--allocator", "jemalloc"), HIT, expected("alpha"))

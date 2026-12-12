@@ -1,4 +1,4 @@
-"""Run the same source on CPython and Imre, including semantic edge cases."""
+"""Compare CPython with optimized Imre and, at O0, a plain native build."""
 
 import argparse
 import os
@@ -11,16 +11,39 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parent
 
+# The owning suites also exercise these fixtures. Reuse the boundary cases
+# here to compare the specialized loops and layouts with ordinary lowering.
+SPECIALIZATIONS = (
+    "primitives/masked_arithmetic.py",
+    "text/indexed_ordinals.py",
+    "iterator_pipelines/split_matches.py",
+    "iterator_pipelines/ownership.py",
+    "containers/dictionaries.py",
+    "containers/packed_pair_table.py",
+    "containers/index_proofs.py",
+    "dataclasses/copy_readers.py",
+)
 
-def run(command: list[str], stdin: str = "") -> subprocess.CompletedProcess[str]:
+
+def run(command: list[str], stdin: str = "", cwd: Path | None = None) -> subprocess.CompletedProcess[bytes]:
     return subprocess.run(
         command,
-        input=stdin,
-        text=True,
+        cwd=cwd,
+        input=stdin.encode(),
         capture_output=True,
         timeout=60,
         env={**os.environ, "ASAN_OPTIONS": "detect_leaks=1:halt_on_error=1"},
     )
+
+
+def mismatch(actual: bytes, expected: bytes) -> str:
+    # The integer matrix alone prints thousands of lines.
+    at = next(
+        (i for i, (a, b) in enumerate(zip(actual, expected)) if a != b),
+        min(len(actual), len(expected)),
+    )
+    context = slice(max(0, at - 24), at + 48)
+    return f"stdout byte {at}, got {actual[context]!r}, expected {expected[context]!r}"
 
 
 def integer_input() -> str:
@@ -123,6 +146,8 @@ ERRORS = {
 
 
 def main() -> None:
+    if not __debug__:
+        raise SystemExit("validation requires Python assertions")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", required=True, type=Path)
     parser.add_argument("--runtime", required=True, type=Path)
@@ -130,57 +155,81 @@ def main() -> None:
     parser.add_argument("--clang", default="clang")
     parser.add_argument("--lto-linker", type=Path)
     parser.add_argument("--target")
-    parser.add_argument("--opt-levels", nargs="+", default=["0", "3"])
+    parser.add_argument("--opt-levels", nargs="+", default=["0", "3"], choices=["0", "1", "2", "3"])
     parser.add_argument("--sanitize", action="store_true")
     args = parser.parse_args()
-    build_flags = []
+    compiler = str(args.compiler.resolve())
+    python = os.path.abspath(args.python) if os.path.dirname(args.python) else args.python
+    build_flags = ["--runtime", str(args.runtime.resolve()), "--clang", args.clang, "--quiet"]
+    if args.sanitize:
+        build_flags.append("--sanitize")
     if args.lto_linker is not None:
         build_flags += ["--lto-linker", str(args.lto_linker.absolute())]
     if args.target is not None:
         build_flags += ["--target", args.target]
-    compiler = str(args.compiler.resolve())
-    runtime = str(args.runtime.resolve())
+    levels = {f"O{level}": ["--opt-level", level] for level in args.opt_levels}
+    modes = levels.copy()
+    comparisons = {}
+    if "O0" in levels:
+        modes["plain-O0"] = ["--plain-native", "--opt-level", "0"]
+        comparisons = {name: modes[name] for name in ("plain-O0", max(levels))}
+
+    def build(path, binary, flags):
+        return run([compiler, "build", str(path), "-o", str(binary), *build_flags, *flags])
+
     passed = 0
     with tempfile.TemporaryDirectory(prefix="imre-differential-") as directory:
         temporary = Path(directory)
+        # File-lifetime fixtures must not see output from another engine.
+        for mode in ("cpython", *modes):
+            (temporary / mode).mkdir()
         for name, source in REJECTED.items():
             path = temporary / f"{name}.py"
             path.write_text(source)
             checked = run([compiler, "check", str(path)])
-            assert checked.returncode == 1 and checked.stderr, (name, checked)
+            assert checked.returncode == 1 and checked.stderr and not checked.stdout, (name, checked)
             passed += 1
-        cases = [(path.stem, path.read_text(), integer_input() if path.stem == "integer_matrix" else "", None)
-                 for path in sorted((ROOT / "programs").glob("*.py"))]
-        cases.extend((name, source, "", None) for name, source in SOURCE_BOUNDARIES.items())
-        cases.extend((name, source, "", error) for name, (source, error) in ERRORS.items())
-        for name, source, stdin, expected_error in cases:
+            for mode, flags in comparisons.items():
+                binary = temporary / f"{name}-{mode}"
+                refused = build(path, binary, flags)
+                assert refused.returncode == 1 and not binary.exists(), (name, mode, refused)
+                assert refused.stderr == checked.stderr and not refused.stdout, (name, mode, refused, checked)
+                passed += 1
+        cases = [
+            (path.stem, path.read_text(), integer_input() if path.stem == "integer_matrix" else "", None, modes)
+            for path in sorted((ROOT / "programs").glob("*.py"))
+        ]
+        cases.extend((name, source, "", None, levels) for name, source in SOURCE_BOUNDARIES.items())
+        cases.extend((name, source, "", error, modes) for name, (source, error) in ERRORS.items())
+        if comparisons:
+            for fixture in SPECIALIZATIONS:
+                path = ROOT / "fixtures" / fixture
+                cases.append((f"{path.parent.name}_{path.stem}", path.read_text(), "", None, comparisons))
+        for name, source, stdin, expected_error, builds in cases:
             path = temporary / f"{name}.py"
             path.write_text(source)
-            reference = run([args.python, str(path)], stdin)
-            for level in args.opt_levels:
-                binary = temporary / f"{name}-O{level}"
-                command = [compiler, "build", str(path), "-o", str(binary), "--runtime", runtime, "--opt-level", level, "--clang", args.clang]
-                command += build_flags
-                if args.sanitize:
-                    command.append("--sanitize")
-                built = run(command)
-                assert built.returncode == 0, (name, level, built.stderr)
-                actual = run([str(binary)], stdin)
-                assert actual.stdout == reference.stdout, (name, level, actual.stdout, reference.stdout, actual.stderr)
-                if expected_error:
-                    assert reference.returncode > 0 and expected_error in reference.stderr, (name, reference)
-                    assert actual.returncode > 0, (name, actual)
-                    expected_stderr = [reference.stderr]
-                    if name not in TRACEBACK_ERRORS:
-                        expected_stderr.append(reference.stderr.splitlines(keepends=True)[-1])
-                    assert actual.stderr in expected_stderr, (name, actual.stderr, reference.stderr)
-                else:
-                    assert reference.returncode == actual.returncode == 0, (name, reference.stderr, actual.stderr)
-                    assert not actual.stderr, (name, actual.stderr)
-                assert "AddressSanitizer" not in actual.stderr, (name, actual.stderr)
+            reference = run([python, str(path)], stdin, temporary / "cpython")
+            allowed_stderr = [reference.stderr]
+            if expected_error:
+                assert reference.returncode == 1 and expected_error.encode() in reference.stderr, (name, reference)
+                if name not in TRACEBACK_ERRORS:
+                    allowed_stderr.append(reference.stderr.splitlines(keepends=True)[-1])
+            else:
+                assert reference.returncode == 0 and not reference.stderr, (name, reference)
+            for mode, flags in builds.items():
+                binary = temporary / f"{name}-{mode}"
+                built = build(path, binary, flags)
+                assert built.returncode == 0, (name, mode, built.stderr)
+                actual = run([str(binary)], stdin, temporary / mode)
+                assert actual.returncode == reference.returncode, (name, mode, actual, reference)
+                assert actual.stdout == reference.stdout, (name, mode, mismatch(actual.stdout, reference.stdout))
+                assert actual.stderr in allowed_stderr, (name, mode, actual.stderr, allowed_stderr)
+                # All native modes must produce the same frames, even when
+                # the first is allowed to omit CPython's traceback.
+                allowed_stderr = [actual.stderr]
                 binary.unlink()
                 passed += 1
-    print(f"Passed {passed} checks ({len(REJECTED)} rejected programs; 260 integer pairs; optimization levels {args.opt_levels}; ASan={args.sanitize})")
+    print(f"Passed {passed} checks ({len(REJECTED)} rejected programs, 260 integer pairs, {', '.join(modes)}, ASan={args.sanitize})")
 
 
 if __name__ == "__main__":
