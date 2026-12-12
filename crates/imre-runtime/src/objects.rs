@@ -165,7 +165,7 @@ enum Storage {
     Dictionary(mappings::TableOwner<mappings::Mapping>),
     ChainMap(crate::ObjectOwner),
     FunctionCache(Box<mappings::FunctionCache>),
-    Set(mappings::TableOwner<mappings::Set>),
+    Set(mappings::SetOwner),
     MappingIterator(mappings::MappingIterator),
     StringIterator(sequences::StringIterator),
     RegexIterator(regexes::FindIter),
@@ -1383,6 +1383,7 @@ pub unsafe extern "C" fn imre_str_field_spans(
     output: *mut usize,
     fields: u32,
     separator: i32,
+    count_all: bool,
 ) {
     // SAFETY: the source is rooted for this scan.
     let source = unsafe { &*value };
@@ -1402,7 +1403,14 @@ pub unsafe extern "C" fn imre_str_field_spans(
         count += 1;
     };
     if separator >= 0 {
-        text::byte_parts(source, separator as u8, usize::MAX, false, |part| {
+        // Without a length consumer, stop after finding the end of the
+        // last indexed field. The suffix remains intact for rejoining.
+        let limit = if count_all {
+            usize::MAX
+        } else {
+            fields as usize
+        };
+        text::byte_parts(source, separator as u8, limit, false, |part| {
             visit(part.as_bytes())
         });
     } else if source.is_ascii() {
@@ -1450,6 +1458,43 @@ pub unsafe extern "C" fn imre_str_field_at(
         return value;
     }
     StrOwner::into_raw(text::owned_string(&source[start..start + len]))
+}
+
+/// Borrow unchanged text between two replaced fields of a private split.
+/// Field numbers are one-based. Zero denotes the corresponding end of the string.
+///
+/// # Safety
+/// The caller roots the original string through consumption of the part and
+/// supplies its span table. Every nonzero endpoint was successfully indexed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn imre_str_field_gap(
+    value: *const Str,
+    fields: *const usize,
+    left: u32,
+    right: u32,
+    part: *mut StringPart,
+) {
+    // SAFETY: the checked projections establish initialized spans. A split
+    // on an ASCII byte produces only UTF-8 boundaries.
+    unsafe {
+        let source = &*value;
+        let start = if left == 0 {
+            0
+        } else {
+            let i = 2 * left as usize;
+            fields.add(i - 1).read() + fields.add(i).read()
+        };
+        let end = if right == 0 {
+            source.len()
+        } else {
+            fields.add(2 * right as usize - 1).read()
+        };
+        let gap = &source.as_bytes()[start..end];
+        part.write(StringPart {
+            data: gap.as_ptr(),
+            length: gap.len(),
+        });
+    }
 }
 
 /// Bytes in 0x20..=0x7f contain no Python line break. Reducing fixed-size

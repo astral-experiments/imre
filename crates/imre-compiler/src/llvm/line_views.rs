@@ -126,6 +126,7 @@ pub(super) fn select(f: &Function) -> (Vec<bool>, Option<(&str, &str)>) {
                     | Builtin::CountAscii(_)
                     | Builtin::SplitIntField(_, _)
                     | Builtin::SplitIntCached(_, _)
+                    | Builtin::SplitIntList { .. }
             ) || affix(op, args) =>
         {
             if let Some(s) = args.first().and_then(local) {
@@ -260,6 +261,16 @@ impl Emitter<'_, '_> {
                 self.start(&end);
                 self.instruction(format!("phi i1 [false, %{before}], [{same}, %{compare}]"))
             }
+        } else if let Builtin::SplitIntList { sep, strip, .. } = op {
+            let (data, len) = self.line_data(slot);
+            return Some(Value {
+                ty: Type::ListInt,
+                operand: self.checked_pointer(format!(
+                    "call ptr @imre_span_split_int_list(ptr {data}, i64 {len}, i32 {sep}, i32 {})",
+                    strip.map_or(-1, i32::from)
+                )),
+                small_integer: false,
+            });
         } else if let Builtin::SplitIntField(index, _) = op {
             let (data, len) = self.line_data(slot);
             let operand = self.checked_instruction(format!(

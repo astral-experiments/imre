@@ -17,7 +17,7 @@ mod record_hash;
 mod sorted_rows;
 
 use hashbrown::HashTable;
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::mem::ManuallyDrop;
 use std::rc::{Rc, Weak};
 
@@ -751,6 +751,22 @@ impl<K: ScalarKey, V: Copy> Table<K, V> {
 
     fn insert_absent(&mut self, mut hash: u64, key: K, value: V) -> Result<(), Error> {
         self.compact();
+        // A few missing keys can end an otherwise dense progression. At
+        // geometric growth points try indexing the prefix and tail together.
+        // Only reuse insertion positions when there are no vacant slots.
+        if K::KIND == 2
+            && self.entries.len() == self.entries.capacity()
+            && !self.index.is_empty()
+            && self.prefix.live >= self.index.len()
+            && self.len() == self.entries.len()
+            && let Some(prefix) = Prefix::direct(
+                self.entries.iter().flatten().map(|entry| entry.key.word()),
+                self.entries.len(),
+            )
+        {
+            self.prefix = prefix;
+            self.index = HashTable::new();
+        }
         if self.extend_prefix(&key, value)? {
             return Ok(());
         }
@@ -1286,6 +1302,19 @@ impl<V: Copy> Tables<V> {
             let key = unsafe { K::borrow(word) };
             let (_, position) = table.locate(&key)?;
             Ok(position.map(|index| table.entries[index].as_ref().unwrap().value))
+        }
+        // Streamed records often refer back to the newest keys, including
+        // immediately after inserting them. Probe the live tail directly.
+        if let Self::Str(table) = self {
+            // SAFETY: this dispatch proves the rooted word is an exact string.
+            let key = unsafe { StrOwner::borrow(word) };
+            if key.len() <= 16 {
+                for entry in table.entries.iter().rev().take(2).flatten() {
+                    if entry.key.same_key(&key) {
+                        return Ok(Some(entry.value));
+                    }
+                }
+            }
         }
         // SAFETY: each table borrows its exact rooted key kind.
         table!(self, table => unsafe { find(table, word) })
@@ -1935,6 +1964,122 @@ impl Mapping {
     }
 }
 
+/// Small integer sets fit in the existing object. Only immediate keys are
+/// stored inline. A cursor always promotes before registering its position.
+pub(super) struct SetOwner {
+    table: OnceCell<TableOwner<Set>>,
+    small: [Int; 2],
+    len: usize,
+}
+
+impl From<TableOwner<Set>> for SetOwner {
+    fn from(table: TableOwner<Set>) -> Self {
+        Self {
+            table: table.into(),
+            ..Self::empty_ints()
+        }
+    }
+}
+
+impl SetOwner {
+    fn empty_ints() -> Self {
+        Self {
+            table: OnceCell::new(),
+            small: [Int(1), Int(1)],
+            len: 0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.table.get().map_or(self.len, |s| s.tables.len())
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn key_kind(&self) -> u32 {
+        self.table.get().map_or(2, |s| s.tables.key_kind())
+    }
+
+    /// Publish the full table only after every key was copied successfully.
+    pub(super) fn full(&self) -> Result<&Set, Error> {
+        if let Some(table) = self.table.get() {
+            return Ok(table);
+        }
+        let mut table = Table::new();
+        for key in &self.small[..self.len] {
+            table.insert(IntKey(key.clone()), ())?;
+        }
+        let table = TableOwner::try_new(Set::new(Tables::Int(table), false))?;
+        Ok(self.table.get_or_init(|| table))
+    }
+
+    fn full_mut(&mut self) -> Result<&mut Set, Error> {
+        if self.table.get().is_none() {
+            self.full()?;
+        }
+        Ok(self.table.get_mut().unwrap())
+    }
+
+    fn insert_small(&mut self, word: usize) -> bool {
+        if self.table.get().is_some() || word & 1 == 0 {
+            return false;
+        }
+        if self.small[..self.len].iter().any(|k| k.0 == word) {
+            return true;
+        }
+        if self.len == self.small.len() {
+            return false;
+        }
+        self.small[self.len] = Int(word);
+        self.len += 1;
+        true
+    }
+
+    fn update(&mut self, source: &Self) -> Result<(), Error> {
+        if let Some(source) = source.table.get() {
+            let target = self.full_mut()?;
+            // Even a partially completed update may add string lengths.
+            target.string_lengths |= source.string_lengths;
+            return source.tables.copy_keys(target.mutable_tables("update")?);
+        }
+        for key in &source.small[..source.len] {
+            if !self.insert_small(key.0) {
+                let Tables::Int(table) = self.full_mut()?.mutable_tables("update")? else {
+                    unreachable!("checked integer set")
+                };
+                table.insert(IntKey(key.clone()), ())?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn integers(&self) -> impl Iterator<Item = &Int> {
+        let full = self.table.get();
+        self.small[..if full.is_none() { self.len } else { 0 }]
+            .iter()
+            .chain(full.into_iter().flat_map(|s| s.integers()))
+    }
+
+    /// # Safety
+    /// Both sets remain rooted and immutable for the entire comparison.
+    pub(super) unsafe fn equal(&self, other: &Self) -> bool {
+        match (self.table.get(), other.table.get()) {
+            // SAFETY: both full tables remain borrowed throughout comparison.
+            (Some(a), Some(b)) => unsafe { a.equal(b) },
+            // At least one side consists entirely of canonical immediate keys.
+            _ => {
+                self.key_kind() == other.key_kind()
+                    && self.len() == other.len()
+                    && self
+                        .integers()
+                        .all(|a| other.integers().any(|b| a.0 == b.0))
+            }
+        }
+    }
+}
+
 impl Set {
     fn new(tables: Tables<()>, frozen: bool) -> Self {
         let string_lengths = match &tables {
@@ -1989,10 +2134,6 @@ impl Set {
         (keys, self.ascii_characters.as_deref())
     }
 
-    pub(super) fn is_empty(&self) -> bool {
-        self.tables.len() == 0
-    }
-
     fn mutable_tables(&mut self, method: &str) -> Result<&mut Tables<()>, Error> {
         if self.frozen {
             return Err(Error::new(
@@ -2014,7 +2155,7 @@ impl Set {
             tables.insert(key?, ())?;
         }
         let set = TableOwner::try_new(Self::new(tables, frozen))?;
-        crate::ObjectOwner::try_new(Object(StorageCell::new(Storage::Set(set))))
+        crate::ObjectOwner::try_new(Object(StorageCell::new(Storage::Set(set.into()))))
             .map_err(|_| Error::allocation())
     }
 
@@ -2218,6 +2359,9 @@ impl MappingIterator {
                 let next = if self.kind == IteratorKind::Set {
                     storage
                         .set()
+                        .table
+                        .get()
+                        .unwrap()
                         .tables
                         .next(self.position.get())
                         .map(|(position, key, ())| (position, key, None))
@@ -2281,7 +2425,10 @@ impl Storage {
         }
         match self {
             Self::Dictionary(dict) => keys(&dict.tables),
-            Self::Set(set) => keys(&set.tables),
+            Self::Set(set) => match set.table.get() {
+                Some(table) => keys(&table.tables),
+                None => (set.len, 2, [set.small[0].0, set.small[1].0]),
+            },
             _ => unreachable!("checked mapping or set"),
         }
     }
@@ -2296,7 +2443,7 @@ impl Storage {
     pub(super) fn mapping_or_set_len(&self) -> Option<usize> {
         match self {
             Self::Dictionary(mapping) => Some(mapping.tables.len()),
-            Self::Set(set) => Some(set.tables.len()),
+            Self::Set(set) => Some(set.len()),
             _ => None,
         }
     }
@@ -2323,13 +2470,13 @@ impl Storage {
             _ => fail("SystemError", "expected a dictionary object"),
         }
     }
-    fn set(&self) -> &Set {
+    fn set(&self) -> &SetOwner {
         match self {
             Self::Set(value) => value,
             _ => fail("SystemError", "expected a set object"),
         }
     }
-    fn set_mut(&mut self) -> &mut Set {
+    fn set_mut(&mut self) -> &mut SetOwner {
         match self {
             Self::Set(value) => value,
             _ => fail("SystemError", "expected a set object"),
@@ -2337,14 +2484,19 @@ impl Storage {
     }
     fn iteration_len(&self, kind: IteratorKind) -> usize {
         if kind == IteratorKind::Set {
-            self.set().tables.len()
+            self.set().len()
         } else {
             self.dictionary().tables.len()
         }
     }
     fn iteration_position(&mut self, kind: IteratorKind) -> Rc<Cell<usize>> {
         if kind == IteratorKind::Set {
-            self.set_mut().tables.iterator_position()
+            self.set_mut()
+                .table
+                .get_mut()
+                .unwrap()
+                .tables
+                .iterator_position()
         } else {
             self.dictionary_mut().tables.iterator_position()
         }
@@ -3484,7 +3636,11 @@ unsafe fn new_iterator(value: *const Object, kind: IteratorKind) -> *const Objec
 #[unsafe(no_mangle)]
 pub extern "C" fn imre_set_new(kind: u32) -> *const Object {
     crate::ObjectOwner::into_raw(crate::ObjectOwner::new(Object(StorageCell::new(
-        Storage::Set(TableOwner::new(Set::new(Tables::new(kind), false))),
+        Storage::Set(if kind == 2 {
+            SetOwner::empty_ints()
+        } else {
+            TableOwner::new(Set::new(Tables::new(kind), false)).into()
+        }),
     ))))
 }
 
@@ -3604,7 +3760,7 @@ pub unsafe extern "C" fn imre_key_union(
 ) -> *const Object {
     let key_kind = |storage: &Storage| match storage {
         Storage::Dictionary(dict) => dict.tables.key_kind(),
-        Storage::Set(set) => set.tables.key_kind(),
+        Storage::Set(set) => set.key_kind(),
         _ => fail("SystemError", "expected dictionary keys or a set"),
     };
     // SAFETY: the exact key descriptor is copied from the rooted left operand.
@@ -3616,7 +3772,7 @@ pub unsafe extern "C" fn imre_key_union(
         let copied = unsafe {
             object(source).0.with(|storage| match storage {
                 Storage::Dictionary(dict) => dict.tables.copy_keys(&mut result),
-                Storage::Set(set) => set.tables.copy_keys(&mut result),
+                Storage::Set(set) => set.full()?.tables.copy_keys(&mut result),
                 _ => unreachable!("the checker proves both key sources"),
             })
         };
@@ -3625,7 +3781,7 @@ pub unsafe extern "C" fn imre_key_union(
         }
     }
     crate::ObjectOwner::into_raw(crate::ObjectOwner::new(Object(StorageCell::new(
-        Storage::Set(TableOwner::new(Set::new(result, false))),
+        Storage::Set(TableOwner::new(Set::new(result, false)).into()),
     ))))
 }
 /// Builds an intersection directly from two key views or sets. The output owns
@@ -3666,7 +3822,7 @@ unsafe fn key_filter(
         object(left).0.with(|left| {
             let kind = match left {
                 Storage::Dictionary(dict) => dict.tables.key_kind(),
-                Storage::Set(set) => set.tables.key_kind(),
+                Storage::Set(set) => set.key_kind(),
                 _ => unreachable!("expected dictionary keys or set"),
             };
             let result = crate::ObjectOwner::from_raw(imre_set_new(kind));
@@ -3674,7 +3830,7 @@ unsafe fn key_filter(
                 let select = |key| {
                     let present = match right {
                         Storage::Dictionary(dict) => dict.tables.try_lookup(key)?.is_some(),
-                        Storage::Set(set) => set.tables.try_lookup(key)?.is_some(),
+                        Storage::Set(set) => set.full()?.tables.try_lookup(key)?.is_some(),
                         _ => unreachable!("expected dictionary keys or set"),
                     };
                     if present == keep_present {
@@ -3684,7 +3840,7 @@ unsafe fn key_filter(
                 };
                 match left {
                     Storage::Dictionary(dict) => dict.tables.try_for_each(|key, _| select(key)),
-                    Storage::Set(set) => set.tables.try_for_each(|key, ()| select(key)),
+                    Storage::Set(set) => set.full()?.tables.try_for_each(|key, ()| select(key)),
                     _ => unreachable!(),
                 }
             })?;
@@ -3699,7 +3855,7 @@ unsafe fn key_filter(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn imre_set_len(value: *const Object) -> usize {
     // SAFETY: only the copied length escapes storage.
-    Int::from_usize(unsafe { object(value).0.with(|s| s.set().tables.len()) }).into_raw()
+    Int::from_usize(unsafe { object(value).0.with(|s| s.set().len()) }).into_raw()
 }
 /// Collect matching Unicode characters in encounter order, acquiring only selected keys.
 ///
@@ -3744,7 +3900,7 @@ unsafe fn filter_character_set(
     let result = unsafe {
         let text = &*text;
         object(allowed).0.with_mut(|storage| {
-            let (keys, ascii) = storage.set_mut().character_keys();
+            let (keys, ascii) = storage.set_mut().table.get_mut().unwrap().character_keys();
             let mut remaining = text.as_str();
             if omit_empty && let Some(members) = ascii {
                 // All preceding bytes were rejected ASCII, so the first candidate starts a scalar.
@@ -3796,7 +3952,9 @@ pub unsafe extern "C" fn imre_set_case_length_possible(
     unsafe {
         let text = &*text;
         u32::from(object(value).0.with(|storage| {
-            let set = storage.set();
+            let Some(set) = storage.set().table.get() else {
+                return true;
+            };
             !matches!(set.tables, Tables::Str(_))
                 || set.string_lengths & Set::length_bit(text.len()) != 0
                 || !text.is_ascii()
@@ -3811,7 +3969,10 @@ pub unsafe extern "C" fn imre_set_contains(value: *const Object, key: usize) -> 
     // SAFETY: hashing/equality cannot reenter user code.
     u32::from(unsafe {
         object(value).0.with(|storage| {
-            let set = storage.set();
+            let owner = storage.set();
+            let Some(set) = owner.table.get() else {
+                return owner.small[..owner.len].iter().any(|k| k.0 == key);
+            };
             if let Tables::Str(_) = &set.tables
                 && set.string_lengths != u64::MAX
                 && set.string_lengths & Set::length_bit((&*(key as *const Str)).len()) == 0
@@ -3831,18 +3992,70 @@ pub unsafe extern "C" fn imre_set_add(value: *const Object, key: usize) {
 }
 
 /// # Safety
+/// Both sets must remain rooted and have the same exact key kind.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn imre_set_update(value: *const Object, source: *const Object) -> u32 {
+    // SAFETY: skip aliases before borrowing the source. Copying immutable
+    // keys cannot reenter either set and preserves the target's cursors.
+    let result = unsafe {
+        object(value).0.with_mut(|target| {
+            let target = target.set_mut();
+            if source != value {
+                object(source).0.with(|s| target.update(s.set()))?;
+            } else if let Some(table) = target.table.get_mut() {
+                table.mutable_tables("update")?;
+            }
+            Ok(1)
+        })
+    };
+    crate::finish(result, 0)
+}
+
+/// # Safety
+/// The caller roots a set of exact integers. Return an independently owned list.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn imre_set_sorted_ints(value: *const Object) -> *const List {
+    // SAFETY: copy into private list storage without invoking any callbacks.
+    // The keys are distinct, so sorting never needs to preserve ties.
+    let result = unsafe {
+        object(value).0.with(|storage| {
+            let set = storage.set();
+            let list = crate::try_new_list(Vec::new()).map_err(|_| Error::allocation())?;
+            list.0.with_mut(|values| {
+                values
+                    .try_reserve_exact(set.len())
+                    .map_err(|_| Error::allocation())?;
+                values.extend(set.integers().cloned());
+                values.sort_unstable_by(Int::cmp);
+                Ok(())
+            })?;
+            Ok(crate::ListOwner::into_raw(list))
+        })
+    };
+    crate::finish(result, std::ptr::null())
+}
+
+/// # Safety
 /// The rooted container and words must have the exact declared kinds.
 pub(super) unsafe fn set_add(value: *const Object, key: usize) -> Result<(), Error> {
-    // SAFETY: copied metadata leaves storage before acquiring the key.
+    // SAFETY: immediate integer keys need no ownership transfers.
     let kind = unsafe {
-        object(value)
-            .0
-            .with(|s| WordKind::new(s.set().tables.key_kind()))
+        object(value).0.with_mut(|s| {
+            let set = s.set_mut();
+            (!set.insert_small(key)).then(|| WordKind::new(set.key_kind()))
+        })
+    };
+    let Some(kind) = kind else {
+        return Ok(());
     };
     // SAFETY: the caller roots this exact scalar key until acquisition completes.
     let key = unsafe { kind.acquire(key) };
     // SAFETY: unused incoming owners leave mutation before dropping.
-    let old = unsafe { object(value).0.with_mut(|s| s.set_mut().insert(key)) };
+    let old = unsafe {
+        object(value)
+            .0
+            .with_mut(|s| s.set_mut().full_mut()?.insert(key))
+    };
     old.map(drop)
 }
 /// # Safety
@@ -3851,9 +4064,19 @@ pub(super) unsafe fn set_add(value: *const Object, key: usize) -> Result<(), Err
 pub unsafe extern "C" fn imre_set_discard(value: *const Object, key: usize) {
     // SAFETY: returned key owners remain independent of their former table slots.
     let removed = unsafe {
-        object(value)
-            .0
-            .with_mut(|s| s.set_mut().mutable_tables("discard")?.remove(key))
+        object(value).0.with_mut(|s| {
+            let set = s.set_mut();
+            if let Some(table) = set.table.get_mut() {
+                return table.mutable_tables("discard")?.remove(key);
+            }
+            // No cursor can observe the inline slots and neither key owns an
+            // allocation. Removing a missing or present integer is infallible.
+            if let Some(i) = set.small[..set.len].iter().position(|k| k.0 == key) {
+                set.len -= 1;
+                set.small.swap(i, set.len);
+            }
+            Ok(None)
+        })
     };
     if let Err(error) = removed {
         error.raise();
@@ -3863,8 +4086,16 @@ pub unsafe extern "C" fn imre_set_discard(value: *const Object, key: usize) {
 /// Root the set and release this internal cursor on every loop exit.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn imre_set_iter(value: *const Object) -> *const Object {
+    // SAFETY: generated code roots the exact set.
+    crate::finish(unsafe { set_iter(value) }, std::ptr::null())
+}
+
+pub(super) unsafe fn set_iter(value: *const Object) -> Result<*const Object, Error> {
     // SAFETY: the caller supplies the exact set shape.
-    unsafe { new_iterator(value, IteratorKind::Set) }
+    unsafe {
+        object(value).0.with(|s| s.set().full().map(|_| ()))?;
+        Ok(new_iterator(value, IteratorKind::Set))
+    }
 }
 /// Pull one owned item (two owned words in dictionary-items mode). Release
 /// the Object storage borrow before a composed iterator can pull another cursor.
@@ -4138,6 +4369,30 @@ mod tests {
             assert!(matches!(table.remove(&key(i)), Ok(Some(e)) if e.value == i));
         }
         assert_eq!(table.len(), 0);
+    }
+
+    #[test]
+    fn sparse_gaps_in_a_progression_preserve_insertion_order() {
+        for step in [1, -3] {
+            let key = |i: i64| IntKey(Int::from(step * i));
+            let mut table = Table::new();
+            for i in (0..126).chain(128..132) {
+                assert!(table.insert(key(i), i).is_ok());
+            }
+            assert_eq!(table.prefix.live, 130);
+            assert!(table.index.is_empty());
+            assert_eq!(table.prefix_position(key(126).word()), None);
+            assert_eq!(table.prefix_position(key(130).word()), Some(128));
+            // An absent earlier key and a colliding residue both append last.
+            for i in [126, 256] {
+                assert!(table.insert(key(i), i).is_ok());
+                assert_eq!(table.entries.len(), 131);
+                assert_eq!(table.pop_last().unwrap().1, i);
+            }
+            for i in [131, 130, 129, 128, 125] {
+                assert_eq!(table.pop_last().unwrap().1, i);
+            }
+        }
     }
 
     #[test]
@@ -5134,6 +5389,30 @@ mod tests {
             drop(snapshots);
         }
         assert!(keys_weak.iter().all(|key| key.upgrade().is_none()));
+    }
+
+    #[test]
+    fn two_immediate_keys_stay_inline_until_a_cursor_registers() {
+        let set = imre_set_new(2);
+        // SAFETY: both owners stay live through their last use.
+        unsafe {
+            for n in [1, -1, -1] {
+                imre_set_add(set, integer(n));
+            }
+            imre_set_discard(set, integer(1));
+            imre_set_discard(set, integer(2));
+            assert_eq!(imre_set_contains(set, integer(-1)), 1);
+            imre_set_add(set, integer(1));
+            assert_eq!(imre_set_len(set), integer(2));
+            assert!(object(set).0.with(|s| s.set().table.get().is_none()));
+            let cursor = imre_set_iter(set);
+            assert!(object(set).0.with(|s| s.set().table.get().is_some()));
+            assert!(step(cursor).unwrap().is_some());
+            imre_set_add(set, integer(3));
+            assert!(matches!(step(cursor), Err(IterationError::SetSize)));
+            imre_object_release(cursor);
+            imre_object_release(set);
+        }
     }
 
     #[test]

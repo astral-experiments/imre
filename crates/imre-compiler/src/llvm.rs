@@ -1170,6 +1170,7 @@ impl Emitter<'_, '_> {
             | Builtin::GetInAppendWindow(_, origin)
             | Builtin::FormatField(ir::FieldFormat { origin, .. })
             | Builtin::SplitTextField(_, origin)
+            | Builtin::SplitIntList { origin, .. }
             | Builtin::GetBoundedInAppendWindow { origin, .. } => {
                 origin.as_deref().cloned().map(CheckedFaultOrigin::Single)
             }
@@ -2385,8 +2386,8 @@ impl Emitter<'_, '_> {
             },
             ir::Node::Statement(Statement::Assign(slot, value)) => match value.kind {
                 ExprKind::Builtin(Builtin::SplitIntSource(mask), _) => field_masks[*slot] |= mask,
-                ExprKind::Builtin(Builtin::SplitTextSource(count, _), _) => {
-                    text_fields[*slot] = count
+                ExprKind::Builtin(Builtin::SplitTextSource { fields: count, .. }, _) => {
+                    text_fields[*slot] = text_fields[*slot].max(count)
                 }
                 _ => {}
             },
@@ -3202,6 +3203,18 @@ impl Emitter<'_, '_> {
                 continue;
             }
             let expression = group[0];
+            if let ExprKind::Builtin(Builtin::SplitTextGap(left, right), args) = &expression.kind {
+                let ExprKind::Local(slot) = args[0].kind else {
+                    unreachable!()
+                };
+                let source = self.operand(&args[0]);
+                self.line(format!(
+                    "call void @imre_str_field_gap(ptr {}, ptr %text_fields{slot}, i32 {left}, i32 {right}, ptr {part})",
+                    source.value.operand
+                ));
+                owners.push(source);
+                continue;
+            }
             if let ExprKind::Builtin(Builtin::StringGet, args) = &expression.kind {
                 if let Some(data) = self.literal_index_data(expression) {
                     self.store_string_part(&part, &data, "1");
@@ -4236,6 +4249,21 @@ impl Emitter<'_, '_> {
 
     /// Keeps a chain's middle operand rooted until its final comparison completes.
     fn specialized_comparison(&mut self, values: &[Expr], ops: &[CmpOp]) -> Option<Value> {
+        // Emptiness is independent of Unicode width. Avoid counting code
+        // points when comparing the length of an exact string to zero.
+        if let ([left, right], [op @ (CmpOp::Eq | CmpOp::NotEq)]) = (values, ops)
+            && let ExprKind::Builtin(Builtin::Len, args) = &left.kind
+            && args[0].ty == Type::Str
+            && matches!(&right.kind, ExprKind::Int(n) if n == "0")
+        {
+            let text = self.operand(&args[0]);
+            let mut result = self.truth(&text.value);
+            self.release_operand(&text);
+            if *op == CmpOp::Eq {
+                result.operand = self.instruction(format!("xor i1 {}, true", result.operand));
+            }
+            return Some(result);
+        }
         if let ([left, right], [op]) = (values, ops)
             && let Some(op) = Compare::from_operator(*op)
             && let Some(result) = self.indexed_ascii_comparison(left, right, op)
@@ -4683,7 +4711,9 @@ impl Emitter<'_, '_> {
             | Builtin::StringGet
             | Builtin::BytesGet
             | Builtin::DictGet => unreachable!("the checked body emits subscript reads"),
-            Builtin::FormatJoin => unreachable!("the checked body emits string joins"),
+            Builtin::SplitTextGap(..) | Builtin::FormatJoin => {
+                unreachable!("the checked body emits string joins")
+            }
             Builtin::PairTable(ir::PairTableOp::ViewLen(slot)) => {
                 let count = self.instruction(format!(
                     "getelementptr inbounds {{ ptr, i64 }}, ptr %pair_view{slot}, i32 0, i32 1"
@@ -8041,7 +8071,7 @@ impl Emitter<'_, '_> {
                 let mode = iterable_mode(source.ty);
                 let word = self.word(source);
                 let operand = if args.len() == 1 {
-                    self.instruction(format!("call ptr @imre_cycle(i32 {mode}, i64 {word})"))
+                    self.checked_pointer(format!("call ptr @imre_cycle(i32 {mode}, i64 {word})"))
                 } else {
                     let start = self.word(&args[1].value);
                     let stop = self.word(&args[2].value);
@@ -8790,7 +8820,29 @@ impl Emitter<'_, '_> {
                 self.set_member(&args[0].value, &args[1].value, false);
                 none()
             }
-            Builtin::SetIter => self.call("imre_set_iter", Type::Iterator, &[&args[0].value]),
+            Builtin::SetUpdate => {
+                self.checked_status(format!(
+                    "call i32 @imre_set_update(ptr {}, ptr {})",
+                    args[0].value.operand, args[1].value.operand
+                ));
+                none()
+            }
+            Builtin::SortedIntSet => Value {
+                ty: Type::ListInt,
+                operand: self.checked_pointer(format!(
+                    "call ptr @imre_set_sorted_ints(ptr {})",
+                    args[0].value.operand
+                )),
+                small_integer: false,
+            },
+            Builtin::SetIter => Value {
+                ty: Type::Iterator,
+                operand: self.checked_pointer(format!(
+                    "call ptr @imre_set_iter(ptr {})",
+                    args[0].value.operand
+                )),
+                small_integer: false,
+            },
             Builtin::JoinBufferNew => self.call("imre_join_buffer_new", returns, &[&args[0].value]),
             Builtin::JoinBufferFinish => {
                 self.call("imre_join_buffer_finish", Type::Str, &[&args[0].value])
@@ -8888,7 +8940,7 @@ impl Emitter<'_, '_> {
                     self.unpack_word(word, returns)
                 }
             }
-            Builtin::SplitTextSource(..) | Builtin::SplitIntSource(_) => {
+            Builtin::SplitTextSource { .. } | Builtin::SplitIntSource(_) => {
                 return self.own_operand(args.into_iter().next().unwrap());
             }
             Builtin::SplitTextLen | Builtin::SplitTextField(..) => {
@@ -8908,6 +8960,15 @@ impl Emitter<'_, '_> {
                     },
                 }
             }
+            Builtin::SplitIntList { sep, strip, .. } => Value {
+                ty: Type::ListInt,
+                operand: self.checked_pointer(format!(
+                    "call ptr @imre_str_split_int_list(ptr {}, i32 {sep}, i32 {})",
+                    args[0].value.operand,
+                    strip.map_or(-1, i32::from)
+                )),
+                small_integer: false,
+            },
             Builtin::SplitIntCached(index, _) => {
                 let ExprKind::Local(slot) = expressions[0].kind else {
                     unreachable!()
@@ -11240,6 +11301,8 @@ declare i32 @imre_set_contains(ptr, i64)
 declare i32 @imre_set_case_length_possible(ptr, ptr)
 declare void @imre_set_add(ptr, i64)
 declare void @imre_set_discard(ptr, i64)
+declare i32 @imre_set_update(ptr, ptr)
+declare ptr @imre_set_sorted_ints(ptr)
 declare ptr @imre_set_iter(ptr)
 declare i64 @imre_str_iter_next_owned(ptr)
 declare i64 @imre_str_iter_next_codepoint(ptr)
@@ -11259,9 +11322,12 @@ declare ptr @imre_str_append_literal_owned(ptr, ptr, ptr, i64)
 declare i32 @imre_str_get_part(ptr, i64, ptr, ptr)
 declare ptr @imre_int_str_part_into(i64, ptr, ptr)
 declare ptr @imre_str_split_whitespace(ptr)
-declare void @imre_str_field_spans(ptr, ptr, i32, i32)
+declare void @imre_str_field_spans(ptr, ptr, i32, i32, i1)
 declare ptr @imre_str_field_at(ptr, ptr, i32)
+declare void @imre_str_field_gap(ptr, ptr, i32, i32, ptr)
 declare i64 @imre_str_split_int_field(ptr, i32)
+declare ptr @imre_str_split_int_list(ptr, i32, i32)
+declare ptr @imre_span_split_int_list(ptr, i64, i32, i32)
 declare void @imre_str_prepare_int_fields(ptr, ptr, i32) nounwind
 declare ptr @imre_str_split(ptr, ptr, i64, i32)
 declare ptr @imre_str_split_private(ptr, ptr, i64, i32)
@@ -11647,6 +11713,7 @@ declare i64 @imre_str_try_digit_sums(ptr, ptr)
 declare void @imre_str_retain(ptr)
 declare void @imre_str_release(ptr)
 declare void @imre_print_str(ptr)
+declare i32 @imre_print_parts(ptr, i64)
 declare void @imre_stderr_line(ptr)
 declare i64 @imre_str_len(ptr)
 declare i32 @imre_str_truthy(ptr)
@@ -12086,6 +12153,23 @@ update({'a': 2}, {'a': 5}, 'a', 'b')
         let llvm = compile(source, &CompileOptions::default()).unwrap();
         assert!(!llvm.contains("call void @imre_dict_accumulate_default("));
         assert_eq!(llvm.matches("call i64 @imre_dict_get_default(").count(), 4);
+    }
+
+    #[test]
+    fn sorted_integer_sets_use_a_snapshot_without_an_iterator() {
+        let source = "def snapshot(s: set[int]) -> list[int]:\n    return sorted(s)\nprint(snapshot({2, 1}))\n";
+        for plain_native in [false, true] {
+            let options = CompileOptions {
+                plain_native,
+                ..CompileOptions::default()
+            };
+            let llvm = compile(source, &options).unwrap();
+            assert_eq!(
+                llvm.contains("call ptr @imre_set_sorted_ints("),
+                !plain_native
+            );
+            assert_eq!(llvm.contains("call ptr @imre_set_iter("), plain_native);
+        }
     }
 
     #[test]

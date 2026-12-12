@@ -135,10 +135,31 @@ def measure(args, spec, work, cache):
     )
     compile_ns = time.perf_counter_ns() - start
     commands = {"cpython": [sys.executable, "-I", source], "imre": [binary]}
+    metadata = {}
     for job in workloads.prepare(spec, work, cache):
+        if job.graph:
+            if "rust" not in commands:
+                reference = HERE / (spec["name"] + ".rs")
+                rust = work / "reference"
+                subprocess.run(
+                    ["rustc", "--edition=2024", "-O", reference, "-o", rust],
+                    check=True,
+                    timeout=120,
+                )
+                commands["rust"] = [rust]
+                metadata["rustc"] = subprocess.check_output(
+                    ["rustc", "--version"], text=True
+                ).strip()
+            metadata["input_bytes"] = job.graph.stat().st_size
+            metadata["input_sha256"] = sha256(job.graph)
+            metadata["speedup_goal"] = 3 if job.name != spec["name"] else 1
         wall = {key: [] for key in commands}
+        order = list(commands)
         for sample in range(-1, args.samples):
-            for key in commands if sample % 2 else reversed(commands):
+            # Rotate each reversed/forward pair to cover all six orders.
+            if len(order) == 3 and sample > 0 and sample % 2 == 0:
+                order = order[1:] + order[:1]
+            for key in order if sample % 2 else reversed(order):
                 ns = invoke(job, commands[key], work)
                 if sample >= 0:
                     wall[key].append(ns)
@@ -150,6 +171,7 @@ def measure(args, spec, work, cache):
             outputs=job.outputs,
             compile_ns=compile_ns,
             wall_ns=wall,
+            **metadata,
         )
 
 
@@ -177,9 +199,28 @@ def report(result):
             speed = f"{cp / native:.2f}×"
             if native > cp:
                 speed = f"**{speed} (slower than CPython)**"
+            elif cp / native < job.get("speedup_goal", 1):
+                speed = f"**{speed} (below {job['speedup_goal']}× goal)**"
             print(
                 f"| {link(job['source'], job['name'])} | {job['calls']} | "
                 f"{cp / 1e6:.2f} | {native / 1e6:.2f} | {speed} | {cost / 1e6:.0f} | {payback} |"
+            )
+    graphs = [job for job in result["jobs"] if "rust" in job["wall_ns"]]
+    if graphs:
+        print("\n### Genome graph throughput\n")
+        print(
+            "Throughput uses input MB per wall second. Lower Imre / Rust time is better.\n"
+        )
+        print("| Job | CPython MB/s | Imre MB/s | Rust MB/s | Rust ms | Imre / Rust |")
+        print("|---|---:|---:|---:|---:|---:|")
+        for job in graphs:
+            cp, native, rust = (
+                median(job["wall_ns"][k]) for k in ("cpython", "imre", "rust")
+            )
+            size = job["input_bytes"] * 1000
+            print(
+                f"| {job['name']} | {size / cp:.1f} | {size / native:.1f} | "
+                f"{size / rust:.1f} | {rust / 1e6:.2f} | {native / rust:.2f}× |"
             )
     rows = result["survey"]
     if not rows:
@@ -262,7 +303,9 @@ def main():
         jobs=[],
         survey=[],
         harness_sha256={
-            f.name: sha256(f) for f in HERE.iterdir() if f.suffix in (".toml", ".py")
+            f.name: sha256(f)
+            for f in HERE.iterdir()
+            if f.suffix in (".toml", ".py", ".rs")
         },
     )
     if not args.workload:

@@ -126,6 +126,25 @@ fn target() -> Option<Binding> {
     }
 }
 
+/// # Safety
+/// The descriptors, UTF-8 spans and string owners must remain valid until return.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn imre_print_parts(parts: *const super::StringPart, count: usize) -> u32 {
+    if count != 0 && target().is_none() {
+        // SAFETY: all inputs of the print have already been evaluated and rooted.
+        let pieces = unsafe { std::slice::from_raw_parts(parts, count) };
+        // SAFETY: each part borrows one of those rooted UTF-8 inputs.
+        if crate::sys::try_print_parts(pieces.iter().map(|p| unsafe { p.as_str().as_bytes() })) {
+            return 1;
+        }
+    }
+    // SAFETY: the inputs are still rooted. Preserve the two original writes on
+    // redirects, flushes and encoding errors, with the full text as error input.
+    let result = unsafe { super::concat_parts(parts, count) }
+        .and_then(|line| write_line(&line, || Ok(line.clone())));
+    crate::finish(result.map(|()| 1), 0)
+}
+
 /// Keep the original streams unwrapped until user code can observe or close
 /// them. Input ignores flush errors, including those from closed outputs.
 fn flush_for_input(file: Option<&ObjectOwner>, stderr: bool) {

@@ -3416,7 +3416,7 @@ impl<'a> Checker<'a> {
             "clear" => "set.clear",
             "pop" => "set.pop",
             "remove" => "set.remove",
-            "update" => "set.update",
+            "update" if !matches!(receiver, Some(Type::Set(_))) => "set.update",
             "isdisjoint" => "set.isdisjoint",
             "issubset" => "set.issubset",
             _ => return None,
@@ -5751,9 +5751,9 @@ impl<'a> Checker<'a> {
                 let later = &statements[index + 1..];
                 let empty_list =
                     matches!(&*assignment.value, ast::Expr::List(list) if list.elts.is_empty());
-                let empty_dict =
-                    matches!(&*assignment.value, ast::Expr::Dict(dict) if dict.items.is_empty());
-                let empty_set = matches!(&*assignment.value, ast::Expr::Call(call) if matches!(&*call.func, ast::Expr::Name(value) if value.id == "set" && !self.names.contains_key("set")) && self.resolve(&call.func).is_none() && call.arguments.args.is_empty() && call.arguments.keywords.is_empty());
+                let empty_dict = matches!(&*assignment.value, ast::Expr::Dict(dict) if dict.items.is_empty())
+                    || self.empty_constructor(&assignment.value, "dict");
+                let empty_set = self.empty_constructor(&assignment.value, "set");
                 let returned = || {
                     later.iter().any(|statement| matches!(statement, ast::Stmt::Return(ret) if matches!(ret.value.as_deref(), Some(ast::Expr::Name(value)) if value.id == name.id)))
                 };
@@ -5769,6 +5769,8 @@ impl<'a> Checker<'a> {
                     && a.targets.iter().any(|target| matches!(target, ast::Expr::Subscript(sub)
                         if matches!(&*sub.slice, ast::Expr::Slice(_)) && self.target_context(target, None) == Some(self.types.list(documents::ANY)))))) {
                     Some(self.types.list(documents::ANY))
+                } else if empty_dict {
+                    self.inserted_mapping(name.id.as_str(), later)
                 } else if empty_list || empty_set {
                     self.inserted_element(name.id.as_str(), empty_set, later)
                         .map(|ty| if empty_list { self.types.list(ty) } else { self.types.set(ty) })
@@ -13411,6 +13413,11 @@ impl<'a> Checker<'a> {
                 let builtin = match attribute.attr.as_str() {
                     "add" if call.arguments.args.len() == 1 => Builtin::SetAdd,
                     "discard" if call.arguments.args.len() == 1 => Builtin::SetDiscard,
+                    "update"
+                        if call.arguments.args.len() == 1 && call.arguments.keywords.is_empty() =>
+                    {
+                        Builtin::SetUpdate
+                    }
                     _ => {
                         return Err(error(
                             self.source,
@@ -13418,7 +13425,7 @@ impl<'a> Checker<'a> {
                             &format!(
                                 "{}: {}",
                                 attribute.attr,
-                                "supported set methods are add(value) and discard(value)"
+                                "supported set methods are add(value), discard(value) and update(other_set)"
                             ),
                         ));
                     }
@@ -13433,7 +13440,11 @@ impl<'a> Checker<'a> {
                 } else {
                     self.expr_in_context(
                         arg,
-                        element,
+                        if matches!(builtin, Builtin::SetUpdate) {
+                            receiver.ty
+                        } else {
+                            element
+                        },
                         |_, _| stopped,
                         Self::coerce,
                         self.value_declaration(&receiver),
