@@ -123,8 +123,8 @@ impl Emitter<'_, '_> {
         let key = self.operand(key);
         self.at_builtin_origin(&Builtin::DeleteItem, |code| {
             let word = code.key_word(&key.value);
-            code.checked_line(format!(
-                "call void @imre_dict_delete(ptr {}, i64 {word})",
+            code.checked_status(format!(
+                "call i32 @imre_dict_delete(ptr {}, i64 {word})",
                 receiver.value.operand
             ));
             code.release_operand(&receiver);

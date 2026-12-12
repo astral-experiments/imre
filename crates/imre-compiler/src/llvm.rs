@@ -868,11 +868,11 @@ impl Emitter<'_, '_> {
         self.check_error();
     }
 
-    /// Integer-list reads return raw zero only after installing an error; every
+    /// Checked integer reads return raw zero only after installing an error; every
     /// canonical Int, including numeric zero, has a nonzero word. Pending must
     /// be clear on entry, as guaranteed by immediate checks and by taking an
     /// error before entering handlers/finally. Do not decode or own the sentinel.
-    fn checked_int_list_word(&mut self, instruction: impl AsRef<str>) -> String {
+    fn checked_int_word(&mut self, instruction: impl AsRef<str>) -> String {
         let word = self.instruction(instruction);
         let failed = self.instruction(format!("icmp eq i64 {word}, 0"));
         self.check_failed(&failed);
@@ -4625,7 +4625,7 @@ impl Emitter<'_, '_> {
                 };
                 self.jump(&done);
                 self.start(&wide);
-                let word = self.checked_int_list_word(format!(
+                let word = self.checked_int_word(format!(
                     "call i64 @imre_pair_table_field(ptr {}, i64 {}, i64 {}, i32 {field})",
                     args[0].value.operand, args[1].value.operand, args[2].value.operand
                 ));
@@ -4682,12 +4682,12 @@ impl Emitter<'_, '_> {
                     },
                     Index | Snapshot(_) => Value {
                         ty: Type::Int,
-                        operand: self.checked_int_list_word(call("i64")),
+                        operand: self.checked_int_word(call("i64")),
                         small_integer: true,
                     },
                     ViewLen(_) | ViewField(..) => unreachable!(),
                     Field(_) => {
-                        let word = self.checked_int_list_word(call("i64"));
+                        let word = self.checked_int_word(call("i64"));
                         self.unpack_word(word, Type::Int)
                     }
                 }
@@ -8477,9 +8477,14 @@ impl Emitter<'_, '_> {
                 let word = if matches!(builtin, Builtin::DictPop) {
                     let required = u8::from(default.is_none());
                     let default = default.as_deref().unwrap_or("0");
-                    self.checked_instruction(format!(
+                    let call = format!(
                         "call i64 @imre_dict_pop(ptr {receiver}, i64 {key}, i64 {default}, i32 {required})"
-                    ))
+                    );
+                    if returns == Type::Int {
+                        self.checked_int_word(call)
+                    } else {
+                        self.checked_instruction(call)
+                    }
                 } else if matches!(builtin, Builtin::DictSetDefault) {
                     let default = default.unwrap();
                     self.checked_instruction(format!(
@@ -8719,7 +8724,7 @@ impl Emitter<'_, '_> {
             Builtin::GetInAppendWindow(output, _)
             | Builtin::GetBoundedInAppendWindow { output, .. } => {
                 let window = self.append_window(*output);
-                let word = self.checked_int_list_word(format!(
+                let word = self.checked_int_word(format!(
                     "call i64 @get_in_append_window(ptr {window}, ptr {})",
                     args[0].value.operand
                 ));
@@ -9890,7 +9895,7 @@ impl Emitter<'_, '_> {
             }
             Type::Str if returns == Type::Int => Value {
                 ty: Type::Int,
-                operand: self.checked_int_list_word(format!(
+                operand: self.checked_int_word(format!(
                     "call i64 @imre_str_get_codepoint(ptr {}, i64 {})",
                     table.operand, index.operand
                 )),
@@ -9941,6 +9946,8 @@ impl Emitter<'_, '_> {
                 // factories insert a new entry and can fail to reserve it.
                 let word = if self.module.types.is_counter(table.ty) {
                     self.instruction(lookup)
+                } else if returns == Type::Int {
+                    self.checked_int_word(lookup)
                 } else {
                     self.checked_instruction(lookup)
                 };
@@ -11066,7 +11073,7 @@ declare i32 @imre_dict_set(ptr, i64, i64)
 declare void @imre_dict_accumulate_int(ptr, i64, i64, i32)
 declare i64 @imre_dict_count_strings(ptr, ptr, i64, i64, i64)
 declare void @imre_dict_accumulate_default(ptr, i64, i64, i64, i32)
-declare void @imre_dict_delete(ptr, i64)
+declare i32 @imre_dict_delete(ptr, i64)
 declare void @imre_dict_clear(ptr)
 declare ptr @imre_dict_iter(ptr, i32)
 declare ptr @imre_set_new(i32)
@@ -12884,6 +12891,33 @@ def handler(a: defaultdict[str, list[int]], b: defaultdict[str, list[int]]) -> l
             4
         );
         assert!(!llvm.contains("call ptr @imre_sorted_record_rows("));
+    }
+
+    #[test]
+    fn dictionary_checks_distinguish_integer_errors_from_valid_zero_words() {
+        for (method, symbol, ty) in [
+            ("return d[k]", "get", "int"),
+            ("return d.pop(k, 0)", "pop", "int"),
+            ("del d[k]", "delete", "None"),
+            ("return d.pop(k)", "pop", "bool"),
+        ] {
+            let value = if ty == "bool" { "bool" } else { "int" };
+            let body = function_body(&format!(
+                "def run(d: dict[int, {value}], k: int) -> {ty}:\n    {method}\n"
+            ));
+            let mut lines = body.lines();
+            let call = lines
+                .find(|s| s.contains(&format!("@imre_dict_{symbol}(")))
+                .unwrap();
+            let next = lines.next().unwrap();
+            if ty == "bool" {
+                assert!(next.contains("@imre_error_pending()"));
+            } else {
+                let word = call.split_whitespace().next().unwrap();
+                let width = if ty == "None" { 32 } else { 64 };
+                assert!(next.contains(&format!("icmp eq i{width} {word}, 0")));
+            }
+        }
     }
 
     #[test]

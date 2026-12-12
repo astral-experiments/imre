@@ -43,6 +43,8 @@ def groups(smoke):
         yield ("churn",), size, 32 if smoke else 65_536
     yield ("churn",), 4, 128 if smoke else 1_048_576
     yield ("window",), 32 if smoke else 8192, 128 if smoke else 262_144
+    yield ("mixed_mutation",), 32 if smoke else 8192, 128 if smoke else 262_144
+    yield ("sparse_edits",), 256 if smoke else 1_048_576, 8 if smoke else 4096
     for kernels in SCANS:
         yield kernels, 128 if smoke else 65_536, 2 if smoke else 64
     yield SCANS[0], 256 if smoke else 4_194_304, 1
@@ -64,6 +66,8 @@ def measure_group(commands, group, samples, stdin=b"", expected=None, *, argv=No
     app = expected is not None
     if kernels[0] == "populate":
         expected = str(size * (size - 1) // 2)
+    elif kernels[0] == "sparse_edits":
+        expected = str(size * (size - 1) // 2 + rounds)
     # Where there is no independent oracle, use the first CPython warmup
     # for every spelling. Alternate directions to balance variant order.
     for n in range(-1, samples):
@@ -117,6 +121,26 @@ def measure(commands, case, samples, stdin=b"", expected=None, *, argv=None):
     name, size, rounds = case
     group = ((name,), size, rounds)
     return next(measure_group(commands, group, samples, stdin, expected, argv=argv))
+
+
+def peak_rss(commands, case):
+    args = [case["kernel"], str(case["size"]), str(case["rounds"]), "--rss"]
+    peaks = {}
+    for name, command in commands.items():
+        result = shared.run(command + args, b"", timeout=120)
+        checksum, _, line = result["stdout"].splitlines()
+        field, kib, unit = line.split()
+        if (
+            int(checksum) != case["checksum"]
+            or field != "VmHWM:"
+            or unit != "kB"
+            or int(kib) <= 0
+        ):
+            raise ValueError(
+                f"{args} {name} invalid memory probe: {result['stdout']!r}"
+            )
+        peaks[name] = int(kib)
+    return peaks
 
 
 def planner(args):
@@ -261,6 +285,14 @@ def main():
             for group in groups(args.smoke)
             for row in measure_group(commands, group, args.samples)
         ]
+        for case in report["cases"]:
+            if case.get("equivalent") == "populate" or case["kernel"] in (
+                "window",
+                "churn",
+                "mixed_mutation",
+                "sparse_edits",
+            ):
+                case["peak_rss_kib"] = peak_rss(commands, case)
     for case in report["cases"]:
         if (
             not args.smoke
