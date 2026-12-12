@@ -321,8 +321,65 @@ def updates() -> None:
     print(len(keys))
 
 
+def snapshots(values: set[int]) -> None:
+    alias = values
+    visited: list[int] = []
+    for value in sorted(values):
+        alias.discard(value)
+        visited.append(value)
+        if value < 0:
+            alias.add(5)
+            continue
+        if value == 2:
+            break
+    else:
+        print("exhausted")
+    print(visited, sorted(alias))
+
+
+snapshots(set())
+snapshots({2, -3})
+snapshots({-3, 1 << 100, 1})
 updates()
 basics()
 containers()
 iteration()
 evaluation_order()
+
+
+def add_neighbor(d: dict[int, set[int]], key: int, member: int) -> None:
+    if key not in d:
+        d[key] = set()
+    d[key].add(member)
+
+
+def shared_buckets() -> None:
+    large = 1 << 160
+    adjacency: dict[int, set[int]] = {}
+    add_neighbor(adjacency, large, 3)
+    live = adjacency[large]
+    add_neighbor(adjacency, large, 3)
+    add_neighbor(adjacency, large, large)
+    adjacency[-1] = live
+    add_neighbor(adjacency, -1, 8)
+    del adjacency[large]
+    add_neighbor(adjacency, large, -4)
+    print(list(adjacency), sorted(live), sorted(adjacency[large]))
+
+
+shared_buckets()
+
+
+def visit(d: dict[int, set[int]], k: int) -> None:
+    if k in d:
+        for member in sorted(d[k]):
+            d.clear()
+            print(member)
+        else:
+            print("visited")
+
+
+visit({}, 5)
+visit({5: set()}, 5)
+visit({5: {8, 3}}, 5)
+visit({1 << 150: {7, 2, 1 << 150}}, 1 << 150)

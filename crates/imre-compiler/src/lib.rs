@@ -22,6 +22,7 @@ mod llvm;
 mod loop_fusion;
 mod modules;
 mod narrowing;
+mod numbered_keys;
 mod pair_tables;
 mod range_specialization;
 mod ranges;
@@ -671,6 +672,8 @@ fn specialize(module: &mut ir::Module) -> Result<Vec<usize>, String> {
     verify_after(module, "text write forwarding")?;
     split_fields::specialize(module);
     verify_after(module, "integer split fields")?;
+    numbered_keys::specialize(module);
+    verify_after(module, "guarded integer insertions")?;
     case_membership::specialize(module);
     verify_after(module, "case-converted string set membership")?;
     list_bounds::specialize(module);

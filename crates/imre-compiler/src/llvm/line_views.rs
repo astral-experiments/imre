@@ -1,4 +1,4 @@
-//! A private line holds inline bytes, a spill owner, or a validated JSON
+//! A private line holds bytes, a stripped string, or a validated JSON
 //! predicate. Copy the view along with its owner so an older binding remains
 //! independent across iterations and exceptions.
 use super::*;
@@ -35,7 +35,13 @@ fn affix(op: &Builtin, args: &[Expr]) -> bool {
     ) && matches!(args, [_, Expr { kind: ExprKind::Str(s), .. }] if s.len() <= 8)
 }
 
-pub(super) fn select(f: &Function) -> (Vec<bool>, Option<(&str, &str)>) {
+pub(super) enum Read {
+    Bytes,
+    Json(String),
+    Strip(u32),
+}
+
+pub(super) fn select(f: &Function, emitter: &mut Emitter<'_, '_>) -> (Vec<bool>, Read) {
     let mut slots = vec![false; f.locals.len()];
     ir::walk_statements(&f.body, &mut |s| {
         if let Statement::Assign(slot, value) = s
@@ -45,7 +51,7 @@ pub(super) fn select(f: &Function) -> (Vec<bool>, Option<(&str, &str)>) {
         }
     });
     if !slots.iter().any(|x| *x) {
-        return (slots, None);
+        return (slots, Read::Bytes);
     }
     loop {
         let mut changed = false;
@@ -68,6 +74,7 @@ pub(super) fn select(f: &Function) -> (Vec<bool>, Option<(&str, &str)>) {
     let mut safe = !f.params.iter().any(|&s| slots[s]);
     let mut needs_bytes = false;
     let mut predicate = None;
+    let mut strip = None;
     let mut uses = vec![0_isize; slots.len()];
     ir::walk_statements(&f.body, &mut |s| match s {
         Statement::Assign(slot, value) if slots[*slot] => {
@@ -112,6 +119,19 @@ pub(super) fn select(f: &Function) -> (Vec<bool>, Option<(&str, &str)>) {
     ir::walk_expressions(&f.body, &mut |e| match &e.kind {
         ExprKind::Local(s) => uses[*s] += 1,
         ExprKind::Bind(s, _) => safe &= !slots[*s],
+        ExprKind::Builtin(
+            op @ (Builtin::Text(TextOperation::Strip(_)) | Builtin::RStrip),
+            args,
+        ) if args.len() == 1 => {
+            let mode = match op {
+                Builtin::Text(TextOperation::Strip(mode)) => *mode,
+                _ => 2,
+            };
+            if let Some(s) = local(&args[0]).filter(|&s| slots[s]) {
+                safe &= *strip.get_or_insert(mode) == mode;
+                uses[s] -= 1;
+            }
+        }
         ExprKind::Builtin(Builtin::JsonLoadsPredicate(key, literal), args) => {
             if let Some(s) = local(&args[0]).filter(|&s| slots[s]) {
                 let pair = (key.as_str(), literal.as_str());
@@ -136,16 +156,30 @@ pub(super) fn select(f: &Function) -> (Vec<bool>, Option<(&str, &str)>) {
         }
         _ => {}
     });
-    // A single projection may replace the bytes only if every line consumer
-    // uses that comparison or tests emptiness. Otherwise keep real strings.
+    // A projection replaces the bytes only if every consumer requests that
+    // projection or tests the original length. Sharing a stripped result
+    // must also be unobservable.
     if !safe
         || (predicate.is_some() && needs_bytes)
         || slots.iter().zip(uses).any(|(&chosen, n)| chosen && n != 0)
+        || (strip.is_some()
+            && (needs_bytes
+                || predicate.is_some()
+                || !crate::split_fields::no_identity_observers(emitter.module)))
     {
         slots.fill(false);
-        predicate = None;
+        return (slots, Read::Bytes);
     }
-    (slots, predicate)
+    let read = if let Some((key, literal)) = predicate {
+        Read::Json(format!(
+            "{}, {}",
+            emitter.json_key(key),
+            emitter.json_key(literal)
+        ))
+    } else {
+        strip.map_or(Read::Bytes, Read::Strip)
+    };
+    (slots, read)
 }
 
 impl Emitter<'_, '_> {
@@ -163,6 +197,60 @@ impl Emitter<'_, '_> {
         let short = self.instruction(format!("icmp ule i64 {len}, 24"));
         let data = self.instruction(format!("select i1 {short}, ptr {inline}, ptr {spilled}"));
         (data, len)
+    }
+
+    pub(super) fn unpack_split_ints(&mut self, input: &Expr, length: usize, items: &[usize]) {
+        let ExprKind::Builtin(op @ Builtin::SplitIntList { sep, strip, .. }, args) = &input.kind
+        else {
+            unreachable!("checked eager integer conversion")
+        };
+        let count = items.len();
+        let output = self.entry_alloca(format!("[{count} x i64]"));
+        let tail = format!(
+            "i32 {sep}, i32 {}, ptr {output}, i64 {count}",
+            strip.map_or(-1, i32::from)
+        );
+        let (call, owner) = if let Some(slot) = local(&args[0]).filter(|&s| self.line_slots[s]) {
+            let (data, len) = self.line_data(slot);
+            (
+                format!("call i64 @imre_span_unpack_split_ints(ptr {data}, i64 {len}, {tail})"),
+                None,
+            )
+        } else {
+            let source = self.operand(&args[0]);
+            (
+                format!(
+                    "call i64 @imre_str_unpack_split_ints(ptr {}, {tail})",
+                    source.value.operand
+                ),
+                Some(source),
+            )
+        };
+        let operand = self.at_builtin_origin(op, |e| e.checked_int_word(call));
+        if let Some(source) = owner {
+            self.release_operand(&source);
+        }
+        self.store(
+            length,
+            &Value {
+                ty: Type::Int,
+                operand,
+                small_integer: true,
+            },
+        );
+        // Success transfers every scratch word, including padding on a short row.
+        for (i, &slot) in items.iter().enumerate() {
+            let at = self.instruction(format!("getelementptr inbounds i64, ptr {output}, i64 {i}"));
+            let operand = self.instruction(format!("load i64, ptr {at}"));
+            self.store(
+                slot,
+                &Value {
+                    ty: Type::Int,
+                    operand,
+                    small_integer: false,
+                },
+            );
+        }
     }
 
     pub(super) fn assign_line(&mut self, slot: usize, e: &Expr) {
@@ -187,9 +275,12 @@ impl Emitter<'_, '_> {
             };
             let file = self.operand(&args[0]);
             let args = format!("ptr {}, ptr %line{slot}", file.value.operand);
-            let read = match &self.line_predicate {
-                Some(test) => format!("call ptr @imre_json_readline({args}, {test})"),
-                None => format!("call ptr @imre_text_readline_inline({args})"),
+            let read = match &self.line_read {
+                Read::Json(test) => format!("call ptr @imre_json_readline({args}, {test})"),
+                Read::Bytes => format!("call ptr @imre_text_readline_inline({args})"),
+                Read::Strip(mode) => {
+                    format!("call ptr @imre_text_readline_strip({args}, i32 {mode})")
+                }
             };
             let handle = self.checked_instruction(read);
             self.release_operand(&file);
@@ -212,6 +303,8 @@ impl Emitter<'_, '_> {
         let word = if matches!(op, Builtin::Bool) {
             let len = self.instruction(format!("load i64, ptr %line{slot}"));
             self.instruction(format!("icmp ne i64 {len}, 0"))
+        } else if matches!(op, Builtin::Text(TextOperation::Strip(_)) | Builtin::RStrip) {
+            return Some(self.load(slot, false));
         } else if matches!(op, Builtin::JsonLoadsPredicate(..)) {
             let tag = self.instruction(format!("load i64, ptr %line{slot}"));
             let raw = self.borrow_slot(slot);
@@ -289,5 +382,29 @@ impl Emitter<'_, '_> {
             operand: word,
             small_integer: false,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn trimmed_lines_keep_the_original_eof_test_and_require_a_private_input() {
+        for (body, trimmed) in [
+            ("print(row.strip())", true),
+            ("print(row.rstrip())", true),
+            ("print(row.lstrip())", true),
+            ("print(row.strip('-'))", false),
+            ("print(row.strip(), row)", false),
+            ("print(row.strip(), row.rstrip())", false),
+        ] {
+            let src =
+                format!("with open('rows') as stream:\n    for row in stream:\n        {body}\n");
+            let llvm = crate::compile(&src, &crate::CompileOptions::default()).unwrap();
+            assert_eq!(
+                llvm.contains("call ptr @imre_text_readline_strip("),
+                trimmed,
+                "{body}"
+            );
+        }
     }
 }

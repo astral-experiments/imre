@@ -153,6 +153,16 @@ def measure(args, spec, work, cache):
             metadata["input_bytes"] = job.graph.stat().st_size
             metadata["input_sha256"] = sha256(job.graph)
             metadata["speedup_goal"] = 3 if job.name != spec["name"] else 1
+            if spec["name"] == "odgi" and job.name != "odgi":
+                metadata["rust_time_goal"] = 1.5
+        elif job.name in (
+            "espnet",
+            "vg",
+            "sra-tools-32x",
+            "kaldi-filt",
+            "kaldi-scores",
+        ):
+            metadata["speedup_goal"] = 3
         wall = {key: [] for key in commands}
         order = list(commands)
         for sample in range(-1, args.samples):
@@ -218,9 +228,12 @@ def report(result):
                 median(job["wall_ns"][k]) for k in ("cpython", "imre", "rust")
             )
             size = job["input_bytes"] * 1000
+            ratio = f"{native / rust:.2f}×"
+            if "rust_time_goal" in job and native / rust > job["rust_time_goal"]:
+                ratio = f"**{ratio} (above {job['rust_time_goal']}× goal)**"
             print(
                 f"| {job['name']} | {size / cp:.1f} | {size / native:.1f} | "
-                f"{size / rust:.1f} | {rust / 1e6:.2f} | {native / rust:.2f}× |"
+                f"{size / rust:.1f} | {rust / 1e6:.2f} | {ratio} |"
             )
     rows = result["survey"]
     if not rows:

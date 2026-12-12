@@ -128,6 +128,11 @@ impl RangeFacts<'_> {
         let mut moves = Vec::new();
         crate::ir::walk_statements(body, &mut |statement| match statement {
             Statement::Assign(slot, value) => small[*slot] &= self.integer(value).is_some(),
+            Statement::UnpackSplitInts { items, .. } => {
+                for &slot in items {
+                    small[slot] = false;
+                }
+            }
             Statement::Move(target, source) => moves.push((*source, *target)),
             Statement::IterNext {
                 key,
@@ -561,6 +566,17 @@ impl Analyzer {
         match statement {
             Statement::Assign(slot, value) => {
                 state.0[*slot] = self.expression(value, &mut state, record)
+            }
+            Statement::UnpackSplitInts {
+                input,
+                length,
+                items,
+            } => {
+                self.expression(input, &mut state, record);
+                state.0[*length] = Interval::bounded(1, MAX_LIST_LEN);
+                for &slot in items {
+                    state.0[slot] = Interval::UNKNOWN;
+                }
             }
             Statement::Move(target, source) => {
                 let value = state.0[*source];

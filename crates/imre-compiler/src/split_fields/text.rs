@@ -1,6 +1,6 @@
 //! Keep the source and byte spans when a temporary split list is only counted and indexed.
 use super::*;
-use crate::ir::{Function, Node, all_nodes, rewrite_statements};
+use crate::ir::{Compare, Function, Node, all_nodes, rewrite_statements};
 
 /// A field may escape even when the split list cannot. Don't share any
 /// fields if an object identity test or an external call can observe them.
@@ -87,13 +87,29 @@ pub(super) fn projection(value: &Expr) -> Option<(usize, Option<u8>)> {
     Some((slot, index))
 }
 
+/// A count capped above a literal preserves every ordering comparison with it.
+/// All other length consumers require the exact count.
+fn length_needed(parent: Option<&Expr>) -> u8 {
+    if let Some(ExprKind::Compare(values, ops)) = parent.map(|p| &p.kind)
+        && let ([left, right], [op]) = (values.as_slice(), ops.as_slice())
+        && Compare::from_operator(*op).is_some()
+        && let (ExprKind::Int(n), _) | (_, ExprKind::Int(n)) = (&left.kind, &right.kind)
+        && let Ok(n) = n.parse::<u8>()
+    {
+        n.saturating_add(1)
+    } else {
+        u8::MAX
+    }
+}
+
 /// A second read of a field could observe its identity. A loop could repeat a single read.
-fn uses(following: &[Statement], slot: usize) -> (usize, u16) {
+fn uses(following: &[Statement], slot: usize) -> (usize, u16, u8) {
     let mut seen = 0_u16;
     let mut count = 0;
+    let mut length = 0;
     for stmt in following {
         let mut found = 0;
-        let safe = all_nodes(std::slice::from_ref(stmt), &mut |node, _| {
+        let safe = all_nodes(std::slice::from_ref(stmt), &mut |node, parent| {
             let value = match node {
                 Node::Statement(Statement::Assign(target, _)) => return *target != slot,
                 Node::Statement(
@@ -114,6 +130,8 @@ fn uses(following: &[Statement], slot: usize) -> (usize, u16) {
                         return false;
                     }
                     seen |= bit;
+                } else {
+                    length = length.max(length_needed(parent));
                 }
                 found += 1;
             }
@@ -124,27 +142,41 @@ fn uses(following: &[Statement], slot: usize) -> (usize, u16) {
         }
         count += found;
     }
-    (count, seen)
+    (count, seen, length)
 }
 
-/// Require every write to produce a split and every use to follow its own producer.
+/// Require every binding to produce a split and every use to follow its own producer.
 pub(super) fn specialize(f: &mut Function, reads: &[usize], writes: &[usize]) {
     #[derive(Clone, Default)]
     struct Uses {
         reads: usize,
         writes: usize,
         mask: u16,
+        length: u8,
     }
     let mut uses_by_slot = vec![Uses::default(); reads.len()];
+    // Fixed unpacks release the private list before binding their targets and
+    // again on scope exit. Both resets release a string just as well. The
+    // projection scan stops at either boundary, excluding reads after a reset.
+    crate::ir::walk_statements(&f.body, &mut |stmt| match stmt {
+        Statement::Clear(slot) => uses_by_slot[*slot].writes += 1,
+        Statement::Scope { clear, .. } => {
+            for &slot in clear {
+                uses_by_slot[slot].writes += 1;
+            }
+        }
+        _ => {}
+    });
     super::capture(&mut f.body, &mut |slot, value, following| {
         if !split(value) && value.byte_split().is_none() {
             return None;
         }
-        let (count, mask) = uses(following, slot);
+        let (count, mask, length) = uses(following, slot);
         let entry = &mut uses_by_slot[slot];
         entry.writes += 1;
         entry.reads += count;
         entry.mask |= mask;
+        entry.length = entry.length.max(length);
         None
     });
     for (slot, entry) in uses_by_slot.iter_mut().enumerate() {
@@ -165,10 +197,11 @@ pub(super) fn specialize(f: &mut Function, reads: &[usize], writes: &[usize]) {
                 unreachable!()
             };
             args.truncate(1);
+            let fields = 16 - uses_by_slot[*slot].mask.leading_zeros() as u8;
             *op = Builtin::SplitTextSource {
-                fields: 16 - uses_by_slot[*slot].mask.leading_zeros() as u8,
+                fields,
                 byte,
-                count_all: true,
+                count_all: uses_by_slot[*slot].length > fields,
             };
             value.ty = Type::Str;
             f.locals[*slot] = Type::Str;

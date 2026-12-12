@@ -1,6 +1,7 @@
 """Stage real inputs and declare the complete outputs of each timed job."""
 
 import csv
+import gzip
 import re
 import shutil
 from dataclasses import dataclass
@@ -13,6 +14,16 @@ LPA = (
     "pangenome/odgi/fb43f0817d8f3b81ce854f111d6daed8c4c8cbf4/test/LPA.gfa",
     "9017b433f35b604bdcafd9339318f1649585bceda4ccf263f1ee1f16adf0cdf3",
 )
+PANGENOMES = {
+    "poales": (
+        "hubner-lab/MineGraph/b8c9ebfd7511d968d8f2ce763a39a83f2242d473/data/subgraph.gfa.gz",
+        "2e910a52fbe656ec46b145f0f21d869653fcd9e30ce4e3a36f95058eba4a420e",
+    ),
+    "mhc": (
+        "at-cg/PHI/910f42890ff79837d6a89a504cb04fd4b553b0b8/test/MHC_4.gfa.gz",
+        "d4e37769721af8a50f278e783f502584214386e577cbda31b578c44cb64ddfe7",
+    ),
+}
 
 
 @dataclass
@@ -25,17 +36,39 @@ class Job:
     graph: Path | None = None
 
 
-def graph_input(work, name, copies):
+def graph_inputs(work, name, cache):
+    """Stage LPA at two scales, then each larger upstream graph without replication."""
     source = work / "LPA.gfa"
-    if name == "graphaligner" and copies == 1:
+    shutil.copyfile(cache.raw(*LPA), source)
+    yield "small", name, graph_input(source, name)
+    yield "large", f"{name}-64x", replicate_lpa(source, name, 64)
+    for key, pin in PANGENOMES.items():
+        source = work / f"{key}.gfa"
+        with gzip.open(cache.raw(*pin)) as inp, source.open("wb") as out:
+            shutil.copyfileobj(inp, out)
+        yield key, f"{name}-{key}", graph_input(source, name)
+
+
+def graph_input(source, name):
+    if name == "graphaligner":
         return source
+    dest = source.with_suffix(".txt")
+    with source.open(encoding="ascii") as inp, dest.open("w", encoding="ascii") as out:
+        for line in inp:
+            if line.startswith("L\t"):
+                row = line.split("\t", 4)
+                print(row[1], row[3], file=out)
+    return dest
+
+
+def replicate_lpa(source, name, copies):
     records = [
         line.split("\t")
         for line in source.read_text(encoding="ascii").splitlines()
         if line.startswith(("S\t", "L\t"))
     ]
     width = max(int(row[1]) for row in records if row[0] == "S")
-    dest = work / f"{name}-{copies}x.txt"
+    dest = source.parent / f"{name}-{copies}x.txt"
     with dest.open("w", encoding="ascii") as out:
         for i in range(copies):
             for row in records:
@@ -66,6 +99,37 @@ def cmake_keywords(work):
     return ("\n".join(lines) + "\n").encode()
 
 
+def kaldi_text(work):
+    # Use disjoint TED talks for vocabulary and held-out text.
+    csv.field_size_limit(2**23)
+    vocab = set()
+    with (
+        (work / "transcripts.csv").open(encoding="mac_roman", newline="") as inp,
+        (work / "text").open("w", encoding="ascii") as out,
+    ):
+        for i, talk in enumerate(csv.DictReader(inp)):
+            if i == 640:
+                break
+            text = talk["transcript"].replace("’", "'")
+            for sentence in re.split(r"[.!?\n]", text):
+                words = re.findall(r"[A-Z]+(?:'[A-Z]+)?", sentence.upper())
+                if i < 128:
+                    vocab.update(words)
+                elif words:
+                    print(" ".join(words), file=out)
+    (work / "vocab").write_text("\n".join(sorted(vocab)) + "\n", encoding="ascii")
+
+
+def kaldi_scores(work):
+    # The Broadcast News recipe generates its own score file. Approximate
+    # its utterance names and vary the sign and size of each decimal score.
+    with (work / "ratio").open("w", encoding="ascii") as out:
+        for i in range(262_144):
+            kind = "speech" if i % 4 else "music"
+            score = (i * 7919 % 20_000 - 10_000) / 1000
+            print(f"bn{i // 256}-{kind}-{i % 256 + 1}", f"{score:.3f}", file=out)
+
+
 def transcripts(source, dest):
     # The public TED corpus uses Mac Roman. Approximate TED-LIUM's separated
     # suffixes without modifying the script or claiming to reproduce its STM.
@@ -94,16 +158,13 @@ def prepare(spec, work, cache):
         yield Job(name, calls, outputs)
         return
     if name in ("graphaligner", "odgi"):
-        shutil.copyfile(cache.raw(*LPA), work / "LPA.gfa")
-        for copies, outputs in ((1, spec["small"]), (64, spec["large"])):
-            path = graph_input(work, name, copies)
+        for key, label, path in graph_inputs(work, name, cache):
             args = (
                 [path.name, "out.gfa", "names.txt"]
                 if name == "graphaligner"
                 else ["-a", path.name]
             )
-            label = name if copies == 1 else f"{name}-{copies}x"
-            hashes = {"stdout": sha256(b"").hexdigest(), **outputs}
+            hashes = {"stdout": sha256(b"").hexdigest(), **spec[key]}
             yield Job(label, [args], hashes, graph=path)
         return
 
@@ -122,6 +183,12 @@ def prepare(spec, work, cache):
     elif name == "cmake":
         job.calls = [["."]]
         job.in_place = work / "CMake.qhp", cmake_keywords(work)
+    elif name == "kaldi-filt":
+        kaldi_text(work)
+        job.calls = [["vocab", "text"]]
+    elif name == "kaldi-scores":
+        kaldi_scores(work)
+        job.calls = [["ratio"]]
     elif name == "espnet":
         job.stdin = work / "transcripts.txt"
         transcripts(work / "transcripts.csv", job.stdin)

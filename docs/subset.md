@@ -9,6 +9,10 @@ migration guidance.
 
 ## Accepted source
 
+Imre accepts `from __future__ import print_function` at the beginning
+of a module. Python 3 already treats `print` as a function. Reading
+the imported feature object is unsupported.
+
 Module functions with annotated results can use `functools.cache` or
 `functools.lru_cache` with a literal capacity. The native cache accepts fixed
 positional arguments with immutable key types. Bounded caches evict the least
