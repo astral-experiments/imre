@@ -1,5 +1,7 @@
 # Benchmarks
 
+The [standard library report](stdlib/README.md) tracks which imports compile and which native programs match CPython.
+
 The [upstream Python suite](oss/README.md) measures unchanged scripts from open-source projects and tracks which other scripts Imre can compile.
 
 The [native kernels](kernels/README.md) compare dictionary, Unicode and integer operations across Imre, CPython and optimized Rust.
