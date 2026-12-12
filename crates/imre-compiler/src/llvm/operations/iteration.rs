@@ -77,6 +77,7 @@ impl Emitter<'_, '_> {
             self.label()
         };
         if !self.plain_native {
+            self.reserve_range_keys(body, target, &args);
             self.uniform_append(body, &args, target, cursor, &exhausted);
             if unit_step {
                 self.uniform_indexed_sum(body, target, cursor, &args, &exhausted);

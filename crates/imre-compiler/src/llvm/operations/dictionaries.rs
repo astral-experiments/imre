@@ -3,6 +3,31 @@ use crate::ir::{Binary, Builtin, DictEntry, Expr, ExprKind, ItemOrder, Statement
 use crate::llvm::{Value, representation_kind};
 
 impl Emitter<'_, '_> {
+    /// A single store keyed by the range index plus a constant visits distinct
+    /// keys. Hint at capacity without moving any Python evaluation out of the loop.
+    pub(super) fn reserve_range_keys(&mut self, body: &[Statement], index: usize, args: &[Value]) {
+        let [Statement::SetItem(_, table, key, value)] = body else {
+            return;
+        };
+        let Some(slot) = local(table) else {
+            return;
+        };
+        if !matches!(table.ty, Type::Dict(_))
+            || key
+                .local_integer_offset()
+                .is_none_or(|(slot, _)| slot != index)
+            || !(matches!(value.kind, ExprKind::Local(_) | ExprKind::Int(_))
+                || value.local_integer_offset().is_some())
+        {
+            return;
+        }
+        let table = self.borrow_slot(slot);
+        self.line(format!(
+            "call void @imre_dict_reserve_range(ptr {}, i64 {}, i64 {}, i64 {})",
+            table.operand, args[0].operand, args[1].operand, args[2].operand
+        ));
+    }
+
     pub(super) fn dictionary(&mut self, ty: Type, entries: &[DictEntry]) -> Value {
         let (key, item) = self
             .module
@@ -156,6 +181,38 @@ impl Emitter<'_, '_> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reserve_distinct_range_keys_only() {
+        for (store, hint) in [
+            ("d[i] = i", true),
+            ("d[i + 5] = 1", true),
+            ("d[i % 4] = i", false),
+            ("d[i] = d.pop(i)", false),
+        ] {
+            let source = format!(
+                "def fill(d: dict[int, int], n: int) -> None:\n    for i in range(n, 0, -2):\n        {store}\n"
+            );
+            let ir = crate::compile(&source, &crate::CompileOptions::default()).unwrap();
+            assert_eq!(
+                ir.contains("call void @imre_dict_reserve_range"),
+                hint,
+                "{store}"
+            );
+        }
+        let source = "def build(n: int) -> dict[int, int]:\n    return {i: i for i in range(n)}\n";
+        for plain_native in [false, true] {
+            let options = crate::CompileOptions {
+                plain_native,
+                ..Default::default()
+            };
+            let ir = crate::compile(source, &options).unwrap();
+            assert_eq!(
+                ir.contains("call void @imre_dict_reserve_range"),
+                !plain_native
+            );
+        }
+    }
+
     #[test]
     fn histograms_batch_only_invariant_increments() {
         for (update, fused) in [

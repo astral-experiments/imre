@@ -10962,6 +10962,7 @@ declare i64 @imre_seq_len(ptr) nounwind
 declare i32 @imre_seq_resolve_header(ptr) nounwind
 declare ptr @imre_seq_repeat(ptr, i64)
 declare ptr @imre_dict_new(i32, i32)
+declare void @imre_dict_reserve_range(ptr, i64, i64, i64)
 declare ptr @imre_namespace_wrap(ptr)
 declare ptr @imre_namespace_dict(ptr)
 declare i64 @imre_namespace_get(ptr, ptr)
