@@ -93,7 +93,7 @@ spread before interpreting small differences.
 | `indexed`, `indexed_len`, `iterated` | Sum code points over 64 scans of 65,536 characters or one scan of 4,194,304 characters spanning one to four UTF-8 bytes. Python uses `range(size)`, `range(len(text))` or direct iteration. Rust builds a `Vec<char>` once for both indexed cases and uses `.chars()` for iteration. |
 | `count_indexed`, `count_iterated` | Count `"x"` in a repeating `"xé漢🙂"` pattern with the same scan size. Python compares `text[i]` or the current character. Both use the same Rust reference, which filters `.chars()`. |
 | `masked`, `masked_commuted` | Advance a 32-bit linear congruential generator 4,194,304 times, with literals on opposite sides of the operators. Both compare against Rust wrapping arithmetic. |
-| `masked_xor` | Run a nonlinear 48-bit recurrence with multiplication and XOR for the same number of steps. |
+| `masked_xor`, `masked_xor_split` | Run a nonlinear 48-bit recurrence with multiplication and XOR as one expression or with named intermediate results. |
 | `dependency_planner` | Parse, schedule and report 8,192 tasks from a layered graph generated with seed 42. The durations fit the checked `i64` Rust reference. Every complete output must match the independent planner oracle. |
 
 In `long_keys`, Python reuses the exact string objects stored in the dictionary.

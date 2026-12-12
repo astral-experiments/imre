@@ -46,7 +46,7 @@ def groups(smoke):
     for kernels in SCANS:
         yield kernels, 128 if smoke else 65_536, 2 if smoke else 64
     yield SCANS[0], 256 if smoke else 4_194_304, 1
-    for kernels in (MASKED, ("masked_xor",)):
+    for kernels in (MASKED, ("masked_xor", "masked_xor_split")):
         yield kernels, 12345, 37 if smoke else 4_194_304
 
 

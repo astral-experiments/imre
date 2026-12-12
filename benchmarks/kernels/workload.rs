@@ -148,7 +148,7 @@ fn main() {
         "iterated" => iterated(size, rounds),
         "count_indexed" | "count_iterated" => count(size, rounds),
         "masked" | "masked_commuted" => masked(size, rounds),
-        "masked_xor" => masked_xor(size, rounds),
+        "masked_xor" | "masked_xor_split" => masked_xor(size, rounds),
         "startup" => 0,
         _ => panic!("unknown workload {name}"),
     };

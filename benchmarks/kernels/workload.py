@@ -180,6 +180,15 @@ def masked_xor(seed: int, rounds: int) -> int:
     return state
 
 
+def masked_xor_split(seed: int, rounds: int) -> int:
+    state = seed
+    for _ in range(rounds):
+        factor = 4 * state + 1
+        product = state * factor + 1
+        state = (product ^ 0x5A5A5A58) & 0xFFFFFFFFFFFF
+    return state
+
+
 name = sys.argv[1]
 size = int(sys.argv[2])
 rounds = int(sys.argv[3])
@@ -224,6 +233,8 @@ elif name == "masked_commuted":
     result = masked_commuted(size, rounds)
 elif name == "masked_xor":
     result = masked_xor(size, rounds)
+elif name == "masked_xor_split":
+    result = masked_xor_split(size, rounds)
 elif name == "startup":
     result = 0
 else:
