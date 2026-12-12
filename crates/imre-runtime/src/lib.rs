@@ -1424,15 +1424,6 @@ pub extern "C" fn imre_none_str() -> *const Str {
 }
 
 /// # Safety
-/// The byte span must remain readable for this call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn imre_str_literal(data: *const u8, length: usize) -> *const Str {
-    // SAFETY: the compiler supplies the readable constant span.
-    let literal = unsafe { text(data, length) };
-    StrOwner::into_raw(objects::literal_string(literal))
-}
-
-/// # Safety
 /// The compiler supplies immutable UTF-8 bytes that remain readable for
 /// the program's lifetime. A zero-length span may be null.
 #[unsafe(no_mangle)]
@@ -3028,11 +3019,6 @@ pub unsafe extern "C" fn imre_list_repeat(list: *const List, count: usize) -> *c
         })
     };
     finish(result.map(new_list), std::ptr::null())
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn imre_assert_fail() {
-    Error::new(Kind::AssertionError, "").raise();
 }
 
 #[unsafe(no_mangle)]

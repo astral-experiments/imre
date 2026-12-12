@@ -630,12 +630,6 @@ pub unsafe extern "C" fn imre_hash_type(hash: *const Object) -> *const Str {
     finish(class, ptr::null())
 }
 
-/// The address is stable while an alias retains the rooted native hash.
-#[unsafe(no_mangle)]
-pub extern "C" fn imre_hash_identity(hash: *const Object) -> usize {
-    super::imre_pointer_identity(hash.cast())
-}
-
 /// # Safety
 /// The compiler roots the hash until its provider name has been copied.
 #[unsafe(no_mangle)]

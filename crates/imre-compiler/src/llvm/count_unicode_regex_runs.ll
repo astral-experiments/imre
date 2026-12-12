@@ -30,7 +30,7 @@ lookup:
   br label %consume
 decode:
   store ptr %position, ptr %cursor
-  %tagged = call i64 @imre_utf8_next_non_ascii(ptr %cursor, ptr %end)
+  %tagged = call i64 @next_utf8_value(ptr %cursor, ptr %end, i1 false, i1 false)
   %value = lshr i64 %tagged, 1
   %scalar = trunc i64 %value to i32
   %after_scalar = load ptr, ptr %cursor

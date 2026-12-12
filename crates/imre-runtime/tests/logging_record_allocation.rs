@@ -5,7 +5,7 @@ use std::cell::Cell;
 use std::ffi::c_void;
 use std::ptr;
 
-use imre_runtime::{Str, imre_str_literal, imre_str_release};
+use imre_runtime::{Str, imre_str_release, imre_str_static_literal};
 
 thread_local! {
     static REFUSE: Cell<bool> = const { Cell::new(false) };
@@ -83,7 +83,7 @@ fn retained_default_and_refused_field_owner() {
     // SAFETY: each call borrows rooted inputs and each successful transfer is released once.
     unsafe {
         imre_record_error_init();
-        let word = imre_str_literal(b"held".as_ptr(), 4);
+        let word = imre_str_static_literal(b"held".as_ptr(), 4);
         let record = imre_logrecord_new(
             0,
             0,
@@ -104,7 +104,7 @@ fn retained_default_and_refused_field_owner() {
             0,
             0,
         );
-        let other = imre_str_literal(b"fallback".as_ptr(), 8);
+        let other = imre_str_static_literal(b"fallback".as_ptr(), 8);
         let default = imre_box_value(3, other as usize);
         imre_str_release(other);
         imre_str_release(word);

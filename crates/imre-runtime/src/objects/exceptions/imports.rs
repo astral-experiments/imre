@@ -106,13 +106,6 @@ impl Positional {
     }
 }
 
-/// # Safety
-/// `tuple` is a live, compiler-described immutable tuple.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn imre_exception_tuple_view(tuple: *const usize) -> *const Object {
-    view(WordKind::new(6), tuple as usize)
-}
-
 fn view(kind: WordKind, word: usize) -> *const Object {
     // SAFETY: every caller keeps this borrowed field rooted for the projection.
     let (kind, word) = unsafe { concrete(kind, word) };

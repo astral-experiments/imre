@@ -25,8 +25,8 @@ pub(crate) use encoding_names::{FILESYSTEM_ERRORS, filesystem_codec};
 #[unsafe(no_mangle)]
 pub extern "C" fn imre_native_config_init(ignore_environment: u32, context_warnings: i32) {
     crate::python_hash::initialize(ignore_environment != 0);
-    crate::integer_text::imre_integer_digits_init(ignore_environment);
-    self::context_warnings::imre_context_warnings_init(context_warnings);
+    crate::integer_text::init(ignore_environment);
+    self::context_warnings::init(context_warnings);
 }
 
 pub(super) fn initialize_encoding(isolated: bool, utf8: Option<bool>) {

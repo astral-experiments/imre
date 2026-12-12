@@ -23,6 +23,14 @@ linking, the build cache, extension wheels, and application examples. It shows
 how to rebuild the runtime and run the same suites with AddressSanitizer or
 ThinLTO.
 
+Add every private runtime declaration in `llvm::write_declarations`, even for
+optional optimizations. [The ABI check](runtime_abi.py) compares this inventory
+with rustc's LLVM definitions in both directions on x86-64 Linux. It checks
+scalar signatures and global storage. CI also checks that both release
+archives export these symbols. Pointee layouts, ownership, call sites,
+target-specific extension attributes and the separate `Python.h` interface
+require independent tests.
+
 For a new operation, add a differential fixture to the relevant suite. If it
 has no native implementation, test the refusal and its diagnostic. For
 compiler-wide admission and incremental behavior, see the

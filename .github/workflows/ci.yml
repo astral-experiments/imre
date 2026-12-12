@@ -118,7 +118,9 @@ jobs:
         env:
           CLANG: clang-18
         run: |
-          cargo build -p imre-runtime --locked
+          # Also capture signatures before inlining, alias folding or stripping.
+          cargo rustc -p imre-runtime --lib --locked -- -Ccodegen-units=1 -Cdebuginfo=0 \
+            --emit=llvm-ir="$RUNNER_TEMP/runtime.ll"
           cargo test --workspace --lib --locked slice_sum_validation::bounded_slice_sums -- --exact --ignored --nocapture
       - name: Free disk space for native test binaries
         run: cargo clean --profile dev
@@ -142,24 +144,14 @@ jobs:
           name: native-kernels
           path: ${{ runner.temp }}/kernels.json
           if-no-files-found: error
-      - name: Check native ABI exports in both runtime archives
+      - name: Check native ABI signatures and exports in both runtime archives
         run: |
           export LC_ALL=C
-          # Request optional formatting helpers along with the common runtime declarations.
-          cat > "$RUNNER_TEMP/probe.py" <<'PYTHON'
-          import sys
-          print(f"{len(sys.argv):05d}")
-          print("%s %d" % (sys.argv[0], len(sys.argv)))
-          PYTHON
+          echo 'print(1)' > "$RUNNER_TEMP/probe.py"
           target/release/imre build "$RUNNER_TEMP/probe.py" -o "$RUNNER_TEMP/probe" \
             --clang clang-18 --emit-llvm "$RUNNER_TEMP/probe.ll"
-          # Include the LLVM templates emitted only for optimized loops.
-          sed -nE '
-            s/^declare [^@]*@(imre_[[:alnum:]_]+)\(.*/\1/p
-            s/^@(imre_[[:alnum:]_]+) = external .*/\1/p
-          ' "$RUNNER_TEMP/probe.ll" crates/imre-compiler/src/llvm/*.ll | sort -u > "$RUNNER_TEMP/required"
-          grep -qx imre_typed_start "$RUNNER_TEMP/required"
-          grep -qx imre_os_seek_cur "$RUNNER_TEMP/required"
+          python3 tests/runtime_abi.py "$RUNNER_TEMP/probe.ll" "$RUNNER_TEMP/runtime.ll" \
+            > "$RUNNER_TEMP/required"
           for archive in target/release/libimre_runtime{,_jemalloc}.a; do
             nm -g "$archive" > "$RUNNER_TEMP/symbols"
             awk '$3 ~ /^imre_/ {print $3}' "$RUNNER_TEMP/symbols" | sort -u > "$RUNNER_TEMP/exports"

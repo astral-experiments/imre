@@ -1051,8 +1051,7 @@ impl BytesIterator {
 
 /// # Safety
 /// Root exact bytes; release the returned cursor on every loop exit.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn imre_bytes_iter(value: *const Bytes) -> *const Object {
+pub(super) unsafe fn iter(value: *const Bytes) -> *const Object {
     // SAFETY: the rooted source acquires an independent owner for the cursor.
     let owner = unsafe { crate::acquire_bytes(value as usize) };
     crate::ObjectOwner::into_raw(crate::ObjectOwner::new(Object(StorageCell::new(

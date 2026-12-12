@@ -174,16 +174,6 @@ pub extern "C" fn imre_float_fmod(dividend: f64, divisor: f64) -> f64 {
     finish(fmod(dividend, divisor), 0.0)
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn imre_float_degrees(value: f64) -> f64 {
-    value.to_degrees()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn imre_float_radians(value: f64) -> f64 {
-    value.to_radians()
-}
-
 /// Convert a unary math overflow to Python's error while retaining infinities at infinity.
 pub(crate) fn check_math_range(input: f64, result: f64) -> Result<f64> {
     if input.is_finite() && result.is_infinite() {

@@ -436,8 +436,7 @@ impl<'a> RecordBatch<'a> {
 /// live until all records using them are released; generated descriptors are
 /// static. Generated code must initialize fields before
 /// reading them, preserve each declared representation, and prevent heap cycles.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn imre_record_new(descriptor: *const RecordDescriptor) -> *mut usize {
+pub(crate) unsafe fn imre_record_new(descriptor: *const RecordDescriptor) -> *mut usize {
     // SAFETY: the caller supplies a live descriptor and its immutable field kinds.
     let record = unsafe { allocate_record(descriptor) };
     if record.is_null() {
@@ -519,28 +518,12 @@ pub unsafe extern "C" fn imre_tuple_batch_try_new(
     }
 }
 
-/// Returns an owned reference to a module's unique class constructor.
-///
-/// # Safety
-/// The executing module exclusively owns the zero-initialized slot. The layout
-/// describes an unbound callable (adapter, null context); all three addresses
-/// remain live until the entry releases its globals.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn imre_record_class_factory(
-    slot: *mut *mut usize,
-    layout: *const RecordDescriptor,
-    adapter: *const (),
-) -> *mut usize {
-    // SAFETY: the legacy unbound callable has a null context.
-    unsafe { imre_record_class_value(slot, layout, adapter, std::ptr::null()) }
-}
-
 /// Returns the module's canonical checked class, retaining its fixed class value
 /// alongside the constructor entry on first materialization.
 ///
 /// # Safety
 /// The slot is initially null and exclusive to the module. The static layout
-/// describes the adapter and a managed class-name word. A non-null name is
+/// describes the adapter and a managed class-name word. The name is
 /// borrowed from the module's literal pool for the duration of this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn imre_record_class_value(

@@ -145,10 +145,6 @@ impl<'units> Output<'units> {
         let returns = function.returns.llvm();
         if let Some(layout) = stack_layout {
             let body_name = format!("{name}.frame");
-            self.local_helper(
-                "imre_on_call_stack",
-                "declare void @imre_on_call_stack(ptr, ptr)\n",
-            );
             self.define_function(owner, &name, returns, &params, attrs, |out| {
                 writeln!(out, "entry:\n  %frame = alloca {layout}").unwrap();
                 for (i, &slot) in function.params.iter().enumerate() {
