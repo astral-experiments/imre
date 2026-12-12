@@ -1,4 +1,4 @@
-//! Expose dictionary updates through private integer temporaries before loop cloning.
+//! Expose masked arithmetic and dictionary updates through private integer locals.
 
 use crate::ir::{self, Binary, Builtin, Expr, ExprKind, ItemOrder, Module, Statement, Type};
 
@@ -9,7 +9,7 @@ fn inert_int(expr: &Expr) -> bool {
 
 /// Shared by scalar and batched dictionary updates. Bare locals are definitely
 /// bound. An inert delta can precede an addition without changing the lookup.
-pub(crate) fn operands<'a>(
+pub(crate) fn dictionary_operands<'a>(
     table: &Expr,
     key: &Expr,
     value: &'a Expr,
@@ -41,7 +41,7 @@ pub(crate) fn specialize(module: &mut Module) {
         return;
     }
     for f in module.functions.iter_mut().chain([&mut module.entry]) {
-        if f.locals.iter().any(|ty| matches!(ty, Type::Dict(_))) {
+        if f.locals.contains(&Type::Int) {
             let private = f.single_use_locals();
             forward(&mut f.body, &private);
         }
@@ -56,43 +56,96 @@ fn forward(body: &mut Vec<Statement>, private: &[bool]) {
             }
         });
     }
-    // Walk backwards from a store to absorb chains of copies in linear time.
-    // The first evaluated expression is always the RHS of an assignment.
+    // Walk backwards from an update to absorb adjacent private definitions.
     body.reverse();
     body.dedup_by(|prev, next| {
         let Statement::Assign(slot, value) = prev else {
             return false;
         };
-        let Statement::SetItem(ItemOrder::Assignment, table, _, rhs) = next else {
+        if !private[*slot] || value.ty != Type::Int {
             return false;
+        }
+        let rhs = match next {
+            Statement::SetItem(ItemOrder::Assignment, table, _, rhs)
+                if matches!(table.ty, Type::Dict(_)) =>
+            {
+                rhs
+            }
+            Statement::Assign(_, rhs)
+                if matches!(
+                    rhs.kind,
+                    ExprKind::Binary(Binary::BitAnd | Binary::Modulo, ..)
+                ) =>
+            {
+                rhs
+            }
+            _ => return false,
         };
-        if !private[*slot] || value.ty != Type::Int || !matches!(table.ty, Type::Dict(_)) {
-            return false;
-        }
-        let reads =
-            |e: &Expr| e.ty == Type::Int && matches!(e.kind, ExprKind::Local(i) if i == *slot);
-        if reads(rhs) {
-            std::mem::swap(value, rhs);
-            return true;
-        }
-        if let ExprKind::Binary(op @ (Binary::Add | Binary::Subtract), a, b) = &mut rhs.kind {
-            if *op == Binary::Add && inert_int(a) && reads(b) {
-                // The producer ran first in the original program.
-                std::mem::swap(a, b);
-            }
-            if reads(a) && inert_int(b) {
-                std::mem::swap(value, a);
-                return true;
-            }
-        }
-        false
+        forward_first(rhs, *slot, value)
     });
     body.reverse();
+}
+
+/// Keep the producer first. Only cross eager integer operations, commuting
+/// operands when necessary. Limit nesting even on long chains of assignments.
+fn forward_first(mut rhs: &mut Expr, slot: usize, value: &mut Expr) -> bool {
+    for _ in 0..16 {
+        if rhs.ty != Type::Int {
+            break;
+        }
+        if matches!(rhs.kind, ExprKind::Local(i) if i == slot) {
+            std::mem::swap(rhs, value);
+            return true;
+        }
+        let ExprKind::Binary(op, left, right) = &mut rhs.kind else {
+            break;
+        };
+        match op {
+            Binary::Add | Binary::Multiply | Binary::BitAnd | Binary::BitOr | Binary::BitXor => {
+                if inert_int(left) && matches!(right.kind, ExprKind::Local(i) if i == slot) {
+                    std::mem::swap(left, right);
+                    std::mem::swap(left.as_mut(), value);
+                    return true;
+                }
+            }
+            Binary::Subtract | Binary::LeftShift | Binary::Modulo => {}
+            _ => break,
+        }
+        if !inert_int(right) {
+            break;
+        }
+        rhs = left;
+    }
+    false
 }
 
 #[cfg(test)]
 mod tests {
     use crate::{CompileOptions, compile};
+
+    #[test]
+    fn intermediate_products_batch_only_when_unobservable() {
+        let src = r#"
+def mix(x: int, n: int) -> int:
+    for i in range(n):
+        factor = x * 4 + 1
+        product = x * factor + i
+        x = (product ^ 7) & 281474976710655
+    return x
+"#;
+        let batches = |source: &str| {
+            compile(source, &CompileOptions::default())
+                .unwrap()
+                .contains("%masked_state")
+        };
+        assert!(batches(src));
+        assert!(!batches(&src.replace(
+            "    return x",
+            "        print(product)\n    return x"
+        )));
+        assert!(!batches(&src.replace("product ^ 7", "product >> 7")));
+        assert!(!batches(&src.replace("x * factor", "x - factor")));
+    }
 
     #[test]
     fn forward_only_private_integer_values() {

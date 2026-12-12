@@ -9751,7 +9751,9 @@ impl Emitter<'_, '_> {
     /// bound (guarded reads have a different IR shape). Neither operand can
     /// raise or change the lookup, so the later target reads are redundant.
     fn accumulate_default_item(&mut self, table: &Expr, key: &Expr, value: &Expr) -> bool {
-        let Some((op, default, delta)) = crate::dict_updates::operands(table, key, value) else {
+        let Some((op, default, delta)) =
+            crate::integer_updates::dictionary_operands(table, key, value)
+        else {
             return false;
         };
         let Some(operation) = self.int_item_operation(table.ty, key.ty, op) else {

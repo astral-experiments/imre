@@ -84,7 +84,8 @@ impl<'a> Histogram<'a> {
         let (table, at, default, delta) = match update {
             Statement::AugmentItem(dict, at, Binary::Add, delta) => (dict, at, None, delta),
             Statement::SetItem(ItemOrder::Assignment, dict, at, value) => {
-                let (Binary::Add, default, delta) = crate::dict_updates::operands(dict, at, value)?
+                let (Binary::Add, default, delta) =
+                    crate::integer_updates::dictionary_operands(dict, at, value)?
                 else {
                     return None;
                 };
