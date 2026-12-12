@@ -494,27 +494,28 @@ impl Checker<'_> {
         convert: bool,
         operation: Binary,
     ) -> Result<Expr, String> {
-        let accept_bool = matches!(operation, Binary::Multiply)
-            || matches!(call.arguments.args[0], ast::Expr::Generator(_));
-        let mut body = Vec::new();
-        let mut clear = vec![result];
-        let fixed_tuple = matches!(
-            &input,
+        let tuple = match &input {
             Iteration::Container {
                 iterable,
                 items: false,
-            } if matches!(iterable.ty, Type::Tuple(_))
-        );
+            } if matches!(iterable.ty, Type::Tuple(_)) => Some(iterable.ty),
+            _ => None,
+        };
+        let accept_bool = matches!(operation, Binary::Multiply)
+            || matches!(call.arguments.args[0], ast::Expr::Generator(_))
+            || tuple.and_then(|ty| self.types.homogeneous_tuple_element(ty)) == Some(Type::Bool);
+        let mut body = Vec::new();
+        let mut clear = vec![result];
         // Fixed-tuple expansion already captures its source before running
         // `start`. A second aggregate capture would hide its projection-only
         // use from tuple scalar replacement, forcing a temporary allocation.
-        let input = if fixed_tuple {
+        let input = if tuple.is_some() {
             input
         } else {
             self.capture_consumer_input(input, &mut body, &mut clear)
         };
         let initialize = Statement::Assign(result, start);
-        let after = if convert || fixed_tuple {
+        let after = if convert || tuple.is_some() {
             vec![initialize]
         } else {
             body.push(initialize);
@@ -522,7 +523,7 @@ impl Checker<'_> {
         };
         body.extend(
             self.expand_items_after(input, call, after, |checker, value| {
-                let as_int = convert || ((accept_bool || fixed_tuple) && value.ty == Type::Bool);
+                let as_int = convert || (accept_bool && value.ty == Type::Bool);
                 let value = checker.consumer_value(value, as_int, call)?;
                 checker.expect(Type::Int, value.ty, call)?;
                 Ok(vec![Statement::Assign(

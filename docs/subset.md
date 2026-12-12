@@ -101,7 +101,7 @@ A local function annotated with `-> tuple` must return one inferred fixed tuple 
 
 `functools.reduce(function, iterable[, initial])` folds a native iterable from left to right. The optional seed can also be passed as `initial=`. Without it, the first item becomes the accumulator and an empty input raises `TypeError`. The binary callback can be an exact function, bound method, or noncapturing lambda. Its return value must fit the accumulator's layout on every step.
 
-`sum(source[, start])`, including `start=`, consumes exact integers and defaults to zero. Its source can be any supported concrete iterable whose yielded values are integers, including fixed tuples such as `divmod(...)`. An immediate generator may also yield exact booleans. For example, `sum(file.passes for file in files)` counts the true values. The generator acquires its outer iterator before `start` runs, then evaluates each projection once. The start and the result are exact, arbitrary-precision integers, including for an empty generator.
+`sum(source[, start])`, including `start=`, consumes exact integers and defaults to zero. Its source can be any supported concrete iterable whose yielded values are integers, including fixed tuples such as `divmod(...)`. A fixed tuple or immediate generator may also contain only booleans. Mixing integers and booleans in a fixed tuple requires explicit conversion. For example, `sum(file.passes for file in files)` counts the true values. The generator acquires its outer iterator before `start` runs, then evaluates each projection once. The start and the result are exact, arbitrary-precision integers, including for an empty generator.
 
 `math.prod(source, *, start=1)` consumes an integer iterable in order and multiplies using arbitrary-precision integers. An empty iterable returns the integer start unchanged. A zero factor does not stop iteration or mask an exception from a later element.
 
@@ -659,6 +659,10 @@ The I/O surface is intentionally small. `input()` reads a UTF-8 line and removes
 `typing.cast("T", value)` returns the original value; the quoted type adds no runtime check or conversion.
 
 ## Function arguments and defaults
+
+A function parameter can shadow an imported intrinsic module. Reads and
+attribute lookups inside the function use the parameter's type. For example,
+with a parameter named `sys` of type `int`, `sys.argv` is a compile error.
 
 An ordinary wrapper can forward `**options` once to a statically known function
 that it calls by name. Supply all of that function's positional arguments;
