@@ -140,7 +140,7 @@ fn main() {
         "frequency" => frequency(size, rounds),
         "frequency_unique" => frequency_unique(size, rounds),
         "frequency_fresh" | "frequency_fresh_split" => frequency_fresh(size),
-        "populate" => populate(size),
+        "populate" | "populate_temp" | "populate_helper" | "populate_while" => populate(size),
         "populate_comp" => populate_comp(size),
         "window" => window(size, rounds),
         "churn" => churn(size, rounds),

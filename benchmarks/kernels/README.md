@@ -28,8 +28,14 @@ attributing a difference to a code change.
 
 We want every workload to run at least as fast as CPython. For arithmetic
 and Unicode scans, the goals are at least 10× CPython's speed and at most
-twice Rust's time. For applications, the target is at most 1.5× Rust's
-time. The report flags missed goals for each timing interval separately.
+twice Rust's time. The target for each million-entry dictionary build is
+at least 2× CPython's speed. For applications, the target is at most
+1.5× Rust's time. The report flags misses for each timing interval separately.
+
+The report also compares equivalent spellings of the same operation. At
+each input size, the slowest Imre **execution** median should be less
+than 15% above the fastest. This comparison excludes startup and uses
+all spellings in a group, even if a spelling is slower on CPython.
 
 CI tries the three most recent successful pushes to main, newest first.
 Each row needs the same CPU model, platform, reference tool versions, timing
@@ -67,8 +73,9 @@ correctness. No timings are pass/fail thresholds.
 The runner pins itself and its children to the first permitted CPU, or one
 chosen with `--cpu`. For each case it warms up all three programs once, then
 measures all six execution orders. Each program runs twice in each position.
-Use `--samples 12` for two cycles. Checksums must match CPython on every run
-and agree across equivalent kernels at each input size.
+Use `--samples 12` for two cycles. The runner interleaves equivalent
+spellings, reversing their order on alternate samples. Checksums must match
+CPython on every run and agree within each group.
 JSON includes raw times in nanoseconds, medians, order, tool versions,
 CPU, revision, dirty status, and source and build hashes. Check the sample
 spread before interpreting small differences.
@@ -80,7 +87,7 @@ spread before interpreting small differences.
 | `frequency` | Count 4,096 short strings over 512 passes. Equal words appear in separate allocations. |
 | `frequency_unique` | Construct a list of distinct strings beginning with `東京/`. Count 32,768 keys over 64 passes or 262,144 keys in one pass. Each pass adds an amount from 1 to 7. |
 | `frequency_fresh`, `frequency_fresh_split` | Construct a fresh string on each of 262,144 updates over 4,093 distinct keys. Compare a single statement with a separate lookup and store. Both use Rust's entry API with owned strings. |
-| `populate`, `populate_comp` | Insert 262,144 distinct integer keys using a loop or a comprehension, then sum their values. Rust uses an insertion loop or collects from a range. |
+| `populate`, `populate_comp`, `populate_temp`, `populate_helper`, `populate_while` | Build a dictionary mapping each integer to itself, then sum the values. At 262,144 keys, compare a loop and a comprehension. At 1,048,576 keys, also try a temporary key, a helper returning the key and a `while` loop. The checksum must equal `n * (n - 1) // 2`. Rust collects from a range for the comprehension and uses an insertion loop for the other variants. |
 | `churn` | Populate 4 or 32,768 integer keys, delete down to four, then replace the oldest survivor 65,536 times. A longer run starts with four keys and replaces one 1,048,576 times. |
 | `window` | Keep 8,192 live keys while removing and inserting 262,144 times. XOR and an offset permute each block of 128 keys and exercise negative and positive keys. |
 | `indexed`, `indexed_len`, `iterated` | Sum code points over 64 scans of 65,536 characters or one scan of 4,194,304 characters spanning one to four UTF-8 bytes. Python uses `range(size)`, `range(len(text))` or direct iteration. Rust builds a `Vec<char>` once for both indexed cases and uses `.chars()` for iteration. |

@@ -56,6 +56,8 @@ def missed(case, speedup, rust_time):
         minimum, maximum = 1, 1.5
     elif case["kernel"].startswith(("masked", "indexed", "iterated", "count_")):
         minimum, maximum = 10, 2
+    elif case.get("equivalent") == "populate" and case["size"] >= 1_000_000:
+        minimum, maximum = 2, float("inf")
     else:
         minimum, maximum = 1, float("inf")
     names = []
@@ -88,6 +90,32 @@ def table(current, previous, label):
         )
 
 
+def variation(cases):
+    groups = {}
+    for case in cases:
+        if "equivalent" in case:
+            key = (case["equivalent"], case["size"], case["rounds"])
+            times = groups.setdefault(key, {})
+            times[case["kernel"]] = case["execution"]["median_ns"]["imre"]
+    if not groups:
+        return
+    print("\n### Equivalent spellings\n")
+    print(
+        "The slowest Imre execution median should be less than 15% above the fastest.\n"
+    )
+    print("| Group (size, rounds) | Fastest | Slowest | Difference | Goal missed |")
+    print("|---|---|---|---:|---|")
+    for (group, size, rounds), times in groups.items():
+        fastest = min(times, key=times.get)
+        slowest = max(times, key=times.get)
+        spread = times[slowest] / times[fastest] - 1
+        flag = "Variation" if 100 * times[slowest] >= 115 * times[fastest] else ""
+        print(
+            f"| `{group}` ({size}, {rounds}) | `{fastest}` | `{slowest}` "
+            f"| {spread:.1%} | {flag} |"
+        )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("current", type=Path)
@@ -109,11 +137,13 @@ def main():
     print(
         "Every workload should be at least as fast as CPython. For arithmetic and Unicode scans, "
         "the targets are ≥10× CPython speed and ≤2× Rust time. Applications target ≤1.5× Rust time. "
+        "Million-entry dictionary builds target ≥2× CPython speed. "
         "Positive changes mean Imre took longer than on main. A dash means no comparable main run. "
         "Differences may reflect host noise.\n"
     )
     print("### Kernel execution including input construction\n")
     table(current, previous, "execution")
+    variation(current["cases"])
     print("\n### Whole process including startup, input and output\n")
     table(current, previous, "wall")
 

@@ -66,6 +66,34 @@ def populate_comp(size: int) -> int:
     return sum(items.values())
 
 
+def populate_temp(size: int) -> int:
+    items: dict[int, int] = {}
+    for i in range(size):
+        key = i
+        items[key] = i
+    return sum(items.values())
+
+
+def key_for(i: int) -> int:
+    return i
+
+
+def populate_helper(size: int) -> int:
+    items: dict[int, int] = {}
+    for i in range(size):
+        items[key_for(i)] = i
+    return sum(items.values())
+
+
+def populate_while(size: int) -> int:
+    items: dict[int, int] = {}
+    i = 0
+    while i < size:
+        items[i] = i
+        i += 1
+    return sum(items.values())
+
+
 def window(size: int, rounds: int) -> int:
     items = {(i ^ 85) - 32768: i for i in range(size)}
     for i in range(rounds):
@@ -170,6 +198,12 @@ elif name == "populate":
     result = populate(size)
 elif name == "populate_comp":
     result = populate_comp(size)
+elif name == "populate_temp":
+    result = populate_temp(size)
+elif name == "populate_helper":
+    result = populate_helper(size)
+elif name == "populate_while":
+    result = populate_while(size)
 elif name == "window":
     result = window(size, rounds)
 elif name == "churn":
