@@ -77,6 +77,9 @@ def invoke(job, command, work):
     env = {"PATH": os.defpath, "HOME": str(work), "LC_ALL": "C.UTF-8"}
     for name in job.outputs:
         (work / name).unlink(missing_ok=True)
+    if job.in_place:
+        path, data = job.in_place
+        path.write_bytes(data)
     with (
         (job.stdin or Path(os.devnull)).open("rb") as inp,
         (work / "stdout").open("wb") as out,
@@ -185,7 +188,7 @@ def report(result):
     accepted = sum(r["default"] is None or r["reachable"] is None for r in rows)
     print(
         f"\n{accepted} of {len(rows)} previously blocked scripts pass at least one check. "
-        "None were executed.\n"
+        "The survey checks without execution. Full runs also time promoted scripts.\n"
     )
     print("### First blockers on the Milestone 7 baseline\n")
     print(", ".join(f"{key} ({n})" for key, n in counts.most_common()))
@@ -209,6 +212,12 @@ def report(result):
 
 def main():
     specs = tomllib.loads((HERE / "workloads.toml").read_text())["script"]
+    scripts = tomllib.loads((HERE / "survey.toml").read_text())["script"]
+    promoted = {row["workload"]: row for row in scripts if "workload" in row}
+    for spec in specs:
+        if "source" not in spec:
+            pin = promoted[spec["name"]]
+            spec.update(source=pin["source"], sha256=pin["sha256"])
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--compiler", default="target/release/imre")
     p.add_argument(
@@ -258,7 +267,7 @@ def main():
     )
     if not args.workload:
         with tempfile.TemporaryDirectory() as tmp:
-            result["survey"] = survey.run(args.compiler, Path(tmp), cache.raw)
+            result["survey"] = survey.run(scripts, args.compiler, Path(tmp), cache.raw)
     if not args.survey_only:
         args.clang = executable(args.clang)
         result["clang"] = subprocess.check_output(

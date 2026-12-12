@@ -5,7 +5,6 @@ import re
 import shutil
 import subprocess
 import tempfile
-import tomllib
 from pathlib import Path
 
 
@@ -30,9 +29,7 @@ def _check(compiler, path, *options):
     return f"{error[1]} {message}"
 
 
-def run(compiler, work: Path, raw):
-    catalog = Path(__file__).with_suffix(".toml")
-    scripts = tomllib.loads(catalog.read_text(encoding="utf-8"))["script"]
+def run(scripts, compiler, work: Path, raw):
     for row in scripts:
         source = row["source"]
         with tempfile.TemporaryDirectory(dir=work) as directory:
@@ -40,4 +37,8 @@ def run(compiler, work: Path, raw):
             shutil.copyfile(raw(source, row["sha256"]), path)
             row["default"] = _check(compiler, path)
             row["reachable"] = _check(compiler, path, "--reachable-only")
+            if "workload" in row and (error := row["default"] or row["reachable"]):
+                raise RuntimeError(
+                    f"Previously promoted {source} failed a check at {error}"
+                )
     return scripts
