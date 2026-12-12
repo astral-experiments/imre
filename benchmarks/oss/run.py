@@ -1,0 +1,261 @@
+"""Check and benchmark pinned, unchanged Python programs on Linux."""
+
+import argparse
+import html
+import json
+import math
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+from collections import Counter
+from pathlib import Path
+from statistics import median
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import survey
+import workloads
+from benchmark import executable, pin_cpu, sha256
+
+HERE = Path(__file__).resolve().parent
+
+
+class Cache:
+    def __init__(self, path, offline):
+        self.path = path
+        self.offline = offline
+        path.mkdir(exist_ok=True, parents=True)
+
+    def fetch(self, url, digest):
+        if not re.fullmatch("[0-9a-f]{64}", digest):
+            raise ValueError(f"Invalid SHA-256 for {url}")
+        dst = self.path / digest
+        if not dst.exists():
+            if self.offline:
+                raise FileNotFoundError(f"Missing cached file {digest} for {url}")
+            with tempfile.TemporaryDirectory(dir=self.path) as tmp:
+                path = Path(tmp) / "download"
+                subprocess.run(
+                    [
+                        "curl",
+                        "-qfsSL",
+                        "--proto",
+                        "=https",
+                        "--retry",
+                        "3",
+                        "--max-time",
+                        "90",
+                        "-o",
+                        path,
+                        url,
+                    ],
+                    check=True,
+                )
+                if sha256(path) != digest:
+                    raise ValueError(f"Download checksum mismatch for {url}")
+                path.replace(dst)
+        elif sha256(dst) != digest:
+            raise ValueError(f"Corrupt cache entry {dst} for {url}")
+        return dst
+
+    def raw(self, source, digest):
+        if (
+            not re.fullmatch(r"[\w.-]+/[\w.-]+/[0-9a-f]{40}/[\w./+-]+", source)
+            or ".." in Path(source).parts
+        ):
+            raise ValueError(f"Invalid GitHub pin {source}")
+        return self.fetch(f"https://raw.githubusercontent.com/{source}", digest)
+
+
+def invoke(job, command, work):
+    env = {"PATH": os.defpath, "HOME": str(work), "LC_ALL": "C.UTF-8"}
+    for name in job.outputs:
+        (work / name).unlink(missing_ok=True)
+    with (
+        (job.stdin or Path(os.devnull)).open("rb") as inp,
+        (work / "stdout").open("wb") as out,
+    ):
+        start = time.perf_counter_ns()
+        for args in job.calls:
+            proc = subprocess.run(
+                [*command, *args],
+                cwd=work,
+                env=env,
+                stdin=inp,
+                stdout=out,
+                stderr=subprocess.PIPE,
+                timeout=60,
+            )
+            if proc.returncode or proc.stderr:
+                raise RuntimeError(
+                    f"{proc.args} exited {proc.returncode}: {proc.stderr!r}"
+                )
+        elapsed = time.perf_counter_ns() - start
+    for name, expected in job.outputs.items():
+        actual = sha256(work / name)
+        if actual != expected:
+            raise ValueError(
+                f"{job.name} ({command[0]}) {name}: {actual} != {expected}"
+            )
+    return elapsed
+
+
+def measure(args, spec, work, cache):
+    source = work / Path(spec["source"]).name
+    shutil.copyfile(cache.raw(spec["source"], spec["sha256"]), source)
+    binary = work / "native"
+    start = time.perf_counter_ns()
+    subprocess.run(
+        [
+            args.compiler,
+            "build",
+            "--no-cache",
+            "--opt-level",
+            "3",
+            "--runtime",
+            args.runtime,
+            "--clang",
+            args.clang,
+            source,
+            "-o",
+            binary,
+        ],
+        check=True,
+        stdout=subprocess.PIPE,
+        timeout=120,
+    )
+    compile_ns = time.perf_counter_ns() - start
+    commands = {"cpython": [sys.executable, "-I", source], "imre": [binary]}
+    for job in workloads.prepare(spec, work, cache):
+        wall = {key: [] for key in commands}
+        for sample in range(-1, args.samples):
+            for key in commands if sample % 2 else reversed(commands):
+                ns = invoke(job, commands[key], work)
+                if sample >= 0:
+                    wall[key].append(ns)
+        yield dict(
+            name=job.name,
+            source=spec["source"],
+            sha256=spec["sha256"],
+            calls=len(job.calls),
+            outputs=job.outputs,
+            compile_ns=compile_ns,
+            wall_ns=wall,
+        )
+
+
+def link(source, label):
+    owner, project, ref, path = source.split("/", 3)
+    return f"[{label}](https://github.com/{owner}/{project}/blob/{ref}/{path})"
+
+
+def report(result):
+    print("## Upstream Python scripts\n")
+    if result["jobs"]:
+        print(
+            "Fresh-process wall medians. Payback is in complete jobs, including one uncached build.\n"
+        )
+        print("| Job | Calls | CPython ms | Imre ms | Speedup | Compile ms | Payback |")
+        print("|---|---:|---:|---:|---:|---:|---:|")
+        for job in result["jobs"]:
+            cp = median(job["wall_ns"]["cpython"])
+            native = median(job["wall_ns"]["imre"])
+            cost = job["compile_ns"]
+            payback = math.ceil(cost / (cp - native)) if cp > native else "—"
+            speed = f"{cp / native:.2f}×"
+            if native > cp:
+                speed = f"**{speed} slower than CPython**"
+            print(
+                f"| {link(job['source'], job['name'])} | {job['calls']} | "
+                f"{cp / 1e6:.2f} | {native / 1e6:.2f} | {speed} | {cost / 1e6:.0f} | {payback} |"
+            )
+    rows = result["survey"]
+    counts = Counter(r["blocker"] for r in rows)
+    accepted = sum(r["default"] is None or r["reachable"] is None for r in rows)
+    print(
+        f"\n{accepted} of {len(rows)} previously blocked scripts pass at least one check. "
+        "None were executed.\n"
+    )
+    print("### First blockers on the Milestone 7 baseline\n")
+    print(", ".join(f"{key} ({n})" for key, n in counts.most_common()))
+    print("\n| Script | Default check today | Reachable only |")
+    print("|---|---|---|")
+    for row in rows:
+        source = row["source"]
+        title = f"{source.split('/')[1]}/{Path(source).name}"
+        first, second = (
+            html.escape(row[k]).replace("|", "&#124;") if row[k] else "**Passed**"
+            for k in ("default", "reachable")
+        )
+        print(
+            f"| {link(source, title)} | {first} | {second if second != first else 'Same'} |"
+        )
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--compiler", default="target/release/imre")
+    p.add_argument(
+        "--runtime", type=Path, default=Path("target/release/libimre_runtime.a")
+    )
+    p.add_argument("--clang", default="clang-18")
+    p.add_argument("--cpu", type=int)
+    p.add_argument("--samples", type=int, default=6)
+    p.add_argument(
+        "--survey-only",
+        action="store_true",
+        help="Only check previously blocked scripts",
+    )
+    p.add_argument("--cache", type=Path, default=HERE.parent / "local/oss")
+    p.add_argument(
+        "--offline", action="store_true", help="Require all pinned assets in the cache"
+    )
+    p.add_argument(
+        "--output", type=Path, required=True, help="New file for raw JSON measurements"
+    )
+    args = p.parse_args()
+    if args.output.exists() or args.samples < 2 or args.samples % 2:
+        p.error("use a new output path and a positive even sample count")
+    if sys.implementation.name != "cpython":
+        p.error("use the reference CPython interpreter")
+    os.environ.pop("IMREFLAGS", None)
+    os.environ.pop("IMRE_ENCODED_FLAGS", None)
+    args.compiler = executable(args.compiler)
+    cache = Cache(args.cache, args.offline)
+    result = dict(
+        revision=subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=HERE, text=True
+        ).strip(),
+        cpu=pin_cpu(args.cpu),
+        platform=platform.platform(),
+        python=sys.version,
+        compiler_sha256=sha256(Path(args.compiler)),
+        jobs=[],
+        harness_sha256={
+            f.name: sha256(f) for f in HERE.iterdir() if f.suffix in (".toml", ".py")
+        },
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        result["survey"] = survey.run(args.compiler, Path(tmp), cache.raw)
+    if not args.survey_only:
+        args.clang = executable(args.clang)
+        result["clang"] = subprocess.check_output(
+            [args.clang, "--version"], text=True
+        ).splitlines()[0]
+        result["runtime_sha256"] = sha256(args.runtime)
+        for spec in tomllib.loads((HERE / "workloads.toml").read_text())["script"]:
+            with tempfile.TemporaryDirectory() as tmp:
+                result["jobs"].extend(measure(args, spec, Path(tmp), cache))
+    with args.output.open("x") as out:
+        json.dump(result, out, indent=2)
+    report(result)
+
+
+if __name__ == "__main__":
+    main()

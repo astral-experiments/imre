@@ -1,0 +1,55 @@
+[[script]]
+name = "harfbuzz"
+source = "harfbuzz/harfbuzz/455633725467978788ac9742984d4fa23675aa44/src/gen-gpu-shader-artifacts.py"
+sha256 = "ac9abe2d6ad65339c9822279be1c67e0ac5e5c0aec29ad35ceb57565b798fb2c"
+
+[[script]]
+name = "llama.cpp"
+source = "ggml-org/llama.cpp/8b80239087ffda0531dd438f8646f34720636b24/ggml/src/ggml-opencl/kernels/embed_kernel.py"
+sha256 = "6d251d56b50405e40f071fd68441ed6fa7c94ad3c46b810b2bc16ee1df4d392e"
+
+[[script]]
+name = "bedtools"
+source = "arq5x/bedtools2/3c982f5292588533454ef81f68035861bd4c747f/test/genomecov/mk-deep.py"
+sha256 = "c75d2592d754ae1b28fc15ffc18126c192914ad206d9e57c0166f47a676e9880"
+stdout = "4689d5002568afe5f6f5fe08198f3c03b76891b526b04ab4242ff60e29b05c40"
+
+[[script]]
+name = "espnet"
+source = "espnet/espnet/1987041040860c1efbe272c7c6e19bcaaf47fdd1/egs2/tedlium2/asr1/local/join_suffix.py"
+sha256 = "860694e03d831635fa89dfecfd0163d86bfca72a64b356521f071fca9cc32c84"
+stdout = "6962ffc6cc01f9059135de064f6fbea679c073fc89c331d8da36e57bb8542692"
+[[script.input]]
+source = "owentemple/TED-talks/87e180799792ee15c6d5911529a928627950a9f0/data/transcripts.csv"
+sha256 = "d8cf68d94b266edff307cd0fe7924525d187ca7fbc7ff9104c157fb61245b28a"
+
+[[script]]
+name = "vg"
+source = "vgteam/vg/14201518194a9e108a3329d1f2dae9ba62d66615/scripts/format_reads.py"
+sha256 = "74c30fd96f0dadf79c74bc85055c22dbb02dc2691581ab4b2973df0d328381b0"
+stdout = "4e9f985998df4af6ba36d8677f5ae16b510fb0c888789851ca16f89931b649e2"
+[[script.input]]
+source = "vgteam/vg/14201518194a9e108a3329d1f2dae9ba62d66615/test/wiki-data/mock-hs37d5/data/sim.fq"
+sha256 = "842476e179470a44257ee761ce1ff04ff06d869310772c660e608a66595251b6"
+
+[[script]]
+name = "systemd"
+source = "systemd/systemd/781d9d0789379d1ea1f2ecefb804d41e9c8b6c38/hwdb.d/acpi-update.py"
+sha256 = "50317ad3489f99c1dbf53ec039e2cf4f914dbf66a4fec8f267a4950b1a50c849"
+stdout = "a10067ac22568482288e1bfc06fe10023c29adef857ada43ea310b42fc727e91"
+[[script.input]]
+source = "systemd/systemd/781d9d0789379d1ea1f2ecefb804d41e9c8b6c38/hwdb.d/acpi_id_registry.csv"
+sha256 = "e8cfe39cef8a436d49bb2fe4da45e4972409f526dcaf242638cd4dd1222c766e"
+[[script.input]]
+source = "systemd/systemd/781d9d0789379d1ea1f2ecefb804d41e9c8b6c38/hwdb.d/pnp_id_registry.csv"
+sha256 = "efd73a7fd97753ecb8ca5a7fa1fc1b2136d73ffcc1fb625846312f5538299316"
+
+[[script]]
+name = "sra-tools"
+source = "ncbi/sra-tools/0dc2c24302137932c449429f05228b79cfa87700/test/external/sam-dump/count_qual.py"
+sha256 = "417f0711cce7f692d9c3b5244ae7d03cfa419f90347fc2bb26b6f321d4118fbc"
+stdout = "7a0129c931c9b23e62f819995480503ef2d34f47eb0f07ff11d60053f55a2165"
+scaled_stdout = "97e879673c3c5dd95f78e9b31f13b0a7cb7d6251f8f9e9d98025247cc1e20eab"
+[[script.input]]
+source = "vgteam/vg/14201518194a9e108a3329d1f2dae9ba62d66615/test/alignment/sample1.fa.fastq.sam"
+sha256 = "702f719bfddcb0cdfa7122f06b7c4595d8f07487eabc6e5a1520df5466c08db2"
