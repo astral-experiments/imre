@@ -565,3 +565,44 @@ def range_mutations() -> None:
 
 
 range_mutations()
+
+
+def compact_during_iteration() -> None:
+    d = {k: k for k in range(0, -288, -3)}
+    expected = 0
+    for key in d:
+        if key != expected:
+            print("out of order", key, expected)
+        expected -= 6
+        if key == 0:
+            # Compact twice, first with a gap and then with a new stride.
+            for i in range(1, 96, 2):
+                del d[-3 * i]
+            for i in range(46, 96, 2):
+                del d[-3 * i]
+            print(len(d), -138 in d)
+            # Restore the size before the iterator resumes.
+            for i in range(23, 96):
+                d[-6 * i] = i
+    print(expected, d[-138], sum(d.values()))
+
+
+def pop_and_store(key: int, delta: int) -> None:
+    d = {k: k for k in range(32)}
+    alias = d
+    d[delta] = key
+    d[key] = d.pop(key) + delta
+    d[delta] = alias.pop((delta - 1) + 1) - 1
+    print(list(d)[-2:], alias[key], d[delta])
+    try:
+        d[key] = d.pop(key) + alias[key]
+    except KeyError:
+        print(key in alias)
+    try:
+        d[key] = d.pop(key) + delta
+    except KeyError as err:
+        print(str(err), len(d))
+
+
+compact_during_iteration()
+pop_and_store(3, 1 << 90)
