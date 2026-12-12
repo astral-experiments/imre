@@ -140,11 +140,13 @@ impl Emitter<'_, '_> {
 
     pub(super) fn assign_line(&mut self, slot: usize, e: &Expr) {
         if let Some(from) = source(e) {
-            self.copy_line(from, slot);
             if let ExprKind::Builtin(Builtin::SplitIntSource(mask), _) = &e.kind {
-                let (data, len) = self.line_data(slot);
+                // Parse from the source to avoid reloading freshly copied inline
+                // bytes. Deferred conversions still need an independent copy.
+                let (data, len) = self.line_data(from);
                 self.line(format!("call void @imre_span_prepare_int_fields(ptr {data}, i64 {len}, ptr %split_fields{slot}, i32 {mask})"));
             }
+            self.copy_line(from, slot);
             let owner = self.borrow_slot(from);
             self.retain(&owner);
             self.store(slot, &owner);
