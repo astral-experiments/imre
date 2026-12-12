@@ -84,19 +84,11 @@ impl<'a> Histogram<'a> {
         let (table, at, default, delta) = match update {
             Statement::AugmentItem(dict, at, Binary::Add, delta) => (dict, at, None, delta),
             Statement::SetItem(ItemOrder::Assignment, dict, at, value) => {
-                let ExprKind::Binary(Binary::Add, read, delta) = &value.kind else {
+                let (Binary::Add, default, delta) = crate::dict_updates::operands(dict, at, value)?
+                else {
                     return None;
                 };
-                let ExprKind::Builtin(Builtin::DictGetDefault, args) = &read.kind else {
-                    return None;
-                };
-                let [receiver, other, default] = args.as_slice() else {
-                    return None;
-                };
-                if local(receiver)? != local(dict)? || local(other)? != *key {
-                    return None;
-                }
-                (dict, at, Some(default), delta.as_ref())
+                (dict, at, Some(default), delta)
             }
             _ => return None,
         };

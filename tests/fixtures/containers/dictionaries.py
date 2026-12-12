@@ -474,6 +474,23 @@ histogram(["", "\0", "é雪🙂", "🙂🙂", "ab\0", "ab", "ab\0\0"] * 32, {}, 
 histogram_subscription(["a"] * 100 + ["b", "missing"] + ["a"] * 100)
 
 
+def private_updates(words: list[str], initial: int) -> None:
+    counts: dict[str, int] = {}
+    for key in words:
+        previous = counts.get(key, initial)
+        count = 1 + previous
+        counts[key] = count
+    print(counts)
+    old = counts.get("hi", 0)
+    try:
+        counts["hi"] = old + counts.pop("absent")
+    except KeyError:
+        print(old, counts["hi"])
+
+
+private_updates(["hi", "é雪🙂"] * 65, (1 << 62) - 4)
+
+
 def histogram_collisions(size: int) -> None:
     keys = ["k" + str(i) for i in range(size)]
     counts = {key: 10 for key in keys}

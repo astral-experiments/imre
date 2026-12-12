@@ -9751,34 +9751,14 @@ impl Emitter<'_, '_> {
     /// bound (guarded reads have a different IR shape). Neither operand can
     /// raise or change the lookup, so the later target reads are redundant.
     fn accumulate_default_item(&mut self, table: &Expr, key: &Expr, value: &Expr) -> bool {
-        let ExprKind::Binary(op, lookup, delta) = &value.kind else {
+        let Some((op, default, delta)) = crate::dict_updates::operands(table, key, value) else {
             return false;
         };
-        let ExprKind::Builtin(Builtin::DictGetDefault, args) = &lookup.kind else {
+        let Some(operation) = self.int_item_operation(table.ty, key.ty, op) else {
             return false;
         };
-        let [receiver, index, default] = args.as_slice() else {
-            return false;
-        };
-        let Some(operation) = self.int_item_operation(table.ty, key.ty, *op) else {
-            return false;
-        };
-        let same_local = |a: &Expr, b: &Expr| {
-            a.ty == b.ty
-                && matches!((&a.kind, &b.kind), (ExprKind::Local(i), ExprKind::Local(j)) if i == j)
-        };
-        if !same_local(table, receiver)
-            || !same_local(key, index)
-            || ![default, delta.as_ref()].into_iter().all(|expr| {
-                expr.ty == Type::Int
-                    && (matches!(expr.kind, ExprKind::Local(_))
-                        || expr.tagged_integer_literal().is_some())
-            })
-        {
-            return false;
-        }
-        let table = self.operand(receiver);
-        let key = self.operand(index);
+        let table = self.operand(table);
+        let key = self.operand(key);
         let default = self.operand(default);
         let delta = self.operand(delta);
         let word = self.key_word(&key.value);

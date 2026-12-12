@@ -4,6 +4,7 @@ mod callables;
 mod character_locals;
 mod classes;
 mod contracts;
+mod dict_updates;
 mod digit_sums;
 mod effects;
 use imre_regex as fixed_regex;
@@ -655,6 +656,8 @@ fn specialize(module: &mut ir::Module) -> Result<Vec<usize>, String> {
     verify_after(module, "record copy scalarization")?;
     tuples::scalarize(module);
     verify_after(module, "tuple scalarization")?;
+    dict_updates::specialize(module);
+    verify_after(module, "dictionary value forwarding")?;
     character_locals::specialize(module);
     verify_after(module, "character local specialization")?;
     digit_sums::specialize(module);
