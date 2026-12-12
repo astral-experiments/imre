@@ -77,6 +77,7 @@ mod function_text;
 mod functools;
 mod hash_file;
 mod hashlib;
+mod heapq;
 mod http_server;
 mod import_errors;
 mod inference;
@@ -97,6 +98,9 @@ mod logging_records;
 mod mapping_abc;
 mod mapping_choice;
 mod matching;
+mod math;
+mod math_reductions;
+pub(crate) mod statistics;
 
 mod module_specs;
 mod module_values;
@@ -2900,6 +2904,7 @@ struct Checker<'a> {
     joined_lines: joined_lines::Plan,
     consuming_lists: consuming_lists::Plan,
     named_generators: named_generators::Plan,
+    group_list: Option<(TextRange, Box<Expr>)>,
     json_rows: HashSet<TextRange>,
     /// Stored fields known to be present at the current read, by receiver slot and field index.
     present_fields: Vec<(usize, usize)>,
@@ -3023,6 +3028,7 @@ impl<'a> Checker<'a> {
             joined_lines: joined_lines::Plan::default(),
             consuming_lists: consuming_lists::Plan::default(),
             named_generators: named_generators::Plan::default(),
+            group_list: None,
             json_rows: HashSet::new(),
             present_fields: Vec::new(),
             caught_exceptions: Vec::new(),
@@ -7100,6 +7106,7 @@ impl<'a> Checker<'a> {
             Some(Binding::Intrinsic(Intrinsic::ZlibError)) => Some(29),
             Some(Binding::Intrinsic(Intrinsic::TomlDecodeError)) => Some(30),
             Some(Binding::Intrinsic(Intrinsic::JsonDecodeError)) => Some(31),
+            Some(Binding::Intrinsic(Intrinsic::StatisticsError)) => Some(99),
             Some(Binding::Intrinsic(Intrinsic::UnidiffParseError)) => Some(52),
             Some(_) => None,
             None => match expression {
@@ -8528,6 +8535,9 @@ impl<'a> Checker<'a> {
                     ));
                 }
                 Intrinsic::Named(name) => {
+                    if let Some(value) = math::constant(name) {
+                        return Ok(value);
+                    }
                     return Err(self.unsupported_builtin(name, expression));
                 }
                 Intrinsic::Fd(ir::FdOperation::TcGetPgrp) => {
@@ -11349,6 +11359,11 @@ impl<'a> Checker<'a> {
         }
         if calls::starred(call) {
             match binding {
+                Some(Binding::Intrinsic(Intrinsic::Named("math.hypot")))
+                    if matches!(call.arguments.args.as_ref(), [ast::Expr::Starred(_)]) =>
+                {
+                    return self.math_reduction(call, "math.hypot");
+                }
                 Some(Binding::Intrinsic(Intrinsic::Credential(name))) => {
                     return self.credential_call(call, name);
                 }
@@ -11845,23 +11860,6 @@ impl<'a> Checker<'a> {
                     "checked operator identity functions require two positional arguments",
                 ));
             }
-            Some(Binding::Intrinsic(Intrinsic::Named(name)))
-                if let Some(member) = name.strip_prefix("math.")
-                    && let Some(builtin) = stdlib::unary_math_operation(member)
-                    && call.arguments.keywords.is_empty()
-                    && let [arg] = call.arguments.args.as_ref() =>
-            {
-                if !self
-                    .graph
-                    .session
-                    .is_stdlib_function(self.module, &call.func, "math", member)
-                {
-                    return Err(self.unsupported_builtin(name, call));
-                }
-                let value = self.expr(arg)?;
-                return stdlib::unary_float_builtin(builtin, value)
-                    .ok_or_else(|| self.unsupported_builtin(name, call));
-            }
             Some(Binding::Intrinsic(Intrinsic::OperatorCall)) => {
                 let args = &call.arguments;
                 if let Some(target) = args.args.first()
@@ -11943,36 +11941,18 @@ impl<'a> Checker<'a> {
                 }
                 return Err(self.unsupported_builtin(name, call));
             }
-            Some(Binding::Intrinsic(Intrinsic::Named(name @ "math.log2")))
-                if call.arguments.keywords.is_empty()
-                    && let [arg] = call.arguments.args.as_ref()
-                    && self.graph.session.is_stdlib_function(
-                        self.module,
-                        &call.func,
-                        "math",
-                        "log2",
-                    ) =>
-            {
-                let value = self
-                    .expr(arg)
-                    .map_err(|_| self.unsupported_builtin(name, call))?;
-                if value.ty == Type::Float {
-                    return Ok(Expr {
-                        ty: Type::Float,
-                        kind: ExprKind::Builtin(
-                            Builtin::FloatUnary("imre_float_log2"),
-                            vec![value],
-                        ),
-                    });
-                }
-                return Err(self.unsupported_builtin(name, call));
-            }
+            Some(Binding::Intrinsic(Intrinsic::Statistic(op))) => return self.statistic(call, op),
             Some(Binding::Intrinsic(Intrinsic::Named("math.sumprod"))) => {
                 return self.sumprod_call(call);
             }
+            Some(Binding::Intrinsic(Intrinsic::Named(
+                name @ ("math.fsum" | "math.hypot" | "math.dist"),
+            ))) => {
+                return self.math_reduction(call, name);
+            }
             Some(Binding::Intrinsic(Intrinsic::Named(name @ "math.prod"))) => {
                 return self
-                    .integer_product(call)
+                    .math_product(call)
                     .map_err(|_| self.unsupported_builtin(name, call));
             }
             Some(Binding::Intrinsic(Intrinsic::Named("_signal.pause"))) => {
@@ -12030,30 +12010,6 @@ impl<'a> Checker<'a> {
                     .collect::<StdResult<_, _>>()?;
                 return Ok(calls::type_error(Type::None, values, message));
             }
-            Some(Binding::Intrinsic(Intrinsic::Named(name @ "math.copysign")))
-                if call.arguments.keywords.is_empty()
-                    && let [x, y] = call.arguments.args.as_ref()
-                    && self.graph.session.is_stdlib_function(
-                        self.module,
-                        &call.func,
-                        "math",
-                        "copysign",
-                    ) =>
-            {
-                let x = self
-                    .expr(x)
-                    .map_err(|_| self.unsupported_builtin(name, call))?;
-                let y = self
-                    .expr(y)
-                    .map_err(|_| self.unsupported_builtin(name, call))?;
-                if x.ty == Type::Float && y.ty == Type::Float {
-                    return Ok(Expr {
-                        ty: Type::Float,
-                        kind: ExprKind::Builtin(Builtin::FloatCopySign, vec![x, y]),
-                    });
-                }
-                return Err(self.unsupported_builtin(name, call));
-            }
             Some(Binding::Intrinsic(Intrinsic::Named("posix.getpid")))
                 if call.arguments.is_empty()
                     && self.graph.session.is_stdlib_function(
@@ -12088,6 +12044,16 @@ impl<'a> Checker<'a> {
                 }));
             }
             Some(Binding::Intrinsic(Intrinsic::Named(name))) => {
+                if let Some(member) = name.strip_prefix("math.")
+                    && self.graph.session.is_stdlib_function(
+                        self.module,
+                        &call.func,
+                        "math",
+                        member,
+                    )
+                {
+                    return self.scalar_math(call, name);
+                }
                 return Err(self.unsupported_builtin(name, call));
             }
             Some(Binding::Intrinsic(Intrinsic::AttrGetter)) => {
@@ -12101,6 +12067,17 @@ impl<'a> Checker<'a> {
             Some(Binding::Intrinsic(Intrinsic::Combinatorial(op))) => {
                 return self.combinatorial_cursor(call, op);
             }
+            Some(Binding::Intrinsic(Intrinsic::Heap(op, reverse))) => {
+                return self.heap_call(call, op, reverse);
+            }
+            Some(Binding::Intrinsic(Intrinsic::Batched)) => return self.batched_cursor(call),
+            Some(Binding::Intrinsic(Intrinsic::ZipLongest)) => {
+                return Err(error(
+                    self.source,
+                    call,
+                    "zip_longest requires immediate iteration",
+                ));
+            }
             Some(Binding::Intrinsic(Intrinsic::Repeat)) => return self.repeat_cursor(call),
             Some(Binding::Intrinsic(Intrinsic::Tee)) => return self.tee_cursor(call),
             Some(Binding::Intrinsic(Intrinsic::Count)) => return self.count_cursor(call),
@@ -12112,6 +12089,13 @@ impl<'a> Checker<'a> {
                     self.source,
                     call,
                     "groupby requires direct for iteration with an immediate list(group)",
+                ));
+            }
+            Some(Binding::Intrinsic(Intrinsic::LazyAdapter(_))) => {
+                return Err(error(
+                    self.source,
+                    call,
+                    "this itertools iterator requires an immediate consumer such as for or list",
                 ));
             }
             Some(Binding::Intrinsic(Intrinsic::GetEnv)) => {
@@ -12314,7 +12298,7 @@ impl<'a> Checker<'a> {
                     ));
                 };
                 let value = self.expr(arg)?;
-                return stdlib::unary_float_builtin(builtin, value).ok_or_else(|| {
+                return math::unary_float_builtin(builtin, value).ok_or_else(|| {
                     error(
                         self.source,
                         arg,

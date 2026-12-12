@@ -238,7 +238,9 @@ pub(crate) enum IntrinsicModule {
     FunctoolsNative,
     Calendar,
     Bisect,
+    Heapq,
     Fractions,
+    Statistics,
     Fnmatch,
     Glob,
     Time,
@@ -629,9 +631,13 @@ pub(crate) enum Intrinsic {
     Count,
     Islice,
     Combinatorial(crate::ir::Combinatorial),
+    Heap(crate::ir::Heap, bool),
+    Batched,
+    ZipLongest,
     Tee,
     Cycle,
     GroupBy,
+    LazyAdapter(Adapter),
     Chain,
     AbstractSet,
     TomllibLoad,
@@ -647,6 +653,8 @@ pub(crate) enum Intrinsic {
     JsonEncoderClass,
     JsonLoad,
     JsonDecodeError,
+    StatisticsError,
+    Statistic(imre_ast::statistics::Statistic),
     Any,
     TomlDecode,
     Dataclass,
@@ -783,6 +791,16 @@ impl Intrinsic {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Adapter {
+    Pairwise,
+    Compress,
+    FilterFalse,
+    DropWhile,
+    TakeWhile,
+    StarMap,
+}
+
 impl IntrinsicModule {
     fn named(name: &str) -> Option<Self> {
         match name {
@@ -815,7 +833,9 @@ impl IntrinsicModule {
             "_functools" => Some(Self::FunctoolsNative),
             "calendar" => Some(Self::Calendar),
             "bisect" => Some(Self::Bisect),
+            "heapq" => Some(Self::Heapq),
             "fractions" => Some(Self::Fractions),
+            "statistics" => Some(Self::Statistics),
             "fnmatch" => Some(Self::Fnmatch),
             "glob" => Some(Self::Glob),
             "time" => Some(Self::Time),
@@ -934,8 +954,30 @@ impl IntrinsicModule {
     }
 
     pub(crate) fn symbol(self, name: &str) -> Option<Binding> {
+        if self == Self::Statistics {
+            let symbol = match name {
+                "StatisticsError" => Intrinsic::StatisticsError,
+                _ => Intrinsic::Statistic(imre_ast::statistics::Statistic::named(name)?),
+            };
+            return Some(Binding::Intrinsic(symbol));
+        }
         if self == Self::Fractions {
             return (name != "Fraction").then_some(Binding::ConditionalValue);
+        }
+        if self == Self::Heapq {
+            use crate::ir::Heap;
+            let op = match name {
+                "heapify" | "heapify_max" => Heap::Heapify,
+                "heappush" | "heappush_max" => Heap::Push,
+                "heappop" | "heappop_max" => Heap::Pop,
+                "heappushpop" | "heappushpop_max" => Heap::PushPop,
+                "heapreplace" | "heapreplace_max" => Heap::Replace,
+                "nlargest" | "nsmallest" => Heap::Select,
+                "merge" => Heap::Merge,
+                _ => return None,
+            };
+            let reverse = name == "nlargest" || name.ends_with("_max");
+            return Some(Binding::Intrinsic(Intrinsic::Heap(op, reverse)));
         }
         if self == Self::Bisect {
             return Some(match name {
@@ -1885,6 +1927,15 @@ impl IntrinsicModule {
             (Self::Math, "atan2") => Intrinsic::Named("math.atan2"),
             (Self::Math, "atanh") => Intrinsic::Named("math.atanh"),
             (Self::Math, "cbrt") => Intrinsic::Named("math.cbrt"),
+            (Self::Math, "ceil") => Intrinsic::Named("math.ceil"),
+            (Self::Math, "floor") => Intrinsic::Named("math.floor"),
+            (Self::Math, "trunc") => Intrinsic::Named("math.trunc"),
+            (Self::Math, "gcd") => Intrinsic::Named("math.gcd"),
+            (Self::Math, "isinf") => Intrinsic::Named("math.isinf"),
+            (Self::Math, "isnan") => Intrinsic::Named("math.isnan"),
+            (Self::Math, "isqrt") => Intrinsic::Named("math.isqrt"),
+            (Self::Math, "log") => Intrinsic::Named("math.log"),
+            (Self::Math, "modf") => Intrinsic::Named("math.modf"),
             (Self::Math, "perm") => Intrinsic::MathPerm,
             (Self::Math, "factorial") => Intrinsic::Named("math.factorial"),
             (Self::Math, "comb") => Intrinsic::Named("math.comb"),
@@ -1936,6 +1987,8 @@ impl IntrinsicModule {
             (Self::Math, "nan") => Intrinsic::Named("math.nan"),
             (Self::Copy, "copy") => Intrinsic::ShallowCopy,
             (Self::Copy, "deepcopy") => Intrinsic::DeepCopy,
+            (Self::Itertools, "batched") => Intrinsic::Batched,
+            (Self::Itertools, "zip_longest") => Intrinsic::ZipLongest,
             (Self::Itertools, "product") => {
                 Intrinsic::Combinatorial(crate::ir::Combinatorial::Product)
             }
@@ -1955,6 +2008,12 @@ impl IntrinsicModule {
             (Self::Itertools, "cycle") => Intrinsic::Cycle,
             (Self::Itertools, "repeat") => Intrinsic::Repeat,
             (Self::Itertools, "groupby") => Intrinsic::GroupBy,
+            (Self::Itertools, "pairwise") => Intrinsic::LazyAdapter(Adapter::Pairwise),
+            (Self::Itertools, "compress") => Intrinsic::LazyAdapter(Adapter::Compress),
+            (Self::Itertools, "filterfalse") => Intrinsic::LazyAdapter(Adapter::FilterFalse),
+            (Self::Itertools, "dropwhile") => Intrinsic::LazyAdapter(Adapter::DropWhile),
+            (Self::Itertools, "takewhile") => Intrinsic::LazyAdapter(Adapter::TakeWhile),
+            (Self::Itertools, "starmap") => Intrinsic::LazyAdapter(Adapter::StarMap),
             (Self::Itertools, "chain") => Intrinsic::Chain,
             (Self::CollectionsAbc, "Set") => Intrinsic::AbstractSet,
             (Self::Tomllib, "load") => Intrinsic::TomllibLoad,
@@ -5032,6 +5091,9 @@ impl<'a> Loader<'a> {
             self.reject_stdlib_shadow(name)?;
             if module == IntrinsicModule::Bisect {
                 self.reject_stdlib_shadow("_bisect")?;
+            }
+            if module == IntrinsicModule::Heapq {
+                self.reject_stdlib_shadow("_heapq")?;
             }
             if module == IntrinsicModule::Fractions {
                 // The checked representation has the same import shadowing rules as fractions.py.

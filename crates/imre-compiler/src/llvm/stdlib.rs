@@ -222,11 +222,6 @@ impl Emitter<'_, '_> {
                 )),
                 small_integer: false,
             },
-            Builtin::FloatCopySign => self.call(
-                "llvm.copysign.f64",
-                Type::Float,
-                &[&args[0].value, &args[1].value],
-            ),
             Builtin::Abs if args[0].value.ty == Type::Int => self.integer_absolute(&args[0].value),
             Builtin::Abs => self.call("llvm.fabs.f64", Type::Float, &[&args[0].value]),
             _ => unreachable!("only typed stdlib operations enter this dispatch"),

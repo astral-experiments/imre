@@ -12,12 +12,12 @@ python3.14 benchmarks/stdlib/run.py --output stdlib.json
 
 ## What counts
 
-| Sample | Denominator | Passing at [`f0c5ff26b`](https://github.com/astral-experiments/imre/commit/f0c5ff26bec44e91d585bf34286ffd7406528d8d) |
-|---|---:|---:|
-| Bare imports | 194 | 96 |
-| [Calls](calls.toml) | 125 | 46 |
-| [Examples](examples.toml) at module scope | 60 | 29 |
-| The same examples in functions | 60 | 31 |
+| Sample | Total | [Milestone 11](https://github.com/astral-experiments/imre/commit/552b7be6baeaa320dea2409d1b52ce096cdf5995) | Milestone 12 |
+|---|---:|---:|---:|
+| Bare imports | 194 | 96 | 98 |
+| [Calls](calls.toml) | 125 | 46 | 117 |
+| [Examples](examples.toml) at module scope | 60 | 31 | 38 |
+| The same examples in functions | 60 | 31 | 38 |
 
 The import survey runs only `imre check`. It covers names without a leading
 underscore in `sys.stdlib_module_names`, including platform-specific modules.

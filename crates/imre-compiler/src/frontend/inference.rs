@@ -63,7 +63,21 @@ fn first_insertion<'ast>(
                 self.visit_body(&loop_.orelse);
                 return;
             }
-            if let Some(value) = insertion_operand(stmt, self.name, self.method) {
+            let heap_item = || {
+                let call = stmt.as_expr_stmt()?.value.as_call_expr()?;
+                let [heap, item] = call.arguments.args.as_ref() else {
+                    return None;
+                };
+                (self.method == "append"
+                    && heap.as_name_expr()?.id.as_str() == self.name
+                    && matches!(
+                        self.checker.resolve(&call.func),
+                        Some(Binding::Intrinsic(Intrinsic::Heap(ir::Heap::Push, _)))
+                    ))
+                .then_some(item)
+            };
+            if let Some(value) = insertion_operand(stmt, self.name, self.method).or_else(heap_item)
+            {
                 self.visit_expr(value);
                 if self.insertion.is_some() && !self.widen {
                     return;
@@ -228,6 +242,14 @@ impl Checker<'_> {
         }
         if let Some(ty) = self.graph.session.scalar_type(self.module, insertion.value) {
             return Some(ty);
+        }
+        if !set && let ast::Expr::Tuple(fields) = insertion.value {
+            let fields = fields
+                .elts
+                .iter()
+                .map(|e| self.graph.session.scalar_type(self.module, e))
+                .collect::<Option<Vec<_>>>()?;
+            return Some(self.types.tuple(fields));
         }
         if !set || self.returns == Type::Unrepresented {
             return None;

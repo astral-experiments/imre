@@ -38,6 +38,19 @@ pub fn module_suffixes() -> [String; 7] {
 /// Unicode Character Database version shipped with the target CPython 3.14 release.
 pub const UNICODE_DATA_VERSION: &str = "16.0.0";
 
+/// Heap operations shared by the compiler and native runtime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Heap {
+    Heapify,
+    Push,
+    Pop,
+    Replace,
+    PushPop,
+    Select,
+    Merge,
+}
+
 pub mod comprehension;
 #[cfg(target_os = "linux")]
 pub mod epoll;
@@ -52,6 +65,7 @@ pub mod providers;
 pub mod source_arguments;
 pub mod source_encoding;
 pub mod startup;
+pub mod statistics;
 pub mod strings;
 mod type_aliases;
 use type_aliases::annotation_scope_error;
