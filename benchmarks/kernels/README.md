@@ -20,26 +20,27 @@ Imre O3 and `rustc -O` from the active toolchain.
 
 ## Baseline
 
-[Linux CI](../../.github/workflows/ci.yml) reports the kernels and the dependency
-planner in the job summary. Ratios divide CPython and Rust median times by
-Imre's median time. Above 1×, Imre finished sooner. A positive change against
-main means Imre took longer. The table includes the fastest and slowest Imre
-samples. Check the spread and startup control before attributing a difference
-to a code change.
+[Linux CI](../../.github/workflows/ci.yml) reports kernel and application
+timings in the job summary. Higher **CPython / Imre** means a larger speedup.
+Lower **Imre / Rust** means less time relative to Rust. A positive change
+against main means Imre took longer. Check the range of Imre samples before
+attributing a difference to a code change.
 
-For compute-heavy workloads the targets are at least 10× CPython's speed
-and at most twice Rust's runtime. Check each workload individually. When
-the native result is close to the startup control, repeat with more work
-before inferring throughput.
+We want every workload to run at least as fast as CPython. For arithmetic
+and Unicode scans, the goals are at least 10× CPython's speed and at most
+twice Rust's time. For applications, the target is at most 1.5× Rust's
+time. The report flags missed goals for each timing interval separately.
 
 CI tries the three most recent successful pushes to main, newest first.
 Each row needs the same CPU model, platform, reference tool versions, timing
 code, sample order, workload sources, input and checksum. A dash means no
 match. Missing artifacts and timing changes do not fail the job.
 
-To include the application locally, follow CI's planner build steps and pass
+To include the dependency planner locally, follow CI's planner build steps and pass
 `--planner /tmp/dependency-planner /tmp/imre-rust-reference/planner-i64`
-to `run.py`. Download `kernels.json` from a main run's `native-kernels`
+to `run.py`. Add `--applications` to build and run the road router and source
+search along with their Rust references on a generated grid and Imre's
+pinned Ruff sources. Download `kernels.json` from a main run's `native-kernels`
 artifact and reproduce the comparison with
 
 ```sh
@@ -48,17 +49,27 @@ python3.14 benchmarks/kernels/report.py benchmarks/local/kernels.json /path/to/m
 
 ## Reading the results
 
-Each sample measures a **fresh process**, including startup, input construction,
-the loop, printing the checksum and shutdown. Compilation is excluded.
-Compare with `startup` to see when startup and host noise dominate. Smoke
-inputs only check correctness. No timings are pass/fail thresholds.
+Each sample measures a **fresh process**. The runner measures wall time on a
+monotonic clock from process launch to exit. This includes startup, input
+construction, computation, output and shutdown. Compilation is excluded.
+Applications keep their ordinary command-line interfaces and report wall time.
+
+Each kernel also measures **execution** directly from dispatch to function
+return. It includes input construction, computation and cleanup in the
+function. It excludes argument parsing and printing. Python and Imre use
+`time.time()` and Rust uses `Instant`. Python's clock can jump and its
+floating-point timestamps have sub-microsecond precision. The runner
+rejects negative durations and durations exceeding the enclosing wall time.
+Smaller clock adjustments and scheduling delays can still affect samples.
+The `startup` control has no execution row. Smoke inputs only check
+correctness. No timings are pass/fail thresholds.
 
 The runner pins itself and its children to the first permitted CPU, or one
 chosen with `--cpu`. For each case it warms up all three programs once, then
 measures all six execution orders. Each program runs twice in each position.
 Use `--samples 12` for two cycles. Checksums must match CPython on every run
-and agree across equivalent spellings of each Unicode scan and integer recurrence.
-JSON includes raw wall times in nanoseconds, medians, order, tool versions,
+and agree across equivalent kernels at each input size.
+JSON includes raw times in nanoseconds, medians, order, tool versions,
 CPU, revision, dirty status, and source and build hashes. Check the sample
 spread before interpreting small differences.
 
@@ -67,9 +78,12 @@ spread before interpreting small differences.
 | `startup` | Parse arguments and print zero. |
 | `long_keys` | Update eight distinct strings with a common prefix. Width doubles from 512 to 2,048 bytes as passes double from 65,536 to 262,144. Each pass updates every key. |
 | `frequency` | Count 4,096 short strings over 512 passes. Equal words appear in separate allocations. |
-| `frequency_unique` | Update 32,768 distinct short strings beginning with `東京/` over 64 passes. Each pass adds an amount from 1 to 7. |
-| `churn` | Populate 4 or 32,768 integer keys, delete down to four, then replace the oldest survivor with a fresh key 65,536 times. Both cases include setup and produce the same checksum. |
-| `indexed`, `indexed_len`, `iterated` | Sum code points over 64 scans of 65,536 characters spanning one to four UTF-8 bytes. Python uses `range(size)`, `range(len(text))` or direct iteration. Rust builds a `Vec<char>` once for both indexed cases and uses `.chars()` for iteration. |
+| `frequency_unique` | Construct a list of distinct strings beginning with `東京/`. Count 32,768 keys over 64 passes or 262,144 keys in one pass. Each pass adds an amount from 1 to 7. |
+| `frequency_fresh`, `frequency_fresh_split` | Construct a fresh string on each of 262,144 updates over 4,093 distinct keys. Compare a single statement with a separate lookup and store. Both use Rust's entry API with owned strings. |
+| `populate`, `populate_comp` | Insert 262,144 distinct integer keys using a loop or a comprehension, then sum their values. Rust uses an insertion loop or collects from a range. |
+| `churn` | Populate 4 or 32,768 integer keys, delete down to four, then replace the oldest survivor 65,536 times. A longer run starts with four keys and replaces one 1,048,576 times. |
+| `window` | Keep 8,192 live keys while removing and inserting 262,144 times. XOR and an offset permute each block of 128 keys and exercise negative and positive keys. |
+| `indexed`, `indexed_len`, `iterated` | Sum code points over 64 scans of 65,536 characters or one scan of 4,194,304 characters spanning one to four UTF-8 bytes. Python uses `range(size)`, `range(len(text))` or direct iteration. Rust builds a `Vec<char>` once for both indexed cases and uses `.chars()` for iteration. |
 | `count_indexed`, `count_iterated` | Count `"x"` in a repeating `"xé漢🙂"` pattern with the same scan size. Python compares `text[i]` or the current character. Both use the same Rust reference, which filters `.chars()`. |
 | `masked`, `masked_commuted` | Advance a 32-bit linear congruential generator 4,194,304 times, with literals on opposite sides of the operators. Both compare against Rust wrapping arithmetic. |
 | `masked_xor` | Run a nonlinear 48-bit recurrence with multiplication and XOR for the same number of steps. |

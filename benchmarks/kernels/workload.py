@@ -1,4 +1,5 @@
 import sys
+import time
 
 
 def long_keys(width: int, rounds: int) -> int:
@@ -34,6 +35,44 @@ def frequency_unique(size: int, rounds: int) -> int:
     for count in counts.values():
         total += count * count
     return total
+
+
+def frequency_fresh(size: int) -> int:
+    counts: dict[str, int] = {}
+    for i in range(size):
+        word = "東京/" + str(i % 4093)
+        counts[word] = counts.get(word, 0) + 1
+    return sum(count * count for count in counts.values())
+
+
+def frequency_fresh_split(size: int) -> int:
+    counts: dict[str, int] = {}
+    for i in range(size):
+        word = "東京/" + str(i % 4093)
+        previous = counts.get(word, 0)
+        counts[word] = previous + 1
+    return sum(count * count for count in counts.values())
+
+
+def populate(size: int) -> int:
+    items: dict[int, int] = {}
+    for i in range(size):
+        items[i] = i
+    return sum(items.values())
+
+
+def populate_comp(size: int) -> int:
+    items = {i: i for i in range(size)}
+    return sum(items.values())
+
+
+def window(size: int, rounds: int) -> int:
+    items = {(i ^ 85) - 32768: i for i in range(size)}
+    for i in range(rounds):
+        old = (i ^ 85) - 32768
+        new = ((i + size) ^ 85) - 32768
+        items[new] = items.pop(old) + 1
+    return sum(items.values())
 
 
 def churn(size: int, rounds: int) -> int:
@@ -116,31 +155,45 @@ def masked_xor(seed: int, rounds: int) -> int:
 name = sys.argv[1]
 size = int(sys.argv[2])
 rounds = int(sys.argv[3])
+start = time.time()
 if name == "long_keys":
-    print(long_keys(size, rounds))
+    result = long_keys(size, rounds)
 elif name == "frequency":
-    print(frequency(size, rounds))
+    result = frequency(size, rounds)
 elif name == "frequency_unique":
-    print(frequency_unique(size, rounds))
+    result = frequency_unique(size, rounds)
+elif name == "frequency_fresh":
+    result = frequency_fresh(size)
+elif name == "frequency_fresh_split":
+    result = frequency_fresh_split(size)
+elif name == "populate":
+    result = populate(size)
+elif name == "populate_comp":
+    result = populate_comp(size)
+elif name == "window":
+    result = window(size, rounds)
 elif name == "churn":
-    print(churn(size, rounds))
+    result = churn(size, rounds)
 elif name == "indexed":
-    print(indexed(size, rounds))
+    result = indexed(size, rounds)
 elif name == "indexed_len":
-    print(indexed_len(size, rounds))
+    result = indexed_len(size, rounds)
 elif name == "iterated":
-    print(iterated(size, rounds))
+    result = iterated(size, rounds)
 elif name == "count_indexed":
-    print(count_indexed(size, rounds))
+    result = count_indexed(size, rounds)
 elif name == "count_iterated":
-    print(count_iterated(size, rounds))
+    result = count_iterated(size, rounds)
 elif name == "masked":
-    print(masked(size, rounds))
+    result = masked(size, rounds)
 elif name == "masked_commuted":
-    print(masked_commuted(size, rounds))
+    result = masked_commuted(size, rounds)
 elif name == "masked_xor":
-    print(masked_xor(size, rounds))
+    result = masked_xor(size, rounds)
 elif name == "startup":
-    print(0)
+    result = 0
 else:
     raise ValueError(name)
+elapsed = time.time() - start
+print(result)
+print(int(elapsed * 1_000_000_000))

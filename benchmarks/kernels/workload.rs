@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::time::Instant;
 
 fn long_keys(width: usize, rounds: usize) -> u64 {
     let prefix = "x".repeat(width - 1);
@@ -33,6 +34,38 @@ fn frequency_unique(size: usize, rounds: usize) -> u64 {
         }
     }
     counts.values().map(|count| count * count).sum()
+}
+
+fn frequency_fresh(size: usize) -> u64 {
+    let mut counts = HashMap::<String, u64>::new();
+    for i in 0..size {
+        let word = format!("東京/{}", i % 4093);
+        *counts.entry(word).or_default() += 1;
+    }
+    counts.values().map(|count| count * count).sum()
+}
+
+fn populate(size: usize) -> u64 {
+    let mut items = HashMap::new();
+    for i in 0..size {
+        items.insert(i, i as u64);
+    }
+    items.values().sum()
+}
+
+fn populate_comp(size: usize) -> u64 {
+    let items: HashMap<_, _> = (0..size).map(|i| (i, i as u64)).collect();
+    items.values().sum()
+}
+
+fn window(size: usize, rounds: usize) -> u64 {
+    let key = |i: usize| (i ^ 85) as i64 - 32768;
+    let mut items: HashMap<_, _> = (0..size).map(|i| (key(i), i as u64)).collect();
+    for i in 0..rounds {
+        let value = items.remove(&key(i)).unwrap();
+        items.insert(key(i + size), value + 1);
+    }
+    items.values().sum()
 }
 
 fn churn(size: usize, rounds: usize) -> u64 {
@@ -101,10 +134,15 @@ fn main() {
     let name = args.next().unwrap();
     let size = args.next().unwrap().parse().unwrap();
     let rounds = args.next().unwrap().parse().unwrap();
+    let start = Instant::now();
     let result = match name.as_str() {
         "long_keys" => long_keys(size, rounds),
         "frequency" => frequency(size, rounds),
         "frequency_unique" => frequency_unique(size, rounds),
+        "frequency_fresh" | "frequency_fresh_split" => frequency_fresh(size),
+        "populate" => populate(size),
+        "populate_comp" => populate_comp(size),
+        "window" => window(size, rounds),
         "churn" => churn(size, rounds),
         "indexed" | "indexed_len" => indexed(size, rounds),
         "iterated" => iterated(size, rounds),
@@ -114,5 +152,7 @@ fn main() {
         "startup" => 0,
         _ => panic!("unknown workload {name}"),
     };
-    println!("{result}");
+    std::hint::black_box(result);
+    let elapsed = start.elapsed().as_nanos();
+    println!("{result}\n{elapsed}");
 }

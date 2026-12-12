@@ -133,9 +133,9 @@ jobs:
         run: |
           python3 benchmarks/reference/dependency_planner/build.py --artifact-dir /tmp/imre-rust-reference --target-dir target/rust-reference
           python3 benchmarks/reference/dependency_planner/check_boundaries.py --python python3 --imre /tmp/dependency-planner --rust-bigint /tmp/imre-rust-reference/planner-bigint --rust-i64 /tmp/imre-rust-reference/planner-i64 --output /tmp/imre-rust-reference/validation.json
-      - name: Compare native kernels and the dependency planner with CPython, Rust and main
+      - name: Compare native kernels and applications with CPython, Rust and main
         run: |
-          python3 benchmarks/kernels/run.py --output "$RUNNER_TEMP/kernels.json" \
+          python3 benchmarks/kernels/run.py --applications --output "$RUNNER_TEMP/kernels.json" \
             --planner /tmp/dependency-planner /tmp/imre-rust-reference/planner-i64
           python3 benchmarks/kernels/report.py "$RUNNER_TEMP/kernels.json" \
             "$RUNNER_TEMP"/main/*/kernels.json >> "$GITHUB_STEP_SUMMARY"
