@@ -172,16 +172,17 @@ mod tests {
     use super::*;
 
     /// Count actual typed operations rather than their always-declared ABI symbols.
-    fn operations(body: &str) -> (usize, usize, usize) {
+    fn operations(body: &str) -> (usize, usize, usize, usize) {
         let graph = crate::modules::SourceGraph::single(body).unwrap();
         let mut module = crate::frontend::lower(&graph).unwrap();
         specialize(&mut module);
-        let mut counts = (0, 0, 0);
+        let mut counts = (0, 0, 0, 0);
         for function in module.functions.iter().chain([&module.entry]) {
             walk_expressions(&function.body, &mut |value| match value.kind {
                 ExprKind::Builtin(Builtin::Split, _) => counts.0 += 1,
                 ExprKind::Builtin(Builtin::SplitIntField(..), _) => counts.1 += 1,
                 ExprKind::Builtin(Builtin::SplitIntCached(..), _) => counts.2 += 1,
+                ExprKind::Builtin(Builtin::SplitTextSource(..), _) => counts.3 += 1,
                 _ => {}
             });
         }
@@ -194,23 +195,31 @@ mod tests {
             operations(
                 "def fields(s: str) -> int:\n    f = s.split()\n    return int(f[2]) - int(f[1])\n"
             ),
-            (0, 0, 2)
+            (0, 0, 2, 0)
         );
         assert_eq!(
             operations("def one(s: str) -> int:\n    return int(s.split()[3])\n"),
-            (0, 1, 0)
+            (0, 1, 0, 0)
+        );
+        // Both producers can share text spans. The second changes the
+        // separator, so the whitespace-specific integer path must stay off.
+        assert_eq!(
+            operations(
+                "def mixed(s: str) -> int:\n    f = s.split()\n    f = s.split(',')\n    return int(f[0])\n"
+            ),
+            (0, 0, 0, 2)
         );
         for body in [
             "f = s.split()\n    a = f\n    a[0] = '9'\n    return int(f[0])",
-            "f = s.split()\n    f = s.split(',')\n    return int(f[0])",
+            "f = s.split()\n    f = s.split(', ')\n    return int(f[0])",
             "f = s.split()\n    n = 0\n    for i in range(3):\n        n += int(f[0])\n    return n",
             "f = s.split()\n    return int(f[100])",
             "f = s.split()\n    return int(f[-1])",
         ] {
-            let (splits, direct, cached) =
+            let (splits, direct, cached, spans) =
                 operations(&format!("def f1(s: str) -> int:\n    {body}\n"));
             assert!(splits > 0, "{body}");
-            assert_eq!((direct, cached), (0, 0), "{body}");
+            assert_eq!((direct, cached, spans), (0, 0, 0), "{body}");
         }
     }
 }
