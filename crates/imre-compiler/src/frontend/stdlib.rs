@@ -313,6 +313,26 @@ impl Checker<'_> {
             }
         }
         let input = self.capture_consumer_input(input, &mut body, &mut clear);
+        // Only an immediate lambda over its own argument has no observable
+        // key function effects. Check it normally before trying the projection.
+        let field_sort = if !self.graph.plain_native
+            && let Iteration::Container {
+                iterable,
+                items: false,
+            } = &input
+            && iterable.ty == Type::JsonValue
+            && let Ok(Some(ast::Expr::Lambda(lambda))) = key
+            && let Some(params) = &lambda.parameters
+            && let Some(param) = params.iter_non_variadic_params().next()
+            && let ast::Expr::Subscript(index) = &*lambda.body
+            && let ast::Expr::Name(row) = &*index.value
+            && row.id.as_str() == param.name().as_str()
+            && let ast::Expr::StringLiteral(name) = &*index.slice
+        {
+            Some((iterable.clone(), name.value.to_string()))
+        } else {
+            None
+        };
         let input = self.prepare_iteration(input, call, false)?;
         self.hint_empty_iteration(&input, Some(input_hint.unwrap_or(Type::Int)));
         let pulled = self.locals[input.value];
@@ -341,7 +361,7 @@ impl Checker<'_> {
         } else {
             (pulled, SortKeys::Stored)
         };
-        let (collection, result) = self.collect_list_body(
+        let (mut collection, result) = self.collect_list_body(
             Iteration::Prepared(input),
             storage,
             call,
@@ -357,16 +377,44 @@ impl Checker<'_> {
                 })])
             },
         )?;
-        body.extend(collection);
         clear.push(result);
         self.sort_values(
             call,
             result,
             (callback, keys),
-            reverse,
-            &mut body,
+            reverse.clone(),
+            &mut collection,
             &mut clear,
         )?;
+        if let Some((input, field)) = field_sort {
+            let ty = self.locals[result];
+            let optional = self.types.optional(ty);
+            let slot = self.hidden(optional);
+            clear.push(slot);
+            body.push(Statement::Assign(
+                slot,
+                Expr {
+                    ty: optional,
+                    kind: ExprKind::Builtin(Builtin::JsonSortedField(field), vec![input, reverse]),
+                },
+            ));
+            body.push(Statement::If(
+                Expr {
+                    ty: Type::Bool,
+                    kind: ExprKind::Builtin(Builtin::IsNone, vec![self.local(slot)]),
+                },
+                collection,
+                vec![Statement::Assign(
+                    result,
+                    Expr {
+                        ty,
+                        kind: ExprKind::Unwrap(Box::new(self.local(slot))),
+                    },
+                )],
+            ));
+        } else {
+            body.extend(collection);
+        }
         Ok(Expr::scope(body, self.local(result), clear))
     }
 

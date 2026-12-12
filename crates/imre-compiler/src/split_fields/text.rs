@@ -4,7 +4,7 @@ use crate::ir::{Function, Node, all_nodes, rewrite_statements};
 
 /// A field may escape even when the split list cannot. Don't share any
 /// fields if an object identity test or an external call can observe them.
-pub(super) fn no_identity_observers(module: &Module) -> bool {
+pub(crate) fn no_identity_observers(module: &Module) -> bool {
     module.functions.iter().chain([&module.entry]).all(|f| {
         all_nodes(&f.body, &mut |node, _| {
             !matches!(
@@ -13,6 +13,12 @@ pub(super) fn no_identity_observers(module: &Module) -> bool {
                     kind: ExprKind::Builtin(
                         Builtin::NominalIdentity
                             | Builtin::PointerIdentity
+                            | Builtin::BaseObjectRepr
+                            | Builtin::DefaultRecordRepr
+                            | Builtin::WeakProxyNew
+                            | Builtin::ExceptionFieldIdentity { .. }
+                            | Builtin::ObjectRecordIdentity { .. }
+                            | Builtin::ExceptionTupleIdentity
                             | Builtin::ExtensionCall { .. },
                         _
                     ),

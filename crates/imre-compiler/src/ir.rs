@@ -1997,6 +1997,7 @@ pub(crate) enum Builtin {
     JsonGetReceiver,
     JsonIndex,
     JsonIter,
+    JsonSortedField(String),
     JsonLen,
     /// A literal-key path rooted in a readonly JSON owner. The result type selects
     /// an owned view, an exact scalar, or comparison with a supplied string literal.

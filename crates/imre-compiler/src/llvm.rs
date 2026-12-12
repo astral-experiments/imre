@@ -33,6 +33,7 @@ mod finally;
 mod int_buffers;
 mod integer_regions;
 mod json;
+mod labels;
 mod line_views;
 mod literals;
 pub(crate) mod operations;
@@ -548,6 +549,11 @@ fn emit_program(
     } else {
         " align 64"
     };
+    let label_parsers = if plain_native {
+        Default::default()
+    } else {
+        labels::parsers(module)
+    };
     for (id, function) in module.functions.iter().chain([&module.entry]).enumerate() {
         let entry = id == module.functions.len();
         emitter.output.current = if entry {
@@ -579,6 +585,13 @@ fn emit_program(
             frame,
             borrows.as_ref().map(|facts| &facts[id]),
             stack_layout.as_deref(),
+            (label_parsers.contains(&id)
+                && frame.is_none()
+                && function
+                    .params
+                    .iter()
+                    .all(|&p| !emitter.resource_types.contains(&function.locals[p])))
+            .then_some(id),
         );
         emitter
             .output
@@ -2273,6 +2286,7 @@ impl Emitter<'_, '_> {
         frame: Option<&ir::SourceFrame>,
         borrows: Option<&FunctionBorrows>,
         stack_layout: Option<&str>,
+        label_parser: Option<usize>,
     ) {
         self.uses_regex_positions = self.module_reads_regex_positions
             && (self.plain_native || regex_positions_may_escape(self.module, function));
@@ -2468,6 +2482,29 @@ impl Emitter<'_, '_> {
             self.body
                 .stack_slot(format_args!("%local{slot}"), ty.llvm(), initial);
         }
+        let parser_key = label_parser.map(|id| {
+            format!(
+                "ptr @{}, ptr %arg{}",
+                self.output.function_name(id),
+                function.params.len() - 1
+            )
+        });
+        if let Some(key) = &parser_key {
+            let cached = self.instruction(format!("call i64 @imre_label_lookup({key})"));
+            let hit = self.instruction(format!("icmp ne i64 {cached}, 0"));
+            let found = self.label();
+            let miss = self.label();
+            self.branch(&hit, &found, &miss);
+            self.start(&found);
+            let ty = function.returns.llvm();
+            let value = if ty == "ptr" {
+                self.instruction(format!("inttoptr i64 {cached} to ptr"))
+            } else {
+                cached
+            };
+            self.body.end(format!("ret {ty} {value}"));
+            self.start(&miss);
+        }
         for (i, &slot) in function.params.iter().enumerate() {
             let value = Value {
                 ty: function.locals[slot],
@@ -2640,6 +2677,14 @@ impl Emitter<'_, '_> {
             } else {
                 self.instruction(format!("load {ty}, ptr %function_return"))
             };
+            if let Some(key) = &parser_key {
+                let word = if ty == "ptr" {
+                    self.instruction(format!("ptrtoint ptr {value} to i64"))
+                } else {
+                    value.clone()
+                };
+                self.line(format!("call void @imre_label_store({key}, i64 {word})"));
+            }
             if stack_layout.is_some() {
                 self.line(format!("store {ty} {value}, ptr %stack_frame"));
                 self.body.end("ret void");
@@ -5656,6 +5701,20 @@ impl Emitter<'_, '_> {
                 &[&args[0].value, &args[1].value],
             ),
             Builtin::JsonSelect(path) => self.json_select(path, returns, &args),
+            Builtin::JsonSortedField(field) => {
+                let name = self.byte_array(field.as_bytes().to_vec());
+                let reverse = self.instruction(format!("zext i1 {} to i32", args[1].value.operand));
+                let pointer = self.checked_instruction(format!(
+                    "call ptr @imre_json_sorted_field(ptr {}, ptr @{name}, i64 {}, i32 {reverse})",
+                    args[0].value.operand,
+                    field.len()
+                ));
+                Value {
+                    ty: returns,
+                    operand: self.instruction(format!("ptrtoint ptr {pointer} to i64")),
+                    small_integer: false,
+                }
+            }
             Builtin::JsonIndex => self.call(
                 "imre_json_index",
                 returns,
@@ -10997,6 +11056,7 @@ declare i64 @imre_json_error_field(ptr, i32)
 declare ptr @imre_json_index(ptr, i64)
 declare ptr @imre_json_slice(ptr, i64, i64, i64)
 declare ptr @imre_json_iter(ptr)
+declare ptr @imre_json_sorted_field(ptr, ptr, i64, i32)
 declare ptr @imre_json_object_keys(ptr)
 declare i64 @imre_json_len(ptr)
 declare i64 @imre_json_get(ptr, ptr, i64, i32, i32, i64)
@@ -11180,6 +11240,8 @@ declare i64 @imre_str_split_int_field(ptr, i32)
 declare void @imre_str_prepare_int_fields(ptr, ptr, i32) nounwind
 declare ptr @imre_str_split(ptr, ptr, i64, i32)
 declare ptr @imre_str_split_private(ptr, ptr, i64, i32)
+declare i64 @imre_label_lookup(ptr, ptr)
+declare void @imre_label_store(ptr, ptr, i64)
 declare ptr @imre_str_split_first(ptr, ptr)
 declare ptr @imre_str_rsplit_last(ptr, ptr)
 declare ptr @imre_str_unquote_rsplit_last(ptr, ptr)
@@ -12015,17 +12077,42 @@ update({'a': 2}, {'a': 5}, 'a', 'b')
     }
 
     #[test]
+    fn nested_json_sort_only_borrows_pure_field_keys() {
+        let source = r#"import json
+rows = json.loads('{"rows":[{"k":"a"}]}')["rows"]
+print(len(sorted(rows, key=lambda row: row["k"])))
+print(len(sorted(rows, key=lambda row: row.get("k"))))
+"#;
+        for plain_native in [false, true] {
+            let options = CompileOptions {
+                plain_native,
+                ..CompileOptions::default()
+            };
+            let llvm = compile(source, &options).unwrap();
+            assert_eq!(
+                llvm.matches("call ptr @imre_json_sorted_field(").count(),
+                usize::from(!plain_native)
+            );
+        }
+    }
+
+    #[test]
     fn unread_module_patterns_are_validated_without_building_matchers() {
         let source = "import re
 IGNORED = re.compile('abc')
 OBSERVED = re.compile('def')
+class Patterns:
+    UNUSED = re.compile('ghi')
+    READ = re.compile('jkl')
+    ALSO = READ
 def seen(text: str) -> bool:
     return bool(OBSERVED.match(text))
 print(seen('def'))
+print(bool(Patterns.ALSO.match('jkl')))
 ";
         let options = CompileOptions::default();
         let llvm = compile(source, &options).unwrap();
-        assert_eq!(llvm.matches("call ptr @imre_regex_literal(").count(), 1);
+        assert_eq!(llvm.matches("call ptr @imre_regex_literal(").count(), 2);
         let error = compile(&source.replace("'abc'", "'('"), &options).unwrap_err();
         assert!(error.contains("unclosed group"));
     }

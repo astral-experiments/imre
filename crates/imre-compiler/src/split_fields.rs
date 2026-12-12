@@ -5,12 +5,14 @@ use crate::ir::{
     statement_children_mut, walk_expressions, walk_expressions_mut,
 };
 use crate::reductions::count_writes;
+
 mod text;
+pub(crate) use text::no_identity_observers;
 
 /// Keep the exact input string in a private local and parse each projection at
 /// its original use. A skipped or reordered read must still see the right error.
 pub(crate) fn specialize(module: &mut Module) {
-    let reusable = text::no_identity_observers(module);
+    let reusable = no_identity_observers(module);
     for function in module.functions.iter_mut().chain([&mut module.entry]) {
         let mut splits = false;
         let mut reads = vec![0; function.locals.len()];
@@ -191,6 +193,9 @@ mod tests {
         }
         assert!(!cached(&format!(
             "{input}print(field('a-name') is field('a-name'))"
+        )));
+        assert!(!cached(&format!(
+            "{input}error = RuntimeError(field('a-name'))\nprint(error.args[0] is field('a-name'))"
         )));
     }
 

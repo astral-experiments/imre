@@ -553,6 +553,7 @@ impl Builtin {
             | Self::JsonDump(_)
             | Self::JsonIndex
             | Self::JsonIter
+            | Self::JsonSortedField(_)
             | Self::JsonLen
             | Self::JsonSelect(_)
             | Self::TupleGet

@@ -1133,6 +1133,53 @@ pub unsafe extern "C" fn imre_json_iter(value: *const Object) -> *const Object {
     finish(result, std::ptr::null())
 }
 
+/// Sort a private projection of an immutable array, borrowing each literal
+/// string key from the source. Other shapes run the ordinary native sort so
+/// missing fields, mixed keys and mutable roots retain their usual behavior.
+///
+/// # Safety
+/// The caller roots the JSON view and supplies the compiler's UTF-8 key bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn imre_json_sorted_field(
+    value: *const Object,
+    key: *const u8,
+    len: usize,
+    reverse: u32,
+) -> *const Object {
+    // SAFETY: no callbacks run and only a fresh list of owned views escapes.
+    let result = unsafe {
+        with_view(value, |view| {
+            let (view, index) = view.try_resolved(view.index)?;
+            let Node::Array(rows) = &view.nodes[index] else {
+                return Ok(std::ptr::null());
+            };
+            if view.nodes.root_items().is_some() {
+                return Ok(std::ptr::null());
+            }
+            let key = std::str::from_utf8_unchecked(std::slice::from_raw_parts(key, len));
+            let mut keys = SmallVec::<[&str; 4]>::new();
+            keys.try_reserve_exact(rows.len())
+                .map_err(|_| Error::allocation())?;
+            for &row in rows {
+                let Some(index) = view.nodes[row].lookup(key) else {
+                    return Ok(std::ptr::null());
+                };
+                let Node::String(text) = &view.nodes[index] else {
+                    return Ok(std::ptr::null());
+                };
+                keys.push(text.as_str());
+            }
+            let order =
+                crate::objects::stdlib::ordered_indices(rows.len(), reverse != 0, |a, b| {
+                    keys[a].cmp(keys[b])
+                })
+                .ok_or_else(Error::allocation)?;
+            View::children(&view.nodes, order.into_iter().map(|i| rows[i]))
+        })
+    };
+    finish(result, std::ptr::null())
+}
+
 /// # Safety
 /// The caller roots the checked document through the length operation.
 #[unsafe(no_mangle)]
