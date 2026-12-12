@@ -320,6 +320,25 @@ def fixed_buffer(index: int) -> None:
         print(values[index])
     except IndexError as error:
         print(str(error))
+    try:
+        values[index] = 7
+    except IndexError as error:
+        print(str(error))
+    words = ["a", "b"]
+    try:
+        words[index] = "x"
+    except IndexError as error:
+        print(str(error))
+    if 0 <= index < 5:
+        # A failed source read takes precedence over a failed store.
+        try:
+            values[index] = values[index]
+        except IndexError as error:
+            print(str(error))
+        try:
+            values[index] = values[0]
+        except IndexError as error:
+            print(str(error))
 
 
 def division() -> None:

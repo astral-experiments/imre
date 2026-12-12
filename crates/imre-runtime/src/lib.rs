@@ -1981,6 +1981,11 @@ fn index(raw: isize, length: usize) -> Result<usize> {
     normalized_index(raw, length).ok_or_else(Error::index)
 }
 
+#[inline]
+fn assignment_index(raw: isize, length: usize) -> Result<usize> {
+    normalized_index(raw, length).ok_or_else(Error::assignment_index)
+}
+
 /// Returns a bounded fixed-tuple field offset, or sets IndexError before the load.
 ///
 /// # Safety
@@ -2148,21 +2153,20 @@ pub unsafe extern "C" fn imre_list_data_readonly(list: *const List) -> *const us
     unsafe { (&*(*list).0.words.0.get()).as_ptr().cast() }
 }
 
-/// Normalize an index into a rooted fixed-size integer buffer. Zero denotes
-/// the same pending error as an ordinary list subscript.
+/// Report a proven invalid integer-list index without repeating the bounds check.
 ///
 /// # Safety
-/// The caller roots `word` and passes the length of a live integer list.
+/// The caller roots the index through conversion.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn imre_list_view_index(word: usize, len: usize) -> usize {
+pub unsafe extern "C" fn imre_list_index_error(word: usize, assignment: u32) {
     // SAFETY: converting the rooted integer cannot reenter Python.
     let at = unsafe { Int::borrow(word) };
-    finish(
-        list_subscript_index(&at)
-            .and_then(|at| index(at, len))
-            .map(|i| Int::from_usize(i).into_raw()),
-        0,
-    )
+    match list_subscript_index(&at) {
+        Err(error) => error,
+        Ok(_) if assignment != 0 => Error::assignment_index(),
+        Ok(_) => Error::index(),
+    }
+    .raise();
 }
 
 /// Returns writable integer slots for a compiler-proven fixed-size loop.
@@ -2201,7 +2205,7 @@ pub unsafe extern "C" fn imre_list_set(list: *const List, at: usize, value: usiz
     // SAFETY: no storage reference escapes this exclusive, nonreentrant access.
     let old = unsafe {
         (&*list).0.with_mut(|list| {
-            let at = index(at, list.len())?;
+            let at = assignment_index(at, list.len())?;
             Ok(std::mem::replace(&mut list[at], (*value).clone()))
         })
     };
@@ -2229,7 +2233,7 @@ pub unsafe extern "C" fn imre_list_set_index(list: *const List, at: usize, value
     // SAFETY: replacement cannot reenter and returns the displaced owner.
     let old = unsafe {
         (&*list).0.with_mut(|list| {
-            let slot = list.get_mut(at).ok_or_else(Error::index)?;
+            let slot = list.get_mut(at).ok_or_else(Error::assignment_index)?;
             Ok(std::mem::replace(slot, (*value).clone()))
         })
     };
@@ -2262,7 +2266,9 @@ pub unsafe extern "C" fn imre_list_copy_index(
     let old = unsafe {
         (&*list).0.with_mut(|list| {
             copied = Some(list.get(source).ok_or_else(Error::index)?.clone());
-            let slot = list.get_mut(destination).ok_or_else(Error::index)?;
+            let slot = list
+                .get_mut(destination)
+                .ok_or_else(Error::assignment_index)?;
             Ok(std::mem::replace(slot, copied.take().unwrap()))
         })
     };

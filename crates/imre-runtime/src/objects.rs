@@ -481,7 +481,7 @@ pub unsafe extern "C" fn imre_seq_set(value: *const Object, at: usize, word: usi
         Err(error) => return error.raise(),
     };
     // SAFETY: normalize against the current live row count before changing storage.
-    if unsafe { structs::set_if_packed(value, |len| index(at, len), word) } {
+    if unsafe { structs::set_if_packed(value, |len| crate::assignment_index(at, len), word) } {
         return;
     }
     // SAFETY: the caller roots the checked replacement through acquisition.
@@ -493,7 +493,7 @@ pub unsafe extern "C" fn imre_seq_set(value: *const Object, at: usize, word: usi
     let old = unsafe {
         object(value).0.with_mut(|storage| {
             let values = storage.sequence_mut()?;
-            let at = index(at, values.values.len())?;
+            let at = crate::assignment_index(at, values.values.len())?;
             Ok(OwnedWord::from_owned(
                 std::mem::replace(&mut values.values[at], new.take().unwrap().into_word()),
                 values.kind,
@@ -526,7 +526,10 @@ pub unsafe extern "C" fn imre_seq_set_index(
     let old = unsafe {
         object(value).0.with_mut(|storage| {
             let values = storage.sequence_mut()?;
-            let slot = values.values.get_mut(at).ok_or_else(Error::index)?;
+            let slot = values
+                .values
+                .get_mut(at)
+                .ok_or_else(Error::assignment_index)?;
             Ok(OwnedWord::from_owned(
                 std::mem::replace(slot, new.take().unwrap().into_word()),
                 values.kind,

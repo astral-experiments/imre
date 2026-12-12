@@ -194,7 +194,13 @@ impl Emitter<'_, '_> {
     /// A valid list index necessarily fits a tagged integer: even the longest
     /// Vec of words has fewer than 2^61 elements. Normalize negative indices
     /// before the bounds check so every rejected word takes the error edge.
-    fn int_buffer_address(&mut self, slot: usize, index: &Value, nonnegative: bool) -> String {
+    fn int_buffer_address(
+        &mut self,
+        slot: usize,
+        index: &Value,
+        nonnegative: bool,
+        assignment: bool,
+    ) -> String {
         let (data, len) = self.int_buffers[&slot].clone();
         let word = self.word(index);
         let at = if nonnegative {
@@ -216,7 +222,8 @@ impl Emitter<'_, '_> {
         // Keep the original diagnostic (including oversized indices) and
         // source location. No runtime call or join on the successful edge.
         self.line(format!(
-            "call i64 @imre_list_view_index(i64 {word}, i64 {len})"
+            "call void @imre_list_index_error(i64 {word}, i32 {})",
+            u32::from(assignment)
         ));
         self.propagate_pending(None);
         self.start(&read);
@@ -229,7 +236,7 @@ impl Emitter<'_, '_> {
         at: &Value,
         nonnegative: bool,
     ) -> Value {
-        let address = self.int_buffer_address(slot, at, nonnegative);
+        let address = self.int_buffer_address(slot, at, nonnegative, false);
         let word = self.instruction(format!("load i64, ptr {address}"));
         self.decode_word(word, Type::Int)
     }
@@ -241,7 +248,7 @@ impl Emitter<'_, '_> {
     }
 
     pub(super) fn fixed_int_set(&mut self, slot: usize, at: &Value, value: &Value) {
-        let address = self.int_buffer_address(slot, at, false);
+        let address = self.int_buffer_address(slot, at, false, true);
         let word = self.word(value);
         self.replace_int_word(&address, &word);
     }

@@ -673,6 +673,10 @@ impl Error {
         Self::key(unsafe { OwnedWord::from_owned(word, WordKind::new(3)) })
     }
 
+    pub(crate) fn assignment_index() -> Self {
+        Self::new(Kind::IndexError, "list assignment index out of range")
+    }
+
     pub(crate) fn index() -> Self {
         Self::new(Kind::IndexError, "list index out of range")
     }

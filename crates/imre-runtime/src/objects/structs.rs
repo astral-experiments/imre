@@ -272,7 +272,7 @@ impl Rows {
 
     pub(super) fn set(&mut self, at: usize, row: &[usize]) -> Result<()> {
         if at >= self.len {
-            return Err(Error::index());
+            return Err(Error::assignment_index());
         }
         let width = self.layout.length;
         if let RowStorage::Packed(words) = &mut self.storage {
