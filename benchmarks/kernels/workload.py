@@ -112,6 +112,26 @@ def churn(size: int, rounds: int) -> int:
     return sum(items.values())
 
 
+def mixed_mutation(size: int, rounds: int) -> int:
+    items = {((i * 31) ^ 85) - 65536: i for i in range(size)}
+    for i in range(rounds):
+        slot = (i * 4325) & (size - 1)
+        key = ((slot * 31) ^ 85) - 65536
+        if i % 3 == 0:
+            items[key] += 1 + (i & 7)
+        else:
+            items[key] = items.pop(key) + 1
+    return sum(value * value for value in items.values())
+
+
+def sparse_edits(size: int, rounds: int) -> int:
+    items = {i: i for i in range(size)}
+    for i in range(rounds):
+        key = (i * 4325) & (size - 1)
+        items[-key - 1] = items.pop(key) + 1
+    return sum(items.values())
+
+
 def indexed(size: int, rounds: int) -> int:
     text = "aé漢🙂" * (size // 4)
     total = 0
@@ -217,6 +237,10 @@ elif name == "window":
     result = window(size, rounds)
 elif name == "churn":
     result = churn(size, rounds)
+elif name == "mixed_mutation":
+    result = mixed_mutation(size, rounds)
+elif name == "sparse_edits":
+    result = sparse_edits(size, rounds)
 elif name == "indexed":
     result = indexed(size, rounds)
 elif name == "indexed_len":
@@ -242,3 +266,9 @@ else:
 elapsed = time.time() - start
 print(result)
 print(int(elapsed * 1_000_000_000))
+if len(sys.argv) > 4:
+    with open("/proc/self/status", encoding="utf-8") as status:
+        for line in status:
+            if line.startswith("VmHWM:"):
+                print(line.strip())
+                break

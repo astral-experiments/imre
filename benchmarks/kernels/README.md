@@ -28,8 +28,11 @@ attributing a difference to a code change.
 
 We want every workload to run at least as fast as CPython. For arithmetic
 and Unicode scans, the goals are at least 10× CPython's speed and at most
-twice Rust's time. The target for each million-entry dictionary build is
-at least 2× CPython's speed. For applications, the target is at most
+twice Rust's time. Million-entry `populate` variants target 2× CPython's speed.
+For `churn`, `window` and `mixed_mutation`, the goals are at least 3×
+CPython's speed and at most 1.3× Rust's time. Building the initial table
+dominates `sparse_edits`, so only the CPython parity target applies there.
+For applications, the target is at most
 1.5× Rust's time. The report flags misses for each timing interval separately.
 
 The report also compares equivalent spellings of the same operation. At
@@ -70,6 +73,14 @@ Smaller clock adjustments and scheduling delays can still affect samples.
 The `startup` control has no execution row. Smoke inputs only check
 correctness. No timings are pass/fail thresholds.
 
+For integer dictionary builds and mutations, each implementation also runs
+once with `--rss` after kernel timings finish. The process prints its own
+Linux `VmHWM` from `/proc/self/status` after the workload. This measures
+peak resident memory since exec, including the interpreter or runtime and
+the probe itself. It excludes the parent runner's peak. The harness verifies
+the checksum and records the approximate high-water mark in KiB. The report
+displays MiB. These extra runs contribute no timing samples.
+
 The runner pins itself and its children to the first permitted CPU, or one
 chosen with `--cpu`. For each case it warms up all three programs once, then
 measures all six execution orders. Each program runs twice in each position.
@@ -90,6 +101,8 @@ spread before interpreting small differences.
 | `populate`, `populate_comp`, `populate_temp`, `populate_helper`, `populate_while` | Build a dictionary mapping each integer to itself, then sum the values. At 262,144 keys, compare a loop and a comprehension. At 1,048,576 keys, also try a temporary key, a helper returning the key and a `while` loop. The checksum must equal `n * (n - 1) // 2`. Rust collects from a range for the comprehension and uses an insertion loop for the other variants. |
 | `churn` | Populate 4 or 32,768 integer keys, delete down to four, then replace the oldest survivor 65,536 times. A longer run starts with four keys and replaces one 1,048,576 times. |
 | `window` | Keep 8,192 live keys while removing and inserting 262,144 times. XOR and an offset permute each block of 128 keys and exercise negative and positive keys. |
+| `mixed_mutation` | Visit 8,192 scattered positive and negative keys in permuted order for 262,144 steps. Update a value in place every third step. Otherwise remove its key and reinsert it with an incremented value. Sum the squared values. |
+| `sparse_edits` | Build 1,048,576 consecutive entries and replace 4,096 scattered keys with negative keys. Each replacement adds one to its value, so the sum must equal `n * (n - 1) // 2 + rounds`. |
 | `indexed`, `indexed_len`, `iterated` | Sum code points over 64 scans of 65,536 characters or one scan of 4,194,304 characters spanning one to four UTF-8 bytes. Python uses `range(size)`, `range(len(text))` or direct iteration. Rust builds a `Vec<char>` once for both indexed cases and uses `.chars()` for iteration. |
 | `count_indexed`, `count_iterated` | Count `"x"` in a repeating `"xé漢🙂"` pattern with the same scan size. Python compares `text[i]` or the current character. Both use the same Rust reference, which filters `.chars()`. |
 | `masked`, `masked_commuted` | Advance a 32-bit linear congruential generator 4,194,304 times, with literals on opposite sides of the operators. Both compare against Rust wrapping arithmetic. |
