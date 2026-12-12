@@ -1911,6 +1911,7 @@ pub(crate) enum Builtin {
     /// Collect characters in a set or below a Unicode scalar threshold. An
     /// optional result represents an empty selection as an absent set.
     FilterCharacterSet(CharacterFilter),
+    CountAscii(String),
     /// Stable sort by the suffix after a fixed number of Unicode code points.
     StringListSortSuffix(u32),
     /// Ask whether a source has an item before evaluating a comprehension predicate.
@@ -1959,6 +1960,8 @@ pub(crate) enum Builtin {
     /// Decodes one string into a checked record, list, or string-key dictionary.
     JsonDecode(Type),
     JsonLoads,
+    /// The loaded document is private to one literal-key equality.
+    JsonLoadsPredicate(String, String),
     JsonDecoderNew,
     JsonDecoderMemo,
     JsonDecoderDecode,

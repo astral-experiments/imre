@@ -4,11 +4,11 @@ import json
 import sys
 
 
-with open(sys.argv[1], encoding="utf-8") as stream:
-    print(
-        sum(
-            1
-            for row in (json.loads(line) for line in stream)
-            if row["severity"] == "major"
-        )
-    )
+def count_major(path: str) -> int:
+    with open(path, encoding="utf-8") as stream:
+        rows = (json.loads(line) for line in stream)
+        return sum(1 for row in rows if row["severity"] == "major")
+
+
+if __name__ == "__main__":
+    print(count_major(sys.argv[1]))

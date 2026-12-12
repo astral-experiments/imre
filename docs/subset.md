@@ -208,7 +208,18 @@ including in `sorted(map(fingerprint, rows))`.
 
 ## Lazy iteration pipelines
 
-Generator expressions, `zip`, `reversed`, `enumerate`, `map`, and `filter` compose at immediate consumption boundaries: `for`, comprehensions, `list`, `sorted`, string `join`, integer `sum`, `any`, and `all`. The compiler fixes each yielded type and lowers the pipeline into native control flow. These operations do not create a user-visible iterator value; assigning, returning, or passing one to an ordinary function remains unsupported.
+For examples that read UTF-8 files one line at a time, see the
+[diagnostics](../benchmarks/applications/diagnostics.py) and
+[FASTQ](../benchmarks/applications/fastq.py) programs. A private
+`json.loads` result used only to compare one literal field with a literal
+string can avoid building a document. Imre still validates the whole input
+and raises lookup errors when the field is read. A sum of character
+membership tests against an ASCII literal can count matching bytes directly,
+even if the input contains non-ASCII characters.
+
+Generator expressions, `zip`, `reversed`, `enumerate`, `map`, and `filter` compose directly in `for` loops, comprehensions, `list`, `sorted`, string `join`, integer `sum`, `any`, and `all`. The compiler fixes each yielded type and lowers the pipeline into native control flow. Returning a pipeline or passing it to an ordinary function remains unsupported.
+
+In a function, consecutive generator expressions can each have a fresh local name. Each name must appear exactly once as the next generator's leftmost iterable, the source of the next `for` loop, or the input of `sum`, `any`, or `all` in the next statement. This works in the function body and inside `with` and `try` bodies. If the compiler cannot prove the name private, use an inline expression. Assignment acquires the iterator immediately. A short circuit leaves the named generator suspended until the function exits.
 
 ```python
 def squared_error(expected: list[int], actual: list[int]) -> int:
@@ -218,9 +229,20 @@ def squared_error(expected: list[int], actual: list[int]) -> int:
 
 def has_positive(values: list[int]) -> bool:
     return any(value > 0 for value in reversed(values))
+
+
+def total(path: str) -> int:
+    with open(path, encoding="utf-8") as stream:
+        numbers = (int(line) for line in stream)
+        positive = (n for n in numbers if n > 0)
+        return sum(positive)
 ```
 
-A generator expression evaluates its leftmost iterable and acquires that iterator immediately. Its remaining iterables, filters, and element expression run only as the consumer requests values. Enclosing local bindings remain live between requests; generator targets have private scope. Assignment expressions write to the enclosing scope, but a delayed write does not prove the target initialized after a possibly empty or short-circuited consumer. A top-level `Iterator[T]` function can also be called directly in a loop or comprehension if its final statement is a `for` loop ending in `yield value`. Arguments are evaluated at creation, the producer starts on first pull, and stopping early releases its suspended frame. Yielded values may not own finalizable resources. Escaping generators, other yield positions, `yield from`, and async clauses remain unsupported.
+A generator expression evaluates its leftmost iterable and acquires that iterator immediately. Its remaining iterables, filters, and element expression run only as the consumer requests values. Enclosing local bindings remain live between requests; generator targets have private scope. Assignment expressions write to the enclosing scope, but a delayed write does not prove the target initialized after a possibly empty or short-circuited consumer.
+
+A top-level `Iterator[T]` function can feed a loop, comprehension, or immediate consumer such as `sum`. Its final statement must be a `for` loop ending in one `yield value`. Nested `if` statements without `elif` or `else` may guard that yield. Arguments are evaluated at creation. The producer starts on the first pull, and stopping early releases its private state. Yielded values may not own finalizable resources. Escaping generators, other yield positions, `yield from`, and async clauses remain unsupported.
+
+For simple filters and projections over a text stream or `enumerate(stream)`, Imre can run the producer directly in the consumer's loop. More complex supported producers use a suspended native frame. Both paths wait until the first pull to acquire the file iterator and share its position with other readers.
 
 `zip` evaluates its arguments in source order and pulls inputs from left to right for each fixed tuple. It stops at the shortest input by default. Its optional `strict` keyword is truth-tested at construction; a true value raises `ValueError` when exhaustion reveals unequal lengths. Later inputs are probed only when required to detect a mismatch. A consumer that stops early can therefore finish before a mismatch becomes observable. Zero inputs produce an empty iteration.
 
@@ -1475,7 +1497,7 @@ For fixed layouts, the compiler checks class fields for ownership cycles through
 
 Language errors propagate through explicit checked call results and can be caught. Each fallible runtime call records an owned pending exception and reports failure through either its result or a pending-state query; generated code checks before decoding or acquiring a result. Integer-list reads reserve raw zero for failure, while writes return a 32-bit success flag. Other calls retain the pending-state check. Proven fixed-field operations and functions whose complete bodies cannot raise omit redundant queries; their argument and receiver evaluations retain their own checks. Partial expression values, constructor fields, unpacking temporaries, and loop iterator roots are released when their scopes exit. Function propagation also releases owned locals. No Rust panic or native stack unwinding implements language exceptions. Uncaught errors print an exception category and message and return process status 1 after cleanup. Actual allocation failures and invalid internal ABI operations may still terminate the process. The compiler and runtime archive must be rebuilt together when this private ABI changes.
 
-Exceptions contain an immutable category, message, optional explicit cause, and context-suppression flag. Process status errors additionally retain the original argument list, return code, and captured strings, and format their message from the current argument list. A cause can be attached only while raising a freshly constructed exception, and cause attributes cannot be written, so cause chains remain acyclic. Deep uniquely owned cause chains are released iteratively. There are no traceback, frame, or implicit context references. Exited function frames release their owners during propagation; implicit file closure can therefore happen before CPython releases locals retained by a traceback. A source-defined exception can inherit from one known exception class. A subclass with a docstring or `pass` uses the inherited constructor and matches its ancestor handlers. A failing `asyncio.TaskGroup` can raise an exception group. Full traceback objects, implicit exception context, attaching causes to existing instances and `except*` remain unsupported.
+Exceptions contain an immutable category, message, optional explicit cause, and context-suppression flag. Process status errors additionally retain the original argument list, return code, and captured strings, and format their message from the current argument list. A cause can be attached only while raising a freshly constructed exception, and cause attributes cannot be written, so cause chains remain acyclic. Deep uniquely owned cause chains are released iteratively. There are no traceback, frame, or implicit context references. Function and generator frames release their owners while propagating an exception. A file may close earlier than in CPython, where a traceback can keep those locals alive. A source-defined exception can inherit from one known exception class. A subclass with a docstring or `pass` uses the inherited constructor and matches its ancestor handlers. A failing `asyncio.TaskGroup` can raise an exception group. Full traceback objects, implicit exception context, attaching causes to existing instances and `except*` remain unsupported.
 
 ## Exceptions and cleanup
 

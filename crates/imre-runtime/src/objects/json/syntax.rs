@@ -34,6 +34,7 @@ impl<'a> Cursor<'a> {
         }
     }
 
+    #[inline]
     pub(super) fn scalar(&mut self) -> Result<&'a str, Failure> {
         let start = self.pos;
         if self.peek() == Some(b'"') {
@@ -56,15 +57,21 @@ impl<'a> Cursor<'a> {
                     return Ok(&self.source[start..end]);
                 }
             }
-            static ATOM: LazyLock<Regex> = LazyLock::new(|| {
-                Regex::new(r"^(?:-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|true|false|null|NaN|-?Infinity)").unwrap()
-            });
-            let token = ATOM
-                .find(&self.source[self.pos..])
-                .ok_or((self.pos, "Expecting value"))?;
-            self.pos += token.end();
+            self.atom()?;
         }
         Ok(&self.source[start..self.pos])
+    }
+
+    #[cold]
+    fn atom(&mut self) -> Result<(), Failure> {
+        static ATOM: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"^(?:-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|true|false|null|NaN|-?Infinity)").unwrap()
+        });
+        let token = ATOM
+            .find(&self.source[self.pos..])
+            .ok_or((self.pos, "Expecting value"))?;
+        self.pos += token.end();
+        Ok(())
     }
 
     fn string(&mut self) -> Result<(), Failure> {

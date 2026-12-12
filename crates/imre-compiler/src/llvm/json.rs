@@ -31,7 +31,7 @@ impl Emitter<'_, '_> {
         self.output.global_ref(schema_name(ty))
     }
 
-    fn json_key(&mut self, key: &str) -> String {
+    pub(super) fn json_key(&mut self, key: &str) -> String {
         let name = self.byte_array(key.as_bytes().to_vec());
         format!("ptr @{name}, i64 {}", key.len())
     }

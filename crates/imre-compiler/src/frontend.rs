@@ -100,6 +100,7 @@ mod matching;
 
 mod module_specs;
 mod module_values;
+mod named_generators;
 mod namedtuples;
 mod namespaces;
 mod native_generators;
@@ -2898,6 +2899,7 @@ struct Checker<'a> {
     regex_fields: HashMap<usize, HashMap<String, usize>>,
     joined_lines: joined_lines::Plan,
     consuming_lists: consuming_lists::Plan,
+    named_generators: named_generators::Plan,
     json_rows: HashSet<TextRange>,
     /// Stored fields known to be present at the current read, by receiver slot and field index.
     present_fields: Vec<(usize, usize)>,
@@ -3020,6 +3022,7 @@ impl<'a> Checker<'a> {
             regex_fields: HashMap::new(),
             joined_lines: joined_lines::Plan::default(),
             consuming_lists: consuming_lists::Plan::default(),
+            named_generators: named_generators::Plan::default(),
             json_rows: HashSet::new(),
             present_fields: Vec::new(),
             caught_exceptions: Vec::new(),
@@ -3150,6 +3153,7 @@ impl<'a> Checker<'a> {
             bound(slot);
         }
         self.json_rows = self.private_json_rows(definition);
+        self.plan_named_generators(&definition.body);
         Ok(())
     }
 
@@ -5792,7 +5796,11 @@ impl<'a> Checker<'a> {
             let body = output.as_deref_mut().unwrap_or(&mut discarded);
 
             let ops = body.len();
-            let continues = if !self.module_scope
+            let continues = if let Some((name, ast::Expr::Generator(generator))) = fresh
+                && self.name_generator(name, generator, body)?
+            {
+                true
+            } else if !self.module_scope
                 && self.block_depth == 1
                 && fresh.is_some()
                 && let Some((target, parser)) = self
@@ -5845,6 +5853,15 @@ impl<'a> Checker<'a> {
         self.reachable = reachable;
         self.zip_sum_rhs = enclosing_sum;
         self.block_depth -= 1;
+        if self.block_depth == 0
+            && let Some(site) = self.named_generators.unconsumed()
+        {
+            return Err(error(
+                self.source,
+                &site,
+                "a private generator requires a native iterator consumer",
+            ));
+        }
         Ok(falls_through)
     }
 
@@ -8798,6 +8815,13 @@ impl<'a> Checker<'a> {
             ast::Expr::Name(name) => {
                 let Some(&slot) = self.names.get(name.id.as_str()) else {
                     let name = name.id.as_str();
+                    if self.named_generators.contains(expression) {
+                        return Err(error(
+                            self.source,
+                            expression,
+                            "a private generator cannot be passed to an ordinary function",
+                        ));
+                    }
                     if binding.is_none() {
                         let operands = self.graph.session.operand_types(self.module);
                         if operands.reads_deferred_global(expression)
@@ -10675,7 +10699,7 @@ impl<'a> Checker<'a> {
                 return Err(error(
                     self.source,
                     expression,
-                    "generator expressions require an immediate for, comprehension, list, sum, min, max, any, or all consumer",
+                    "consume this generator expression directly or assign a fresh function local used only by the next generator, for loop, sum, any, or all",
                 ));
             }
             ast::Expr::Yield(_) | ast::Expr::YieldFrom(_) => {

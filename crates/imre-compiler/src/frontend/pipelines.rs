@@ -976,6 +976,11 @@ impl<'s> Checker<'s> {
         element: Option<Type>,
         split_needle: Option<&str>,
     ) -> Result<Option<Iteration>, String> {
+        if expression.is_name_expr()
+            && let Some(input) = self.named_generators.take(expression)
+        {
+            return Ok(Some(Iteration::Prepared(input)));
+        }
         if let Some(input) = self.enum_iteration(expression) {
             return Ok(Some(input));
         }
@@ -1018,6 +1023,9 @@ impl<'s> Checker<'s> {
         }
         if let Some((signature, element)) = self.generator_signature(binding) {
             let frame = self.source_call(call, &signature, None, 0)?;
+            if let Some(input) = self.file_producer(binding, &signature, element, &frame) {
+                return Ok(Some(Iteration::Prepared(input)));
+            }
             let handle = self.hidden(Type::GeneratorContext);
             let value = self.hidden(element);
             let ready = self.hidden(Type::Bool);

@@ -842,6 +842,43 @@ pub unsafe extern "C" fn imre_json_loads(text: *const Str) -> *const Object {
     finish(result, std::ptr::null())
 }
 
+thread_local! {
+    // Ordinary reference-counted owners let moves, copies, and exceptional
+    // cleanup share the exact same code as a materialized document.
+    static PREDICATES: [crate::ObjectOwner; 2] = [false, true].map(|value| {
+        crate::ObjectOwner::new(Object(StorageCell::new(Storage::JsonPredicate(value))))
+    });
+}
+
+/// # Safety
+/// The caller roots text and supplies immutable UTF-8 key and literal bytes.
+/// Its only read of the result is a mode-4 selection with this key and literal.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn imre_json_loads_predicate(
+    text: *const Str,
+    key: *const u8,
+    key_len: usize,
+    literal: *const u8,
+    literal_len: usize,
+) -> *const Object {
+    // SAFETY: the input and compiler-emitted byte slices live through this call.
+    let matched = unsafe {
+        super::try_match(
+            &*text,
+            std::str::from_utf8_unchecked(std::slice::from_raw_parts(key, key_len)),
+            std::str::from_utf8_unchecked(std::slice::from_raw_parts(literal, literal_len)),
+        )
+    };
+    if let Some(matched) = matched {
+        PREDICATES.with(|values| crate::ObjectOwner::into_raw(values[matched as usize].clone()))
+    } else {
+        // A missing key must raise at selection. A malformed document must
+        // raise here, even if the selection is conditional.
+        // SAFETY: the caller still roots the original text.
+        unsafe { imre_json_loads(text) }
+    }
+}
+
 /// # Safety
 /// The caller roots the JSON handle and any comparison string or method name. The compiler
 /// supplies one complete immutable length-prefixed path and the exact result mode.
@@ -856,6 +893,10 @@ pub unsafe extern "C" fn imre_json_select(
     // SAFETY: all borrows end before an error is published; selected owners are independent.
     let result = unsafe {
         object(value).0.with(|storage| {
+            if let Storage::JsonPredicate(matched) = storage {
+                debug_assert_eq!(mode, 4);
+                return Ok(usize::from(*matched));
+            }
             let Storage::Json(view) = storage else {
                 unreachable!("typed JSON owner")
             };

@@ -58,6 +58,40 @@ fn filtered_item<'a>(plan: &Plan<'a>) -> Option<(&'a str, &'a ast::Expr)> {
 }
 
 impl Checker<'_> {
+    /// In UTF-8, only the corresponding single-byte character can contain an
+    /// ASCII byte. Thus `sum(c in "..." for c in text)` can scan bytes when
+    /// the literal is ASCII, even if the input contains other code points.
+    pub(super) fn ascii_character_sum(
+        &mut self,
+        generator: &ast::ExprGenerator,
+    ) -> Result<Option<Expr>, String> {
+        let plan = Plan::generator(generator);
+        if let [clause] = plan.clauses
+            && !clause.is_async
+            && clause.ifs.is_empty()
+            && let ast::Expr::Name(target) = &clause.target
+            && let ast::Expr::Compare(test) = plan.output.value()
+            && test.ops.as_ref() == [ast::CmpOp::In]
+            && let [item, ast::Expr::StringLiteral(keys)] = test.operands.as_ref()
+            && same_name(item, target.id.as_str())
+            && keys.value.to_str().is_ascii()
+            && let ast::Expr::Name(source) = plan.outer
+            && let Some(&slot) = self.names.get(source.id.as_str())
+            && self.locals[slot] == Type::Str
+        {
+            let text = self.expr(plan.outer)?;
+            self.expect(Type::Str, text.ty, plan.outer)?;
+            return Ok(Some(Expr {
+                ty: Type::Int,
+                kind: ExprKind::Builtin(
+                    Builtin::CountAscii(keys.value.to_str().to_owned()),
+                    vec![text],
+                ),
+            }));
+        }
+        Ok(None)
+    }
+
     /// Recognize `{c for c in text if c in keys}`, optionally including `ord(c) < n`.
     pub(super) fn character_set_filter(
         &mut self,

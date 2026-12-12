@@ -1,5 +1,5 @@
 //! Keep short decoded file lines in value slots when their only users inspect
-//! prefixes, emptiness, or integer fields. Every assignment copies the view,
+//! affixes, emptiness, character counts, or integer fields. Every assignment copies the view,
 //! so an older binding remains independent across iterations and exceptions.
 use super::*;
 use ir::TextOperation;
@@ -7,6 +7,10 @@ use ir::TextOperation;
 fn source(e: &Expr) -> Option<usize> {
     match &e.kind {
         ExprKind::Local(slot) => Some(*slot),
+        // Tuple unpacking may take its private field through an empty scope.
+        ExprKind::Scope { body, value, clear } if body.is_empty() => {
+            local(value).filter(|&s| clear.as_slice() == [s])
+        }
         ExprKind::Builtin(Builtin::SplitIntSource(_), args) => local(&args[0]),
         _ => None,
     }
@@ -46,11 +50,13 @@ pub(super) fn select(f: &Function) -> Vec<bool> {
     loop {
         let mut changed = false;
         ir::walk_statements(&f.body, &mut |s| {
-            if let Statement::Assign(slot, value) = s
-                && source(value).is_some_and(|s| slots[s])
-                && !slots[*slot]
-            {
-                slots[*slot] = true;
+            let (to, from) = match s {
+                Statement::Assign(slot, value) => (*slot, source(value)),
+                Statement::Move(slot, from) => (*slot, Some(*from)),
+                _ => return,
+            };
+            if from.is_some_and(|s| slots[s]) && !slots[to] {
+                slots[to] = true;
                 changed = true;
             }
         });
@@ -70,7 +76,7 @@ pub(super) fn select(f: &Function) -> Vec<bool> {
                 safe &= reader(value);
             }
         }
-        Statement::Move(a, b) => safe &= !slots[*a] && !slots[*b],
+        Statement::Move(a, b) => safe &= slots[*a] == slots[*b],
         Statement::For {
             target,
             cursor,
@@ -106,7 +112,10 @@ pub(super) fn select(f: &Function) -> Vec<bool> {
         ExprKind::Builtin(op, args)
             if matches!(
                 op,
-                Builtin::Bool | Builtin::SplitIntField(_, _) | Builtin::SplitIntCached(_, _)
+                Builtin::Bool
+                    | Builtin::CountAscii(_)
+                    | Builtin::SplitIntField(_, _)
+                    | Builtin::SplitIntCached(_, _)
             ) || affix(op, args) =>
         {
             if let Some(s) = args.first().and_then(local) {
@@ -140,6 +149,10 @@ impl Emitter<'_, '_> {
 
     pub(super) fn assign_line(&mut self, slot: usize, e: &Expr) {
         if let Some(from) = source(e) {
+            if matches!(e.kind, ExprKind::Scope { .. }) {
+                self.move_local(slot, from);
+                return;
+            }
             if let ExprKind::Builtin(Builtin::SplitIntSource(mask), _) = &e.kind {
                 // Parse from the source to avoid reloading freshly copied inline
                 // bytes. Deferred conversions still need an independent copy.
@@ -148,7 +161,7 @@ impl Emitter<'_, '_> {
             }
             self.copy_line(from, slot);
             let owner = self.borrow_slot(from);
-            self.retain(&owner);
+            self.void_call("str_retain_if_present", &[&owner]);
             self.store(slot, &owner);
         } else {
             let ExprKind::Builtin(Builtin::FileReadline, args) = &e.kind else {
@@ -179,6 +192,9 @@ impl Emitter<'_, '_> {
         let word = if matches!(op, Builtin::Bool) {
             let len = self.instruction(format!("load i64, ptr %line{slot}"));
             self.instruction(format!("icmp ne i64 {len}, 0"))
+        } else if let Builtin::CountAscii(keys) = op {
+            let (data, len) = self.line_data(slot);
+            return Some(self.count_ascii(keys, &data, Some(&len)));
         } else if affix(op, args) {
             let ExprKind::Str(text) = &args[1].kind else {
                 unreachable!()

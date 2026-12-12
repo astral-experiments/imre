@@ -5652,6 +5652,18 @@ impl Emitter<'_, '_> {
                 )),
                 small_integer: false,
             },
+            Builtin::JsonLoadsPredicate(key, literal) => {
+                let key = self.json_key(key);
+                let literal = self.json_key(literal);
+                Value {
+                    ty: returns,
+                    operand: self.checked_instruction(format!(
+                        "call ptr @imre_json_loads_predicate(ptr {}, {key}, {literal})",
+                        args[0].value.operand
+                    )),
+                    small_integer: false,
+                }
+            }
             Builtin::JsonLoads => {
                 let function = if args[0].value.ty == Type::Bytes {
                     "imre_json_loads_bytes"
@@ -8962,6 +8974,7 @@ impl Emitter<'_, '_> {
                     small_integer: false,
                 }
             }
+            Builtin::CountAscii(keys) => self.count_ascii(keys, &args[0].value.operand, None),
             Builtin::FilterCharacterSet(filter) => {
                 let below = filter.below;
                 let optional = matches!(returns, Type::Optional(_));
@@ -11049,6 +11062,7 @@ declare ptr @imre_record_class_value(ptr, ptr, ptr, ptr)
 declare ptr @imre_tuple_probe(ptr, ptr)
 declare ptr @imre_json_decode(ptr, ptr)
 declare ptr @imre_json_loads(ptr)
+declare ptr @imre_json_loads_predicate(ptr, ptr, i64, ptr, i64)
 declare ptr @imre_json_decoder_new()
 declare ptr @imre_json_encoder_new(i32, i32, i32)
 declare ptr @imre_json_encoder_encode(ptr, i64, ptr)

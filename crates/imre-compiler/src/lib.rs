@@ -14,6 +14,7 @@ use frontend::phase::Kind as LoweringKind;
 mod guarded_text;
 mod integer_updates;
 mod ir;
+mod json_predicates;
 mod json_rows;
 mod list_bounds;
 mod list_specialization;
@@ -650,6 +651,7 @@ fn checked_lower_with(
 
 fn specialize(module: &mut ir::Module) -> Result<Vec<usize>, String> {
     json_rows::specialize(module);
+    json_predicates::specialize(module);
     verify_after(module, "private JSON record storage")?;
     loop_fusion::specialize(module);
     verify_after(module, "producer-consumer loop fusion")?;
