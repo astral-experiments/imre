@@ -766,6 +766,61 @@ pub unsafe extern "C" fn imre_str_split(
     )
 }
 
+/// Reuse short, delimited labels in read-only projections. The cache is
+/// bounded both by slot count and by the maximum number of fields per label.
+/// Collisions replace the entry without invalidating its outstanding owners.
+///
+/// # Safety
+/// Same ABI as imre_str_split. The compiler proves that the list is read
+/// only, cannot escape, and the program cannot observe field identity.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn imre_str_split_private(
+    value: *const Str,
+    separator: *const Str,
+    maxsplit: usize,
+    reverse: u32,
+) -> *const Object {
+    use std::hash::BuildHasher;
+    type Entry = (StrOwner, u8, crate::ObjectOwner);
+    thread_local! {
+        static CACHE: std::cell::RefCell<[Option<Entry>; 256]> =
+            const { std::cell::RefCell::new([const { None }; 256]) };
+        static HASH: hashbrown::DefaultHashBuilder = hashbrown::DefaultHashBuilder::default();
+    }
+    // SAFETY: the compiler supplies a rooted source and one-byte separator.
+    let (source, byte) = unsafe { (&*value, (*separator).as_bytes()[0]) };
+    debug_assert_eq!((maxsplit, reverse), (usize::MAX, 0));
+    if source.capacity() > 64 {
+        // SAFETY: the original operands are rooted throughout the call.
+        return unsafe { imre_str_split(value, separator, maxsplit, reverse) };
+    }
+    let index = HASH.with(|h| h.hash_one((byte, source.as_str()))) as u8;
+    CACHE.with_borrow_mut(|entries| {
+        let entry = &mut entries[usize::from(index)];
+        if let Some((previous, delimiter, list)) = entry
+            && *delimiter == byte
+            && **previous == *source
+        {
+            return crate::ObjectOwner::into_raw(list.clone());
+        }
+        // SAFETY: no callbacks run in a string split. Keep a separate strong
+        // owner of the source and the fresh sequence for the cache.
+        unsafe {
+            let list = imre_str_split(value, separator, maxsplit, reverse);
+            if !list.is_null() {
+                StrOwner::increment_strong_count(value);
+                crate::ObjectOwner::increment_strong_count(list);
+                *entry = Some((
+                    StrOwner::from_raw(value),
+                    byte,
+                    crate::ObjectOwner::from_raw(list),
+                ));
+            }
+            list
+        }
+    })
+}
+
 /// Tokenize with the whitespace-splitting lexer used by shlex.split().
 fn shell_words(source: &str, comments: bool, posix: bool) -> Result<Words> {
     let mut parts = Words::new(3);

@@ -10,6 +10,7 @@ mod text;
 /// Keep the exact input string in a private local and parse each projection at
 /// its original use. A skipped or reordered read must still see the right error.
 pub(crate) fn specialize(module: &mut Module) {
+    let reusable = text::no_identity_observers(module);
     for function in module.functions.iter_mut().chain([&mut module.entry]) {
         let mut splits = false;
         let mut reads = vec![0; function.locals.len()];
@@ -66,6 +67,9 @@ pub(crate) fn specialize(module: &mut Module) {
             value.kind = ExprKind::Builtin(op, vec![input]);
         });
         text::specialize(function, &reads, &writes);
+        if reusable {
+            text::private_splits(function, &reads, &writes);
+        }
     }
 }
 
@@ -170,6 +174,25 @@ fn capture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_labels_require_private_lists_and_unobserved_field_identity() {
+        let cached = |input: &str| {
+            crate::compile(input, &crate::CompileOptions::default())
+                .unwrap()
+                .contains("call ptr @imre_str_split_private(")
+        };
+        let input = "def field(s: str) -> str:\n    xs = s.split('-')\n    print(xs[-1])\n    return xs[-1]\n";
+        assert!(cached(&format!("{input}print(field('a-name'))")));
+        for extra in ["xs.append('x')", "xs[0] = 'x'", "alias = xs"] {
+            assert!(!cached(
+                &input.replace("    print(", &format!("    {extra}\n    print("))
+            ));
+        }
+        assert!(!cached(&format!(
+            "{input}print(field('a-name') is field('a-name'))"
+        )));
+    }
 
     /// Count actual typed operations rather than their always-declared ABI symbols.
     fn operations(body: &str) -> (usize, usize, usize, usize) {

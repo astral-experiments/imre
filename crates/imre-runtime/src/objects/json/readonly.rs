@@ -8,7 +8,6 @@ mod constants;
 mod deep;
 mod deep_values;
 pub(in crate::objects) mod document;
-mod elements;
 mod keys;
 mod values;
 mod writer;
@@ -773,15 +772,18 @@ pub(super) fn loads(
     text: &str,
     owner: impl FnOnce() -> Option<StrOwner>,
 ) -> Result<*const Object, Error> {
+    if let Some(hint) = deep::compact(text) {
+        return deep::loads::<true>(text, owner, hint);
+    }
     match check_depth(text) {
         // No lazy descendants. Build in postorder, scanning each field
         // once instead of reparsing a raw span at each nesting level.
-        Ok(Some(hint)) => return deep::loads(text, owner, hint),
-        Err(_) => return deep::loads(text, owner, Default::default()),
+        Ok(Some(hint)) => return deep::loads::<false>(text, owner, hint),
+        Err(_) => return deep::loads::<false>(text, owner, Default::default()),
         Ok(None) => {}
     }
     if has_long_digit_run(text, crate::integer_text::decimal_digit_limit() as usize) {
-        return deep::loads(text, owner, Default::default());
+        return deep::loads::<false>(text, owner, Default::default());
     }
     let keys = KeyMemo::default();
     let refused = Cell::new(false);
@@ -857,6 +859,12 @@ pub unsafe extern "C" fn imre_json_select(
             let Storage::Json(view) = storage else {
                 unreachable!("typed JSON owner")
             };
+            // Narrowing an argument to a read-only object changes no data.
+            // Reuse its handle after the same kind check as a projection.
+            if len == 0 && mode == 1 && matches!(view.nodes[view.index], Node::Object(_)) {
+                crate::ObjectOwner::increment_strong_count(value);
+                return Ok(value as usize);
+            }
             view.select(
                 std::slice::from_raw_parts(path, len),
                 mode,
@@ -1265,4 +1273,24 @@ pub unsafe extern "C" fn imre_json_index(value: *const Object, key: usize) -> *c
         })
     };
     finish(result, std::ptr::null())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn narrowing_an_object_acquires_the_existing_view() {
+        let ptr = loads("{}", || None).ok().unwrap();
+        // SAFETY: both operations transfer a strong reference, and the
+        // original owner roots the receiver during the empty-path selection.
+        unsafe {
+            let original = crate::ObjectOwner::from_raw(ptr);
+            let narrowed = imre_json_select(ptr, b"".as_ptr(), 0, 1, std::ptr::null());
+            assert_eq!(narrowed, ptr as usize);
+            let narrowed = crate::ObjectOwner::from_raw(narrowed as *const Object);
+            drop(original);
+            assert_eq!(crate::ObjectOwner::strong_count(&narrowed), 1);
+        }
+    }
 }

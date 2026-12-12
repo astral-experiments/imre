@@ -2,6 +2,55 @@
 use super::*;
 use crate::ir::{Function, Node, all_nodes, rewrite_statements};
 
+/// A field may escape even when the split list cannot. Don't share any
+/// fields if an object identity test or an external call can observe them.
+pub(super) fn no_identity_observers(module: &Module) -> bool {
+    module.functions.iter().chain([&module.entry]).all(|f| {
+        all_nodes(&f.body, &mut |node, _| {
+            !matches!(
+                node,
+                Node::Expression(Expr {
+                    kind: ExprKind::Builtin(
+                        Builtin::NominalIdentity
+                            | Builtin::PointerIdentity
+                            | Builtin::ExtensionCall { .. },
+                        _
+                    ),
+                    ..
+                })
+            )
+        })
+    })
+}
+
+/// Private lists that need slices or repeated projections cannot use the
+/// offset cursor. Each read must project a value or create a fresh slice.
+pub(super) fn private_splits(f: &mut Function, reads: &[usize], writes: &[usize]) {
+    let mut projections = vec![0; reads.len()];
+    walk_expressions(&f.body, &mut |value| {
+        if let ExprKind::Builtin(Builtin::Len | Builtin::ListGet(_) | Builtin::Slice, args) =
+            &value.kind
+            && let ExprKind::Local(i) = args[0].kind
+        {
+            projections[i] += 1;
+        }
+    });
+    rewrite_statements(&mut f.body, &mut |stmt| {
+        if let Statement::Assign(slot, value) = stmt
+            && writes[*slot] == 1
+            && reads[*slot] >= 2
+            && reads[*slot] == projections[*slot]
+            && value.byte_split().is_some()
+            && let ExprKind::Builtin(
+                Builtin::Text(crate::ir::TextOperation::Split { private, .. }),
+                _,
+            ) = &mut value.kind
+        {
+            *private = true;
+        }
+    });
+}
+
 fn projection(value: &Expr) -> Option<(usize, Option<u8>)> {
     let ExprKind::Builtin(op, args) = &value.kind else {
         return None;

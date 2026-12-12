@@ -606,6 +606,15 @@ impl Function {
     /// A private definition must have exactly one read and one write over
     /// the whole function, including handlers, eager scopes and cleanup.
     pub(crate) fn single_use_locals(&self) -> Vec<bool> {
+        let (reads, writes) = self.local_uses();
+        reads
+            .iter()
+            .zip(writes)
+            .map(|(&r, w)| r == 1 && w == 1)
+            .collect()
+    }
+
+    pub(crate) fn local_uses(&self) -> (Vec<usize>, Vec<usize>) {
         let mut reads = vec![0; self.locals.len()];
         let mut writes = vec![0; self.locals.len()];
         for &slot in &self.params {
@@ -624,11 +633,7 @@ impl Function {
             }
             node_writes(node, &mut |slot, _| writes[slot] += 1);
         });
-        reads
-            .iter()
-            .zip(writes)
-            .map(|(&r, w)| r == 1 && w == 1)
-            .collect()
+        (reads, writes)
     }
 
     /// These slots can change while an earlier operand is still being used.
@@ -2433,6 +2438,7 @@ pub(crate) enum TextOperation {
     },
     Split {
         reverse: bool,
+        private: bool,
     },
     /// 0 strips both ends, 1 the leading end, and 2 the trailing end.
     Strip(u32),
