@@ -11,7 +11,7 @@ unsafe fn update<K: ScalarKey>(
 ) -> Result<(usize, Option<Int>), Error> {
     // SAFETY: the native caller roots this key with the table's concrete kind.
     let key = unsafe { K::borrow(word) };
-    let hash = key.try_hash().map_err(TableKeyError::into_error)?;
+    let hash = table.key_hash(&key)?;
     let position = table
         .key_position(hash, &key)
         .map_err(TableKeyError::into_error)?;

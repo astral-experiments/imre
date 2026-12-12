@@ -534,3 +534,34 @@ def distinct_ranges() -> None:
 
 
 distinct_ranges()
+
+
+def range_mutations() -> None:
+    wide = 1 << 96
+    d: dict[int, int] = {}
+    for i in range(80):
+        key = i
+        d[key] = wide + i
+
+    original = d.copy()
+    alias = d
+    total = 0
+    for k, value in d.items():
+        if k == 0:
+            alias[0] = -1
+            # Change the unvisited tail while keeping the iterator's size.
+            last, saved = alias.popitem()
+            alias[wide] = saved
+            print(last, value, original[0])
+        total += value
+    print(total == sum(original.values()), list(d)[-1], len(original.keys() | d.keys()))
+
+    # Leave holes, compact, and reinsert an earlier key at the end.
+    for removed in range(1, 70):
+        del d[removed]
+    d[3] = alias.pop(wide)
+    d[0] = original.pop(0)
+    print(list(alias), d[3], original[3], d == d.copy())
+
+
+range_mutations()
