@@ -426,6 +426,10 @@ pub unsafe extern "C" fn imre_seq_get_index(value: *const Object, at: usize) -> 
             }
             let values = storage.sequence()?;
             let word = *values.values.get(at).ok_or_else(Error::index)?;
+            if values.kind.raw() == 3 && word != 0 {
+                StrOwner::increment_strong_count(word as *const Str);
+                return Ok(word);
+            }
             Ok(values.kind.acquire(word).into_word())
         })
     };

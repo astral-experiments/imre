@@ -529,6 +529,7 @@ thread_local! {
 }
 
 /// Reuses immutable owners for empty and single Latin-1 strings.
+#[inline]
 pub(super) fn owned_string(value: &str) -> StrOwner {
     let Ok(owner) = owned_string_with(value, |text| {
         Ok::<_, std::convert::Infallible>(StrOwner::new(Str::new(text)))
@@ -588,6 +589,7 @@ fn cached_short<E>(
 }
 
 /// Appends an owned slice of source, retaining its allocation for a full slice.
+#[inline]
 pub(super) fn push_part(parts: &mut Words, source: &StrOwner, value: &str) {
     parts
         .values

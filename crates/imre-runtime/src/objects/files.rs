@@ -288,7 +288,10 @@ impl FileState {
         &mut self,
         consume: impl FnOnce(std::borrow::Cow<'_, str>) -> T,
     ) -> Result<T> {
-        if self.kind == FileKind::TextMemory || matches!(self.stream, Some(Stream::ProcessInput)) {
+        if matches!(self.stream, Some(Stream::ProcessInput)) {
+            return crate::sys::map_input_line(|s| consume(std::borrow::Cow::Borrowed(s)));
+        }
+        if self.kind == FileKind::TextMemory {
             return self
                 .readline()
                 .map(|line| consume(std::borrow::Cow::Borrowed(&line)));
@@ -1181,9 +1184,7 @@ pub unsafe extern "C" fn imre_text_readline_inline(
             if file.kind == FileKind::TextMemory
                 || matches!(file.stream, Some(Stream::ProcessInput))
             {
-                return file
-                    .readline()
-                    .map(|line| capture(Cow::Borrowed(&line), out));
+                return file.map_line(|line| capture(line, out));
             }
             let input = file.input()?;
             if let Some((len, window)) = input.short_line() {
