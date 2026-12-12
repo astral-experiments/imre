@@ -1289,6 +1289,29 @@ impl Emitter<'_, '_> {
         Some(match &expression.kind {
             ExprKind::Local(slot) => self.borrow_slot(*slot),
             ExprKind::Call(..) => self.selected_list_field(expression)?,
+            // An inert index cannot replace a field in the receiver. The
+            // selected nonnullable handle already has an owner in the list,
+            // except when reading a packed value struct creates a new record.
+            ExprKind::Builtin(op @ Builtin::ListGet(_), args)
+                if matches!(args[0].ty, Type::List(_))
+                    && matches!(args[1].kind, ExprKind::Local(_) | ExprKind::Int(_))
+                    && matches!(
+                        expression.ty,
+                        Type::Str | Type::ListInt | Type::List(_) | Type::Class(_)
+                    )
+                    && !self.module.types.is_value_struct(expression.ty) =>
+            {
+                let list = self.immediate_projection(&args[0])?;
+                let index = self.operand(&args[1]);
+                let word = self.instruction(format!(
+                    "call i64 @imre_seq_borrow(ptr {}, i64 {})",
+                    list.operand, index.value.operand
+                ));
+                let failed = self.instruction(format!("icmp eq i64 {word}, 0"));
+                self.at_builtin_origin(op, |e| e.check_failed(&failed));
+                self.release_operand(&index);
+                self.decode_word(word, expression.ty)
+            }
             ExprKind::Unwrap(inner)
                 if let ExprKind::Local(slot) = inner.kind
                     && !matches!(expression.ty, Type::Bool | Type::Float) =>
@@ -4516,6 +4539,7 @@ impl Emitter<'_, '_> {
                 {
                     self.read_only_integer_operand(arg)
                 } else if borrow_probe
+                    || (matches!(builtin, Builtin::Int(_)) && expressions.len() == 1)
                     || (index == 0
                         && matches!(
                             builtin,
@@ -10936,6 +10960,7 @@ declare i32 @imre_struct_append(ptr, ptr, ptr)
 declare i32 @imre_struct_list_contains(ptr, ptr) nounwind
 declare ptr @imre_seq_new(i32)
 declare i1 @imre_seq_mock_call_list(ptr, i1) nounwind
+declare i64 @imre_seq_borrow(ptr, i64)
 declare i64 @imre_seq_get(ptr, i64)
 declare void @imre_seq_set(ptr, i64, i64, i32)
 declare i64 @imre_seq_get_index(ptr, i64)
@@ -12980,6 +13005,24 @@ def handler(a: defaultdict[str, list[int]], b: defaultdict[str, list[int]]) -> l
             .unwrap();
         let (before_conversion, _) = after.split_once("icmp ne i32").unwrap();
         assert!(before_conversion.contains("call i32 @imre_error_pending("));
+    }
+
+    #[test]
+    fn immediate_checked_reads_borrow_handles_but_escaping_reads_keep_owners() {
+        let parse = function_body(
+            "def parse(values: list[str], i: int) -> int:\n    return int(values[i])\n",
+        );
+        assert!(parse.contains("@imre_seq_borrow("));
+        assert!(!parse.contains("@imre_seq_get("));
+        assert!(!parse.contains("@imre_str_retain("));
+        let append = function_body(
+            "def append(rows: list[list[int]], i: int) -> None:\n    rows[i].append(i)\n",
+        );
+        assert!(append.contains("@imre_seq_borrow("));
+        let mutation = function_body(
+            "def mutate(rows: list[list[int]]) -> None:\n    rows[0].append(len(rows.pop()))\n",
+        );
+        assert!(!mutation.contains("@imre_seq_borrow("));
     }
 
     #[test]

@@ -370,3 +370,22 @@ for position in [-3, -2, -1, 0, 1, 2, 3, 1 << 62, -(1 << 100)]:
     print(choose(position, [1, 0, 1 << 100]))
     fixed_buffer(position)
 division()
+
+
+def nested_reads(index: int) -> None:
+    rows = [[1 << 100], [4, 5, 6]]
+    try:
+        rows[index].append(index)
+        print(len(rows[index]), rows[index][-1])
+        tokens = ["٢", "bad"]
+        print(int(tokens[index]))
+    except (IndexError, ValueError) as error:
+        print(str(error))
+
+
+for index in [0, -1, 2, 1 << 90]:
+    nested_reads(index)
+rows = [[1 << 100]]
+# An effectful operand can remove the selected list's last owner.
+rows[0].append(len(rows.pop()))
+print(len(rows))

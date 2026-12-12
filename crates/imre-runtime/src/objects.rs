@@ -368,6 +368,24 @@ pub unsafe extern "C" fn imre_str_list_contains(needle: *const Str, list: *const
 }
 
 /// # Safety
+/// The list holds nonnullable handles, never packed value structs. Keep both
+/// inputs rooted and the selected element live until the caller finishes the
+/// read. Zero signals an indexing or materialization error.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn imre_seq_borrow(value: *const Object, at: usize) -> usize {
+    // SAFETY: the caller roots the index. Only the element word escapes.
+    let result = unsafe {
+        crate::list_subscript_index(&Int::borrow(at)).and_then(|at| {
+            object(value).0.with(|storage| {
+                let words = &storage.sequence()?.values;
+                Ok(words[index(at, words.len())?])
+            })
+        })
+    };
+    finish(result, 0)
+}
+
+/// # Safety
 /// Root a sequence and exact canonical Int index. The result owns one value of
 /// the sequence's declared kind; pending must be checked before interpreting zero.
 #[unsafe(no_mangle)]
