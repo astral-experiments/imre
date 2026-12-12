@@ -1893,12 +1893,24 @@ pub(crate) enum Builtin {
     Split,
     /// Parse a single field of an exact no-separator str.split() as a decimal integer.
     SplitIntField(u32, Box<SplitFieldOrigins>),
+    /// Eager base-ten conversion after an optional strip and an ASCII split.
+    SplitIntList {
+        sep: u8,
+        strip: Option<u8>,
+        origin: Option<Box<FixedOrigin>>,
+    },
     /// Prepare small decimal fields from one private immutable split source.
     SplitIntSource(u8),
     SplitIntCached(u32, Box<SplitFieldOrigins>),
-    SplitTextSource(u8, Option<u8>),
+    SplitTextSource {
+        fields: u8,
+        byte: Option<u8>,
+        count_all: bool,
+    },
     SplitTextLen,
     SplitTextField(u8, Option<Box<FixedOrigin>>),
+    /// Unchanged span between edited fields, consumed only by FormatJoin.
+    SplitTextGap(u8, u8),
     SplitLines,
     /// Only the first line and a joined remainder can be observed.
     JoinedSplitLines,
@@ -2132,6 +2144,7 @@ pub(crate) enum Builtin {
     KeyDifference,
     /// Produces sorted unique string keys from a small union of local dictionaries.
     SortedStringKeys,
+    SortedIntSet,
     /// Each generated field reads the sorted key (0) or one input dictionary (1-based).
     SortedRecordRows {
         class: usize,
@@ -2166,6 +2179,7 @@ pub(crate) enum Builtin {
     SetCasePrefixPossible(SetCasePrefix),
     SetAdd,
     SetDiscard,
+    SetUpdate,
     SetIter,
     FreezeStrings,
     ExceptionMessage,

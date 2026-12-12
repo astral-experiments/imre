@@ -57,7 +57,7 @@ pub(super) fn private_splits(f: &mut Function, reads: &[usize], writes: &[usize]
     });
 }
 
-fn projection(value: &Expr) -> Option<(usize, Option<u8>)> {
+pub(super) fn projection(value: &Expr) -> Option<(usize, Option<u8>)> {
     let ExprKind::Builtin(op, args) = &value.kind else {
         return None;
     };
@@ -165,8 +165,11 @@ pub(super) fn specialize(f: &mut Function, reads: &[usize], writes: &[usize]) {
                 unreachable!()
             };
             args.truncate(1);
-            *op =
-                Builtin::SplitTextSource(16 - uses_by_slot[*slot].mask.leading_zeros() as u8, byte);
+            *op = Builtin::SplitTextSource {
+                fields: 16 - uses_by_slot[*slot].mask.leading_zeros() as u8,
+                byte,
+                count_all: true,
+            };
             value.ty = Type::Str;
             f.locals[*slot] = Type::Str;
         }

@@ -9,6 +9,11 @@ from pathlib import Path
 
 import gpu
 
+LPA = (
+    "pangenome/odgi/fb43f0817d8f3b81ce854f111d6daed8c4c8cbf4/test/LPA.gfa",
+    "9017b433f35b604bdcafd9339318f1649585bceda4ccf263f1ee1f16adf0cdf3",
+)
+
 
 @dataclass
 class Job:
@@ -17,6 +22,35 @@ class Job:
     outputs: dict[str, str]
     stdin: Path | None = None
     in_place: tuple[Path, bytes] | None = None
+    graph: Path | None = None
+
+
+def graph_input(work, name, copies):
+    source = work / "LPA.gfa"
+    if name == "graphaligner" and copies == 1:
+        return source
+    records = [
+        line.split("\t")
+        for line in source.read_text(encoding="ascii").splitlines()
+        if line.startswith(("S\t", "L\t"))
+    ]
+    width = max(int(row[1]) for row in records if row[0] == "S")
+    dest = work / f"{name}-{copies}x.txt"
+    with dest.open("w", encoding="ascii") as out:
+        for i in range(copies):
+            for row in records:
+                if name == "odgi":
+                    if row[0] == "L":
+                        print(
+                            i * width + int(row[1]), i * width + int(row[3]), file=out
+                        )
+                else:
+                    fields = row.copy()
+                    fields[1] = f"g{i}n{row[1]}"
+                    if row[0] == "L":
+                        fields[3] = f"g{i}n{row[3]}"
+                    print("\t".join(fields), file=out)
+    return dest
 
 
 def cmake_keywords(work):
@@ -58,6 +92,19 @@ def prepare(spec, work, cache):
         calls, outputs = gpu.prepare(repo, rev, work, cache.fetch)
         outputs["stdout"] = sha256(b"").hexdigest()
         yield Job(name, calls, outputs)
+        return
+    if name in ("graphaligner", "odgi"):
+        shutil.copyfile(cache.raw(*LPA), work / "LPA.gfa")
+        for copies, outputs in ((1, spec["small"]), (64, spec["large"])):
+            path = graph_input(work, name, copies)
+            args = (
+                [path.name, "out.gfa", "names.txt"]
+                if name == "graphaligner"
+                else ["-a", path.name]
+            )
+            label = name if copies == 1 else f"{name}-{copies}x"
+            hashes = {"stdout": sha256(b"").hexdigest(), **outputs}
+            yield Job(label, [args], hashes, graph=path)
         return
 
     for item in spec.get("input", []):

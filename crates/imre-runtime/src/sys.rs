@@ -135,6 +135,19 @@ pub(super) fn write_stdout(text: &str, newline: bool) -> super::Result<()> {
     write_stdout_with(text, newline, || error_text(text))
 }
 
+/// Combine a print's text and newline only when both would stay buffered.
+pub(super) fn try_print_parts<'a>(parts: impl Iterator<Item = &'a [u8]>) -> bool {
+    let mut out = OUTPUT.lock().unwrap_or_else(|poison| poison.into_inner());
+    !out.line_buffered
+        && out.raw.buffer.capacity() != 0
+        && out.captures.is_empty()
+        && matches!(
+            encoding::settings(false, None).codec,
+            Codec::Utf8 { signature: false }
+        )
+        && out.text.try_append_parts(parts.chain([b"\n".as_slice()]))
+}
+
 /// Keep the original Python string when a direct stream write fails to encode it.
 pub(super) fn write_stdout_with(
     text: &str,

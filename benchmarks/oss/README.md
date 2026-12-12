@@ -13,10 +13,12 @@ cargo build --workspace --release --locked
 python3.14 benchmarks/oss/run.py --output benchmarks/local/oss.json
 python3.14 benchmarks/oss/run.py --offline --survey-only --output benchmarks/local/checks.json
 python3.14 benchmarks/oss/run.py --workload sra-tools --output benchmarks/local/sra.json
+python3.14 benchmarks/oss/run.py --workload graphaligner --output benchmarks/local/graph.json
+python3.14 benchmarks/oss/run.py --workload odgi --output benchmarks/local/odgi.json
 ```
 
 Use a new output path each time. The first full run needs curl and GitHub access
-(about 115 MiB). The runner caches and verifies the downloads, including both
+(about 118 MiB). The runner caches and verifies the downloads, including both
 GPU source archives, in `benchmarks/local/oss`. Use `--cache DIR` to share
 the files between revisions. A changed checksum stops the run, even offline.
 Review sources and build rules before updating any pin or expected result.
@@ -43,6 +45,8 @@ revision and toolchain, and check the input pins and CPU.
 | Binaryen name stripper | Process the 18,543-line WebAssembly text fixture for the MVP instruction optimizer, including its CHECK comments. |
 | LLVM symbol exporter | Format the 79 symbols in `lto.exports` for Linux, macOS and Windows. Run one process per format and verify all three files. |
 | CMake Qt Help generator | Rewrite `CMake.qhp` in place. The input is a proxy for the generated Qt Help project, with 893 keyword entries from CMake's command and variable manuals. Restore it before each run and verify the complete rewritten file. |
+| GraphAligner graph renumbering | Read ODGI's LPA graph. Verify the renumbered segments and links and the separate name map. |
+| ODGI adjacency list conversion | Extract the directed node pairs from the LPA links and verify the sorted graph on stdout. |
 
 Both CPython and Imre must exit successfully with empty stderr and reproduce
 every expected digest, including stdout, even in warmup. The non-GPU digests
@@ -52,8 +56,8 @@ produces a standalone native executable at O3.
 
 ## Reading the timings
 
-Each job uses one warmup per implementation and six measured pairs on a
-pinned CPU. The order alternates. Wall time includes process startup, file
+Each job uses one warmup and six samples per implementation on a pinned
+CPU. The order alternates. Wall time includes process startup, file
 I/O and shutdown. The GPU jobs launch a **fresh process for each header**
 in sequence. A parallel or incremental build can save much less elapsed time.
 The LLVM job exercises all three formats in sequence. A typical LLVM build
@@ -62,10 +66,29 @@ It does not measure a full project build.
 
 Speedup divides CPython's median by Imre's. Payback estimates how many
 identical jobs save enough time to cover one uncached compilation. A dash
-means the median showed no saving. Each SRA input is considered separately
-using the same binary. Compare both sizes before attributing a startup win
+means the median showed no saving. SRA and graph jobs reuse each compiled
+binary at both sizes. Compare sizes before attributing a startup win
 to faster processing. The JSON includes raw times, output hashes, toolchain
 and harness hashes, and both diagnostic results per survey entry.
+
+### Milestone 9 — genome graphs
+
+ODGI's [LPA fixture](https://github.com/pangenome/odgi/blob/fb43f0817d8f3b81ce854f111d6daed8c4c8cbf4/test/LPA.gfa)
+has 3,751 nodes and 5,195 links. The larger jobs keep the topology of 64
+disjoint copies, with 240,064 unique nodes and 332,480 links. For GraphAligner
+we prefix segment names and update the link endpoints. We omit the header
+and paths, which the script ignores. For ODGI we offset the integer node
+IDs per copy. The adjacency format omits sequences and link orientations.
+
+The runner compiles the [GraphAligner](graphaligner.rs) and [ODGI](odgi.rs)
+references with `rustc -O`. The former emits the map in first-seen order.
+The latter sorts and deduplicates flat arrays of 64-bit node IDs and edges.
+They process the same inputs and must pass the same output checks as Python.
+Every six samples cover all six execution orders. Throughput divides input
+size in decimal MB by median wall seconds. Compare rates within a job,
+since the small GraphAligner input includes 13 large path records. Lower
+Imre / Rust time is better. The report flags a speedup below 3× CPython on
+either large job.
 
 ## Compilation survey
 
@@ -84,8 +107,8 @@ opportunities. Counts refer to the original survey groups.
 - **Text files (6).** Binaryen, LLVM and CMake now run unchanged with
   native `readlines()` and `writelines()` support. The LLDB generator
   had additional blockers.
-- **Type inference (5).** Annotating one empty dictionary cleared the
-  GraphAligner GFA converter. The analogous ODGI edit revealed another error.
+- **Type inference (5).** GraphAligner and ODGI now run unchanged.
+  Both need the compiler to infer types for empty dictionaries.
 - **Legacy imports (4).** Removing an unused `__future__.print_function`
   import cleared two Kaldi scripts.
 - **String formatting (3).** Replacing numbered fields with an f-string

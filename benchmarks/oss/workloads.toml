@@ -82,3 +82,20 @@ sha256 = "230799faa8d58c59e609c64ef02e8f0818cb003384bf7ee79118e9392fb3f7bf"
 [[script.input]]
 source = "Kitware/CMake/ee515b2aa837ce9ccbd067b345625323b9149b51/Help/manual/cmake-variables.7.rst"
 sha256 = "a3bdb1c35d0f1fb360cde5e8f36762000624e7f180aa02f3e44cc693d02cdcd2"
+
+# Both graph tools process ODGI's LPA fixture and 64 disjoint copies.
+[[script]]
+name = "graphaligner"
+[script.small]
+"out.gfa" = "58424a49711ec2c4ce20ffbc0748268b6403e1c56918431e364defb0844a4b45"
+"names.txt" = "b93ea4878b61a69c120fc1216fdb6dd704f8139ca6925676c2461f4bdb5db45d"
+[script.large]
+"out.gfa" = "9957f2fac117fe2aafb3d651eb5478423e4665907af408dfe19f5562fcf4c03e"
+"names.txt" = "a3515a88bd67e99a80f9abccabaaae12d5d3db4ae98df2365650cfd45257f530"
+
+[[script]]
+name = "odgi"
+[script.small]
+stdout = "10f6cb711f210fb2567d793d3673376bd05721032abe7e470bd3edfe2cb01803"
+[script.large]
+stdout = "2b1b5e75ff9ba8799df11239d917b1b7d1d4f59bc70723fb13a291023722ada4"

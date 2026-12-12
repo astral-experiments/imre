@@ -183,7 +183,7 @@ impl Proof<'_> {
                 }
                 Builtin::StringJoin => matches!(&args[0].kind, ExprKind::Str(s) if s.len() <= 1),
                 _ if e.byte_split().is_some()
-                    || matches!(op, Builtin::SplitTextSource(_, Some(_))) =>
+                    || matches!(op, Builtin::SplitTextSource { byte: Some(_), .. }) =>
                 {
                     self.splits += 1;
                     true

@@ -6,6 +6,7 @@ use crate::ir::{
 };
 use crate::reductions::count_writes;
 
+mod edit;
 mod text;
 pub(crate) use text::no_identity_observers;
 
@@ -71,6 +72,7 @@ pub(crate) fn specialize(module: &mut Module) {
         text::specialize(function, &reads, &writes);
         if reusable {
             text::private_splits(function, &reads, &writes);
+            edit::specialize(function);
         }
     }
 }
@@ -210,7 +212,7 @@ mod tests {
                 ExprKind::Builtin(Builtin::Split, _) => counts.0 += 1,
                 ExprKind::Builtin(Builtin::SplitIntField(..), _) => counts.1 += 1,
                 ExprKind::Builtin(Builtin::SplitIntCached(..), _) => counts.2 += 1,
-                ExprKind::Builtin(Builtin::SplitTextSource(..), _) => counts.3 += 1,
+                ExprKind::Builtin(Builtin::SplitTextSource { .. }, _) => counts.3 += 1,
                 _ => {}
             });
         }

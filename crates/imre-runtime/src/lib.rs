@@ -1549,12 +1549,65 @@ pub unsafe extern "C" fn imre_int_parse(value: *const Str) -> usize {
 }
 
 fn decimal_word(original: &str) -> Result<usize> {
+    decimal_value(original).map(Int::into_raw)
+}
+
+fn decimal_value(original: &str) -> Result<Int> {
     if let Some(digit) = integer_text::single_decimal_digit(original) {
-        return Ok(Int::from(i64::from(digit)).into_raw());
+        return Ok(Int::from(i64::from(digit)));
     }
     parse_decimal_int_with_limit(original, integer_text::decimal_digit_limit())?
-        .map(Int::into_raw)
         .ok_or_else(|| integer_text::invalid_literal(original))
+}
+
+/// Convert every field in order, including empty and surplus fields. An
+/// unpacking target only checks the length after all conversions succeed.
+fn split_int_list(source: &str, sep: u8, strip: i32) -> Result<*const List> {
+    let source = if strip >= 0 {
+        source.trim_matches(char::from(strip as u8))
+    } else {
+        source
+    };
+    let mut result = try_new_list(Vec::new()).map_err(|_| Error::allocation())?;
+    let storage = &mut ListOwner::get_mut(&mut result).unwrap().0;
+    let words = storage.words.0.get_mut();
+    for field in source.split(char::from(sep)) {
+        let value = decimal_value(field)?;
+        if words.len() == words.capacity() && !grow_int_list(words, &storage.flags) {
+            return Err(Error::allocation());
+        }
+        words.push(value);
+    }
+    Ok(ListOwner::into_raw(result))
+}
+
+/// # Safety
+/// The caller roots an immutable string for the conversion.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn imre_str_split_int_list(
+    source: *const Str,
+    sep: u32,
+    strip: i32,
+) -> *const List {
+    // SAFETY: the source is live, and no slices escape the conversion.
+    finish(
+        split_int_list(unsafe { &*source }, sep as u8, strip),
+        std::ptr::null(),
+    )
+}
+
+/// # Safety
+/// The caller roots a valid, immutable UTF-8 span for the conversion.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn imre_span_split_int_list(
+    data: *const u8,
+    len: usize,
+    sep: u32,
+    strip: i32,
+) -> *const List {
+    // SAFETY: the inline line reader already validated this span.
+    let source = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(data, len)) };
+    finish(split_int_list(source, sep as u8, strip), std::ptr::null())
 }
 
 /// Decode one to eight leading ASCII digits without reading outside the line.

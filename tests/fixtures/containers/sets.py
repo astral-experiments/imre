@@ -292,6 +292,36 @@ def evaluation_order() -> None:
     print(value)
 
 
+def updates() -> None:
+    small: set[int] = set()
+    print(sorted(small))
+    small.update({-4, 3})
+    snapshot = sorted(small)
+    small.update({3, 7})
+    print(snapshot, sorted(small))
+    small.discard(7)
+    print(small == {-4, 3}, {-4, 3} == small)
+    values = {1, 2}
+    alias = values
+    other = {2, -3, 1 << 100}
+    print(alias.update(other), sorted(values), sorted(other))
+    for item in values:
+        values.update(alias)
+        alias.update(other)
+    try:
+        for item in values:
+            alias.update({4})
+    except RuntimeError:
+        print("resized")
+    names = {"a"}
+    names.update({"abc", "東京"})
+    print("abc" in names, "東京" in names)
+    keys = {(1, "one")}
+    keys.update({(1, "one"), (2, "two")})
+    print(len(keys))
+
+
+updates()
 basics()
 containers()
 iteration()

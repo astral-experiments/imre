@@ -54,3 +54,11 @@ print(visible(True))
 print(visible(False))
 print(self_extend())
 print(read_before_join())
+
+events.clear()
+for number in [-3, 1 << 125]:
+    print("→".join([item(events, "α"), str(number), "🚀", "", "z"]))
+try:
+    print("/".join([item(events, "first"), item(events, "bad"), item(events, "last")]))
+except ValueError:
+    print(events)
