@@ -212,7 +212,8 @@ For examples that read UTF-8 files one line at a time, see the
 [diagnostics](../benchmarks/applications/diagnostics.py) and
 [FASTQ](../benchmarks/applications/fastq.py) programs. A private
 `json.loads` result used only to compare one literal field with a literal
-string can avoid building a document. Imre still validates the whole input
+string can avoid building a document. When the line itself is also private,
+Imre can check the field in the file's decoded buffer. It still validates the whole input
 and raises lookup errors when the field is read. A sum of character
 membership tests against an ASCII literal can count matching bytes directly,
 even if the input contains non-ASCII characters.

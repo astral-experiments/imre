@@ -86,3 +86,13 @@ fn only_private_predicate_inputs_project() {
     );
     assert_eq!(llvm.matches("call ptr @imre_json_loads(").count(), 1);
 }
+
+#[test]
+fn only_compatible_line_consumers_can_discard_the_bytes() {
+    let source = include_str!("../../../tests/fixtures/iterator_pipelines/json_lines.py");
+    let llvm = crate::compile(source, &crate::CompileOptions::default()).unwrap();
+    assert!(llvm.contains("call ptr @imre_json_readline("));
+    assert!(llvm.contains("call ptr @imre_json_load_line("));
+    assert!(llvm.contains("call ptr @imre_text_readline("));
+    assert!(llvm.contains("call ptr @imre_json_loads_predicate("));
+}

@@ -509,6 +509,7 @@ fn emit_program(
         int_buffers: BTreeMap::new(),
         fixed_int_lists: Vec::new(),
         line_slots: Vec::new(),
+        line_predicate: None,
         affine_literal_lengths: Vec::new(),
         cached_string_lengths: BTreeSet::new(),
         length_roots: Vec::new(),
@@ -793,6 +794,7 @@ struct Emitter<'a, 'units> {
     int_buffers: BTreeMap<usize, (String, String)>,
     fixed_int_lists: Vec<bool>,
     line_slots: Vec<bool>,
+    line_predicate: Option<String>,
     affine_literal_lengths: Vec<(usize, i32)>,
     cached_string_lengths: BTreeSet<usize>,
     length_roots: Vec<Option<usize>>,
@@ -2245,6 +2247,7 @@ impl Emitter<'_, '_> {
             self.fixed_int_lists = vec![false; slots];
             self.small_locals = vec![false; slots];
             self.line_slots = vec![false; slots];
+            self.line_predicate = None;
             return;
         };
         self.borrowed_locals = borrows.locals.clone();
@@ -2262,7 +2265,10 @@ impl Emitter<'_, '_> {
             self.borrowed_locals[slot] |= snapshot;
         }
         self.length_roots = borrows.length_roots.clone();
-        self.line_slots = line_views::select(function);
+        let (slots, predicate) = line_views::select(function);
+        self.line_slots = slots;
+        self.line_predicate = predicate
+            .map(|(key, literal)| format!("{}, {}", self.json_key(key), self.json_key(literal)));
         self.fixed_int_lists = int_buffers::fixed_locals(function);
         self.small_locals = self.ranges.small_locals(function);
         let mut writes = vec![0u8; function.locals.len()];
@@ -11063,6 +11069,8 @@ declare ptr @imre_tuple_probe(ptr, ptr)
 declare ptr @imre_json_decode(ptr, ptr)
 declare ptr @imre_json_loads(ptr)
 declare ptr @imre_json_loads_predicate(ptr, ptr, i64, ptr, i64)
+declare ptr @imre_json_readline(ptr, ptr, ptr, i64, ptr, i64)
+declare ptr @imre_json_load_line(ptr, i64)
 declare ptr @imre_json_decoder_new()
 declare ptr @imre_json_encoder_new(i32, i32, i32)
 declare ptr @imre_json_encoder_encode(ptr, i64, ptr)

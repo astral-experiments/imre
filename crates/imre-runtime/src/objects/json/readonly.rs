@@ -850,6 +850,59 @@ thread_local! {
     });
 }
 
+fn predicate(matched: bool) -> *const Object {
+    PREDICATES.with(|values| crate::ObjectOwner::into_raw(values[matched as usize].clone()))
+}
+
+/// A private file line needs only an emptiness test and a JSON comparison.
+/// Keep the full text on decline, so even a syntax error waits for json.loads.
+///
+/// # Safety
+/// Root the text file, provide writable tag storage and immutable UTF-8
+/// key and comparison bytes. The returned owner and tag travel together.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn imre_json_readline(
+    file: *const Object,
+    tag: *mut usize,
+    key: *const u8,
+    key_len: usize,
+    literal: *const u8,
+    literal_len: usize,
+) -> *const Str {
+    // SAFETY: the file and compiler constants outlive the read. No borrowed
+    // line escapes the callback and a failed read never touches the tag.
+    let result = unsafe {
+        let key = std::str::from_utf8_unchecked(std::slice::from_raw_parts(key, key_len));
+        let literal =
+            std::str::from_utf8_unchecked(std::slice::from_raw_parts(literal, literal_len));
+        object(file).0.with_mut(|s| {
+            s.file_mut().map_line(|line| {
+                if let Some(matched) = super::try_match(&line, key, literal) {
+                    tag.write(1 + matched as usize);
+                    std::ptr::null()
+                } else {
+                    tag.write(usize::from(!line.is_empty()));
+                    StrOwner::into_raw(StrOwner::new(Str::from(line)))
+                }
+            })
+        })
+    };
+    finish(result, std::ptr::null())
+}
+
+/// # Safety
+/// Pass a live owner or null and its corresponding tag from imre_json_readline.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn imre_json_load_line(raw: *const Str, tag: usize) -> *const Object {
+    if raw.is_null() {
+        debug_assert!(matches!(tag, 1 | 2));
+        predicate(tag == 2)
+    } else {
+        // SAFETY: the private line slot still roots the complete string.
+        unsafe { imre_json_loads(raw) }
+    }
+}
+
 /// # Safety
 /// The caller roots text and supplies immutable UTF-8 key and literal bytes.
 /// Its only read of the result is a mode-4 selection with this key and literal.
@@ -870,7 +923,7 @@ pub unsafe extern "C" fn imre_json_loads_predicate(
         )
     };
     if let Some(matched) = matched {
-        PREDICATES.with(|values| crate::ObjectOwner::into_raw(values[matched as usize].clone()))
+        predicate(matched)
     } else {
         // A missing key must raise at selection. A malformed document must
         // raise here, even if the selection is conditional.
