@@ -38,7 +38,7 @@ pub(super) unsafe fn tuple_order(left: *const usize, right: *const usize) -> Opt
     if left == right {
         return Some(Ordering::Equal);
     }
-    let mut pending = Vec::new();
+    let mut pending = smallvec::SmallVec::<[_; 2]>::new();
     let mut current = (left, right, 0);
     'tuples: loop {
         let (left_tuple, right_tuple, position) = current;
@@ -203,7 +203,7 @@ pub(super) unsafe fn equal(left: usize, right: usize, kind: WordKind) -> bool {
 /// # Safety
 /// The words must remain rooted and match the same concrete or nullable kind.
 pub(super) unsafe fn try_equal(left: usize, right: usize, kind: WordKind) -> Result<bool, Error> {
-    let mut pending = Vec::new();
+    let mut pending = smallvec::SmallVec::<[_; 2]>::new();
     let mut current = (left, right, kind, 0);
     loop {
         let (left, right, kind, position) = current;

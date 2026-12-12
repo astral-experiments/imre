@@ -32,6 +32,8 @@ enum Shape {
     Set(Type),
     Deque(Type),
     Tuple(Vec<Type>),
+    /// Snapshot with dictionary semantics, visible only to the JSON encoder.
+    JsonRow(Vec<String>, Vec<Type>),
     ModuleSpec(Vec<Type>),
     NamedTuple(TupleOrigin, Vec<Type>),
     PartialFrame(Vec<Type>),
@@ -292,6 +294,7 @@ impl Types {
                 storage.shapes.get(id),
                 Some(
                     Shape::Tuple(_)
+                        | Shape::JsonRow(..)
                         | Shape::NamedTuple(..)
                         | Shape::PartialFrame(_)
                         | Shape::LenFrame(_)
@@ -457,6 +460,7 @@ impl Types {
                 | Shape::OrderedDict(key, value)
                 | Shape::DefaultListDict(key, value) => vec![*key, *value],
                 Shape::Tuple(fields)
+                | Shape::JsonRow(_, fields)
                 | Shape::ModuleSpec(fields)
                 | Shape::NamedTuple(_, fields)
                 | Shape::PartialFrame(fields)
@@ -1331,6 +1335,18 @@ impl Types {
         matches!(ty, Type::Tuple(id) if matches!(self.0.borrow().shapes[id], Shape::Tuple(_)))
     }
 
+    pub(crate) fn json_row(&self, names: Vec<String>, fields: Vec<Type>) -> Type {
+        Type::Tuple(self.intern(Shape::JsonRow(names, fields)))
+    }
+
+    pub(crate) fn json_row_names(&self, ty: Type) -> Option<Vec<String>> {
+        let Type::Tuple(id) = ty else { return None };
+        match &self.0.borrow().shapes[id] {
+            Shape::JsonRow(names, _) => Some(names.clone()),
+            _ => None,
+        }
+    }
+
     /// Tuple layouts whose directories are provided by the native tuple namespace.
     pub(crate) fn is_plain_or_declared_tuple(&self, ty: Type) -> bool {
         match ty {
@@ -1904,6 +1920,7 @@ impl Types {
             Shape::CallbackArgument(positional) => Some(vec![Type::Str, *positional, Type::Bool]),
             Shape::CallbackPositional => Some(Vec::new()),
             Shape::Tuple(fields)
+            | Shape::JsonRow(_, fields)
             | Shape::NamedTuple(_, fields)
             | Shape::PartialFrame(fields)
             | Shape::DeferredCmpFrame(_, fields) => Some(fields.clone()),
@@ -1946,6 +1963,7 @@ impl Types {
                 }
                 Shape::CallbackPositional => Some((Type::Tuple(id), Vec::new())),
                 Shape::Tuple(fields)
+                | Shape::JsonRow(_, fields)
                 | Shape::NamedTuple(_, fields)
                 | Shape::PartialFrame(fields)
                 | Shape::DeferredCmpFrame(_, fields) => Some((Type::Tuple(id), fields.clone())),
@@ -2155,6 +2173,7 @@ impl TypeDescription<'_> {
             Shape::CallbackArgument(_) => return self.write_str("object"),
             Shape::CallbackPositional => return self.write_str("callback positional arguments"),
             Shape::ModuleSpec(_) => return self.write_str("importlib.machinery.ModuleSpec"),
+            Shape::JsonRow(..) => return self.write_str("dict[str, Any]"),
             Shape::IndexCallable(callable)
             | Shape::SourceMethod(callable, ..)
             | Shape::DeclaredCache(callable, _) => {

@@ -62,3 +62,18 @@ try:
     sorted(json.loads('[{"k":4},{"k":null},{}]'), key=lambda row: row["k"])
 except KeyError as error:
     print(error)
+
+for text in [
+    '{"items":[{"k":"aa"},{"k":"π"},{"k":"aa","n":1}]}',
+    '{"items":[{"k":4},{"k":2.5}]}',
+    '{"items":[{"k":"x"},{"k":null},{}]}',
+    '{"items":null}',
+    '{"items":[]}',
+]:
+    try:
+        rows = sorted(json.loads(text)["items"], key=lambda row: row["k"], reverse=True)
+        print(json.dumps(rows))
+    except KeyError as error:
+        print(error)
+    except TypeError:
+        print("invalid items")

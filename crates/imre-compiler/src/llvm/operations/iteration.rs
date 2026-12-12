@@ -174,6 +174,11 @@ impl Emitter<'_, '_> {
         clear: &[usize],
     ) -> Value {
         self.push_slot_cleanup(clear);
+        if !self.plain_native && self.filtered_message(statements, value, clear) {
+            self.cleanups.pop();
+            self.clear_slots(clear);
+            return crate::llvm::none();
+        }
         self.emit_block(statements);
         if let ExprKind::Local(slot) = value.kind
             && let Some((&first, rest)) = clear.split_first()

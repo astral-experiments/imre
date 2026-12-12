@@ -28,10 +28,12 @@ mod callables;
 mod character_filters;
 mod conditionals;
 mod contextvars;
+mod disabled_logging;
 mod finally;
 mod int_buffers;
 mod integer_regions;
 mod json;
+mod labels;
 mod line_views;
 mod literals;
 pub(crate) mod operations;
@@ -547,6 +549,11 @@ fn emit_program(
     } else {
         " align 64"
     };
+    let label_parsers = if plain_native {
+        Default::default()
+    } else {
+        labels::parsers(module)
+    };
     for (id, function) in module.functions.iter().chain([&module.entry]).enumerate() {
         let entry = id == module.functions.len();
         emitter.output.current = if entry {
@@ -578,6 +585,13 @@ fn emit_program(
             frame,
             borrows.as_ref().map(|facts| &facts[id]),
             stack_layout.as_deref(),
+            (label_parsers.contains(&id)
+                && frame.is_none()
+                && function
+                    .params
+                    .iter()
+                    .all(|&p| !emitter.resource_types.contains(&function.locals[p])))
+            .then_some(id),
         );
         emitter
             .output
@@ -2272,6 +2286,7 @@ impl Emitter<'_, '_> {
         frame: Option<&ir::SourceFrame>,
         borrows: Option<&FunctionBorrows>,
         stack_layout: Option<&str>,
+        label_parser: Option<usize>,
     ) {
         self.uses_regex_positions = self.module_reads_regex_positions
             && (self.plain_native || regex_positions_may_escape(self.module, function));
@@ -2467,6 +2482,29 @@ impl Emitter<'_, '_> {
             self.body
                 .stack_slot(format_args!("%local{slot}"), ty.llvm(), initial);
         }
+        let parser_key = label_parser.map(|id| {
+            format!(
+                "ptr @{}, ptr %arg{}",
+                self.output.function_name(id),
+                function.params.len() - 1
+            )
+        });
+        if let Some(key) = &parser_key {
+            let cached = self.instruction(format!("call i64 @imre_label_lookup({key})"));
+            let hit = self.instruction(format!("icmp ne i64 {cached}, 0"));
+            let found = self.label();
+            let miss = self.label();
+            self.branch(&hit, &found, &miss);
+            self.start(&found);
+            let ty = function.returns.llvm();
+            let value = if ty == "ptr" {
+                self.instruction(format!("inttoptr i64 {cached} to ptr"))
+            } else {
+                cached
+            };
+            self.body.end(format!("ret {ty} {value}"));
+            self.start(&miss);
+        }
         for (i, &slot) in function.params.iter().enumerate() {
             let value = Value {
                 ty: function.locals[slot],
@@ -2639,6 +2677,14 @@ impl Emitter<'_, '_> {
             } else {
                 self.instruction(format!("load {ty}, ptr %function_return"))
             };
+            if let Some(key) = &parser_key {
+                let word = if ty == "ptr" {
+                    self.instruction(format!("ptrtoint ptr {value} to i64"))
+                } else {
+                    value.clone()
+                };
+                self.line(format!("call void @imre_label_store({key}, i64 {word})"));
+            }
             if stack_layout.is_some() {
                 self.line(format!("store {ty} {value}, ptr %stack_frame"));
                 self.body.end("ret void");
@@ -4515,6 +4561,22 @@ impl Emitter<'_, '_> {
             let value = self.bind_value(*slot, rhs, Ownership::Borrowed);
             return self.truth(&value);
         }
+        // A bare [] cannot invoke Python or invalidate a borrowed key.
+        // Keep calls that happen to return empty lists eager.
+        if !self.plain_native
+            && matches!(builtin, Builtin::DictSetDefault)
+            && let [receiver, key, default] = expressions
+            && matches!(receiver.ty, Type::Dict(_))
+            && !self.module.types.fallible_key(key.ty)
+            && matches!(&default.kind, ExprKind::List(items) if items.is_empty())
+        {
+            let args = [self.operand(receiver), self.immediate_receiver(key)];
+            let value =
+                self.dict_try_lookup("imre_dict_try_get", returns, &args, returns, Some(default));
+            self.release_operand(&args[1]);
+            self.release_operand(&args[0]);
+            return value;
+        }
         let probe_index = if self.plain_native {
             None
         } else {
@@ -5639,6 +5701,20 @@ impl Emitter<'_, '_> {
                 &[&args[0].value, &args[1].value],
             ),
             Builtin::JsonSelect(path) => self.json_select(path, returns, &args),
+            Builtin::JsonSortedField(field) => {
+                let name = self.byte_array(field.as_bytes().to_vec());
+                let reverse = self.instruction(format!("zext i1 {} to i32", args[1].value.operand));
+                let pointer = self.checked_instruction(format!(
+                    "call ptr @imre_json_sorted_field(ptr {}, ptr @{name}, i64 {}, i32 {reverse})",
+                    args[0].value.operand,
+                    field.len()
+                ));
+                Value {
+                    ty: returns,
+                    operand: self.instruction(format!("ptrtoint ptr {pointer} to i64")),
+                    small_integer: false,
+                }
+            }
             Builtin::JsonIndex => self.call(
                 "imre_json_index",
                 returns,
@@ -8535,7 +8611,7 @@ impl Emitter<'_, '_> {
                     Builtin::ChainMapGet(_) => "imre_chainmap_try_get",
                     _ => "imre_dict_try_get",
                 };
-                let value = self.dict_try_lookup(function, *stored, &args, returns);
+                let value = self.dict_try_lookup(function, *stored, &args, returns, None);
                 if self
                     .module
                     .types
@@ -9111,15 +9187,15 @@ impl Emitter<'_, '_> {
 
     /// Uses word-sized scratch storage only on the successful lookup edge. A
     /// found nonoptional payload transfers into its nullable representation;
-    /// existing optional/None storage stays flattened. Defaults were evaluated
-    /// eagerly, and the missing edge acquires its own owner before argument
-    /// cleanup can release the supplied fallback.
+    /// existing optional/None storage stays flattened. On a miss, acquire
+    /// the eager fallback or insert and return a fresh list for setdefault.
     fn dict_try_lookup(
         &mut self,
         function: &str,
         stored: Type,
         args: &[Operand],
         returns: Type,
+        insert: Option<&Expr>,
     ) -> Value {
         let key = self.mapping_read_key(args[0].value.ty, &args[1].value);
         self.mapping_words = self.mapping_words.max(1);
@@ -9150,19 +9226,29 @@ impl Emitter<'_, '_> {
         let present_end = self.body.current.clone();
         self.jump(&end);
         self.start(&absent);
-        let default = if let Some(default) = args.get(2) {
+        let default = if let Some(expr) = insert {
+            let value = self.expr(expr);
+            let word = self.word(&value);
+            self.checked_status(format!(
+                "call i32 @imre_dict_set(ptr {}, i64 {key}, i64 {word})",
+                args[0].value.operand
+            ));
+            self.forget(&value);
+            value.operand
+        } else if let Some(default) = args.get(2) {
             debug_assert_eq!(default.value.ty, returns);
             self.retain(&default.value);
             default.value.operand.clone()
         } else {
             returns.initial().to_owned()
         };
+        let absent_end = self.body.current.clone();
         self.jump(&end);
         self.start(&end);
         Value {
             ty: returns,
             operand: self.instruction(format!(
-                "phi {} [ {}, %{present_end} ], [ {default}, %{absent} ]",
+                "phi {} [ {}, %{present_end} ], [ {default}, %{absent_end} ]",
                 returns.llvm(),
                 value.operand
             )),
@@ -9408,6 +9494,15 @@ impl Emitter<'_, '_> {
     fn construct_record(&mut self, ty: Type, initializer: usize, args: &CallArgs) -> Value {
         let mut values = self.call_operands(args);
         let object = self.record(ty);
+        if !self.plain_native
+            && let Type::Class(class) = ty
+            && records::field_initializer(self.module, class, initializer, args)
+        {
+            for (field, &source) in args.order.iter().enumerate() {
+                self.initialize_field(&object, field, &values[source]);
+            }
+            return object;
+        }
         let mut inputs = vec![&object];
         inputs.extend(args.order.iter().map(|&index| &values[index].value));
         for input in &inputs {
@@ -9471,7 +9566,10 @@ impl Emitter<'_, '_> {
                             .is_some_and(|m| m.toml_hash),
                     )
             }
-            Type::Tuple(_) if self.module.types.tuple_metadata(ty).is_none() => {
+            Type::Tuple(_)
+                if self.module.types.is_plain_or_declared_tuple(ty)
+                    || self.module.types.tuple_metadata(ty).is_none() =>
+            {
                 self.module.types.fields(ty).unwrap().len()
             }
             _ => {
@@ -9594,10 +9692,18 @@ impl Emitter<'_, '_> {
         self.replace_field(receiver, field, value);
     }
 
-    /// Transfers an already-owned field and then releases the previous word.
-    fn replace_field(&mut self, receiver: &Value, field: usize, value: &Value) {
+    /// A fresh record has no previous owner to drop. On any later error,
+    /// destruction of the partially filled record releases installed fields.
+    fn initialize_field(&mut self, receiver: &Value, field: usize, item: &Operand) {
+        match item.ownership {
+            Ownership::Borrowed => self.retain(&item.value),
+            Ownership::Owned => self.forget(&item.value),
+        }
         let pointer = self.field_pointer(receiver, field);
-        let old = self.field_value(&pointer, value.ty);
+        self.write_field(&pointer, &item.value);
+    }
+
+    fn write_field(&mut self, pointer: &str, value: &Value) {
         let operand = if matches!(storage_type(value.ty), "ptr" | "double") {
             value.operand.clone()
         } else {
@@ -9607,6 +9713,13 @@ impl Emitter<'_, '_> {
             "store {} {operand}, ptr {pointer}",
             storage_type(value.ty)
         ));
+    }
+
+    /// Transfers an already-owned field and then releases the previous word.
+    fn replace_field(&mut self, receiver: &Value, field: usize, value: &Value) {
+        let pointer = self.field_pointer(receiver, field);
+        let old = self.field_value(&pointer, value.ty);
+        self.write_field(&pointer, value);
         if old.ty == Type::Int {
             // This raw field word can still be the zero initialization sentinel.
             // It has not been registered as an owned canonical integer.
@@ -10943,6 +11056,7 @@ declare i64 @imre_json_error_field(ptr, i32)
 declare ptr @imre_json_index(ptr, i64)
 declare ptr @imre_json_slice(ptr, i64, i64, i64)
 declare ptr @imre_json_iter(ptr)
+declare ptr @imre_json_sorted_field(ptr, ptr, i64, i32)
 declare ptr @imre_json_object_keys(ptr)
 declare i64 @imre_json_len(ptr)
 declare i64 @imre_json_get(ptr, ptr, i64, i32, i32, i64)
@@ -11125,6 +11239,9 @@ declare ptr @imre_str_field_at(ptr, ptr, i32)
 declare i64 @imre_str_split_int_field(ptr, i32)
 declare void @imre_str_prepare_int_fields(ptr, ptr, i32) nounwind
 declare ptr @imre_str_split(ptr, ptr, i64, i32)
+declare ptr @imre_str_split_private(ptr, ptr, i64, i32)
+declare i64 @imre_label_lookup(ptr, ptr)
+declare void @imre_label_store(ptr, ptr, i64)
 declare ptr @imre_str_split_first(ptr, ptr)
 declare ptr @imre_str_rsplit_last(ptr, ptr)
 declare ptr @imre_str_unquote_rsplit_last(ptr, ptr)
@@ -11960,17 +12077,42 @@ update({'a': 2}, {'a': 5}, 'a', 'b')
     }
 
     #[test]
+    fn nested_json_sort_only_borrows_pure_field_keys() {
+        let source = r#"import json
+rows = json.loads('{"rows":[{"k":"a"}]}')["rows"]
+print(len(sorted(rows, key=lambda row: row["k"])))
+print(len(sorted(rows, key=lambda row: row.get("k"))))
+"#;
+        for plain_native in [false, true] {
+            let options = CompileOptions {
+                plain_native,
+                ..CompileOptions::default()
+            };
+            let llvm = compile(source, &options).unwrap();
+            assert_eq!(
+                llvm.matches("call ptr @imre_json_sorted_field(").count(),
+                usize::from(!plain_native)
+            );
+        }
+    }
+
+    #[test]
     fn unread_module_patterns_are_validated_without_building_matchers() {
         let source = "import re
 IGNORED = re.compile('abc')
 OBSERVED = re.compile('def')
+class Patterns:
+    UNUSED = re.compile('ghi')
+    READ = re.compile('jkl')
+    ALSO = READ
 def seen(text: str) -> bool:
     return bool(OBSERVED.match(text))
 print(seen('def'))
+print(bool(Patterns.ALSO.match('jkl')))
 ";
         let options = CompileOptions::default();
         let llvm = compile(source, &options).unwrap();
-        assert_eq!(llvm.matches("call ptr @imre_regex_literal(").count(), 1);
+        assert_eq!(llvm.matches("call ptr @imre_regex_literal(").count(), 2);
         let error = compile(&source.replace("'abc'", "'('"), &options).unwrap_err();
         assert!(error.contains("unclosed group"));
     }

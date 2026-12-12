@@ -57,7 +57,7 @@ pub(super) struct FieldArena {
 }
 
 impl FieldArena {
-    pub fn new(reserve: usize) -> Result<Self, AllocError> {
+    pub fn new(keys: &KeyMemo, reserve: usize) -> Result<Self, AllocError> {
         let mut entries = Vec::new();
         let _ = entries.try_reserve(reserve);
         Ok(Self {
@@ -65,7 +65,7 @@ impl FieldArena {
             entries,
             packed: Shared::try_new(Packed {
                 entries: OnceCell::new(),
-                owners: Shared::try_new(RefCell::new(HashSet::new()))?,
+                owners: keys.owners()?.clone(),
             })?,
         })
     }
@@ -144,7 +144,7 @@ mod tests {
 
     #[test]
     fn snapshot_shares_key_identity_without_retaining_the_arena() {
-        let mut arena = FieldArena::new(3).unwrap();
+        let mut arena = FieldArena::new(&KeyMemo::default(), 3).unwrap();
         let key = Str::new("repeated key");
         arena.pending.extend([(key.clone(), 0), (key.clone(), 1)]);
         let child = arena.close(1).unwrap();

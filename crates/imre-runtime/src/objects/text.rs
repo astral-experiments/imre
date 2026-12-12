@@ -2,6 +2,7 @@
 
 use crate::StrOwner;
 mod expandtabs;
+mod labels;
 pub(crate) mod legacy;
 mod lowercase;
 mod normalization;
