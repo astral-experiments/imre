@@ -51,12 +51,14 @@ task = "Aggregate per-site DNA methylation frequencies across nanopore reads."
 blocker = "type inference"
 
 [[script]]
+workload = "kaldi-scores"
 source = "kaldi-asr/kaldi/e02e35f0254bb033fab73d1df99fc34123e31d56/egs/bn_music_speech/v1/local/print_scores.py"
 sha256 = "2c7fe699c8a28563f445ec85b9f8ab6d631254b9b87a724a3ae637a9a0c04ae5"
 task = "Label Broadcast News music and speech scores for equal error rate computation."
 blocker = "legacy imports"
 
 [[script]]
+workload = "kaldi-filt"
 source = "kaldi-asr/kaldi/e02e35f0254bb033fab73d1df99fc34123e31d56/egs/wsj/s5/utils/filt.py"
 sha256 = "f5bd81d0532dc7a247c57a49b86bc675ef5fd5ef790fc05aab3efb9ce1ec014a"
 task = "Replace out-of-vocabulary words in a speech corpus with <UNK>."

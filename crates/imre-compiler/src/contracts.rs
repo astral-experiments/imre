@@ -92,6 +92,7 @@ impl Builtin {
             | Self::StringListNonempty
             | Self::StringListContains
             | Self::StringListFilter(_)
+            | Self::JoinSetWords
             | Self::FilterCharacterSet(_) => Contract::new(true, PreservesLists),
             Self::Random(crate::ir::RandomOperation::Shuffle) => Contract::new(true, Unknown),
             Self::ListReverse => Contract::new(
@@ -738,6 +739,7 @@ impl Builtin {
             | Self::DictPop
             | Self::DictPopItem
             | Self::DictSetDefault
+            | Self::DictInsertInt
             | Self::DefaultDictMissing
             | Self::DictTryPop(_)
             | Self::DictGatherBytesInt

@@ -3,6 +3,73 @@ use crate::ir::{Binary, Builtin, DictEntry, Expr, ExprKind, ItemOrder, Statement
 use crate::llvm::{Value, representation_kind};
 
 impl Emitter<'_, '_> {
+    fn guarded_set_slots(&self, test: &Expr, read: &Expr) -> Option<(usize, usize)> {
+        if let ExprKind::Builtin(Builtin::DictContains, probes) = &test.kind
+            && let [key, table] = probes.as_slice()
+            && key.ty == Type::Int
+            && matches!(table.ty, Type::Dict(_))
+            && matches!(read.ty, Type::Set(_))
+            && self.module.types.mapping(table.ty) == Some((key.ty, read.ty))
+            && let ExprKind::Builtin(Builtin::DictGet, args) = &read.kind
+            && let [dict, index] = args.as_slice()
+            && let (Some(k), Some(d)) = (local(key), local(table))
+            && (local(index), local(dict)) == (Some(k), Some(d))
+        {
+            return Some((d, k));
+        }
+        None
+    }
+
+    /// A successful membership test can lend the object to an immediate
+    /// read. The caller must finish consuming it before any Python effects.
+    pub(super) fn guarded_bucket(&mut self, test: &Expr, read: &Expr) -> Option<Value> {
+        let (d, k) = self.guarded_set_slots(test, read)?;
+        let key = self.borrow_slot(k);
+        let dict = self.borrow_slot(d);
+        let operand = self.instruction(format!(
+            "call ptr @imre_dict_probe_object(ptr {}, i64 {})",
+            dict.operand, key.operand
+        ));
+        Some(Value {
+            ty: read.ty,
+            operand,
+            small_integer: false,
+        })
+    }
+
+    /// Share the membership, insertion and read of an integer-keyed bucket.
+    /// Bare locals are bound and cannot mutate the table or raise between probes.
+    pub(super) fn insert_set_member(&mut self, guard: &Statement, update: &Statement) -> bool {
+        if let Statement::If(test, yes, no) = guard
+            && no.is_empty()
+            && let ExprKind::Unary(ruff_python_ast::UnaryOp::Not, test) = &test.kind
+            && let [Statement::SetItem(ItemOrder::Assignment, table, index, empty)] = yes.as_slice()
+            && let ExprKind::Set { element, values } = &empty.kind
+            && values.is_empty()
+            && matches!(element, Type::Int | Type::Str | Type::Bytes)
+            && let Statement::Expr(add) = update
+            && let ExprKind::Builtin(Builtin::SetAdd, args) = &add.kind
+            && let [bucket, item] = args.as_slice()
+            && let Some(v) = local(item)
+            && item.ty == *element
+            && empty.ty == bucket.ty
+            && let Some((d, k)) = self.guarded_set_slots(test, bucket)
+            && (local(table), local(index)) == (Some(d), Some(k))
+        {
+            let key = self.borrow_slot(k);
+            let dict = self.borrow_slot(d);
+            let item = self.borrow_slot(v);
+            let word = self.key_word(&item);
+            let kind = representation_kind(*element, &self.module.types);
+            self.checked_status(format!(
+                "call i32 @imre_dict_set_add(ptr {}, i64 {}, i32 {kind}, i64 {word})",
+                dict.operand, key.operand
+            ));
+            return true;
+        }
+        false
+    }
+
     /// Borrow the original bounds and destination. Every expression in the
     /// Python body still runs in its original order.
     pub(super) fn reserve_range_keys(&mut self, slot: usize, args: &[Value]) {
@@ -159,6 +226,60 @@ impl Emitter<'_, '_> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn snapshot_only_an_immediately_guarded_bucket() {
+        let src = "def visit(d: dict[int, set[int]], k: int, v: int) -> None:\n    if k in d:\n        for n in sorted(d[k]):\n            print(n)\n";
+        for (source, plain_native, guarded) in [
+            (src.to_owned(), false, true),
+            (src.to_owned(), true, false),
+            (src.replace("d[k]", "d[v]"), false, false),
+            (
+                src.replace("for n in", "del d[k]\n        for n in"),
+                false,
+                false,
+            ),
+        ] {
+            let opts = crate::CompileOptions {
+                plain_native,
+                ..Default::default()
+            };
+            let llvm = crate::compile(&source, &opts).unwrap();
+            assert_eq!(
+                llvm.contains("call ptr @imre_dict_probe_object("),
+                guarded,
+                "{source}"
+            );
+            if guarded {
+                assert!(llvm.contains("call ptr @imre_set_sorted_snapshot("));
+                assert!(!llvm.contains("call i64 @imre_dict_get("));
+            }
+        }
+    }
+
+    #[test]
+    fn combine_only_matching_pure_set_updates() {
+        let src = "def add(d: dict[int, set[int]], k: int, v: int) -> None:\n    if k not in d:\n        d[k] = set()\n    d[k].add(v)\n";
+        for (source, plain_native, combined) in [
+            (src.to_owned(), false, true),
+            (src.to_owned(), true, false),
+            (src.replace("d[k] =", "d[v] ="), false, false),
+            (src.replace("d[k].add", "d[v].add"), false, false),
+            (src.replace(".add(v)", ".add(1 // v)"), false, false),
+            (src.replace("set()", "{k}"), false, false),
+        ] {
+            let opts = crate::CompileOptions {
+                plain_native,
+                ..Default::default()
+            };
+            let llvm = crate::compile(&source, &opts).unwrap();
+            assert_eq!(
+                llvm.contains("call i32 @imre_dict_set_add("),
+                combined,
+                "{source}"
+            );
+        }
+    }
+
     #[test]
     fn reserve_distinct_range_keys_only() {
         for (store, hint) in [

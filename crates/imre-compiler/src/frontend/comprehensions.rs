@@ -1111,10 +1111,29 @@ async def invalid(values: list[int]) -> int:
                 format!("def edge(row: str) -> int:\n    i, j = {rows}\n    return i - j\n");
             let llvm = compile(&source, &CompileOptions::default()).unwrap();
             assert_eq!(
-                llvm.contains("call ptr @imre_str_split_int_list("),
+                llvm.contains("call i64 @imre_str_unpack_split_ints("),
                 fused,
                 "{rows}"
             );
+        }
+    }
+
+    #[test]
+    fn fixed_integer_unpacks_consume_inline_file_lines_without_a_list() {
+        let source = "with open('data.txt') as f:\n    for line in f:\n        a, b, c = [int(x) for x in line.strip('\\n').split(' ')]\n        print(a, b, c)\n";
+        let llvm = compile(source, &CompileOptions::default()).unwrap();
+        assert!(llvm.contains("call i64 @imre_span_unpack_split_ints("));
+        assert!(!llvm.contains("call ptr @imre_span_split_int_list("));
+        for target in ["items", "items = a, b, c", "a, *rest"] {
+            let source = format!(
+                "def f(row: str) -> None:\n    {target} = [int(x) for x in row.split(' ')]\n"
+            );
+            let llvm = compile(&source, &CompileOptions::default()).unwrap();
+            assert!(
+                llvm.contains("call ptr @imre_str_split_int_list("),
+                "{target}"
+            );
+            assert!(!llvm.contains("call i64 @imre_str_unpack_split_ints("));
         }
     }
 

@@ -426,6 +426,10 @@ pub unsafe extern "C" fn imre_seq_get_index(value: *const Object, at: usize) -> 
             }
             let values = storage.sequence()?;
             let word = *values.values.get(at).ok_or_else(Error::index)?;
+            if values.kind.raw() == 3 && word != 0 {
+                StrOwner::increment_strong_count(word as *const Str);
+                return Ok(word);
+            }
             Ok(values.kind.acquire(word).into_word())
         })
     };
@@ -1337,6 +1341,25 @@ pub unsafe extern "C" fn imre_str_rstrip(value: *const Str, chars: *const Str) -
     unsafe { text::imre_str_strip(value, chars, 2) }
 }
 
+/// Borrow nonempty fields of a default split. Python counts the four ASCII
+/// information separators and vertical tab as whitespace too.
+fn whitespace_words(text: &str) -> impl Iterator<Item = &str> {
+    let ascii = text.is_ascii();
+    let mut bytes = text
+        .as_bytes()
+        .split(|byte| matches!(byte, b'\t'..=b'\r' | 0x1c..=b' '));
+    let mut unicode = text.split(python_whitespace);
+    std::iter::from_fn(move || {
+        if ascii {
+            let part = bytes.find(|word| !word.is_empty())?;
+            // SAFETY: every byte of the input passed the ASCII check.
+            Some(unsafe { std::str::from_utf8_unchecked(part) })
+        } else {
+            unicode.find(|word| !word.is_empty())
+        }
+    })
+}
+
 /// Splits with Python's no-separator whitespace rules, omitting empty fields.
 ///
 /// # Safety
@@ -1347,28 +1370,47 @@ pub unsafe extern "C" fn imre_str_split_whitespace(value: *const Str) -> *const 
     // SAFETY: the caller roots the immutable string throughout the split.
     let value = unsafe { std::mem::ManuallyDrop::new(StrOwner::from_raw(value)) };
     let mut result = Words::new(3);
-    if value.is_ascii() {
-        // Python also treats the four ASCII information separators as whitespace.
-        for part in value
-            .as_bytes()
-            .split(|byte| matches!(byte, b'\t'..=b'\r' | 0x1c..=b' '))
-        {
-            if !part.is_empty() {
-                // SAFETY: every byte of the source is ASCII.
-                text::push_part(&mut result, &value, unsafe {
-                    std::str::from_utf8_unchecked(part)
-                });
-            }
+    for part in whitespace_words(&value) {
+        if result.values.len() == result.values.inline_size() {
+            // Once the split spills, leave some space for the rest of a
+            // typical line. Failure still permits single-element growth.
+            let _ = result.values.try_reserve((value.len() / 6).min(32));
         }
-    } else {
-        for part in value
-            .split(python_whitespace)
-            .filter(|part| !part.is_empty())
-        {
-            text::push_part(&mut result, &value, part);
-        }
+        text::push_part(&mut result, &value, part);
     }
     crate::ObjectOwner::into_raw(result.into_object())
+}
+
+/// Visit separator offsets in input order until the last required field ends.
+/// Batch short fields near the start of a record. For long lines, let memchr
+/// search the remaining bytes with the platform's widest available vectors.
+fn field_boundaries(bytes: &[u8], sep: u8, mut visit: impl FnMut(usize) -> bool) {
+    #[cfg(target_arch = "x86_64")]
+    let offset = {
+        use std::arch::x86_64::*;
+        let (blocks, _) = bytes[..bytes.len().min(1024)].as_chunks::<16>();
+        for (i, block) in blocks.iter().enumerate() {
+            // SAFETY: SSE2 is part of x86-64 and the block has exactly 16 bytes.
+            let mut mask = unsafe {
+                let data = _mm_loadu_si128(block.as_ptr().cast());
+                _mm_movemask_epi8(_mm_cmpeq_epi8(data, _mm_set1_epi8(sep as i8))) as u32
+            };
+            while mask != 0 {
+                if !visit(16 * i + mask.trailing_zeros() as usize) {
+                    return;
+                }
+                mask &= mask - 1;
+            }
+        }
+        blocks.len() * 16
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let offset = 0;
+    for i in memchr::memchr_iter(sep, &bytes[offset..]) {
+        if !visit(offset + i) {
+            return;
+        }
+    }
 }
 
 /// Record a split's length and the byte spans of its first observed fields.
@@ -1388,42 +1430,33 @@ pub unsafe extern "C" fn imre_str_field_spans(
     // SAFETY: the source is rooted for this scan.
     let source = unsafe { &*value };
     let mut count = 0;
-    let mut visit = |field: &[u8]| {
-        if separator < 0 && field.is_empty() {
-            return;
-        }
+    let mut visit = |start, len| {
         if count < fields as usize {
-            let start = field.as_ptr() as usize - source.as_ptr() as usize;
             // SAFETY: the caller provides two words for each requested span.
             unsafe {
                 output.add(1 + 2 * count).write(start);
-                output.add(2 + 2 * count).write(field.len());
+                output.add(2 + 2 * count).write(len);
             }
         }
         count += 1;
+        count_all || count < fields as usize
     };
     if separator >= 0 {
-        // Without a length consumer, stop after finding the end of the
-        // last indexed field. The suffix remains intact for rejoining.
-        let limit = if count_all {
-            usize::MAX
-        } else {
-            fields as usize
-        };
-        text::byte_parts(source, separator as u8, limit, false, |part| {
-            visit(part.as_bytes())
+        // A bounded scan keeps the suffix intact for rejoining and records
+        // min(actual length, fields + 1) for fixed-threshold comparisons.
+        let mut start = 0;
+        field_boundaries(source.as_bytes(), separator as u8, |end| {
+            let more = visit(start, end - start);
+            start = end + 1;
+            more
         });
-    } else if source.is_ascii() {
-        // Python includes the ASCII information separators and vertical tab.
-        for field in source
-            .as_bytes()
-            .split(|byte| matches!(byte, 9..=13 | 28..=32))
-        {
-            visit(field);
-        }
+        visit(start, source.len() - start);
     } else {
-        for field in source.split(python_whitespace) {
-            visit(field.as_bytes());
+        for field in whitespace_words(source) {
+            let start = field.as_ptr() as usize - source.as_ptr() as usize;
+            if !visit(start, field.len()) {
+                break;
+            }
         }
     }
     if count > MAX_LIST_LEN {
@@ -1431,6 +1464,40 @@ pub unsafe extern "C" fn imre_str_field_spans(
     }
     // SAFETY: the first word belongs to the count even for an empty split.
     unsafe { output.write((count << 1) | 1) };
+}
+
+/// The caller provides an initialized span table and a requested field index.
+unsafe fn field_range(fields: *const usize, index: u32) -> Option<std::ops::Range<usize>> {
+    let i = index as usize;
+    // SAFETY: a requested field below the recorded count has an initialized span.
+    unsafe {
+        if i >= fields.read() >> 1 {
+            return None;
+        }
+        let start = fields.add(1 + 2 * i).read();
+        let len = fields.add(2 + 2 * i).read();
+        Some(start..start + len)
+    }
+}
+
+/// Compare a field at the original subscription without constructing a string.
+///
+/// # Safety
+/// The caller roots both strings and passes the source's initialized span
+/// table. The index is below the number of spans requested at the split.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn imre_str_field_eq(
+    value: *const Str,
+    fields: *const usize,
+    index: u32,
+    literal: *const Str,
+) -> i32 {
+    // SAFETY: both strings and the span table are live at this projection.
+    let (source, literal, range) = unsafe { (&*value, &*literal, field_range(fields, index)) };
+    let Some(range) = range else {
+        return Error::index().returning(-1);
+    };
+    i32::from(&source.as_bytes()[range] == literal.as_bytes())
 }
 
 /// Materialize a split field at the original subscription, preserving its bounds error.
@@ -1444,20 +1511,17 @@ pub unsafe extern "C" fn imre_str_field_at(
     fields: *const usize,
     index: u32,
 ) -> *const Str {
-    let i = index as usize;
-    // SAFETY: the count and source remain live at this projection.
-    let (source, count) = unsafe { (&*value, fields.read() >> 1) };
-    if i >= count {
+    // SAFETY: the source and its span table remain live at this projection.
+    let (source, range) = unsafe { (&*value, field_range(fields, index)) };
+    let Some(range) = range else {
         return Error::index().returning(std::ptr::null());
-    }
-    // SAFETY: a requested field below the actual count has an initialized span.
-    let (start, len) = unsafe { (fields.add(1 + 2 * i).read(), fields.add(2 + 2 * i).read()) };
-    if len == source.len() {
+    };
+    if range.len() == source.len() {
         // SAFETY: a full slice shares the rooted input just as the split list does.
         unsafe { StrOwner::increment_strong_count(value) };
         return value;
     }
-    StrOwner::into_raw(text::owned_string(&source[start..start + len]))
+    StrOwner::into_raw(text::owned_string(&source[range]))
 }
 
 /// Borrow unchanged text between two replaced fields of a private split.
@@ -1770,6 +1834,20 @@ fn split_lines(
 mod tests {
     use super::*;
     use crate::shared::Shared;
+
+    #[test]
+    fn split_spans_cross_block_boundaries_and_keep_empty_fields() {
+        for padding in [0, 15, 16, 17, 1023, 1024, 1025] {
+            let text = Str::from(format!("{}||é|a|b|", "x".repeat(padding)));
+            for full in [false, true] {
+                let mut spans = [0; 7];
+                // SAFETY: text is live and spans holds the count and three pairs.
+                unsafe { imre_str_field_spans(&text, spans.as_mut_ptr(), 3, 124, full) };
+                assert_eq!(spans[0] >> 1, if full { 6 } else { 4 });
+                assert_eq!(spans[1..], [0, padding, padding + 1, 0, padding + 2, 2]);
+            }
+        }
+    }
 
     #[test]
     fn repetition_preserves_whole_utf8_fragments() {

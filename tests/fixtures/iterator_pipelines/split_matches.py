@@ -49,6 +49,20 @@ find_fields("a|ßé|b")
 unfiltered("é||", "")
 
 
+def compare_fields(row: str) -> None:
+    fields = row.split("|")
+    if 1 < len(fields):
+        print(fields[1] == "🌲", "" != fields[0])
+    print(fields[2] != "x\0y")
+
+
+for row in ["", "a|", "||", "|🌲|x\0y", "|🌲🌲|x" + "|" * 50]:
+    try:
+        compare_fields(row)
+    except IndexError as error:
+        print(str(error))
+
+
 def project(text: str) -> None:
     fields = text.split("|")
     text = "rebound"
@@ -76,10 +90,44 @@ def edge(row: str) -> None:
     print(i, j)
 
 
+for line in ["", "one", "  ab\u2003cd\t", "a b c d", "x " * 20]:
+    label, score = "before", "before"
+    try:
+        label, score = line.rstrip().split()
+    except ValueError as error:
+        print(str(error))
+    print(label, score)
+
+
 for row in [
-    "\n+1_0 -٢\n", "7", "1 2 3", "1 2 3 4 invalid", "1  2", "1 2 ", str(1 << 100) + " 0"
+    "\n+1_0 -٢\n",
+    "7",
+    "1 2 3",
+    "1 2 3 4 invalid",
+    "1  2",
+    "1 2 ",
+    str(1 << 100) + " 0",
+    str(1 << 100),
+    str(1 << 100) + " 2 invalid",
+    "00000001 99999999",
+    "111111111 ２",
+    "12345678 9bad",
+    "12345678 ",
 ]:
     edge(row)
+
+# Digits can themselves be delimiters.
+left, right = [int(n) for n in "123405678".split("0")]
+print(left, right)
+
+# A failed target store preserves earlier stores and drops remaining owners.
+dest = [0]
+k = -1
+tail = -2
+try:
+    k, dest[k], tail = [int(x) for x in ("1,2," + str(1 << 100)).split(",")]
+except IndexError:
+    print(k, dest, tail)
 
 # A map only pulls one extra field before reporting a length mismatch.
 try:
