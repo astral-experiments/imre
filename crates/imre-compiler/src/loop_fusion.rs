@@ -480,8 +480,10 @@ print(lengths(int(input()), "row"))
 "#;
         let reads_list = |source: &str| {
             let llvm = compile(source, &CompileOptions::default()).unwrap();
-            llvm.lines()
-                .any(|line| line.contains("call ") && line.contains("@imre_seq_get"))
+            llvm.lines().any(|line| {
+                line.contains("call ")
+                    && (line.contains("@imre_seq_get") || line.contains("@imre_seq_borrow("))
+            })
         };
         assert!(!reads_list(source));
         assert!(reads_list(

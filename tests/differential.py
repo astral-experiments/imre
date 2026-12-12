@@ -111,6 +111,14 @@ SOURCE_BOUNDARIES = {
 TRACEBACK_ERRORS = {
     "recursive": ('def f(x: int) -> int:\n    return f(x)\nf(1)\n', "RecursionError"),
     "bounds": ("x = [1]\nprint(x[1])\n", "IndexError"),
+    "copy_bounds": (
+        "def copy(a: list[int], i: int):\n"
+        "    while 0 <= i and i < 5:\n"
+        "        a[2] = a[i]\n"
+        "        i -= 1\n"
+        "copy([1], 1)\n",
+        "IndexError",
+    ),
     "negative_bounds": ("x = [1]\nprint(x[-2])\n", "IndexError"),
     "empty_negative_bounds": ("x: list[int] = []\nprint(x[-1])\n", "IndexError"),
     "minimum_machine_index": ("x = [1]\nprint(x[-9223372036854775808])\n", "IndexError"),

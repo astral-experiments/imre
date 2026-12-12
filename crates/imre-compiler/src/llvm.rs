@@ -723,6 +723,11 @@ struct CallSite<'a> {
 enum CheckedFaultOrigin {
     Single(ir::FixedOrigin),
     SplitField(ir::SplitFieldOrigins),
+    CopySource {
+        site: ir::FixedOrigin,
+        list: String,
+        index: String,
+    },
 }
 
 struct Emitter<'a, 'units> {
@@ -1207,6 +1212,19 @@ impl Emitter<'_, '_> {
             match site {
                 CheckedFaultOrigin::Single(origin) => self.attach_pending_frame(origin),
                 CheckedFaultOrigin::SplitField(origins) => self.attach_split_field_frame(origins),
+                CheckedFaultOrigin::CopySource { site, list, index } => {
+                    // A failed copy leaves the list unchanged. Only on this
+                    // edge, distinguish a bad RHS from a failed store. The
+                    // source and length are both nonnegative tagged integers.
+                    let len = self.instruction(format!("call i64 @imre_list_len(ptr {list})"));
+                    let bad = self.instruction(format!("icmp uge i64 {index}, {len}"));
+                    let (read, done) = (self.label(), self.label());
+                    self.branch(&bad, &read, &done);
+                    self.start(&read);
+                    self.attach_pending_frame(site);
+                    self.jump(&done);
+                    self.start(&done);
+                }
             }
         }
         for value in temporaries.iter().rev() {
@@ -9787,7 +9805,7 @@ impl Emitter<'_, '_> {
         if receiver.ty != Type::ListInt || value.ty != Type::Int {
             return false;
         }
-        let ExprKind::Builtin(Builtin::ListGet(_), args) = &value.kind else {
+        let ExprKind::Builtin(Builtin::ListGet(origin), args) = &value.kind else {
             return false;
         };
         let [source_receiver, source] = args.as_slice() else {
@@ -9806,11 +9824,20 @@ impl Emitter<'_, '_> {
         let list = self.operand(source_receiver);
         let source = self.operand(source);
         let destination = self.operand(index);
+        let origin = origin
+            .as_deref()
+            .map(|site| CheckedFaultOrigin::CopySource {
+                site: site.clone(),
+                list: list.value.operand.clone(),
+                index: source.value.operand.clone(),
+            });
+        let parent = std::mem::replace(&mut self.fault_origin, origin);
         if !self.int_buffer_copy(*target, &list.value, &source.value, &destination.value) {
             let from = self.native_index(&source.value);
             let to = self.native_index(&destination.value);
             self.runtime_call(&LIST_COPY_INDEX, [&list.value, &to, &from]);
         }
+        self.fault_origin = parent;
         self.release_operand(&destination);
         self.release_operand(&source);
         self.release_operand(&list);
