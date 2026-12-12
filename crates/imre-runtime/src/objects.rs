@@ -827,12 +827,25 @@ pub(crate) fn repeat_str(text: &str, count: &Int) -> Result<Str, Error> {
         .checked_mul(count)
         .filter(|length| *length <= isize::MAX as usize)
         .ok_or_else(|| Error::new(Kind::OverflowError, "repeated string is too long"))?;
-    let mut result =
-        Str::try_with_capacity(length).map_err(|_| Error::new(Kind::MemoryError, ""))?;
-    for _ in 0..count {
-        result.push_str(text);
+    if length <= size_of::<String>() {
+        let mut result = Str::default();
+        for _ in 0..count {
+            result.push_str(text);
+        }
+        return Ok(result);
     }
-    Ok(result)
+    let mut result = String::new();
+    result
+        .try_reserve_exact(length)
+        .map_err(|_| Error::new(Kind::MemoryError, ""))?;
+    result.push_str(text);
+    // Double the initialized prefix. Even the last partial copy contains
+    // whole repetitions, so its end is a UTF-8 boundary.
+    while result.len() < length {
+        let copy = result.len().min(length - result.len());
+        result.extend_from_within(..copy);
+    }
+    Ok(Str::from(result))
 }
 
 /// One borrowed concatenation fragment. `usize::MAX` identifies a rooted Str
@@ -1701,6 +1714,16 @@ fn split_lines(
 mod tests {
     use super::*;
     use crate::shared::Shared;
+
+    #[test]
+    fn repetition_preserves_whole_utf8_fragments() {
+        for text in ["", "a", "é\0", "🪲", "é漢🙂"] {
+            for n in [0, 1, 3, 6, 8, 24, 25, 257, 4093] {
+                let result = repeat_str(text, &Int::from_usize(n)).ok().unwrap();
+                assert_eq!(result.as_str(), text.repeat(n));
+            }
+        }
+    }
 
     #[test]
     fn partial_split_releases_earlier_string_owners() {
