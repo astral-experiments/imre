@@ -17,7 +17,7 @@ pub(crate) fn specialize(module: &mut Module) {
             if let ExprKind::Local(slot) = value.kind {
                 reads[slot] += 1;
             }
-            splits |= split(value);
+            splits |= split(value) || value.byte_split().is_some();
         });
         if !splits {
             continue;
@@ -28,8 +28,8 @@ pub(crate) fn specialize(module: &mut Module) {
             writes[slot] += 1;
         }
         let mut masks = vec![0u8; reads.len()];
-        capture(&mut function.body, &mut |slot, following| {
-            if writes[slot] != 1 || reads[slot] == 0 {
+        capture(&mut function.body, &mut |slot, value, following| {
+            if !split(value) || writes[slot] != 1 || reads[slot] == 0 {
                 return None;
             }
             let (count, mask) = nearby_fields(following, slot);
@@ -137,13 +137,15 @@ fn nearby_fields(body: &[Statement], slot: usize) -> (usize, u8) {
     (count, mask)
 }
 
-fn capture(body: &mut [Statement], private: &mut impl FnMut(usize, &[Statement]) -> Option<u8>) {
+fn capture(
+    body: &mut [Statement],
+    private: &mut impl FnMut(usize, &Expr, &[Statement]) -> Option<u8>,
+) {
     let mut remaining = body;
     while let Some((statement, rest)) = remaining.split_first_mut() {
         remaining = rest;
         if let Statement::Assign(slot, value) = statement
-            && split(value)
-            && let Some(mask) = private(*slot, remaining)
+            && let Some(mask) = private(*slot, value, remaining)
             && let ExprKind::Builtin(_, inputs) = &mut value.kind
         {
             let source = inputs.pop().unwrap();
@@ -170,16 +172,17 @@ mod tests {
     use super::*;
 
     /// Count actual typed operations rather than their always-declared ABI symbols.
-    fn operations(body: &str) -> (usize, usize, usize) {
+    fn operations(body: &str) -> (usize, usize, usize, usize) {
         let graph = crate::modules::SourceGraph::single(body).unwrap();
         let mut module = crate::frontend::lower(&graph).unwrap();
         specialize(&mut module);
-        let mut counts = (0, 0, 0);
+        let mut counts = (0, 0, 0, 0);
         for function in module.functions.iter().chain([&module.entry]) {
             walk_expressions(&function.body, &mut |value| match value.kind {
                 ExprKind::Builtin(Builtin::Split, _) => counts.0 += 1,
                 ExprKind::Builtin(Builtin::SplitIntField(..), _) => counts.1 += 1,
                 ExprKind::Builtin(Builtin::SplitIntCached(..), _) => counts.2 += 1,
+                ExprKind::Builtin(Builtin::SplitTextSource(..), _) => counts.3 += 1,
                 _ => {}
             });
         }
@@ -192,23 +195,31 @@ mod tests {
             operations(
                 "def fields(s: str) -> int:\n    f = s.split()\n    return int(f[2]) - int(f[1])\n"
             ),
-            (0, 0, 2)
+            (0, 0, 2, 0)
         );
         assert_eq!(
             operations("def one(s: str) -> int:\n    return int(s.split()[3])\n"),
-            (0, 1, 0)
+            (0, 1, 0, 0)
+        );
+        // Both producers can share text spans. The second changes the
+        // separator, so the whitespace-specific integer path must stay off.
+        assert_eq!(
+            operations(
+                "def mixed(s: str) -> int:\n    f = s.split()\n    f = s.split(',')\n    return int(f[0])\n"
+            ),
+            (0, 0, 0, 2)
         );
         for body in [
             "f = s.split()\n    a = f\n    a[0] = '9'\n    return int(f[0])",
-            "f = s.split()\n    f = s.split(',')\n    return int(f[0])",
+            "f = s.split()\n    f = s.split(', ')\n    return int(f[0])",
             "f = s.split()\n    n = 0\n    for i in range(3):\n        n += int(f[0])\n    return n",
             "f = s.split()\n    return int(f[100])",
             "f = s.split()\n    return int(f[-1])",
         ] {
-            let (splits, direct, cached) =
+            let (splits, direct, cached, spans) =
                 operations(&format!("def f1(s: str) -> int:\n    {body}\n"));
             assert!(splits > 0, "{body}");
-            assert_eq!((direct, cached), (0, 0), "{body}");
+            assert_eq!((direct, cached, spans), (0, 0, 0), "{body}");
         }
     }
 }

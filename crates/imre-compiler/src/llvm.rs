@@ -2364,7 +2364,9 @@ impl Emitter<'_, '_> {
             },
             ir::Node::Statement(Statement::Assign(slot, value)) => match value.kind {
                 ExprKind::Builtin(Builtin::SplitIntSource(mask), _) => field_masks[*slot] |= mask,
-                ExprKind::Builtin(Builtin::SplitTextSource(count), _) => text_fields[*slot] = count,
+                ExprKind::Builtin(Builtin::SplitTextSource(count, _), _) => {
+                    text_fields[*slot] = count
+                }
                 _ => {}
             },
             ir::Node::Statement(Statement::IterNext {
@@ -8788,7 +8790,7 @@ impl Emitter<'_, '_> {
                     self.unpack_word(word, returns)
                 }
             }
-            Builtin::SplitTextSource(_) | Builtin::SplitIntSource(_) => {
+            Builtin::SplitTextSource(..) | Builtin::SplitIntSource(_) => {
                 return self.own_operand(args.into_iter().next().unwrap());
             }
             Builtin::SplitTextLen | Builtin::SplitTextField(..) => {
@@ -11118,7 +11120,7 @@ declare ptr @imre_str_append_literal_owned(ptr, ptr, ptr, i64)
 declare i32 @imre_str_get_part(ptr, i64, ptr, ptr)
 declare ptr @imre_int_str_part_into(i64, ptr, ptr)
 declare ptr @imre_str_split_whitespace(ptr)
-declare void @imre_str_field_spans(ptr, ptr, i32)
+declare void @imre_str_field_spans(ptr, ptr, i32, i32)
 declare ptr @imre_str_field_at(ptr, ptr, i32)
 declare i64 @imre_str_split_int_field(ptr, i32)
 declare void @imre_str_prepare_int_fields(ptr, ptr, i32) nounwind
@@ -12369,7 +12371,16 @@ print(show("x"))
         assert!(body.contains("@imre_str_field_at("), "{body}");
         assert!(!body.contains("@imre_str_split_whitespace("), "{body}");
 
+        let body = function_body(
+            "def guarded(s: str) -> bool:\n    fields = s.split('|')\n    if len(fields) > 10:\n        return fields[10] == '*'\n    return False\n",
+        );
+        assert!(body.contains("@imre_str_field_spans("), "{body}");
+        assert!(!body.contains("@imre_str_split("), "{body}");
+
         for source in [
+            "def limited(s: str) -> str:\n    fields = s.split('|', 1)\n    return fields[1]\n",
+            "def alias(s: str) -> str:\n    fields = s.split('|')\n    saved = fields\n    saved[0] = 'changed'\n    return fields[0]\n",
+            "def nested(s: str, n: int) -> str:\n    fields = s.split('|')\n    last = ''\n    if n:\n        for i in range(n):\n            last = fields[0]\n    return last\n",
             "def repeated(s: str) -> str:\n    fields = s.split()\n    return fields[0] + fields[0]\n",
             "def escaped(s: str) -> list[str]:\n    fields = s.split()\n    return fields\n",
             "def looped(s: str, n: int) -> str:\n    fields = s.split()\n    first = ''\n    for i in range(n):\n        first = fields[0]\n    return first\n",

@@ -1374,14 +1374,20 @@ pub unsafe extern "C" fn imre_str_split_whitespace(value: *const Str) -> *const 
 ///
 /// # Safety
 /// The caller roots the source and provides space for the tagged count followed
-/// by `fields` pairs of offsets and lengths.
+/// by `fields` pairs of offsets and lengths. The separator is ASCII or -1
+/// for whitespace splitting.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn imre_str_field_spans(value: *const Str, output: *mut usize, fields: u32) {
+pub unsafe extern "C" fn imre_str_field_spans(
+    value: *const Str,
+    output: *mut usize,
+    fields: u32,
+    separator: i32,
+) {
     // SAFETY: the source is rooted for this scan.
     let source = unsafe { &*value };
     let mut count = 0;
     let mut visit = |field: &[u8]| {
-        if field.is_empty() {
+        if separator < 0 && field.is_empty() {
             return;
         }
         if count < fields as usize {
@@ -1394,7 +1400,11 @@ pub unsafe extern "C" fn imre_str_field_spans(value: *const Str, output: *mut us
         }
         count += 1;
     };
-    if source.is_ascii() {
+    if separator >= 0 {
+        text::byte_parts(source, separator as u8, usize::MAX, false, |part| {
+            visit(part.as_bytes())
+        });
+    } else if source.is_ascii() {
         // Python includes the ASCII information separators and vertical tab.
         for field in source
             .as_bytes()

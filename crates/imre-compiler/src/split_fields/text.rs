@@ -1,6 +1,6 @@
 //! Keep the source and byte spans when a temporary split list is only counted and indexed.
 use super::*;
-use crate::ir::{Function, rewrite_statements};
+use crate::ir::{Function, Node, all_nodes, rewrite_statements};
 
 fn projection(value: &Expr) -> Option<(usize, Option<u8>)> {
     let ExprKind::Builtin(op, args) = &value.kind else {
@@ -19,7 +19,7 @@ fn projection(value: &Expr) -> Option<(usize, Option<u8>)> {
             ],
         ) if value.ty == Type::Str => {
             let index = n.parse::<u8>().ok()?;
-            if index >= 8 {
+            if index >= 16 {
                 return None;
             }
             (source, Some(index))
@@ -33,31 +33,36 @@ fn projection(value: &Expr) -> Option<(usize, Option<u8>)> {
 }
 
 /// A second read of a field could observe its identity. A loop could repeat a single read.
-fn uses(following: &[Statement], slot: usize) -> (usize, u8) {
-    let mut seen = 0_u8;
+fn uses(following: &[Statement], slot: usize) -> (usize, u16) {
+    let mut seen = 0_u16;
     let mut count = 0;
     for stmt in following {
-        match stmt {
-            Statement::Assign(target, _) if *target != slot => {}
-            Statement::Return(_) | Statement::Expr(_) => {}
-            Statement::If(_, yes, no)
-                if matches!(yes.as_slice(), [Statement::Raise(_)]) && no.is_empty() => {}
-            _ => break,
-        }
-        let mut safe = true;
         let mut found = 0;
-        walk_expressions(std::slice::from_ref(stmt), &mut |value| {
-            safe &= !matches!(value.kind, ExprKind::Scope { .. });
+        let safe = all_nodes(std::slice::from_ref(stmt), &mut |node, _| {
+            let value = match node {
+                Node::Statement(Statement::Assign(target, _)) => return *target != slot,
+                Node::Statement(
+                    Statement::Return(_)
+                    | Statement::Expr(_)
+                    | Statement::If(..)
+                    | Statement::Raise(_),
+                ) => return true,
+                Node::Statement(_) => return false,
+                Node::Expression(value) => value,
+            };
             if let Some((read, index)) = projection(value)
                 && read == slot
             {
                 if let Some(index) = index {
                     let bit = 1 << index;
-                    safe &= seen & bit == 0;
+                    if seen & bit != 0 {
+                        return false;
+                    }
                     seen |= bit;
                 }
                 found += 1;
             }
+            !matches!(value.kind, ExprKind::Scope { .. })
         });
         if !safe {
             break;
@@ -73,10 +78,13 @@ pub(super) fn specialize(f: &mut Function, reads: &[usize], writes: &[usize]) {
     struct Uses {
         reads: usize,
         writes: usize,
-        mask: u8,
+        mask: u16,
     }
     let mut uses_by_slot = vec![Uses::default(); reads.len()];
-    super::capture(&mut f.body, &mut |slot, following| {
+    super::capture(&mut f.body, &mut |slot, value, following| {
+        if !split(value) && value.byte_split().is_none() {
+            return None;
+        }
         let (count, mask) = uses(following, slot);
         let entry = &mut uses_by_slot[slot];
         entry.writes += 1;
@@ -95,14 +103,16 @@ pub(super) fn specialize(f: &mut Function, reads: &[usize], writes: &[usize]) {
     rewrite_statements(&mut f.body, &mut |stmt| {
         if let Statement::Assign(slot, value) = stmt
             && uses_by_slot[*slot].mask != 0
-            && split(value)
-            && let ExprKind::Builtin(_, args) = &mut value.kind
+            && (split(value) || value.byte_split().is_some())
         {
+            let byte = value.byte_split().map(|(_, byte)| byte);
+            let ExprKind::Builtin(op, args) = &mut value.kind else {
+                unreachable!()
+            };
+            args.truncate(1);
+            *op =
+                Builtin::SplitTextSource(16 - uses_by_slot[*slot].mask.leading_zeros() as u8, byte);
             value.ty = Type::Str;
-            value.kind = ExprKind::Builtin(
-                Builtin::SplitTextSource(8 - uses_by_slot[*slot].mask.leading_zeros() as u8),
-                std::mem::take(args),
-            );
             f.locals[*slot] = Type::Str;
         }
     });

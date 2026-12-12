@@ -79,7 +79,7 @@ impl Builtin {
                 }
             }
             Self::SplitIntSource(_)
-            | Self::SplitTextSource(_)
+            | Self::SplitTextSource(..)
             | Self::SplitTextLen
             | Self::StringSliceEqual => Contract::new(false, PreservesLists),
             Self::SplitTextField(..) => Contract::new(true, PreservesLists),
@@ -1077,8 +1077,10 @@ impl Builtin {
             Self::SplitIntSource(mask) => {
                 mask.count_ones() >= 2 && signature(&[Type::Str], Type::Str)
             }
-            Self::SplitTextSource(count) => {
-                (1..=8).contains(count) && signature(&[Type::Str], Type::Str)
+            Self::SplitTextSource(count, byte) => {
+                byte.is_none_or(|b| b.is_ascii())
+                    && (1..=16).contains(count)
+                    && signature(&[Type::Str], Type::Str)
             }
             Self::SplitTextLen => {
                 matches!(
@@ -1090,7 +1092,7 @@ impl Builtin {
                 ) && signature(&[Type::Str], Type::Int)
             }
             Self::SplitTextField(i, _) => {
-                *i < 8
+                *i < 16
                     && matches!(
                         args,
                         [Expr {

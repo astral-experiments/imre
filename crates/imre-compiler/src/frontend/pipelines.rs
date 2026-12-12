@@ -19,24 +19,7 @@ fn byte_split_source(source: &Iteration) -> Option<(&Expr, u8)> {
     else {
         return None;
     };
-    byte_split(iterable)
-}
-
-/// The immutable input and the exact byte consumed by the field cursor.
-pub(super) fn byte_split(iterable: &Expr) -> Option<(&Expr, u8)> {
-    let (false, [text, separator, limit]) = iterable.split_operands()? else {
-        return None;
-    };
-    let ExprKind::Present(separator) = &separator.kind else {
-        return None;
-    };
-    let ExprKind::Str(separator) = &separator.kind else {
-        return None;
-    };
-    let [byte] = *separator.as_bytes() else {
-        return None;
-    };
-    matches!(&limit.kind, ExprKind::Int(n) if n == "-1").then_some((text, byte))
+    iterable.byte_split()
 }
 
 /// A skipped field must fail the guard without any observable evaluation.
