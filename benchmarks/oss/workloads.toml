@@ -53,3 +53,32 @@ scaled_stdout = "97e879673c3c5dd95f78e9b31f13b0a7cb7d6251f8f9e9d98025247cc1e20ea
 [[script.input]]
 source = "vgteam/vg/14201518194a9e108a3329d1f2dae9ba62d66615/test/alignment/sample1.fa.fastq.sam"
 sha256 = "702f719bfddcb0cdfa7122f06b7c4595d8f07487eabc6e5a1520df5466c08db2"
+
+# Promoted workloads retain their original source pins in survey.toml.
+[[script]]
+name = "binaryen"
+stdout = "5b25d36bd4cbcdf2758394dc5edf4f5f7204d3df5bf5518237f7ba14f7a79b3f"
+[[script.input]]
+source = "WebAssembly/binaryen/64ba23996a10e229d46e41eb37736a55af87f79a/test/lit/passes/optimize-instructions-mvp.wast"
+sha256 = "098f0e297ea8116d908110671aaa2a4286a162a1c30a07b88ca7781cd957afed"
+
+[[script]]
+name = "llvm"
+[script.files]
+linux = "7ec4aff84fca7fadbefc638ca485ec2cfef7ca6fdf0a63112978ccf4bb34ef31"
+mac = "85e68e8a81e9f74ad3568fc044dd0206772211722b9ddc30032e561340ab4c89"
+win = "e8f63d0a52b3adcf1dcb9ff078e9e8a3c32cbcd76c0b0539017d8d486ea5bb91"
+[[script.input]]
+source = "llvm/llvm-project/3623fe661ae35c6c80ac221f14d85be76aa870f1/llvm/tools/lto/lto.exports"
+sha256 = "171e44dc6229e6f5f17b871a7013e12b7b79bdef1df8576bd0e4f025ac80c4e3"
+
+[[script]]
+name = "cmake"
+[script.files]
+"CMake.qhp" = "9718feaba125008b1cd9c482f62d04bdfac4d0b4c397fcc2683a8a51bb5b5a84"
+[[script.input]]
+source = "Kitware/CMake/ee515b2aa837ce9ccbd067b345625323b9149b51/Help/manual/cmake-commands.7.rst"
+sha256 = "230799faa8d58c59e609c64ef02e8f0818cb003384bf7ee79118e9392fb3f7bf"
+[[script.input]]
+source = "Kitware/CMake/ee515b2aa837ce9ccbd067b345625323b9149b51/Help/manual/cmake-variables.7.rst"
+sha256 = "a3bdb1c35d0f1fb360cde5e8f36762000624e7f180aa02f3e44cc693d02cdcd2"
