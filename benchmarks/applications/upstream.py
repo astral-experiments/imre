@@ -1,4 +1,4 @@
-"""Benchmark unchanged upstream Python applications against CPython and Rust on Linux."""
+"""Benchmark Python applications and streaming reductions against CPython and Rust on Linux."""
 
 import argparse
 import ensurepip
@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 from itertools import combinations, permutations
 from pathlib import Path
 from statistics import median
@@ -207,7 +208,65 @@ def uv(a, work):
     return cmds, CATALOG_SHA, output, info
 
 
-def measure(cmds, expected, output, work, launcher, samples):
+def count_sha(n):
+    return hashlib.sha256(f"{n}\n".encode()).hexdigest()
+
+
+def stream(a, work, chunk, count, damaged, exception):
+    source = HERE / f"{work.name}.py"
+    cmds, info = build(a, work, source, HERE, work.name)
+    empty, bad = work / "empty", work / "bad"
+    empty.touch()
+    bad.write_bytes(damaged)
+    for engine, cmd in cmds.items():
+        checked_run([*cmd, empty], work, count_sha(0))
+        proc = subprocess.run(
+            [*cmd, bad], cwd=work, env=ENV, capture_output=True, timeout=120
+        )
+        error = b"Error:" if engine == "rust" else exception
+        if proc.returncode <= 0 or proc.stdout or error not in proc.stderr:
+            raise ValueError(f"{work.name} failed {engine} error check: {proc!r}")
+    (work / "small").write_bytes(chunk)
+    large = work / "large"
+    with large.open("wb") as output:
+        for _ in range(8):
+            output.write(chunk)
+    info.update(
+        source_sha256=sha256(source),
+        fixture_sha256=sha256(large),
+        input_bytes=large.stat().st_size,
+        small_output_sha256=count_sha(count),
+    )
+    return cmds, count_sha(8 * count), None, info
+
+
+def diagnostics(a, work):
+    rows = captures.read(work.parent / "ruff/changed-github/new.json")
+    chunk = "".join(
+        json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n"
+        for row in rows
+    ).encode()
+    damaged = b'{"severity":"major"}\n{"severity":"minor","unused":[1,]}\n'
+    return stream(a, work, chunk * 20, 23_600, damaged, b"JSONDecodeError")
+
+
+def fastq(a, work):
+    specs = tomllib.loads((BENCH / "oss/workloads.toml").read_text())["script"]
+    pin = next(spec for spec in specs if spec["name"] == "vg")["input"][0]
+    path = a.fastq
+    if path is None:
+        from oss.run import Cache
+
+        path = Cache(BENCH / "local/oss", offline=False).raw(
+            pin["source"], pin["sha256"]
+        )
+    else:
+        check(sha256(path), pin["sha256"], path)
+    damaged = b"@one\nGC\n+\n!!\n@two\nGC\n+\n\xff!\n"
+    return stream(a, work, path.read_bytes(), 1_359_440, damaged, b"UnicodeDecodeError")
+
+
+def measure(cmds, expected, output, work, launcher, samples, small=None):
     times = {engine: [] for engine in cmds}
     peaks = {}
     metrics = work / "metrics"
@@ -216,13 +275,24 @@ def measure(cmds, expected, output, work, launcher, samples):
         # Run the 12 even permutations first. Each engine appears three times
         # in each position, and the original three still visit all six orders twice.
         orders.sort(key=lambda order: sum(a > b for a, b in combinations(order, 2)) % 2)
+
+    def sample(cmd, digest):
+        checked_run([launcher, metrics, *cmd], work, digest, output)
+        ns, kib = map(int, metrics.read_text().split())
+        if ns <= 0 or kib <= 0:
+            raise ValueError(f"invalid process metrics for {cmd}")
+        return ns, kib
+
+    if small:
+        small_peaks = {
+            engine: sample([*cmd, work / "small"], small)[1]
+            for engine, cmd in cmds.items()
+        }
+        cmds = {engine: [*cmd, work / "large"] for engine, cmd in cmds.items()}
     # Use the discarded warmup for RSS. wait4 observes only the fresh child.
     for n in range(-1, samples):
         for engine in orders[max(0, n) % len(orders)]:
-            checked_run([launcher, metrics, *cmds[engine]], work, expected, output)
-            ns, kib = map(int, metrics.read_text().split())
-            if ns <= 0 or kib <= 0:
-                raise ValueError(f"invalid process metrics for {engine}")
+            ns, kib = sample(cmds[engine], expected)
             if n < 0:
                 peaks[engine] = kib
             else:
@@ -237,17 +307,23 @@ def measure(cmds, expected, output, work, launcher, samples):
         "output_sha256": expected,
         "cpython_speedup": speedup,
         "rust_ratio": ratio,
-        "goal_met": speedup >= 5 and ratio <= 1.5,
+        "goal_met": speedup >= (10 if small else 5) and ratio <= 1.5,
     }
+    if small:
+        growth = peaks["imre"] - small_peaks["imre"]
+        result["small_peak_rss_kib"] = small_peaks
+        result["imre_rss_growth_kib"] = growth
+        result["goal_met"] &= peaks["imre"] <= peaks["rust"] + 8192 and growth <= 2048
     if "rust_grouped" in wall:
         result["rust_grouped_ratio"] = wall["imre"] / wall["rust_grouped"]
     return result
 
 
-def report(rows):
+def report(rows, streaming=False):
     engines = ("cpython", "imre", "rust")
+    goal = 10 if streaming else 5
     print(
-        "| App | CPython ms | Imre ms | Rust ms | CPython / Imre ≥5 | Imre / Rust ≤1.5 | Goal |"
+        f"| App | CPython ms | Imre ms | Rust ms | CPython / Imre ≥{goal} | Imre / Rust ≤1.5 | Goal |"
     )
     print("|---|---:|---:|---:|---:|---:|---|")
     for name, row in rows.items():
@@ -265,6 +341,12 @@ def report(rows):
         rss = " | ".join(f"{row['peak_rss_kib'][k] / 1024:.2f}" for k in engines)
         size = " | ".join(f"{n / 2**20:.2f}" for n in row["binary_bytes"].values())
         print(f"| {name} | {rss} | {row['compile_ns'] / 1e9:.2f} | {size} |")
+    if streaming:
+        print("\nThe goal also limits Imre peak RSS to Rust + 8 MiB and growth to 2 MiB.")
+        for name, row in rows.items():
+            growth = row["imre_rss_growth_kib"] / 1024
+            print(f"- {name} RSS changed by {growth:+.2f} MiB on 8× input.")
+        return
     uv = rows["uv"]
     print(
         "\nThe separate grouped uv Rust run took "
@@ -284,6 +366,10 @@ def main():
     parser.add_argument("--wheel", type=Path, default=bundled)
     parser.add_argument("--samples", type=int, default=12)
     parser.add_argument("--cpu", type=int)
+    parser.add_argument(
+        "--streams", action="store_true", help="Also measure streaming reductions"
+    )
+    parser.add_argument("--fastq", type=Path, help="Use a local copy of vg's sim.fq")
     parser.add_argument("--output", type=Path, required=True)
     a = parser.parse_args()
     if (
@@ -294,6 +380,8 @@ def main():
         parser.error("run with CPython 3.14 or newer without -O")
     if a.samples < 1:
         parser.error("--samples must be positive")
+    if a.fastq and not a.streams:
+        parser.error("--fastq requires --streams")
     rows = {}
     result = {
         "cpython": sys.version,
@@ -314,18 +402,26 @@ def main():
             check=True,
         )
         cases = {}
-        for prepare in (ruff, installer, uv):
+        plans = [ruff, installer, uv]
+        if a.streams:
+            plans.extend((diagnostics, fastq))
+        for prepare in plans:
             work = base / prepare.__name__
             work.mkdir()
             cases[work] = prepare(a, work)
         result["cpu"] = pin_cpu(a.cpu)
+        streams = {}
         for work, (cmds, expected, output, info) in cases.items():
-            rows[work.name] = {
-                **info,
-                **measure(cmds, expected, output, work, launcher, a.samples),
-            }
+            small = info.get("small_output_sha256")
+            info.update(measure(cmds, expected, output, work, launcher, a.samples, small))
+            (streams if small else rows)[work.name] = info
+    if streams:
+        result["streams"] = streams
     a.output.write_text(json.dumps(result, indent=2) + "\n")
     report(rows)
+    if streams:
+        print("\n## Streaming reductions\n")
+        report(streams, streaming=True)
 
 
 if __name__ == "__main__":
