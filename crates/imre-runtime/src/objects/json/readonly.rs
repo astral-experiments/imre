@@ -8,7 +8,6 @@ mod constants;
 mod deep;
 mod deep_values;
 pub(in crate::objects) mod document;
-mod elements;
 mod keys;
 mod values;
 mod writer;
@@ -773,15 +772,18 @@ pub(super) fn loads(
     text: &str,
     owner: impl FnOnce() -> Option<StrOwner>,
 ) -> Result<*const Object, Error> {
+    if let Some(hint) = deep::compact(text) {
+        return deep::loads::<true>(text, owner, hint);
+    }
     match check_depth(text) {
         // No lazy descendants. Build in postorder, scanning each field
         // once instead of reparsing a raw span at each nesting level.
-        Ok(Some(hint)) => return deep::loads(text, owner, hint),
-        Err(_) => return deep::loads(text, owner, Default::default()),
+        Ok(Some(hint)) => return deep::loads::<false>(text, owner, hint),
+        Err(_) => return deep::loads::<false>(text, owner, Default::default()),
         Ok(None) => {}
     }
     if has_long_digit_run(text, crate::integer_text::decimal_digit_limit() as usize) {
-        return deep::loads(text, owner, Default::default());
+        return deep::loads::<false>(text, owner, Default::default());
     }
     let keys = KeyMemo::default();
     let refused = Cell::new(false);
@@ -857,6 +859,12 @@ pub unsafe extern "C" fn imre_json_select(
             let Storage::Json(view) = storage else {
                 unreachable!("typed JSON owner")
             };
+            // Narrowing an argument to a read-only object changes no data.
+            // Reuse its handle after the same kind check as a projection.
+            if len == 0 && mode == 1 && matches!(view.nodes[view.index], Node::Object(_)) {
+                crate::ObjectOwner::increment_strong_count(value);
+                return Ok(value as usize);
+            }
             view.select(
                 std::slice::from_raw_parts(path, len),
                 mode,
@@ -1125,6 +1133,53 @@ pub unsafe extern "C" fn imre_json_iter(value: *const Object) -> *const Object {
     finish(result, std::ptr::null())
 }
 
+/// Sort a private projection of an immutable array, borrowing each literal
+/// string key from the source. Other shapes run the ordinary native sort so
+/// missing fields, mixed keys and mutable roots retain their usual behavior.
+///
+/// # Safety
+/// The caller roots the JSON view and supplies the compiler's UTF-8 key bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn imre_json_sorted_field(
+    value: *const Object,
+    key: *const u8,
+    len: usize,
+    reverse: u32,
+) -> *const Object {
+    // SAFETY: no callbacks run and only a fresh list of owned views escapes.
+    let result = unsafe {
+        with_view(value, |view| {
+            let (view, index) = view.try_resolved(view.index)?;
+            let Node::Array(rows) = &view.nodes[index] else {
+                return Ok(std::ptr::null());
+            };
+            if view.nodes.root_items().is_some() {
+                return Ok(std::ptr::null());
+            }
+            let key = std::str::from_utf8_unchecked(std::slice::from_raw_parts(key, len));
+            let mut keys = SmallVec::<[&str; 4]>::new();
+            keys.try_reserve_exact(rows.len())
+                .map_err(|_| Error::allocation())?;
+            for &row in rows {
+                let Some(index) = view.nodes[row].lookup(key) else {
+                    return Ok(std::ptr::null());
+                };
+                let Node::String(text) = &view.nodes[index] else {
+                    return Ok(std::ptr::null());
+                };
+                keys.push(text.as_str());
+            }
+            let order =
+                crate::objects::stdlib::ordered_indices(rows.len(), reverse != 0, |a, b| {
+                    keys[a].cmp(keys[b])
+                })
+                .ok_or_else(Error::allocation)?;
+            View::children(&view.nodes, order.into_iter().map(|i| rows[i]))
+        })
+    };
+    finish(result, std::ptr::null())
+}
+
 /// # Safety
 /// The caller roots the checked document through the length operation.
 #[unsafe(no_mangle)]
@@ -1265,4 +1320,24 @@ pub unsafe extern "C" fn imre_json_index(value: *const Object, key: usize) -> *c
         })
     };
     finish(result, std::ptr::null())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn narrowing_an_object_acquires_the_existing_view() {
+        let ptr = loads("{}", || None).ok().unwrap();
+        // SAFETY: both operations transfer a strong reference, and the
+        // original owner roots the receiver during the empty-path selection.
+        unsafe {
+            let original = crate::ObjectOwner::from_raw(ptr);
+            let narrowed = imre_json_select(ptr, b"".as_ptr(), 0, 1, std::ptr::null());
+            assert_eq!(narrowed, ptr as usize);
+            let narrowed = crate::ObjectOwner::from_raw(narrowed as *const Object);
+            drop(original);
+            assert_eq!(crate::ObjectOwner::strong_count(&narrowed), 1);
+        }
+    }
 }

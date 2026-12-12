@@ -348,6 +348,7 @@ impl Checker<'_> {
             return self.inherit_class_data(class_id, body);
         }
         let mut locals = Vec::new();
+        let first = body.as_deref().map_or(0, Vec::len);
         let initial_doc = (self.graph.python_optimization() < 2)
             .then(|| docstring(&class.node.body))
             .flatten()
@@ -433,6 +434,30 @@ impl Checker<'_> {
                 available,
                 self.class_reads.get_mut(),
             );
+        }
+        // A class attribute needs a local copy only if a later initializer
+        // reads it. Publishing a value directly also lets literal-pool
+        // emission discard validated regexes with no readers.
+        if let Some(body) = body.as_deref_mut() {
+            let bindings = &mut body[first..];
+            let mut reads = HashMap::<usize, usize>::new();
+            ir::walk_expressions(bindings, &mut |expr| {
+                if let ExprKind::Local(slot) = expr.kind {
+                    *reads.entry(slot).or_default() += 1;
+                }
+            });
+            for i in 1..bindings.len() {
+                if let [Statement::Assign(slot, value), Statement::Expr(store)] =
+                    &mut bindings[i - 1..=i]
+                    && let ExprKind::Builtin(Builtin::GlobalSet(_), args) = &mut store.kind
+                    && matches!(args[0].kind, ExprKind::Local(local) if local == *slot)
+                    && reads.get(slot) == Some(&1)
+                {
+                    std::mem::swap(value, &mut args[0]);
+                    // Keep checkpoint offsets intact.
+                    bindings[i - 1] = Statement::Expr(Expr::none());
+                }
+            }
         }
         for (name, slot, previous) in locals.into_iter().rev() {
             self.shadowing_locals.remove(&name);

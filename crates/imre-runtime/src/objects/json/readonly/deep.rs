@@ -1,4 +1,4 @@
-//! Decode deeply nested standard JSON without recursing on the Rust stack.
+//! Decode standard JSON in postorder without recursing on the Rust stack.
 //! Frames contain arena indices, so errors and discarded results unwind iteratively too.
 use crate::StrOwner;
 use std::rc::Rc;
@@ -6,7 +6,7 @@ use std::rc::Rc;
 use super::super::ArenaHint;
 use super::super::syntax::{self, Cursor, Failure};
 use super::keys::FieldArena;
-use super::{Error, Kind, Node, Nodes, Object, Str, View, Words, number};
+use super::{Error, KeyMemo, Kind, Node, Nodes, Object, Str, View, Words, number};
 
 // Imre has one decoder. CPython's pure scanner counts Python calls and its C
 // scanner checks the native stack, so their platform-dependent boundaries differ.
@@ -25,7 +25,7 @@ impl Frame {
         }
     }
 
-    fn key(&mut self, cursor: &mut Cursor<'_>) -> Result<(), Problem> {
+    fn key<const PLAIN: bool>(&mut self, cursor: &mut Cursor<'_>) -> Result<(), Problem> {
         if let Self::Object { key, .. } = self {
             if cursor.peek() != Some(b'"') {
                 return Err((
@@ -34,8 +34,7 @@ impl Frame {
                 )
                     .into());
             }
-            let start = cursor.pos;
-            *key = Some(string(cursor.scalar()?, start)?);
+            *key = Some(string::<PLAIN>(cursor)?);
             cursor.space();
             if cursor.peek() != Some(b':') {
                 return Err((cursor.pos, "Expecting ':' delimiter").into());
@@ -90,9 +89,45 @@ fn push<T>(items: &mut Vec<T>, value: T) -> Result<(), Problem> {
     Ok(())
 }
 
-fn string(token: &str, start: usize) -> Result<Str, Problem> {
-    // Cursor::scalar already checked the string for control characters and
-    // escapes. Plain keys and values fit directly in their native representation.
+/// Upper bound for valid JSON. Each container adds at most one first
+/// child and each comma another. Punctuation inside strings only adds slack.
+fn node_bound(bytes: &[u8]) -> usize {
+    1 + memchr::memchr_iter(b'{', bytes).count()
+        + memchr::memchr_iter(b'[', bytes).count()
+        + memchr::memchr_iter(b',', bytes).count()
+}
+
+/// Scan small records in place when the arena is bounded and strings
+/// cannot contain escapes or illegal control characters. Large or dense
+/// nested arrays keep their lazy spans.
+pub(super) fn compact(text: &str) -> Option<ArenaHint> {
+    let bytes = text.as_bytes();
+    if !(4096..=128 * 1024).contains(&bytes.len())
+        || bytes[0] != b'{'
+        || bytes.contains(&b'\\')
+        || bytes.iter().copied().min()? < 32
+    {
+        return None;
+    }
+    let nodes = node_bound(bytes);
+    (nodes <= 2048).then_some(ArenaHint {
+        nodes,
+        fields: nodes,
+    })
+}
+
+fn string<const PLAIN: bool>(cursor: &mut Cursor<'_>) -> Result<Str, Problem> {
+    let start = cursor.pos;
+    if PLAIN {
+        // The entire document is free of escapes. Either the compact
+        // scan or the validation of the deferred span ruled out controls.
+        let rest = &cursor.source[start + 1..];
+        let end = memchr::memchr(b'"', rest.as_bytes())
+            .ok_or((start, "Unterminated string starting at"))?;
+        cursor.pos += end + 2;
+        return Str::try_new(&rest[..end]).map_err(|_| Problem::Parse(Error::allocation()));
+    }
+    let token = cursor.scalar()?;
     if !token.as_bytes().contains(&b'\\') {
         return Str::try_new(&token[1..token.len() - 1])
             .map_err(|_| Problem::Parse(Error::allocation()));
@@ -102,15 +137,40 @@ fn string(token: &str, start: usize) -> Result<Str, Problem> {
         .map_err(|e| Problem::String(start, e))
 }
 
-fn parse(cursor: &mut Cursor<'_>, hint: ArenaHint) -> Result<Vec<Node>, Problem> {
+const MAX_RESERVE: usize = 1 << 16;
+
+/// Materialize an already validated span with the parent document's key
+/// identities. Numeric limits were applied when the document was read.
+pub(super) fn flat_array(text: &str, keys: &KeyMemo) -> Result<Option<View>, Error> {
+    let bytes = text.as_bytes();
+    // A nested array may itself need a deferred span.
+    if memchr::memchr2(b'[', b'\\', &bytes[1..]).is_some() {
+        return Ok(None);
+    }
+    let mut cursor = Cursor {
+        source: text,
+        pos: 0,
+    };
+    let nodes = node_bound(&bytes[..bytes.len().min(MAX_RESERVE)]);
+    let fields = if bytes.contains(&b'{') { nodes } else { 0 };
+    let nodes = parse::<true>(&mut cursor, ArenaHint { nodes, fields }, keys, 0)
+        .map_err(|problem| problem.finish(text, || None))?;
+    Ok(Some(View {
+        index: nodes.len() - 1,
+        nodes: Nodes::Document(Rc::new(nodes)),
+    }))
+}
+
+fn parse<const PLAIN: bool>(
+    cursor: &mut Cursor<'_>,
+    hint: ArenaHint,
+    keys: &KeyMemo,
+    digit_limit: u32,
+) -> Result<Vec<Node>, Problem> {
     let mut frames = Vec::new();
     let mut nodes = Vec::new();
-    // The document is still untrusted. Bound the initial reservations and
-    // allow normal fallible growth when estimates are unavailable or refused.
-    const MAX_RESERVE: usize = 1 << 16;
     let _ = nodes.try_reserve(hint.nodes.min(MAX_RESERVE));
-    let mut fields = FieldArena::new(hint.fields.min(MAX_RESERVE))?;
-    let digit_limit = crate::integer_text::decimal_digit_limit();
+    let mut fields = FieldArena::new(keys, hint.fields.min(MAX_RESERVE))?;
     loop {
         let mut node = match cursor.peek() {
             Some(open @ (b'[' | b'{')) => {
@@ -131,35 +191,30 @@ fn parse(cursor: &mut Cursor<'_>, hint: ArenaHint) -> Result<Vec<Node>, Problem>
                     }
                 };
                 if cursor.peek() != Some(frame.close()) {
-                    frame.key(cursor)?;
+                    frame.key::<PLAIN>(cursor)?;
                     push(&mut frames, frame)?;
                     continue;
                 }
                 cursor.pos += 1;
                 frame.finish(&mut fields)?
             }
-            _ => {
-                let start = cursor.pos;
-                match cursor.scalar()? {
-                    "true" => Node::Bool(true),
-                    "false" => Node::Bool(false),
-                    "null" => Node::Null,
-                    token if token.starts_with('"') => {
-                        Node::String(StrOwner::try_new(string(token, start)?)?)
+            Some(b'"') => Node::String(StrOwner::try_new(string::<PLAIN>(cursor)?)?),
+            _ => match cursor.scalar()? {
+                "true" => Node::Bool(true),
+                "false" => Node::Bool(false),
+                "null" => Node::Null,
+                token => {
+                    if digit_limit != 0
+                        && token.len() > digit_limit as usize
+                        && !token.contains(['.', 'e', 'E'])
+                    {
+                        let digits = token.strip_prefix('-').unwrap_or(token);
+                        crate::integer_text::check_input_digits(digits, digit_limit)
+                            .map_err(Problem::Parse)?;
                     }
-                    token => {
-                        if digit_limit != 0
-                            && token.len() > digit_limit as usize
-                            && !token.contains(['.', 'e', 'E'])
-                        {
-                            let digits = token.strip_prefix('-').unwrap_or(token);
-                            crate::integer_text::check_input_digits(digits, digit_limit)
-                                .map_err(Problem::Parse)?;
-                        }
-                        number(token)
-                    }
+                    number(token)
                 }
-            }
+            },
         };
         loop {
             let index = nodes.len();
@@ -186,7 +241,7 @@ fn parse(cursor: &mut Cursor<'_>, hint: ArenaHint) -> Result<Vec<Node>, Problem>
                         };
                         return Err((comma, message).into());
                     }
-                    frame.key(cursor)?;
+                    frame.key::<PLAIN>(cursor)?;
                     break;
                 }
                 _ => return Err((cursor.pos, "Expecting ',' delimiter").into()),
@@ -215,7 +270,7 @@ impl Problem {
     }
 }
 
-pub(super) fn loads(
+pub(super) fn loads<const PLAIN: bool>(
     text: &str,
     owner: impl FnOnce() -> Option<StrOwner>,
     hint: ArenaHint,
@@ -225,16 +280,21 @@ pub(super) fn loads(
         pos: 0,
     };
     cursor.space();
-    let mut nodes = parse(&mut cursor, hint)
-        .and_then(|nodes| {
-            cursor.space();
-            if cursor.pos == text.len() {
-                Ok(nodes)
-            } else {
-                Err((cursor.pos, "Extra data").into())
-            }
-        })
-        .map_err(|problem| problem.finish(text, owner))?;
+    let mut nodes = parse::<PLAIN>(
+        &mut cursor,
+        hint,
+        &KeyMemo::default(),
+        crate::integer_text::decimal_digit_limit(),
+    )
+    .and_then(|nodes| {
+        cursor.space();
+        if cursor.pos == text.len() {
+            Ok(nodes)
+        } else {
+            Err((cursor.pos, "Extra data").into())
+        }
+    })
+    .map_err(|problem| problem.finish(text, owner))?;
     let index = nodes.len() - 1;
     // A standard root list, unlike its nested views, may be mutated by its caller.
     if let Node::Array(children) = &mut nodes[index] {
@@ -270,13 +330,60 @@ mod tests {
     use super::*;
 
     #[test]
+    fn compact_scan_only_admits_bounded_unescaped_records() {
+        let text = format!(r#"{{"rows":[{{"name":"{}π[]"}}]}}"#, "x".repeat(4096));
+        assert!(compact(&text).is_some());
+        assert!(compact(&text.replace('π', "\\t")).is_none());
+        assert!(compact(&text.replace('π', "\t")).is_none());
+        assert!(compact(&format!(r#"{{"rows":[{}0]}}"#, "0,".repeat(2048))).is_none());
+        // A missing closing quote still reports the original character offset.
+        let truncated = &text[..text.rfind('"').unwrap()];
+        let err = loads::<true>(
+            truncated,
+            || Some(StrOwner::new(Str::new(truncated))),
+            compact(truncated).unwrap(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.json_decode_fields(),
+            Some(("Unterminated string starting at", truncated, 17))
+        );
+    }
+
+    #[test]
+    fn materialized_rows_preserve_key_identity_and_exact_numbers() {
+        let keys = KeyMemo::default();
+        let field = Str::new("value");
+        let parent = keys.fields(vec![(field.clone(), 0)]).unwrap();
+        let view = flat_array(
+            r#"[{"value":18446744073709551615,"value":1e999,"name":"π"}]"#,
+            &keys,
+        )
+        .ok()
+        .unwrap()
+        .unwrap();
+        assert!(matches!(&view.nodes[0], Node::Integer(n) if n.big().as_ref() == &u64::MAX.into()));
+        assert!(matches!(view.nodes[1], Node::Float(n) if n == f64::INFINITY));
+        let Node::Object(child) = &view.nodes[3] else {
+            panic!()
+        };
+        assert!(child.is_shadowed(0));
+        assert!(StrOwner::ptr_eq(
+            &parent.owner(&field).ok().unwrap(),
+            &child.owner(&field).ok().unwrap()
+        ));
+        assert!(flat_array("[0,[1]]", &keys).ok().unwrap().is_none());
+    }
+
+    #[test]
     fn prefix_decodes_constants_and_overflow_and_ends_before_whitespace() {
         let text = "π{ \"x\" : [ NaN, Infinity, -Infinity, 1e999 ] }   tail";
         let mut cursor = Cursor {
             source: text,
             pos: "π".len(),
         };
-        let Ok(nodes) = parse(&mut cursor, ArenaHint::default()) else {
+        let Ok(nodes) = parse::<false>(&mut cursor, ArenaHint::default(), &KeyMemo::default(), 0)
+        else {
             panic!("valid JSON prefix")
         };
         assert_eq!(&text[cursor.pos..], "   tail");
@@ -294,7 +401,9 @@ mod tests {
                 source: text,
                 pos: "π".len(),
             };
-            let Err(problem) = parse(&mut cursor, ArenaHint::default()) else {
+            let Err(problem) =
+                parse::<false>(&mut cursor, ArenaHint::default(), &KeyMemo::default(), 0)
+            else {
                 panic!("invalid JSON prefix")
             };
             let error = problem.finish(text, || Some(StrOwner::new(Str::new(text))));

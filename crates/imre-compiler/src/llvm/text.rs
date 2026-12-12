@@ -222,11 +222,16 @@ impl Emitter<'_, '_> {
             TextOperation::Capitalize => {
                 self.checked_instruction(format!("call ptr @imre_str_capitalize(ptr {source})"))
             }
-            TextOperation::Split { reverse, .. } => {
+            TextOperation::Split { reverse, private } => {
+                let split = if private {
+                    "imre_str_split_private"
+                } else {
+                    "imre_str_split"
+                };
                 let separator =
                     self.instruction(format!("inttoptr i64 {} to ptr", args[1].value.operand));
                 self.checked_instruction(format!(
-                    "call ptr @imre_str_split(ptr {source}, ptr {separator}, i64 {}, i32 {})",
+                    "call ptr @{split}(ptr {source}, ptr {separator}, i64 {}, i32 {})",
                     args[2].value.operand,
                     u8::from(reverse),
                 ))
