@@ -732,6 +732,7 @@ impl Types {
     /// fallible comparisons or Python's observable boxed-NaN identity.
     pub(crate) fn ordered_key(&self, ty: Type) -> bool {
         match ty {
+            path if path.is_posix_path() => true,
             Type::Int
             | Type::Bool
             | Type::Str

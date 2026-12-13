@@ -3930,11 +3930,12 @@ impl Emitter<'_, '_> {
                     "icmp {predicate} i64 {}, {}",
                     left.operand, right.operand
                 )),
-                Type::Str | Type::StrLiteral(_)
+                Type::Str | Type::StrLiteral(_) | Type::Path | Type::PurePath(_)
                     if !matches!(op, Compare::Equal | Compare::NotEqual) =>
                 {
+                    let domain = if left.ty.is_path() { "path" } else { "str" };
                     let order = self.instruction(format!(
-                        "call i32 @imre_str_compare(ptr {}, ptr {})",
+                        "call i32 @imre_{domain}_compare(ptr {}, ptr {})",
                         left.operand, right.operand
                     ));
                     self.instruction(format!("icmp {predicate} i32 {order}, 0"))
@@ -11248,6 +11249,7 @@ declare ptr @imre_path_join_object(ptr, ptr)
 declare ptr @imre_path_prefix(ptr, i32)
 declare ptr @imre_path_as_posix(ptr)
 declare i32 @imre_path_equal(ptr, ptr)
+declare i32 @imre_path_compare(ptr, ptr)
 declare ptr @imre_path_read_bytes(ptr)
 declare ptr @imre_path_read_text(ptr)
 declare i64 @imre_path_write_text(ptr, ptr)

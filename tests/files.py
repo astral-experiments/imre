@@ -701,7 +701,7 @@ REJECTED = {
     """,
     "dynamic_mode": 'mode = "r"\nopen("input.txt", mode, encoding="utf-8")',
     "binary_mode": 'open("input.txt", "rb", encoding="utf-8")',
-    "append_mode": 'open("input.txt", "a", encoding="utf-8")',
+    "append_update": 'open("input.txt", "a+", encoding="utf-8")',
     "encoding": 'open("input.txt", "r", encoding="latin1")',
     "dynamic_encoding": 'encoding = "utf-8"\nopen("input.txt", "r", encoding=encoding)',
     "escaped_file_target": (

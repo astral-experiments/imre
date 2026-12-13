@@ -87,6 +87,7 @@ pub(super) unsafe fn tuple_order(left: *const usize, right: *const usize) -> Opt
                     2 if left & right & 1 != 0 => (left as isize).cmp(&(right as isize)),
                     2 => crate::imre_int_compare(left, right).cmp(&0),
                     3 => (&*(left as *const Str)).cmp(&*(right as *const Str)),
+                    5 => super::paths::compare(left, right),
                     6 if left == right => Ordering::Equal,
                     6 => {
                         // Resume the siblings only if this child compares equal.

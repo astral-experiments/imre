@@ -9720,6 +9720,7 @@ impl<'a> Checker<'a> {
                         && matches!(right, Type::Str | Type::StrLiteral(_));
                     let ordered = numeric
                         || strings
+                        || ty.is_posix_path() && right.is_posix_path()
                         || matches!(
                             ty,
                             Type::Bytes
@@ -15135,7 +15136,7 @@ impl<'a> Checker<'a> {
                 error(
                     self.source,
                     call,
-                    "open supports literal 'r', 'rt', 'w', 'wt', 'rb', 'wb', 'ab', or 'xb' mode",
+                    "open supports literal 'r', 'rt', 'w', 'wt', 'a', 'at', 'rb', 'wb', 'ab', or 'xb' mode",
                 )
             })?,
         };

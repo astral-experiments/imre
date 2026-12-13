@@ -350,6 +350,10 @@ impl Type {
         .then_some(sequence)
     }
 
+    pub(crate) fn is_posix_path(self) -> bool {
+        matches!(self, Self::Path | Self::PurePath(PathFlavor::Posix))
+    }
+
     pub(crate) fn is_path(self) -> bool {
         matches!(self, Self::Path | Self::PurePath(_))
     }
