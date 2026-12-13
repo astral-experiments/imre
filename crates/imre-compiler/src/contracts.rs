@@ -499,6 +499,7 @@ impl Builtin {
             | Self::DecodeAscii
             | Self::DecodeLatin1
             | Self::FloatDivmod
+            | Self::JoinDecimalBytes
             | Self::BytesHex
             | Self::BytesInterpolate
             | Self::UrlsafeB64encode

@@ -1881,6 +1881,7 @@ pub(crate) enum Builtin {
         suffix: bool,
     },
     BytesHex,
+    JoinDecimalBytes,
     BytesInterpolate,
     FloatDivmod,
     UrlsafeB64encode,

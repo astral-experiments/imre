@@ -6849,6 +6849,15 @@ impl Emitter<'_, '_> {
                 )),
                 small_integer: false,
             },
+            Builtin::JoinDecimalBytes => self.call(
+                if args[1].value.ty == Type::ByteArray {
+                    "imre_join_decimal_bytearray"
+                } else {
+                    "imre_join_decimal_bytes"
+                },
+                Type::Str,
+                &[&args[0].value, &args[1].value],
+            ),
             Builtin::BytesHex => self.call("imre_bytes_hex", Type::Str, &[&args[0].value]),
             Builtin::Decode => self.call("imre_bytes_decode", Type::Str, &[&args[0].value]),
             Builtin::CsvWriter { delimiter, quote } => Value {
@@ -11423,6 +11432,8 @@ declare ptr @imre_str_encode(ptr)
 declare ptr @imre_str_encode_options(ptr, ptr, ptr)
 declare ptr @imre_bytes_decode_splitlines(ptr)
 declare ptr @imre_bytes_hex(ptr)
+declare ptr @imre_join_decimal_bytes(ptr, ptr)
+declare ptr @imre_join_decimal_bytearray(ptr, ptr)
 declare ptr @imre_bytes_decode(ptr)
 declare ptr @imre_bytes_decode_ascii(ptr)
 declare ptr @imre_bytes_decode_latin1(ptr)
