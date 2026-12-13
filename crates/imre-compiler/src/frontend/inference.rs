@@ -349,10 +349,13 @@ impl Checker<'_> {
                 .collect::<Option<Vec<_>>>()?;
             return Some(self.types.tuple(fields));
         }
-        if !set || self.returns == Type::Unrepresented {
+        let for_loop = insertion.for_loop?;
+        if !set {
+            return self.appended_groups(insertion.value, for_loop);
+        }
+        if self.returns == Type::Unrepresented {
             return None;
         }
-        let for_loop = insertion.for_loop?;
         let item = for_loop.target.as_name_expr()?;
         let source = for_loop.iter.as_name_expr()?;
         let element = match self.locals[*self.names.get(source.id.as_str())?] {

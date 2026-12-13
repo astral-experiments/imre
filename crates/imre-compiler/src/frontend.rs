@@ -2939,7 +2939,7 @@ struct Checker<'a> {
     declared_slots: HashMap<usize, TypeDeclaration>,
     /// Fixed formals without a source declaration, such as implicit receivers and stubs.
     fixed_formals: Vec<usize>,
-    /// Fresh bindings mentioned only as targets of a non-returning RHS have no stored layout.
+    /// Unstored RHS targets and cleared, handler-local bindings have no live layout.
     unstored_targets: HashSet<usize>,
     /// Fresh annotated lists whose inner lists may come from a document.
     document_list_sites: HashMap<usize, u32>,
@@ -7322,6 +7322,12 @@ impl<'a> Checker<'a> {
                 }
                 ir::ExceptionMatcher::Any
             };
+            let fresh_target = !self.module_scope
+                && self.block_depth == 1
+                && handler
+                    .name
+                    .as_ref()
+                    .is_some_and(|n| self.stored_name(n.as_str()).is_none());
             let name = handler
                 .name
                 .as_ref()
@@ -7389,6 +7395,14 @@ impl<'a> Checker<'a> {
                     exits.narrowed.remove_mut(&name);
                 }
                 self.include_breaks(before_handler);
+                if fresh_target
+                    && !self.declared_slots.contains_key(&name)
+                    && self.local_functions.is_empty()
+                {
+                    // Every exit leaves this fresh exception target unbound.
+                    // A later store can choose an independent representation.
+                    self.unstored_targets.insert(name);
+                }
             }
             if falls {
                 self.merge_exit(&mut normal_exit);

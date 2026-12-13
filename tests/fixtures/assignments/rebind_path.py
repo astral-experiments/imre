@@ -14,3 +14,17 @@ def main() -> None:
 
 
 main()
+
+
+def handler_local(fail: bool) -> None:
+    try:
+        if fail:
+            raise ValueError("caught")
+    except ValueError as item:
+        print(item)
+    for item in [("one", 1), ("two", 2)]:
+        print(item)
+
+
+handler_local(True)
+handler_local(False)

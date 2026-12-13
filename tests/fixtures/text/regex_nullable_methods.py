@@ -53,3 +53,26 @@ for data in (b"ab", b"b"):
         print(re.match(b"(a)?b", data).group(1).decode())
     except AttributeError as error:
         print(error)
+
+
+def groups(lines: list[str]):
+    pattern = re.compile(r"(a)?(b)")
+    records = []
+    for line in lines:
+        found = pattern.search(line)
+        if found:
+            records.append(found.groups())
+    return records
+
+
+print(groups(["a", "b", "ab"]))
+
+
+def byte_tags(lines: list[bytes]):
+    records = []
+    for line in lines:
+        records.append(re.match(b"(.)", line).groups())
+    return records
+
+
+print(byte_tags([b"X", b"y"]))
