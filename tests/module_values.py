@@ -35,7 +35,7 @@ REJECTED = {
     "early_class_imported_pattern": {
         "library.py": "from dataclasses import dataclass\ndef matches(item: int) -> bool:\n    match item:\n        case Later():\n            return True\n    return False\ndef relay() -> bool:\n    return matches(1)\nVALUE = relay()\n@dataclass\nclass Later:\n    value: int\n",
     },
-    "entry_import_after_value": {"main.py": "VALUE = 1\nimport os\ndef last() -> None:\n    pass\n"},
+    "entry_import_after_computation": {"main.py": "VALUE = 1 + 2\nimport os\ndef last() -> None:\n    pass\n"},
     "uninitialized_rebinding": {"library.py": "VALUE: int = VALUE + 1\nVALUE = 2\n"},
     "annotation_without_initializer": {"library.py": "VALUE: int\n"},
     "direct_early_read": {"library.py": "FIRST = SECOND\nSECOND = 2\n"},

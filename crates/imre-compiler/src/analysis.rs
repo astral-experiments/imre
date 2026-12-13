@@ -488,7 +488,7 @@ impl Session {
         &self,
         module: usize,
         target: &Expr,
-        include_module: bool,
+        loop_target: bool,
     ) -> Option<impl Iterator<Item = ty_python_core::definition::Definition<'_>>> {
         let name = target.as_name_expr()?;
         let file = self.files[module];
@@ -497,8 +497,19 @@ impl Session {
         let table = index.place_table(scope);
         let id = table.symbol_id(name.id.as_str())?;
         let symbol = table.symbol(id);
+        // Only loop targets need mixed line/field storage. Querying arbitrary
+        // string assignments would introduce a semantic dependency in callers
+        // otherwise reusable across scalar default edits.
+        if loop_target
+            && !matches!(
+                index.try_definition(name)?.kind(&self.db),
+                ty_python_core::definition::DefinitionKind::For(_)
+            )
+        {
+            return None;
+        }
         let eligible = if scope.is_global() {
-            include_module
+            loop_target
         } else {
             index.scope(scope).kind() == ty_python_core::scope::ScopeKind::Function
                 && symbol.is_local()
