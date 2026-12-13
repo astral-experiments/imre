@@ -5246,6 +5246,7 @@ impl<'a> Checker<'a> {
             }
             input => input,
         };
+        let item_layout = self.finditer_layout(&input, loop_);
         let mut item_strings = None;
         if let Iteration::Container {
             iterable,
@@ -5310,7 +5311,15 @@ impl<'a> Checker<'a> {
                         .set_value_source(slot, Some(ValueSource::LiteralStrings(domain)));
                 }
                 let keep = emit && !checker.discarded_function_body();
+                let depth = checker.regex_guards.len();
+                if let Some(layout) = item_layout
+                    && let Some(name) = target.as_name_expr()
+                    && let Some(&slot) = checker.names.get(name.id.as_str())
+                {
+                    checker.regex_guards.push((slot, layout));
+                }
                 checker.lower_block(&loop_.body, keep.then_some(body))?;
+                checker.regex_guards.truncate(depth);
                 Ok(keep && !checker.discarded_function_body())
             },
         )
@@ -9445,7 +9454,14 @@ impl<'a> Checker<'a> {
                     });
                 }
                 if let [op @ (ast::CmpOp::Eq | ast::CmpOp::NotEq)] = compare.ops.as_ref()
-                    && values.iter().all(|v| v.ty == Type::SourceModule)
+                    && (values.iter().all(|v| v.ty == Type::SourceModule)
+                        || values.iter().any(|v| v.ty == Type::None)
+                            && values.iter().any(|v| {
+                                matches!(
+                                    self.types.payload(v.ty).unwrap_or(v.ty),
+                                    Type::RegexMatch | Type::RegexBytesMatch
+                                )
+                            }))
                 {
                     return Ok(Self::identity_result(values, *op == ast::CmpOp::NotEq));
                 }
@@ -9938,6 +9954,24 @@ impl<'a> Checker<'a> {
                             .deferred_names(self.module, subscript.slice.range());
                     }
                     return Err(self.unsupported_builtin("a runtime generic alias", subscript));
+                }
+                if matches!(list.ty, Type::RegexMatch | Type::RegexBytesMatch) {
+                    return self.regex_capture(
+                        list,
+                        "group",
+                        std::slice::from_ref(&subscript.slice),
+                        subscript,
+                    );
+                }
+                if matches!(
+                    self.types.payload(list.ty),
+                    Some(Type::RegexMatch | Type::RegexBytesMatch)
+                ) {
+                    return Err(error(
+                        self.source,
+                        subscript,
+                        "guard the match subscript with `if match` or `if match is not None`",
+                    ));
                 }
                 if list.ty == Type::Context {
                     return self.context_subscript(list, &subscript.slice);
