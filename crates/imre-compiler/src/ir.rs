@@ -2705,7 +2705,13 @@ pub(crate) enum PathOperation {
     Info,
     InfoRepr,
     CheckStatPath,
-    Makedirs,
+    MakeDirectory {
+        parents: bool,
+    },
+    GlobNames {
+        recursive: bool,
+        hidden: bool,
+    },
     DiskUsage,
     Stat {
         lstat: bool,
@@ -2761,6 +2767,7 @@ pub(crate) enum PosixPathOperation {
     Basename,
     Dirname,
     IsFile,
+    IsDir,
     Split,
     Splitext,
     Normpath,

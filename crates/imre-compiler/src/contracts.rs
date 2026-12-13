@@ -283,7 +283,8 @@ impl Builtin {
                     | PathOperation::WriteUnion { .. }
                     | PathOperation::WriteTypeError
                     | PathOperation::WriteBytes
-                    | PathOperation::Makedirs
+                    | PathOperation::MakeDirectory { .. }
+                    | PathOperation::GlobNames { .. }
                     | PathOperation::DiskUsage
                     | PathOperation::Stat { .. }
                     | PathOperation::CheckStatPath

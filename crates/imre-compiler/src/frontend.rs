@@ -12357,6 +12357,12 @@ impl<'a> Checker<'a> {
                     kind: ExprKind::Builtin(Builtin::AccumulateCursor, operands),
                 }));
             }
+            Some(Binding::Intrinsic(Intrinsic::Named("posix.mkdir"))) => {
+                return self.make_directory(call, false);
+            }
+            Some(Binding::Intrinsic(Intrinsic::Named("glob.glob"))) => {
+                return self.glob_names(call);
+            }
             Some(Binding::Intrinsic(Intrinsic::Named("os.walk"))) => return self.os_walk(call),
             Some(Binding::Intrinsic(Intrinsic::Named(name))) => {
                 if let Some(member) = name.strip_prefix("math.")
@@ -12473,7 +12479,9 @@ impl<'a> Checker<'a> {
             Some(Binding::Intrinsic(Intrinsic::RandomChoice { secure })) => {
                 return self.random_choice(call, secure);
             }
-            Some(Binding::Intrinsic(Intrinsic::Makedirs)) => return self.os_makedirs(call),
+            Some(Binding::Intrinsic(Intrinsic::Makedirs)) => {
+                return self.make_directory(call, true);
+            }
             Some(Binding::Intrinsic(Intrinsic::DiskUsage)) => {
                 let params =
                     [ParameterKind::PositionalOrKeyword.parameter("path", Type::Str, None)];
