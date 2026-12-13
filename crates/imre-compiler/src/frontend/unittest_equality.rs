@@ -53,7 +53,7 @@ impl Checker<'_> {
                 }
                 checker.coerce(value, params[index].ty, arg)
             })
-            .map_err(|_| self.unsupported_builtin("assertIsInstance", call))?;
+            .map_err(Failure::unsupported_operand)?;
         self.calls.insert(signature.id);
         Ok(Some(Expr {
             ty: Type::None,

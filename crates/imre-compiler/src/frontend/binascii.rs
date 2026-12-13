@@ -31,7 +31,7 @@ impl Checker<'_> {
             .arguments_with(call, params, None, |checker, _, node| {
                 checker.evaluated_argument(node)
             })
-            .map_err(|_| self.unsupported_builtin(name, call))?;
+            .map_err(Failure::unsupported_operand)?;
         let input = args.values[args.order[0]].ty;
         let text = accepts_text && matches!(input, Type::Str | Type::StrLiteral(_));
         if (input != Type::Bytes && !text)

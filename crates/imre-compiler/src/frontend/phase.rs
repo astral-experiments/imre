@@ -60,6 +60,16 @@ pub(crate) enum Failure<M = String> {
 }
 
 impl Diagnostic {
+    pub(super) fn with_context(self, source: &str, site: &impl Ranged, context: &str) -> Failure {
+        let detail = match &self.position {
+            Some(p) => format!("{context}. At {}:{}: {}", p.line, p.column, self.message),
+            None => format!("{context}. {}", self.message),
+        };
+        let mut outer = Self::at(source, site, detail);
+        outer.following = self.following;
+        outer.classified(Kind::UnsupportedRepresentation).into()
+    }
+
     pub(crate) fn exact_type(
         source: &str,
         operand: &impl Ranged,
@@ -249,6 +259,16 @@ impl From<&str> for Failure {
 }
 
 impl Failure {
+    /// Keep the operand diagnostic while allowing ty to refine the error.
+    pub(super) fn unsupported_operand(mut self) -> Self {
+        if let Self::Diagnostic(d) = &mut self
+            && matches!(d.kind, Kind::Ordinary | Kind::ExactType)
+        {
+            d.kind = Kind::UnsupportedRepresentation;
+        }
+        self
+    }
+
     pub(super) fn expected_from(
         mut self,
         declaration: Option<TypeDeclaration>,

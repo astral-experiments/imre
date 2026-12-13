@@ -563,7 +563,7 @@ impl Checker<'_> {
         }
         let size = self
             .index_word(value, width, false)
-            .map_err(|_| self.unsupported_builtin("str.zfill width", width))?;
+            .map_err(Failure::unsupported_operand)?;
         self.graph.checked_argument_type(self.module, width.range());
         Ok(Expr {
             ty: Type::Str,

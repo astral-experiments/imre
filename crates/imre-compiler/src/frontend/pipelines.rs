@@ -834,7 +834,7 @@ impl<'s> Checker<'s> {
                 }
                 checker.evaluated_argument(node)
             })
-            .map_err(|_| self.unsupported_builtin("itertools.accumulate", call))?;
+            .map_err(Failure::unsupported_operand)?;
         let [source, func, start] = args.order[..] else {
             unreachable!()
         };

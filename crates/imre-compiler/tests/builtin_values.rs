@@ -68,3 +68,13 @@ print(message(Entry("root", 20, "log.py", 1, "ok", (), None)), message(False), m
     .unwrap();
     imre_compiler::check_file(&path, None).unwrap();
 }
+
+#[test]
+fn findall_reports_the_invalid_pattern() {
+    let source = "import re\nprint(re.compile('[').findall('abc'))";
+    let error = imre_compiler::check(source).unwrap_err();
+    assert!(
+        error.ends_with("2:18: Imre: unclosed regex character class"),
+        "{error}"
+    );
+}

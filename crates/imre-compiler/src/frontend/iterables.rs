@@ -109,7 +109,7 @@ impl Checker<'_> {
             let args = self.accumulate_args(scan)?;
             if let Some(expected) = element {
                 self.expect(expected, args.element, source)
-                    .map_err(|_| self.unsupported_builtin("itertools.accumulate", scan))?;
+                    .map_err(Failure::unsupported_operand)?;
             }
             if !self.graph.plain_native
                 && args.source.ty == Type::ListInt

@@ -11679,7 +11679,7 @@ impl<'a> Checker<'a> {
                 return self
                     .prepare_container(source, false, input, false)
                     .and_then(|items| self.collect_set(items, input))
-                    .map_err(|_| self.unsupported_builtin("set", call));
+                    .map_err(Failure::unsupported_operand);
             }
             return Err(self.unsupported_builtin("set", call));
         }
@@ -12015,7 +12015,7 @@ impl<'a> Checker<'a> {
                         }
                         Ok(value)
                     })
-                    .map_err(|_| self.unsupported_builtin(name, call))?;
+                    .map_err(Failure::unsupported_operand)?;
                 if key_none {
                     let immediate = args.order.pop().unwrap();
                     args.values.remove(immediate);
@@ -12148,10 +12148,10 @@ impl<'a> Checker<'a> {
             ))) => {
                 return self.math_reduction(call, name);
             }
-            Some(Binding::Intrinsic(Intrinsic::Named(name @ "math.prod"))) => {
+            Some(Binding::Intrinsic(Intrinsic::Named("math.prod"))) => {
                 return self
                     .math_product(call)
-                    .map_err(|_| self.unsupported_builtin(name, call));
+                    .map_err(Failure::unsupported_operand);
             }
             Some(Binding::Intrinsic(Intrinsic::Named("_signal.pause"))) => {
                 if call.arguments.is_empty() {
@@ -13286,7 +13286,7 @@ impl<'a> Checker<'a> {
                 ];
                 let args = self
                     .arguments(call, &params, Some(receiver))
-                    .map_err(|_| self.unsupported_builtin("int.to_bytes", call))?;
+                    .map_err(Failure::unsupported_operand)?;
                 return Ok(self.ordered_builtin(Builtin::IntToBytes, Type::Bytes, args));
             }
             if receiver.ty == Type::SqliteConnection {

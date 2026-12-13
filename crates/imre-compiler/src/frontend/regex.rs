@@ -573,7 +573,7 @@ impl Checker<'_> {
         };
         let receiver = self
             .expr(&attribute.value)
-            .map_err(|_| self.unsupported_builtin(method, call))?;
+            .map_err(Failure::unsupported_operand)?;
         let kind = match receiver.ty {
             Type::RegexPattern => Type::Str,
             Type::RegexBytesPattern => Type::Bytes,

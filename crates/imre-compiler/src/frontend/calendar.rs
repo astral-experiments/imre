@@ -172,7 +172,7 @@ impl Checker<'_> {
                 }
                 Ok(value)
             })
-            .map_err(|_| self.unsupported_builtin(name, call))?;
+            .map_err(Failure::unsupported_operand)?;
         Ok(self.ordered_builtin(Builtin::Calendar(op), returns, args))
     }
 
