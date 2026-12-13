@@ -1180,6 +1180,7 @@ impl Emitter<'_, '_> {
             | Builtin::ListGetBounded { origin, .. }
             | Builtin::GetInAppendWindow(_, origin)
             | Builtin::FormatField(ir::FieldFormat { origin, .. })
+            | Builtin::SplitRowPart(origin)
             | Builtin::SplitTextField(_, origin)
             | Builtin::SplitIntList { origin, .. }
             | Builtin::GetBoundedInAppendWindow { origin, .. } => {
@@ -2395,6 +2396,9 @@ impl Emitter<'_, '_> {
             },
             ir::Node::Statement(Statement::Assign(slot, value)) => match value.kind {
                 ExprKind::Builtin(Builtin::SplitIntSource(mask), _) => field_masks[*slot] |= mask,
+                ExprKind::Builtin(Builtin::SplitRowSource { .. }, _) => {
+                    self.line(format!("%text_fields{slot} = alloca [12 x i64]"));
+                }
                 ExprKind::Builtin(Builtin::SplitTextSource { fields: count, .. }, _) => {
                     text_fields[*slot] = text_fields[*slot].max(count)
                 }
@@ -3235,6 +3239,20 @@ impl Emitter<'_, '_> {
                 continue;
             }
             let expression = group[0];
+            if let ExprKind::Builtin(op @ Builtin::SplitRowPart(_), args) = &expression.kind {
+                let ExprKind::Local(slot) = args[0].kind else {
+                    unreachable!()
+                };
+                let index = self.operand(&args[1]);
+                let status = self.instruction(format!(
+                    "call i32 @imre_row_part(ptr %text_fields{slot}, i64 {}, ptr {part})",
+                    index.value.operand
+                ));
+                let failed = self.instruction(format!("icmp eq i32 {status}, 0"));
+                self.at_builtin_origin(op, |e| e.check_failed(&failed));
+                self.release_operand(&index);
+                continue;
+            }
             if let ExprKind::Builtin(Builtin::SplitTextGap(left, right), args) = &expression.kind {
                 let ExprKind::Local(slot) = args[0].kind else {
                     unreachable!()
@@ -4763,7 +4781,10 @@ impl Emitter<'_, '_> {
             | Builtin::StringGet
             | Builtin::BytesGet
             | Builtin::DictGet => unreachable!("the checked body emits subscript reads"),
-            Builtin::SplitTextGap(..) | Builtin::FormatJoin => {
+            Builtin::SplitRowPart(_)
+            | Builtin::SplitRowSource { .. }
+            | Builtin::SplitTextGap(..)
+            | Builtin::FormatJoin => {
                 unreachable!("the checked body emits string joins")
             }
             Builtin::PairTable(ir::PairTableOp::ViewLen(slot)) => {
@@ -11876,6 +11897,8 @@ declare i32 @imre_str_get_part(ptr, i64, ptr, ptr)
 declare ptr @imre_int_str_part_into(i64, ptr, ptr)
 declare ptr @imre_int_hex_part_into(i64, i32, i32, ptr, ptr)
 declare ptr @imre_str_split_whitespace(ptr)
+declare void @imre_row_prepare(ptr, i64, ptr, i32, i1)
+declare i32 @imre_row_part(ptr, i64, ptr)
 declare void @imre_str_field_spans(ptr, ptr, i32, i32, i1)
 declare ptr @imre_str_field_at(ptr, ptr, i32)
 declare i32 @imre_str_field_eq(ptr, ptr, i32, ptr)

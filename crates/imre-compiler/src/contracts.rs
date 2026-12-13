@@ -79,12 +79,13 @@ impl Builtin {
                 }
             }
             Self::SplitIntSource(_)
+            | Self::SplitRowSource { .. }
             | Self::SplitTextSource { .. }
             | Self::SplitTextGap(..)
             | Self::SplitTextLen
             | Self::CountAscii(_)
             | Self::StringSliceEqual => Contract::new(false, PreservesLists),
-            Self::SplitTextField(..) => Contract::new(true, PreservesLists),
+            Self::SplitRowPart(_) | Self::SplitTextField(..) => Contract::new(true, PreservesLists),
             Self::StringTupleContains => Contract::new(false, PreservesLists),
             Self::SplitIntField(..)
             | Self::SplitIntList { .. }
@@ -1173,6 +1174,13 @@ impl Builtin {
             Self::SetStrDisjoint => {
                 result == Type::Bool
                     && matches!(args, [set, list] if types.set_element(set.ty) == Some(Type::Str) && types.element(list.ty) == Some(Type::Str))
+            }
+            Self::SplitRowSource { byte, .. } => {
+                byte.is_ascii() && signature(&[Type::Str], Type::Str)
+            }
+            Self::SplitRowPart(_) => {
+                signature(&[Type::Str, Type::Int], Type::Str)
+                    && matches!(args[0].kind, ExprKind::Local(_))
             }
             Self::SplitTextLen => {
                 matches!(

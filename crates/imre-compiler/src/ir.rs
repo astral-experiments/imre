@@ -1994,6 +1994,12 @@ pub(crate) enum Builtin {
         byte: Option<u8>,
         count_all: bool,
     },
+    /// Private source of dynamically indexed fragments of a buffered write.
+    SplitRowSource {
+        byte: u8,
+        trim: bool,
+    },
+    SplitRowPart(Option<Box<FixedOrigin>>),
     SplitTextLen,
     SplitTextField(u8, Option<Box<FixedOrigin>>),
     /// Unchanged span between edited fields, consumed only by FormatJoin.

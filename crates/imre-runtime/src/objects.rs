@@ -19,6 +19,7 @@ mod boxed_values;
 pub(crate) mod builtin_module_names;
 mod builtins;
 mod bytes;
+mod rows;
 mod source_calls;
 pub(crate) use bytes::write_repr as write_bytes_repr;
 pub(crate) mod cache_paths;
