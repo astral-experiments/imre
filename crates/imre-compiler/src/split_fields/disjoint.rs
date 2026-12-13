@@ -3,6 +3,60 @@
 use super::*;
 use crate::ir::{Function, TextOperation, rewrite_statements};
 
+/// Recognize the checked operations after builtin and method resolution.
+fn intersection_test(e: &Expr) -> Option<(&Expr, bool)> {
+    use ruff_python_ast::CmpOp;
+    let (length, empty) = match &e.kind {
+        ExprKind::Builtin(Builtin::Bool, args) => {
+            let value = args.first()?;
+            if !matches!(value.kind, ExprKind::Builtin(Builtin::Len, _)) {
+                return Some((value, false));
+            }
+            (value, false)
+        }
+        ExprKind::Compare(values, ops) => {
+            let ([left, right], [op]) = (values.as_slice(), ops.as_slice()) else {
+                return None;
+            };
+            let (length, reversed) = match (&left.kind, &right.kind) {
+                (_, ExprKind::Int(n)) if n == "0" => (left, false),
+                (ExprKind::Int(n), _) if n == "0" => (right, true),
+                _ => return None,
+            };
+            let empty = match (op, reversed) {
+                (CmpOp::Eq, _) | (CmpOp::LtE, false) | (CmpOp::GtE, true) => true,
+                (CmpOp::NotEq, _) | (CmpOp::Gt, false) | (CmpOp::Lt, true) => false,
+                _ => return None,
+            };
+            (length, empty)
+        }
+        _ => return None,
+    };
+    let ExprKind::Builtin(Builtin::Len, args) = &length.kind else {
+        return None;
+    };
+    Some((&args[0], empty))
+}
+
+/// Early exit requires exact strings and a list. An iterator can raise
+/// or have observable side effects after the first match.
+pub(super) fn emptiness_tests(f: &mut Function, types: &crate::types::Types) {
+    walk_expressions_mut(&mut f.body, &mut |e| {
+        if let Some((value, empty)) = intersection_test(e)
+            && let ExprKind::Builtin(Builtin::KeyIntersection, args) = &value.kind
+            && let [set, list] = args.as_slice()
+            && types.set_element(set.ty) == Some(Type::Str)
+            && types.element(list.ty) == Some(Type::Str)
+        {
+            let test = Expr {
+                ty: Type::Bool,
+                kind: ExprKind::Builtin(Builtin::SetStrDisjoint, args.clone()),
+            };
+            *e = if empty { test } else { Expr::not(test) };
+        }
+    });
+}
+
 /// A replacement into the delimiter simply introduces another delimiter.
 /// If the delimiter is whitespace, strip trims those delimiters too.
 fn scan(split: &Expr) -> Option<(Builtin, &Expr)> {
@@ -90,5 +144,23 @@ print(probe("a|b", {"a"}))"#;
         }
         let counted = compile(&source.replace("replace(\"|\", \" \")", "replace(\"|\", \" \", 1)"));
         assert!(counted.contains("call ptr @imre_str_replace_count"));
+    }
+
+    #[test]
+    fn borrow_private_fields_without_moving_observable_operations() {
+        let compile = |body: &str| crate::compile(body, &crate::CompileOptions::default()).unwrap();
+        let input = include_str!("../../../../tests/fixtures/containers/borrowed_set_fields.py");
+        let ir = compile(input);
+        for call in [
+            "call i32 @imre_set_split_disjoint",
+            "call i32 @imre_set_contains_field",
+            "call i64 @imre_str_field_int",
+        ] {
+            assert!(ir.contains(call), "missing {call}");
+        }
+        let escaped = "fields = 'a b'.split(' ')\ncopy = fields\ncopy.append('c')\nprint(len({'c'}.intersection(fields)) == 0)\n";
+        assert!(!compile(escaped).contains("call i32 @imre_set_split_disjoint"));
+        let repeated = "fields = '1000 2000'.split(' ')\nprint(int(fields[0]))\nprint(fields[1] is fields[1])\n";
+        assert!(!compile(repeated).contains("call void @imre_str_field_spans"));
     }
 }

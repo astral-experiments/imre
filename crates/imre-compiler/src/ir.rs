@@ -2085,6 +2085,13 @@ pub(crate) enum Builtin {
     /// A literal-key path rooted in a readonly JSON owner. The result type selects
     /// an owned view, an exact scalar, or comparison with a supplied string literal.
     JsonSelect(Vec<String>),
+    /// Bind a private field of a stable JSON object, then check the
+    /// scalar type only when the field is consumed.
+    JsonFieldIndex {
+        key: String,
+        required: bool,
+    },
+    JsonProjectIndex,
     /// Decodes a complete TOML table into a checked record or string-key dictionary.
     TomlDecode(Type),
     TomlKeys,

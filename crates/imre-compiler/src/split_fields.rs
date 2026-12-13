@@ -18,9 +18,12 @@ pub(crate) fn specialize(module: &mut Module) {
         let mut disjoint = false;
         let mut splits = false;
         walk_expressions(&function.body, &mut |value| {
-            disjoint |= matches!(value.kind, ExprKind::Builtin(Builtin::SetStrDisjoint, _));
+            disjoint |= matches!(value.kind, ExprKind::Builtin(Builtin::KeyIntersection, _));
             splits |= split(value) || value.byte_split().is_some();
         });
+        if disjoint {
+            disjoint::emptiness_tests(function, &module.types);
+        }
         if !splits {
             continue;
         }
@@ -244,7 +247,7 @@ for row in ["read|5"]:
     }
 
     #[test]
-    fn replaces_only_the_private_straight_line_projections() {
+    fn replaces_only_private_projections_with_bounded_indices() {
         assert_eq!(
             operations(
                 "def row(s: str) -> str:\n    a, b = s.rstrip().split()\n    return a + b\n"
@@ -273,10 +276,17 @@ for row in ["read|5"]:
             ),
             (0, 0, 0, 2)
         );
+        // A borrowed integer parse can reuse a field's span across loop iterations.
+        assert_eq!(
+            operations(
+                "def repeated(s: str) -> int:\n    f = s.split()\n    n = 0\n    for i in range(3):\n        n += int(f[0])\n    return n\n"
+            ),
+            (0, 0, 0, 1)
+        );
         for body in [
             "f = s.split()\n    a = f\n    a[0] = '9'\n    return int(f[0])",
             "f = s.split()\n    f = s.split(', ')\n    return int(f[0])",
-            "f = s.split()\n    n = 0\n    for i in range(3):\n        n += int(f[0])\n    return n",
+            "f = s.split()\n    n = 0\n    for i in range(3):\n        n += len(f[0])\n    return n",
             "f = s.split()\n    return int(f[100])",
             "f = s.split()\n    return int(f[-1])",
         ] {

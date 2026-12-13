@@ -55,87 +55,10 @@ impl Checker<'_> {
                 })
             };
         }
-        if matches!(expression, ast::Expr::Call(_))
-            && let Some(test) = self.intersection_truth(expression)?
-        {
-            return Ok(test);
-        }
         // A fixed callable signature checks the arguments. The frame tests the
         // actual Python result, which can implement its own truth protocol.
         let value = self.expr(expression)?;
         self.test_truth_at(value, expression, site)
-    }
-
-    /// Early exit is safe for string lists. An iterator could run Python code
-    /// or raise after the first match, and must keep the ordinary intersection.
-    pub(super) fn intersection_truth(
-        &mut self,
-        expression: &ast::Expr,
-    ) -> Result<Option<Expr>, String> {
-        let Some((receiver, arg, empty)) = self.intersection_operands(expression) else {
-            return Ok(None);
-        };
-        let receiver = self.expr(receiver)?;
-        let arg = self.expr(arg)?;
-        if self.types.set_element(receiver.ty) != Some(Type::Str)
-            || self.types.element(arg.ty) != Some(Type::Str)
-        {
-            return Ok(None);
-        }
-        let disjoint = Expr {
-            ty: Type::Bool,
-            kind: ExprKind::Builtin(Builtin::SetStrDisjoint, vec![receiver, arg]),
-        };
-        Ok(Some(if empty { disjoint } else { Expr::not(disjoint) }))
-    }
-
-    fn intersection_operands<'a>(
-        &self,
-        expression: &'a ast::Expr,
-    ) -> Option<(&'a ast::Expr, &'a ast::Expr, bool)> {
-        fn single_arg(call: &ast::ExprCall) -> Option<&ast::Expr> {
-            if call.arguments.len() != 1 {
-                return None;
-            }
-            call.arguments.find_positional(0)
-        }
-        if self.graph.plain_native {
-            return None;
-        }
-        let (mut call, comparison) = if let ast::Expr::Compare(test) = expression {
-            let [op @ (CmpOp::Eq | CmpOp::NotEq)] = test.ops.as_ref() else {
-                return None;
-            };
-            let ([ast::Expr::NumberLiteral(n), ast::Expr::Call(call)]
-            | [ast::Expr::Call(call), ast::Expr::NumberLiteral(n)]) = test.operands.as_ref()
-            else {
-                return None;
-            };
-            if !matches!(&n.value, ast::Number::Int(i) if i.as_i64() == Some(0)) {
-                return None;
-            }
-            (call, Some(*op))
-        } else {
-            (expression.as_call_expr()?, None)
-        };
-        if !self.graph.mutable_builtin_len && self.unshadowed_builtin(&call.func, "len") {
-            call = single_arg(call)?.as_call_expr()?;
-        } else if comparison.is_some() {
-            return None;
-        }
-        let method = call.func.as_attribute_expr()?;
-        if method.attr.as_str() != "intersection" {
-            return None;
-        }
-        let arg = single_arg(call)?;
-        let local_type =
-            |e: &ast::Expr| Some(self.locals[*self.names.get(e.as_name_expr()?.id.as_str())?]);
-        if self.types.set_element(local_type(&method.value)?) != Some(Type::Str)
-            || self.types.element(local_type(arg)?) != Some(Type::Str)
-        {
-            return None;
-        }
-        Some((&method.value, arg, comparison == Some(CmpOp::Eq)))
     }
 
     fn needs_truth_dispatch(&self, ty: Type) -> bool {
@@ -508,34 +431,6 @@ fn guarded_string_boundary(values: &[Expr]) -> Option<Expr> {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn intersection_fuses_only_string_list_emptiness_tests() {
-        let source = r#"
-def checks(s: set[str], items: list[str]) -> None:
-    print(len(s.intersection(items)) == 0)
-    print(0 != len(s.intersection(items)))
-    print(not s.intersection(items))
-    print(bool(len(s.intersection(items))))
-    print(len(s.intersection(items)) == 1)
-    print(not s.intersection(x for x in items))
-"#;
-        let count = |src: &str, plain_native| {
-            let options = crate::CompileOptions {
-                plain_native,
-                ..Default::default()
-            };
-            crate::compile(src, &options)
-                .unwrap()
-                .matches("call i32 @imre_set_str_disjoint(")
-                .count()
-        };
-        assert_eq!(count(source, false), 4);
-        assert_eq!(count(source, true), 0);
-        assert_eq!(count(&source.replace("[str]", "[int]"), false), 0);
-        let custom = format!("def len(s: set[str]) -> int:\n    return 42\n{source}");
-        assert_eq!(count(&custom, false), 1);
-    }
-
     #[test]
     fn joins_only_reachable_boolean_value_exits() {
         let falls = "def check(flag: bool) -> bool:\n    result = None or (written := flag) or flag\n    return written\n";

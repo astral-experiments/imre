@@ -16,33 +16,60 @@ impl Value {
 }
 
 impl Emitter<'_, '_> {
-    /// A bare local load cannot fail or invalidate the source across its bounds
-    /// check. Keep computed receivers in source order with a materialized key.
-    pub(in crate::llvm) fn split_field_membership(
+    /// Native integer parsing and string-set probes accept borrowed text.
+    /// Only a local set read is safe to move before the bounds check.
+    pub(in crate::llvm) fn borrowed_field(
         &mut self,
-        field: &Expr,
-        set: &Expr,
+        op: &Builtin,
+        expressions: &[Expr],
     ) -> Option<Value> {
-        let ExprKind::Builtin(Builtin::SplitTextField(index, origin), args) = &field.kind else {
+        let ExprKind::Builtin(Builtin::SplitTextField(index, origin), args) =
+            &expressions.first()?.kind
+        else {
             return None;
         };
-        let (ExprKind::Local(slot), ExprKind::Local(receiver)) = (&args[0].kind, &set.kind) else {
-            return None;
+        let ExprKind::Local(slot) = args[0].kind else {
+            unreachable!()
         };
-        if self.module.types.set_element(set.ty) != Some(Type::Str) {
-            return None;
+        let source = self.borrow_slot(slot);
+        let field = format!(
+            "ptr {}, ptr %text_fields{slot}, i32 {index}",
+            source.operand
+        );
+        match (op, expressions) {
+            (Builtin::Int(conversion), [_]) => {
+                let origins = crate::ir::SplitFieldOrigins {
+                    index: origin.clone(),
+                    conversion: conversion.clone(),
+                };
+                let operand = self.at_builtin_origin(
+                    &Builtin::SplitIntField(u32::from(*index), Box::new(origins)),
+                    |e| e.checked_instruction(format!("call i64 @imre_str_field_int({field})")),
+                );
+                Some(Value {
+                    ty: Type::Int,
+                    operand,
+                    small_integer: false,
+                })
+            }
+            (Builtin::SetContains, [_, set])
+                if matches!(set.kind, ExprKind::Local(_))
+                    && self.module.types.set_element(set.ty) == Some(Type::Str) =>
+            {
+                let set = self.operand(set);
+                let status = self.instruction(format!(
+                    "call i32 @imre_set_contains_field({field}, ptr {})",
+                    set.value.operand
+                ));
+                let failed = self.instruction(format!("icmp slt i32 {status}, 0"));
+                self.check_failed_at(&failed, origin.as_deref());
+                self.release_operand(&set);
+                Some(Value::condition(
+                    self.instruction(format!("icmp eq i32 {status}, 1")),
+                ))
+            }
+            _ => None,
         }
-        let source = self.borrow_slot(*slot);
-        let set = self.borrow_slot(*receiver);
-        let status = self.instruction(format!(
-            "call i32 @imre_set_contains_field(ptr {}, ptr %text_fields{slot}, i32 {index}, ptr {})",
-            source.operand, set.operand
-        ));
-        let failed = self.instruction(format!("icmp slt i32 {status}, 0"));
-        self.check_failed_at(&failed, origin.as_deref());
-        Some(Value::condition(
-            self.instruction(format!("icmp eq i32 {status}, 1")),
-        ))
     }
 
     /// Only an immutable literal can be moved across the checked subscription.

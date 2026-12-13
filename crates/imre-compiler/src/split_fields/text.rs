@@ -102,23 +102,26 @@ fn length_needed(parent: Option<&Expr>) -> u8 {
     }
 }
 
-/// Repeated set probes can consume the span directly. Keep the materialized
+/// Repeated integer parses and set probes can consume the span directly. Keep the materialized
 /// list for loops that would keep allocating strings for ordinary reads.
-fn set_keys_only(stmt: &Statement, slot: usize) -> bool {
+fn borrowable_only(stmt: &Statement, slot: usize) -> bool {
     all_nodes(std::slice::from_ref(stmt), &mut |node, parent| {
         if let Node::Expression(value) = node
             && matches!(projection(value), Some((source, Some(_))) if source == slot)
         {
             return matches!(
                 parent.map(|e| &e.kind),
-                Some(ExprKind::Builtin(Builtin::SetContains | Builtin::SetAdd, _))
+                Some(ExprKind::Builtin(
+                    Builtin::SetContains | Builtin::SetAdd | Builtin::Int(_),
+                    _
+                ))
             );
         }
         true
     })
 }
 
-fn uses(following: &[Statement], slot: usize, set_keys: bool) -> (usize, u16, u8) {
+fn uses(following: &[Statement], slot: usize, reusable: bool) -> (usize, u16, u8) {
     let mut seen = 0_u16;
     let mut count = 0;
     let mut length = 0;
@@ -127,19 +130,19 @@ fn uses(following: &[Statement], slot: usize, set_keys: bool) -> (usize, u16, u8
         let safe = all_nodes(std::slice::from_ref(stmt), &mut |node, parent| {
             let value = match node {
                 Node::Statement(Statement::Assign(target, _)) => return *target != slot,
-                Node::Statement(Statement::Clear(target)) => return set_keys && *target != slot,
+                Node::Statement(Statement::Clear(target)) => return reusable && *target != slot,
                 Node::Statement(Statement::Scope { clear, .. }) => {
-                    return set_keys && !clear.contains(&slot);
+                    return reusable && !clear.contains(&slot);
                 }
                 Node::Statement(s @ (Statement::While(..) | Statement::For { .. })) => {
-                    return set_keys && set_keys_only(s, slot);
+                    return reusable && borrowable_only(s, slot);
                 }
                 Node::Statement(
                     Statement::IterNext { .. }
                     | Statement::Exhaust
                     | Statement::Break
                     | Statement::Continue,
-                ) => return set_keys,
+                ) => return reusable,
                 Node::Statement(
                     Statement::Return(_)
                     | Statement::Expr(_)
@@ -155,10 +158,10 @@ fn uses(following: &[Statement], slot: usize, set_keys: bool) -> (usize, u16, u8
                 if let Some(index) = index {
                     let bit = 1 << index;
                     if seen & bit != 0
-                        && !(set_keys
+                        && !(reusable
                             && matches!(
                                 parent.map(|e| &e.kind),
-                                Some(ExprKind::Builtin(Builtin::SetContains, _))
+                                Some(ExprKind::Builtin(Builtin::SetContains | Builtin::Int(_), _))
                             ))
                     {
                         return false;
@@ -169,7 +172,7 @@ fn uses(following: &[Statement], slot: usize, set_keys: bool) -> (usize, u16, u8
                 }
                 found += 1;
             }
-            !matches!(&value.kind, ExprKind::Scope { clear, .. } if !set_keys || clear.contains(&slot))
+            !matches!(&value.kind, ExprKind::Scope { clear, .. } if !reusable || clear.contains(&slot))
         });
         if !safe {
             break;
@@ -205,7 +208,7 @@ pub(super) fn specialize(f: &mut Function, reads: &[usize], writes: &[usize], re
         if !split(value) && value.byte_split().is_none() {
             return None;
         }
-        let (count, mask, length) = uses(following, slot, reusable && value.byte_split().is_some());
+        let (count, mask, length) = uses(following, slot, reusable);
         let entry = &mut uses_by_slot[slot];
         entry.writes += 1;
         entry.reads += count;

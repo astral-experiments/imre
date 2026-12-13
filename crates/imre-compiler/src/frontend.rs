@@ -9118,9 +9118,6 @@ impl<'a> Checker<'a> {
                 return self.boolean_value(boolean, None);
             }
             ast::Expr::Compare(compare) => {
-                if let Some(test) = self.intersection_truth(expression)? {
-                    return Ok(test);
-                }
                 if let Some((left, op, right)) = self.identity_test(expression) {
                     return self.identity_comparison(left, right, op, expression);
                 }
