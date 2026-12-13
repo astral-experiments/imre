@@ -4498,6 +4498,12 @@ impl Emitter<'_, '_> {
         if let Some(v) = self.at_builtin_origin(builtin, |e| e.line_builtin(builtin, expressions)) {
             return v;
         }
+        if !self.plain_native
+            && let (Builtin::SetContains, [field, set]) = (builtin, expressions)
+            && let Some(result) = self.split_field_membership(field, set)
+        {
+            return result;
+        }
         if let Builtin::RegexCompile {
             supplied_flags,
             pattern,
@@ -9039,6 +9045,25 @@ impl Emitter<'_, '_> {
                     small_integer: false,
                 }
             }
+            Builtin::SetStrDisjoint | Builtin::SetSplitDisjoint { .. } => {
+                let pair = format!(
+                    "ptr {}, ptr {}",
+                    args[0].value.operand, args[1].value.operand
+                );
+                let result = if let Builtin::SetSplitDisjoint {
+                    mask: [low, high],
+                    strip,
+                } = builtin
+                {
+                    self.instruction(format!(
+                        "call i32 @imre_set_split_disjoint({pair}, i64 {low}, i64 {high}, i32 {})",
+                        u32::from(*strip)
+                    ))
+                } else {
+                    self.checked_instruction(format!("call i32 @imre_set_str_disjoint({pair})"))
+                };
+                Value::condition(self.instruction(format!("icmp ne i32 {result}, 0")))
+            }
             Builtin::SetCaseLengthPossible => {
                 let possible = self.instruction(format!(
                     "call i32 @imre_set_case_length_possible(ptr {}, ptr {})",
@@ -11630,6 +11655,8 @@ declare i32 @imre_dict_delete(ptr, i64)
 declare void @imre_dict_clear(ptr)
 declare ptr @imre_dict_iter(ptr, i32)
 declare ptr @imre_set_new(i32)
+declare i32 @imre_set_str_disjoint(ptr, ptr)
+declare i32 @imre_set_split_disjoint(ptr, ptr, i64, i64, i32)
 declare i64 @imre_set_len(ptr)
 declare i32 @imre_set_contains(ptr, i64)
 declare i32 @imre_set_case_length_possible(ptr, ptr)
@@ -11661,6 +11688,7 @@ declare ptr @imre_str_split_whitespace(ptr)
 declare void @imre_str_field_spans(ptr, ptr, i32, i32, i1)
 declare ptr @imre_str_field_at(ptr, ptr, i32)
 declare i32 @imre_str_field_eq(ptr, ptr, i32, ptr)
+declare i32 @imre_set_contains_field(ptr, ptr, i32, ptr)
 declare void @imre_str_field_gap(ptr, ptr, i32, i32, ptr)
 declare i64 @imre_str_split_int_field(ptr, i32)
 declare ptr @imre_str_split_int_list(ptr, i32, i32)
@@ -12963,6 +12991,20 @@ print(show("x"))
             let body = function_body(&source);
             assert!(body.contains("@imre_math_comb("), "{body}");
         }
+    }
+
+    #[test]
+    fn split_membership_only_borrows_across_a_plain_local_load() {
+        let body = function_body(
+            "def seen(s: str, keys: set[str]) -> bool:\n    fields = s.split('|')\n    return fields[1] not in keys\n",
+        );
+        assert!(body.contains("@imre_set_contains_field("), "{body}");
+        assert!(!body.contains("@imre_str_field_at("), "{body}");
+
+        let body = function_body(
+            "def seen(s: str, keys: list[set[str]]) -> bool:\n    fields = s.split('|')\n    return fields[1] in keys[0]\n",
+        );
+        assert!(!body.contains("@imre_set_contains_field("), "{body}");
     }
 
     #[test]

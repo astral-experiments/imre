@@ -2177,6 +2177,24 @@ impl Set {
         1 << (bytes % u64::BITS as usize)
     }
 
+    /// A substring can probe an exact string table without becoming an owned key.
+    fn contains_str(&self, key: &str) -> bool {
+        let Tables::Str(table) = &self.tables else {
+            unreachable!("string membership requires string keys")
+        };
+        if self.string_lengths & Self::length_bit(key.len()) == 0 {
+            return false;
+        }
+        if table.entries.len() <= 2 {
+            return table
+                .entries
+                .iter()
+                .flatten()
+                .any(|entry| entry.key.as_bytes() == key.as_bytes());
+        }
+        table.position(string_hash(key), key).is_some()
+    }
+
     /// Keep the lengths of newly inserted string keys in the membership summary.
     fn insert(&mut self, key: OwnedWord) -> Result<Option<(OwnedWord, ())>, Error> {
         let bit = if key.kind.raw() == 3 {
@@ -4068,6 +4086,59 @@ pub unsafe extern "C" fn imre_set_len(value: *const Object) -> usize {
     Int::from_usize(unsafe { object(value).0.with(|s| s.set().len()) }).into_raw()
 }
 
+/// # Safety
+/// Both handles are rooted. The set and list contain only exact strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn imre_set_str_disjoint(keys: *const Object, fields: *const Object) -> u32 {
+    // SAFETY: neither operand can invoke user code. The sequence roots its strings.
+    unsafe {
+        object(fields).0.with(|storage| {
+            let fields = match storage.sequence() {
+                Ok(fields) => fields,
+                Err(error) => return error.returning(0),
+            };
+            object(keys).0.with(|storage| {
+                let set = storage.set().table.get().unwrap();
+                u32::from(
+                    !fields
+                        .values
+                        .iter()
+                        .any(|&key| set.contains_str(&*(key as *const Str))),
+                )
+            })
+        })
+    }
+}
+
+/// # Safety
+/// Both the exact string set and immutable source remain rooted.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn imre_set_split_disjoint(
+    keys: *const Object,
+    source: *const Str,
+    low: u64,
+    high: u64,
+    strip: u32,
+) -> u32 {
+    // SAFETY: the compiler supplies rooted owners throughout the scan.
+    let (keys, mut text) = unsafe { (object(keys), (*source).as_str()) };
+    let separator = |c: char| {
+        let mask = if (c as u32) < 64 { low } else { high };
+        c.is_ascii() && (mask >> (c as u32 & 63)) & 1 != 0
+    };
+    if strip != 0 {
+        text = text.trim_matches(|c| separator(c) || super::python_whitespace(c));
+    }
+    // SAFETY: exact string probes cannot mutate the borrowed set.
+    unsafe {
+        keys.0.with(|storage| {
+            let set = storage.set().table.get().unwrap();
+            // Explicit split keeps empty fields, even for an empty source.
+            u32::from(!text.split(separator).any(|field| set.contains_str(field)))
+        })
+    }
+}
+
 /// Join whitespace-delimited words, replacing or omitting those absent from a set.
 ///
 /// # Safety
@@ -4251,6 +4322,29 @@ pub unsafe extern "C" fn imre_set_case_length_possible(
                 || !text.is_ascii()
         }))
     }
+}
+
+/// # Safety
+/// Root the string set and source and supply the source's initialized span
+/// table. The index must be below the number of requested spans.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn imre_set_contains_field(
+    source: *const Str,
+    fields: *const usize,
+    index: u32,
+    value: *const Object,
+) -> i32 {
+    // SAFETY: the span table covers this index, including missing fields.
+    let Some(range) = (unsafe { super::field_range(fields, index) }) else {
+        return Error::index().returning(-1);
+    };
+    // SAFETY: split offsets are UTF-8 boundaries and both operands remain live.
+    i32::from(unsafe {
+        let key = &(&*source)[range];
+        object(value)
+            .0
+            .with(|storage| storage.set().table.get().unwrap().contains_str(key))
+    })
 }
 
 /// # Safety

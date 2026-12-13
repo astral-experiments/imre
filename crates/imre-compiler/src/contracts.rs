@@ -226,12 +226,14 @@ impl Builtin {
                 },
                 PreservesLists,
             ),
+            Self::SetSplitDisjoint { .. } => Contract::new(false, PreservesOwners),
             Self::PosixPath(_) => Contract::new(true, PreservesLists),
             Self::DictContains
             | Self::ChainMapContains
             | Self::DictGetDefault
             | Self::DictTryGet(_)
             | Self::SetContains
+            | Self::SetStrDisjoint
             | Self::SetCaseLengthPossible
             | Self::SetCasePrefixPossible(_) => Contract::new(true, PreservesLists),
             Self::Socket(op) => Contract::new(

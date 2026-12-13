@@ -16,6 +16,35 @@ impl Value {
 }
 
 impl Emitter<'_, '_> {
+    /// A bare local load cannot fail or invalidate the source across its bounds
+    /// check. Keep computed receivers in source order with a materialized key.
+    pub(in crate::llvm) fn split_field_membership(
+        &mut self,
+        field: &Expr,
+        set: &Expr,
+    ) -> Option<Value> {
+        let ExprKind::Builtin(Builtin::SplitTextField(index, origin), args) = &field.kind else {
+            return None;
+        };
+        let (ExprKind::Local(slot), ExprKind::Local(receiver)) = (&args[0].kind, &set.kind) else {
+            return None;
+        };
+        if self.module.types.set_element(set.ty) != Some(Type::Str) {
+            return None;
+        }
+        let source = self.borrow_slot(*slot);
+        let set = self.borrow_slot(*receiver);
+        let status = self.instruction(format!(
+            "call i32 @imre_set_contains_field(ptr {}, ptr %text_fields{slot}, i32 {index}, ptr {})",
+            source.operand, set.operand
+        ));
+        let failed = self.instruction(format!("icmp slt i32 {status}, 0"));
+        self.check_failed_at(&failed, origin.as_deref());
+        Some(Value::condition(
+            self.instruction(format!("icmp eq i32 {status}, 1")),
+        ))
+    }
+
     /// Only an immutable literal can be moved across the checked subscription.
     pub(in crate::llvm) fn split_field_equal(
         &mut self,

@@ -2259,6 +2259,12 @@ pub(crate) enum Builtin {
     DictIter(bool),
     /// Arguments are the element then set, matching membership evaluation order.
     SetContains,
+    /// An exact string set receiver followed by an exact list of strings.
+    SetStrDisjoint,
+    SetSplitDisjoint {
+        mask: [u64; 2],
+        strip: bool,
+    },
     SetCaseLengthPossible,
     SetCasePrefixPossible(SetCasePrefix),
     SetAdd,
