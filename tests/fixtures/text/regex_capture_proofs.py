@@ -42,12 +42,16 @@ if first:
     except IndexError:
         print("negative")
 
+names = []
 PAIRS = re.compile(r'(yes|no):"(.*)"')
 for data in ['', 'yes:"🍎"\nno:""\nyes:"two"']:
     print(PAIRS.findall(data))
     print(re.findall(r'(yes|no):"(.*)"', data))
     for pair in PAIRS.finditer(data):
         print(pair[1].upper(), "{:s}".format(pair.group(2)), pair.groups())
+    for row in PAIRS.findall(data):
+        names.append(row[1])
+print(names)
 
 for outer in re.finditer("(a)", "a"):
     for outer in re.finditer("(a)?b", "b"):

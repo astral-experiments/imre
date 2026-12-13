@@ -124,9 +124,31 @@ impl Checker<'_> {
         self.capture_layout(&args[0])
     }
 
-    /// Infer the type of a tuple appended from a loop-local match. The
-    /// assignment and actual append are checked again in source order.
+    /// Infer an appended capture tuple or a field of a text findall row.
+    /// The receiver, row layout and append are checked again in source order.
     pub(super) fn appended_groups(&self, value: &ast::Expr, loop_: &ast::StmtFor) -> Option<Type> {
+        if let Some(field) = value.as_subscript_expr() {
+            let item = loop_.target.as_name_expr()?;
+            if field.value.as_name_expr()?.id != item.id || !field.slice.is_number_literal_expr() {
+                return None;
+            }
+            let call = loop_.iter.as_call_expr()?;
+            let subject = if self.graph.regex_pattern_method(self.module, &call.func)
+                == Some("re.Pattern.findall")
+            {
+                call.arguments.args.first()?
+            } else if matches!(
+                self.resolve(&call.func),
+                Some(Binding::Intrinsic(Intrinsic::RegexRuns { split: false }))
+            ) {
+                call.arguments.args.get(1)?
+            } else {
+                return None;
+            };
+            // A text row is a string or a tuple of strings.
+            return (self.graph.session.scalar_type(self.module, subject) == Some(Type::Str))
+                .then_some(Type::Str);
+        }
         let groups = value.as_call_expr()?.func.as_attribute_expr()?;
         if groups.attr.as_str() != "groups" {
             return None;
