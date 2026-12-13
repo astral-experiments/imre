@@ -3084,6 +3084,12 @@ impl<'s> Checker<'s> {
                 };
                 (operation, false)
             }
+            Callback::Written(ItemCallback::Lambda(lambda)) if filter => (
+                // The predicate cannot escape. Read captured slots on each
+                // pull, after input advancement and evaluation of any default.
+                self.immediate_lambda(lambda, vec![self.local(input.value)])?,
+                false,
+            ),
             Callback::Written(callback) if starmap => (
                 self.starmap_callback(&mut input, callback, element, call)?,
                 false,

@@ -535,6 +535,16 @@ impl Checker<'_> {
         if rest.len() > 1 {
             return Err(error(self.source, call, "next takes at most one default"));
         }
+        if let ast::Expr::Generator(generator) = source {
+            let input = self.generator_input(generator, None, None, None)?;
+            return self.next_prepared(input, rest, call);
+        }
+        if let ast::Expr::Call(inner) = source
+            && let Some(pipeline) = self.bound_callback_pipeline(inner)
+        {
+            let input = self.callback_input(inner, None, pipeline, false)?;
+            return self.next_prepared(input, rest, call);
+        }
         let source = self.expr(source)?;
         if source.ty == Type::Unrepresented {
             let mut args = vec![source];
@@ -576,21 +586,30 @@ impl Checker<'_> {
                 .ok_or_else(|| error(self.source, call, "next requires a supported iterator"))?;
             self.prepare_cursor(source, element)
         };
+        self.next_prepared(prepared, rest, call)
+    }
+
+    fn next_prepared(
+        &mut self,
+        prepared: pipelines::Prepared,
+        rest: &[ast::Expr],
+        call: &ast::ExprCall,
+    ) -> Result<Expr, String> {
         let item = prepared.value;
         let element = self.locals[item];
         let ready = prepared.ready;
+        // The outer input is already prepared. Evaluate the default before
+        // pulling even when the iterator succeeds, then invalidate pull writes.
+        let default = rest.first().map(|expr| self.expr(expr)).transpose()?;
+        self.forget_pull_writes(&prepared);
         let mut body = prepared.evaluate;
         let mut clear = prepared.clear;
-        // The default is evaluated before pulling, including on success.
-        let default = if let [default] = rest {
-            let default = self.expr(default)?;
+        let default = default.map(|default| {
             let slot = self.hidden(default.ty);
             body.push(Statement::Assign(slot, default));
             clear.push(slot);
-            Some(self.local(slot))
-        } else {
-            None
-        };
+            self.local(slot)
+        });
         body.extend(prepared.acquire);
         body.extend(prepared.next);
         let value = if let Some(default) = default {
