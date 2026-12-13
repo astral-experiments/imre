@@ -5668,7 +5668,7 @@ impl<'a> Loader<'a> {
             }
         }
         Err(format!(
-            "standard-library imports and shadowing are unsupported: {first:?}"
+            "unsupported standard-library import {first:?} (local shadowing is disabled)"
         ))
     }
 

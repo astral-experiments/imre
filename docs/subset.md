@@ -9,9 +9,14 @@ migration guidance.
 
 ## Accepted source
 
-Imre accepts `from __future__ import print_function` at the beginning
-of a module. Python 3 already treats `print` as a function. Reading
-the imported feature object is unsupported.
+At the start of a module Imre accepts the mandatory `__future__` features
+`absolute_import`, `division`, `generator_stop`, `generators`, `nested_scopes`,
+`print_function`, `unicode_literals` and `with_statement`. Reading a feature
+object is unsupported.
+
+An entry script can bind a name to a scalar literal or a list or tuple of
+literals before an ordinary import. Calls and computed initializers must
+follow the imports.
 
 Module functions with annotated results can use `functools.cache` or
 `functools.lru_cache` with a literal capacity. The native cache accepts fixed
@@ -64,7 +69,7 @@ This callback has two parameters and does not accept a modulus.
 | Workspaces | Stored or direct `TemporaryDirectory` and `nullcontext` scopes with typed enter values and recursive cleanup |
 | Files and arguments | Explicit UTF-8 text and binary file modes, buffered line iteration, binary `read(n)`, read-only `gzip.open`, shared cursors, `with` cleanup, and one shared mutable `sys.argv` list |
 | Processes | Synchronous `subprocess.run` with string arguments, captured UTF-8 text, working directories, replacement environments, checked status, and `os.environ.copy()` snapshots |
-| Builtins | `print(value)` for one scalar, path, exception, or record; `repr(value)` for supported data values; `input()` without a prompt; `bool()` or `bool(value)`; `int(int_or_float_or_bool_or_string)`; `float()` or `float(int_or_float_or_bool_or_string_or_bytes)`; `str()` or `str(int_or_float_or_bool_or_string_or_bytes_or_None_or_path_or_exception_or_record)`; `abs(int_or_float_or_bool)`; `len(string_or_bytes_or_container)`; `list([iterable])`; `sorted(iterable, key=callback_or_None, reverse=bool)`; integer `sum(iterable[, start])`; `min(integer_generator)` and `max(integer_generator)`; `any(iterable)` and `all(iterable)`; immediate `map(callback, iterable)`, `filter(predicate_or_None, iterable)`, `zip(iterable, ..., strict=condition)`, `reversed(sequence)`, and `enumerate(iterable[, start])`; contextual empty `dict()` and `set()`; `range` with one to three integer arguments at an iteration boundary |
+| Builtins | `print` for scalar arguments, a path, an exception, or a record; `repr(value)` for supported data values; `input()` without a prompt; `bool()` or `bool(value)`; `int(int_or_float_or_bool_or_string)`; `float()` or `float(int_or_float_or_bool_or_string_or_bytes)`; `str()` or `str(int_or_float_or_bool_or_string_or_bytes_or_None_or_path_or_exception_or_record)`; `abs(int_or_float_or_bool)`; `len(string_or_bytes_or_container)`; `list([iterable])`; `sorted(iterable, key=callback_or_None, reverse=bool)`; integer `sum(iterable[, start])`; `min(integer_generator)` and `max(integer_generator)`; `any(iterable)` and `all(iterable)`; immediate `map(callback, iterable)`, `filter(predicate_or_None, iterable)`, `zip(iterable, ..., strict=condition)`, `reversed(sequence)`, and `enumerate(iterable[, start])`; contextual empty `dict()` and `set()`; `range` with one to three integer arguments at an iteration boundary |
 
 Booleans have a separate exact type: use `int(flag)` to store one in an integer list. A fresh local initialized with `rows = []` can take its element type from the first direct `rows.append(value)` statement later in the suite, including inside a loop or conditional. The same rule applies independently to each name in an assignment such as `names, sizes = [], []`. This inference supports scalar `int`, `bool`, `float`, `str`, and `bytes` operands. An empty list otherwise defaults to `list[int]` unless a typed storage, call, or return boundary supplies its element type. No annotation permits `Any`, an unrestricted union, an untyped object, or a foreign container to enter native storage. ty checks ordinary Python typing first; Imre additionally enforces exact types, definite assignment, fixed bindings, and every container write. Suppression comments cannot waive Imre's contract.
 
@@ -316,6 +321,11 @@ even if the input contains non-ASCII characters.
 
 Generator expressions, `zip`, `reversed`, `enumerate`, `map`, and `filter` compose directly in `for` loops, comprehensions, `list`, `sorted`, string `join`, integer `sum`, `any`, and `all`. The compiler fixes each yielded type and lowers the pipeline into native control flow. Returning a pipeline or passing it to an ordinary function remains unsupported.
 
+`next(source[, default])` can consume an inline generator, `map` or `filter`.
+It acquires the outer iterator, evaluates the default if present, then
+stops at the first yielded item. Exhaustion without a default raises
+`StopIteration`. An inline filter predicate can read surrounding locals.
+
 In a function, consecutive generator expressions can each have a fresh local name. Each name must appear exactly once as the next generator's leftmost iterable, the source of the next `for` loop, or the input of `sum`, `any`, or `all` in the next statement. This works in the function body and inside `with` and `try` bodies. If the compiler cannot prove the name private, use an inline expression. Assignment acquires the iterator immediately. A short circuit leaves the named generator suspended until the function exits.
 
 ```python
@@ -354,8 +364,11 @@ For simple filters and projections over a text stream or `enumerate(stream)`, Im
 `json.loads(text)` and `json.load(stream)` accept JSON arrays, objects, and
 scalars. `json.loads` accepts strings and bytes; `json.load` reads a text or
 binary stream from its current position. Binary input detects UTF-8, UTF-16,
-and UTF-32 with or without a byte order mark. A document supports literal string keys, integer indices, length,
-truth tests, and iteration. Array iteration yields values and object iteration
+and UTF-32 with or without a byte order mark. A document supports string keys,
+integer indices, length, truth tests and iteration. A key or index may
+come from another parsed value, as in `rules[result["ruleIndex"]]`.
+A string membership test checks object keys, array elements or substrings.
+`str(value)` and `print(value)` display the decoded value. Array iteration yields values and object iteration
 yields keys in insertion order. Two parsed values support `==` and `!=`:
 list order matters, dictionary key order does not, and numbers compare by value.
 Select a value into a concrete scalar or
@@ -588,7 +601,8 @@ build options may differ from those in a local CPython installation.
 `csv.DictReader(lines)` takes the first row as the header and skips empty
 data rows. Its rows support `row[key]`, `row.get(key)`, `len(row)` and
 display. A string key returns `str | None`. Check a cell for `None` before
-calling a string method or converting it to an integer. If a name appears
+converting it to an integer. A string method on a missing cell raises
+`AttributeError`. If a name appears
 twice, the last column wins, including when that column is missing.
 On long rows, `row[None]` returns the extra cells as a mutable `list[str]`.
 For absent keys, subscripting raises `KeyError` and `get` returns `None`.
@@ -671,6 +685,11 @@ Offsets count Unicode code points. An unmatched group's offsets are `-1`,
 and an unknown group raises `IndexError`. Bytes patterns return bytes captures
 and byte offsets. Each match retains its original subject.
 
+Within a block, a local bound to a fixed pattern or match keeps its capture
+types until reassignment. A fresh list can infer its element type from
+`rows.append(match.groups())` in a loop. Calling a string or bytes method
+on a missing capture raises `AttributeError` before evaluating the arguments.
+
 The supported dialect includes literals, dot, simple character classes and
 ranges, alternation, named and numbered captures, noncapturing groups, and
 greedy or lazy repetition. `\s` and `\S` use Python's Unicode whitespace.
@@ -733,6 +752,17 @@ Strict comparisons between instances of the same sealed dataclass may call
 ordering stops at the first unequal field.
 
 ## Assignment and container expansion
+
+At the outermost level of a function, an unannotated local holding a
+`pathlib.Path`, bytes, list or set can take another of these types.
+This excludes captured locals and conditional assignments. Other names
+bound to the old object keep it. An unannotated string loop variable can
+also be reassigned a list of strings, as in `line = line.split()`.
+
+Typed lists support `insert(index, value)` with the same element type as
+`append`. Negative indices count from the end. Indices are clipped to
+the list bounds and must fit the signed native index type. On a
+`list[str]`, `remove(value)` removes the first match or raises `ValueError`.
 
 Chained assignment evaluates its RHS once and assigns the same value to targets from left to right. Each target keeps its exact storage type; a declared target can supply context for an empty literal. Shared mutable values retain their aliases:
 
@@ -967,12 +997,17 @@ argument raises `IndexError`, a missing name raises `KeyError`, and mixing
 automatic and manual numbering raises `ValueError`. Field traversal and nested
 specifications in these templates are rejected at compile time.
 
-Computed templates such as `url.format(filename=file, line=42)` accept only
+Positional fields also work with a module global initialized once with a
+string literal. Computed templates such as `url.format(filename=file, line=42)` accept only
 named string and integer arguments. An empty specification and `!s` are supported.
 
 The `bin` and `oct` builtins also accept integers and booleans.
 
 A literal bytes template can contain a single `%s` or `%b` with an exact bytes operand. Double percent signs insert a literal percent. Other bytes formatting operations fail to compile. Imre may reuse or allocate immutable results differently from CPython. Compare formatted strings and bytes by value.
+
+Standard output accepts individual scalar arguments and an optional string
+terminator, as in `print(a, b, end="")`. Combining `end` with other keyword
+arguments is unsupported.
 
 `print(text, file=stream)` and `print(file=stream)` accept an open text file or an `io.StringIO` stream and write a trailing newline.
 
@@ -997,6 +1032,8 @@ occupy at most 64 MiB. Integer range, character length, and buffer length
 errors raise `struct.error`. Float overflow raises `OverflowError`.
 
 ## Immutable bytes
+
+`bytes.startswith(prefix)` and `bytes.endswith(suffix)` accept one bytes argument.
 
 The MD5, SHA-1, SHA-2 (224, 256, 384 and 512) and SHA-3 (224, 256, 384 and 512) constructors accept exact bytes in typed code. Pass the initial bytes positionally, as `data=`, or as `string=`. Supplying both names raises `TypeError`. The constructor checks the truth of `usedforsecurity` before reading the input. `update(data)` adds bytes and returns `None`. Text passed to a constructor or to `update` raises `TypeError`.
 
@@ -1076,7 +1113,7 @@ Concrete paths expose `info`, a view with `exists()`, `is_dir()`, `is_file()`, a
 
 `with_name(name)` replaces the final component with one nonempty string other than `.`. A slash in the new name or an empty name on the original path raises `ValueError`.
 
-`Path.open()` defaults to a UTF-8 text reader. It accepts literal read, write, append, and exclusive-create modes in text or binary form, with an optional literal `encoding="utf-8"` for text. It uses the same stream operations and context manager cleanup as builtin `open`. Update modes, custom buffering, newline and error handlers are outside the native subset. `read_bytes()` and `write_bytes(data)` read or write exact bytes without decoding. They close the stream before returning, including reporting a buffered output failure. `write_bytes` returns the number of bytes written.
+`Path.open()` defaults to a UTF-8 text reader. It accepts literal read, write, append, and exclusive-create modes in text or binary form, with an optional literal `encoding="utf-8"` for text. It uses the same stream operations and context manager cleanup as builtin `open`. Update modes, custom buffering and custom error handlers are outside the native subset. `read_bytes()` and `write_bytes(data)` read or write exact bytes without decoding. They close the stream before returning, including reporting a buffered output failure. `write_bytes` returns the number of bytes written.
 
 `replace(target)` accepts a string or native path, performs POSIX replacement, and returns the destination `Path`. Relative targets refer to the process working directory. The original path value remains unchanged. A string target reaches the filesystem before its returned path is normalized, so a trailing slash retains its operating-system meaning. Existing files or empty directories can be replaced, subject to normal type and filesystem restrictions; cross-filesystem replacement fails. The rename is atomic on one filesystem, but does not promise durable storage. All mutation arguments evaluate in source order before the operation; positional and keyword calls follow the corresponding Python signatures.
 
@@ -1116,6 +1153,19 @@ Construction creates the directory immediately. A local can hold the manager bef
 The POSIX `fnmatch` module supports `fnmatch`, `fnmatchcase`, `filter`, `filterfalse`, and `translate`. Match filenames and patterns as strings or as bytes. A slash or leading dot is an ordinary character. The filters accept supported iterables, keep the original items in order, and raise `TypeError` at the first str/bytes mismatch.
 
 ## UTF-8 files and process arguments
+
+`sys.stdin` and `sys.__stdin__` share a text stream. Its `read()`,
+`readline()`, `readlines([hint])`, line iteration and `input()` share unread
+data. On Unix, line reads stop at LF and preserve CR.
+
+Text files accept the literal read modes `r`, `rt` and `tr`, and the
+write modes `w`, `wt` and `tw`. With `newline="\n"`, a text reader
+splits lines at LF and leaves all carriage returns intact. The default
+translates CR and CRLF to LF. With `newline=""`, a reader recognizes CR,
+LF and CRLF and preserves the original endings. Separate single-manager
+`with` statements may use the same name for text and binary files when
+the name is used only inside the corresponding suites. Keep distinct
+names if the binding is read later or captured by a closure.
 
 `open(path)` and `open(path, "r")` read text using strict UTF-8. `open(path, "w")` creates or truncates the file and writes UTF-8. All three accept an explicit `encoding="utf-8"`. Literal `errors=None` or `errors="strict"` selects the default. With `errors="backslashreplace"`, reads escape each invalid byte as `\xhh`, including when a partial sequence crosses a read boundary. The path can be a string or a native `Path`. A positional call to `open` and a call to `os.path.dirname` also accept `str | None` and raise `TypeError` for an absent path. Each call returns a sealed `typing.TextIO` handle. The handle can be passed, returned, or stored in a field or container. All aliases observe the same open or closed state.
 
@@ -1272,6 +1322,23 @@ Timeouts are seconds; a nonpositive timeout checks immediately. Opaque data can
 use native payloads (`None`, booleans, integers, strings, bytes and
 supported tuples). `get_map`, arbitrary data objects and automatic `fileno()`
 conversion are outside this selector subset. Pass a socket's integer `fileno()`.
+
+On Unix, `os.walk(top, topdown=True, onerror=None, followlinks=False)`
+accepts text and native paths. It returns a lazy, single-pass iterator
+of `(str, list[str], list[str])` rows, preserving the directory spelling.
+For a top-down walk, edit the directory list before advancing to prune or
+reorder the walk. Links to directories appear in that list. By default
+the walk checks again for symlinks after each yield and skips those links.
+Scan errors are ignored. Bytes paths and error callbacks are outside the
+subset. Names must be valid UTF-8.
+
+`os.chdir(path)` accepts a string, bytes or native path. It changes the
+working directory of the whole process. File descriptors are unsupported.
+
+POSIX `os.system(command)` invokes the system shell and returns its raw
+wait status. It accepts text, bytes or a native path. For arguments
+that should never undergo shell expansion, pass a list to
+`subprocess.run` instead.
 
 `os.environ.get(key)` and `os.getenv(key)` read a string from the environment and return `None` for a missing key. Both accept an optional `default` of type `str | None`. A string default gives a `str` result. `os.getcwd()` returns the current directory, and `os.fspath(path)` accepts a `str`, `bytes`, or native `Path`. `print(text, file=sys.stderr)` writes a string and a newline to standard error.
 

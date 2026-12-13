@@ -195,3 +195,71 @@ name = "v8-asm"
 [[script.input]]
 source = "llvm/llvm-project/3623fe661ae35c6c80ac221f14d85be76aa870f1/llvm/test/MC/X86/x86-64.s"
 sha256 = "d949c186ba7e18fb91ad12f31d0bb486619727dc3d5519ba69f5b84da2c0e0eb"
+
+[[script]]
+name = "redis-fmtargs"
+stdout = "27236ef3898fa153d06c92ae8c4ba07e5f8f5ac6a92d5f14a1e8364d6a3bb6d5"
+
+[[script]]
+name = "bazel-sha256"
+[script.files]
+"digest" = "25f332ccb115c500b5051880de589140fd537c1a174007de37561af8ae0426ac"
+[[script.input]]
+source = "python/cpython/5607950ef232dad16d75c0cf53101d9649d89115/Lib/ensurepip/_bundled/pip-26.1.1-py3-none-any.whl"
+sha256 = "99cb1c2899893b075ff56e4ed0af55669a955b49ad7fb8d8603ecdaf4ed653fb"
+
+[[script]]
+name = "blender-tabs"
+stdout = "2319ac8ad33cf654216d45a8931e437433ae88cfdc7853a8e5dab33226793322"
+
+[[script]]
+name = "esp-libgcc"
+stdout = "3fa24f93fff47ff5737759ac5638e83195924810a3d9aecc527919df5be9e611"
+
+[[script]]
+name = "godot-ci"
+stdout = "1314cae8de043d7b51e208afce02b638889b3f7ac7d2f9effd29c727d57f3975"
+
+[[script]]
+name = "godot-copyright"
+[script.files]
+"node.h" = "80ceb6f7cb23dff9aafbc5c9ab1ea9938c553ba4131968d7930c0a4e86c18539"
+"sample.cpp" = "d63505c0281cca63c3c147c02358c5d0a682b24048fa2b98e65bc2c27aa085d0"
+
+[[script]]
+name = "godot-format"
+stdout = "d7ae318a71b7af10c08f6f026576ce1bab28c993eaa8105220253eda02185701"
+[script.files]
+"sample.csproj" = "86325ade315f343abef17f1eea0e21e608b8f51204a11fd073ef0460426c5443"
+"src.cpp" = "022569bc11e00ccf0244cda1aba76c4c5aeb55ee4b233111c9f882e2be79c725"
+
+[[script]]
+name = "godot-headers"
+stdout = "bc61a3fda6712c14827683df4f463d5ec896307eb3e2b5aa167d82806340ada0"
+[script.files]
+"legacy.h" = "aff96488fe3f0d562fd200923f2a46514b6ab71581712754db408d1af7b330b0"
+"missing.h" = "7bdcb0c148b07506b043b909d285e02dc08a9075fb9c68f91d0c37b35b698339"
+
+[[script]]
+name = "grpc-leaks"
+stdout = "84e60457b20381144a45a74874d1a6f26028bac48f774ce69992466859d23310"
+
+[[script]]
+name = "meson-clean"
+
+[[script]]
+name = "meson-tag"
+[script.files]
+"version.h" = "2ff45537e27991eb792540f3b9d643aa246c9cbab154b22b8110d92ef1f04cf1"
+
+[[script]]
+name = "meson-config"
+stdout = "76957bb4e8af12a0a0c0d43ba40a8ee739add12b8901cd12aff408494c935bc5"
+
+[[script]]
+name = "lwip-sarif"
+stdout = "1049ac44c8b8c95a24ed3c32b4dca21de470247b83e132f4d90d927ef6fd9cd6"
+
+[[script]]
+name = "zephyr-errno"
+stdout = "3f50992d5a46ead77327c6bae45e5575b222b6b2a757abf6e5e22c8f790cb0c2"

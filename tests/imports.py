@@ -462,7 +462,7 @@ REJECTED = {
     }, "cyclic import through \"pkg.parent\""),
     "private_textwrap_module": ({"main.py": "import __imre_textwrap_wrapper__\n"}, "private textwrap implementation"),
     "private_textwrap_helper": ({"main.py": "from textwrap import _chunk_text\n"}, "unsupported sealed standard-library export textwrap._chunk_text"),
-    "unsupported_stdlib": ({"main.py": "import turtle\n"}, 'standard-library imports and shadowing are unsupported: "turtle"'),
+    "unsupported_stdlib": ({"main.py": "import turtle\n"}, 'unsupported standard-library import "turtle"'),
     "missing": ({"main.py": "import missing_dependency\n"}, "cannot resolve first-party"),
     "dynamic": ({"main.py": '__import__("helper")\n', "helper.py": HELPER}, "__import__ has no fixed native implementation"),
     "unused_import_builtin_keeps_checked_import": ({
@@ -648,7 +648,7 @@ REJECTED = {
         "consumer.py": "from _operator import _compare_digest\n",
         "_operator.py": HELPER,
     }, 'shadowing is unsupported: "_operator"'),
-    "py_compile_shadow": ({"main.py": "import py_compile\n", "py_compile.py": HELPER}, "shadowing are unsupported: \"py_compile\""),
+    "py_compile_shadow": ({"main.py": "import py_compile\n", "py_compile.py": HELPER}, "unsupported standard-library import \"py_compile\""),
     "fractions_shadow": ({
         "main.py": "import fractions\n", "fractions.py": HELPER,
     }, 'shadowing is unsupported: "fractions"'),
@@ -660,7 +660,7 @@ REJECTED = {
         "helper.py": "import ntpath\ndef parts(): return ntpath.splitdrive('C:/a')\n",
         "ntpath.py": HELPER,
     }, 'shadowing is unsupported: "ntpath"'),
-    "token_shadow": ({"main.py": "import token\n", "token.py": HELPER}, "shadowing are unsupported: \"token\""),
+    "token_shadow": ({"main.py": "import token\n", "token.py": HELPER}, "unsupported standard-library import \"token\""),
     "email_address_parser_unknown_name": ({
         "main.py": "from email._header_value_parser import missing_parser\n",
     }, "unsupported sealed standard-library export"),

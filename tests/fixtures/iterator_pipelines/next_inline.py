@@ -24,6 +24,9 @@ def run() -> None:
     for key in ["b", "a"]:
         pairs = [("a", "alpha"), ("b", "beta")]
         print(next(filter(lambda pair: pair[0] == key, pairs))[1])
+    wanted = 4
+    print(next(filter(lambda x: x == wanted, [3, 4, 5]), (wanted := 5) + 10))
+    print(next((n for n in [1, 2, 3] if n == wanted), (wanted := 2) + 10))
     cursor = iter(range(3))
     print(next((s for s in cursor if s == 1)), next(cursor))
     try:

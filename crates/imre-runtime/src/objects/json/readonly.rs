@@ -1582,7 +1582,10 @@ pub unsafe extern "C" fn imre_json_contains(key: *const Str, value: *const Objec
                 Node::String(s) => Ok(s.contains(key)),
                 node => Err(Error::new(
                     Kind::TypeError,
-                    format!("argument of type '{}' is not a container or iterable", node.kind()),
+                    format!(
+                        "argument of type '{}' is not a container or iterable",
+                        node.kind()
+                    ),
                 )),
             }
         })
