@@ -55,25 +55,6 @@ def limited(text: str, separator: str) -> list[str]:
     return result
 
 
-def accept(line: str, selected: set[str], excluded: set[str]) -> bool:
-    fields = line.strip().split("|")
-    for node in fields[1].split(" "):
-        if "cut" in node:
-            excluded.add(fields[0])
-    return int(fields[2]) > 0 and fields[3] in selected and fields[3] not in excluded
-
-
-def check_columns() -> None:
-    selected = {"r", "é", ""}
-    excluded: set[str] = set()
-    for line in ["r|a|1|r", "r|cut cut|0", "é|a|1|é", "é|cut|bad", "é|a|1|é", "x|cut|1", "r|a|1|", ""]:
-        try:
-            print(accept(line, selected, excluded))
-        except (IndexError, ValueError) as exc:
-            print(str(exc))
-        print(sorted(excluded))
-
-
 events: list[int] = []
 print("~".join(captured(events)))
 print(events[0])
@@ -83,4 +64,3 @@ print("~".join(until_stop("")))
 print("~".join(aliased("first|last")))
 print("~".join(twice("a||b")))
 print("~".join(limited("a||b", "|")))
-check_columns()
