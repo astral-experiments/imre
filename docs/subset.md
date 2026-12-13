@@ -455,13 +455,38 @@ The checked CPython implementation lives in `stdlib/imre/json.py`. Add `stdlib` 
 
 ## Typed TOML boundary
 
-`tomllib.load(stream).keys()` accepts a binary file at its current position. It
-reads through EOF and validates the entire document under the TOML 1.0 grammar
-used by CPython 3.14. The result can be annotated `collections.abc.Set[str]`.
-It supports string membership, length, truth testing, and iteration in source
-insertion order after the stream is closed. Invalid UTF-8 raises
-`UnicodeDecodeError`. Syntax errors raise `tomllib.TOMLDecodeError`, a
-`ValueError` subclass. The native reader bounds TOML nesting at 64 containers.
+`tomllib.loads(text)` and `tomllib.load(stream)` use CPython 3.14's TOML
+1.0 grammar. `load` reads a binary file or `io.BytesIO` from its current
+position to EOF. Imre infers the result type from a string literal or
+a fresh `io.BytesIO` containing a bytes literal. For runtime input, annotate
+the receiving variable or the function's return type.
+
+```python
+import tomllib
+
+
+def dependencies(text: str) -> list[str]:
+    return tomllib.loads(text)["project"]["dependencies"]
+
+
+with open("counts.toml", "rb") as source:
+    counts: dict[str, int] = tomllib.load(source)
+```
+
+Supported results are `int`, `float`, `bool`, `str`, homogeneous lists and
+`dict[str, T]`, nested as needed. The document root is always a dictionary.
+Literal key lookups directly after the call can select a field from a mixed
+table. Imre validates the whole document and converts only the selected value
+to native storage. A missing key raises `KeyError`. Runtime values that
+disagree with the declared type raise `TypeError`. Exposing dates or times,
+custom `parse_float` callbacks and untyped runtime results are unsupported.
+
+An immediate `.keys()` on either call needs no type annotation. It supports
+string membership, length, truth testing and iteration in insertion order
+after the stream is closed. Its type is compatible with `collections.abc.Set[str]`.
+Invalid UTF-8 raises `UnicodeDecodeError`. Syntax errors raise
+`tomllib.TOMLDecodeError`, a `ValueError` subclass. The native reader limits
+nesting to 64 containers.
 
 `from imre.toml import decode` provides `decode(text, Schema)` for complete TOML 1.1 documents. The schema is a statically resolved record class or `dict[str, T]`; TOML's document root is always a table. Import aliases, module imports, and first-party re-exports work as they do for typed JSON. The result uses ordinary concrete records and containers, with no exposed dynamic TOML value type.
 
@@ -526,17 +551,61 @@ field reads, default ISO formatting, datetime comparisons, shifting a datetime b
 timedelta, and fixed-zone names and offsets are supported. Timedelta construction accepts
 int, bool, and float units, normalizes negative durations, and checks overflow.
 
+## SQLite
+
+`sqlite3.connect(database)` opens an in-memory or on-disk database using
+bundled SQLite. Database names are literal paths, including names that
+start with `file:`. Pass a string path or `":memory:"`. A connection can cross a
+function boundary as `sqlite3.Connection`. Use `commit()`, `rollback()` and
+`close()` explicitly. As with Python's default transaction control, the first
+INSERT, UPDATE, DELETE or REPLACE opens a transaction if none is active.
+
+Use `db.execute(sql)` or `db.execute(sql, params)` with literal SQL and a
+fixed tuple of positional parameters. Each parameter must have a concrete
+type of `int`, `float`, `bool`, `str`, `bytes` or `None`. To repeat a statement,
+pass a list of such tuples to `db.executemany(sql, rows)`. A SQL literal may
+contain a single trailing semicolon. Bind variable values and text containing
+semicolons through `?` placeholders. Use ASCII whitespace around SQL.
+For `RETURNING`, use `execute`. The compiler conservatively rejects that
+word anywhere in an `executemany` statement, including quoted text.
+
+Discard the cursor or immediately call `.fetchone()` or `.fetchall()` on
+`execute`. Rows are variable-length tuples. Each field retains its SQLite
+storage class as `int`, `float`, `str`, `bytes` or `None`.
+`fetchone()` returns `None` for an empty result. Test the row for
+`None` before indexing and use `isinstance` on a local field before arithmetic.
+`fetchall()` returns a list. Errors can be caught with `sqlite3.Error`,
+`DatabaseError`, `DataError`, `IntegrityError`, `OperationalError` or
+`ProgrammingError`.
+
+Saved cursors, extra connection options, context managers, named parameter
+mappings and Python adapters are outside this subset. SQLite versions and
+build options may differ from those in a local CPython installation.
+
 ## CSV
 
-`csv.reader(lines)` returns a lazy iterator over lists of strings. The supported
-input types are a text file, a live `list[str]`, and a string (one character per
-input element). `for`, `list`, `iter(reader)` and `next(reader)` share the
-same cursor. `reader.line_num` counts physical lines, including lines pulled
-for multiline fields. Errors use `csv.Error`; the default field limit is
-131,072 characters. Excel is the supported dialect. Literal `delimiter`,
-`quotechar`, `escapechar`, `doublequote`, `skipinitialspace` and `strict`
-keywords customize it. Other dialects, dictionary adapters, and
-changing the field limit are outside the subset. An explicit text `lineterminator` is validated against the dialect characters; the reader recognizes CR and LF independently of this setting. A nonstring raises `TypeError`.
+`csv.reader(lines)` returns a lazy iterator over lists of strings.
+`csv.DictReader(lines)` takes the first row as the header and skips empty
+data rows. Its rows support `row[key]`, `row.get(key)`, `len(row)` and
+display. A string key returns `str | None`. Check a cell for `None` before
+calling a string method or converting it to an integer. If a name appears
+twice, the last column wins, including when that column is missing.
+On long rows, `row[None]` returns the extra cells as a mutable `list[str]`.
+For absent keys, subscripting raises `KeyError` and `get` returns `None`.
+The compiler rejects changes to the
+mapping, explicit field names, custom `restkey` or `restval`, and access
+to the reader's mutable header.
+
+Both readers take a text stream, a live `list[str]`, or a string (one
+character per input element). `for`, `list`, `iter(reader)` and
+`next(reader)` share the same cursor. `reader.line_num` counts physical
+lines, including those in multiline fields. Errors use `csv.Error` and the
+field limit is 131,072 characters. The named dialects are `excel`,
+`excel-tab` and `unix`. Literal `delimiter`, `quotechar`, `escapechar`,
+`doublequote`, `skipinitialspace` and `strict` keywords customize the
+dialect. Either reader recognizes CR and LF independently of the
+`lineterminator` option. An explicit terminator is checked against the
+dialect characters and must be a string.
 
 Use `open(path, encoding="utf-8", newline="")` or `Path.open(..., newline="")`
 to preserve original line endings inside quoted fields. The default text reader

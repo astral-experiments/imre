@@ -80,6 +80,7 @@ use sorted_split_fields::SortedSplitFields;
 mod stdlib;
 pub(crate) use stdlib::format_fixed_float;
 mod math_reductions;
+mod sqlite;
 mod statistics;
 mod string_enums;
 mod structs;
@@ -159,6 +160,8 @@ enum Storage {
     ContextVar(Rc<contextvars::Variable>),
     ContextToken(Rc<contextvars::Token>),
     TokenMissing,
+    // Erase the destructor so programs without a connection do not link SQLite.
+    Sqlite(Option<Box<dyn std::any::Any>>),
     Socket(allocator_api2::boxed::Box<socket::Socket>),
     StrDescriptor(u32),
     Sequence(Words),
@@ -195,6 +198,7 @@ enum Storage {
     ModuleNamespace(Rc<errno::Registry>),
     ModuleMember(errno::Member),
     CsvReader(Box<csv::Reader>),
+    CsvRow(Box<csv::DictRow>),
     CsvWriter(Box<csv::Writer>),
     CodecInfo(codecs::Codec),
     CodecWriterClass(codecs::writer::WriterClass),

@@ -1259,6 +1259,7 @@ impl Checker<'_> {
             ty,
             Type::Class(_)
                 | Type::Hash
+                | Type::CsvRow
                 | Type::SysImplementation
                 | Type::CompletedProcess(..)
                 | Type::Context
@@ -1272,11 +1273,11 @@ impl Checker<'_> {
                 | Type::Tuple(_)
                 | Type::VarTuple(_)
                 | Type::StringIterable
-        ) || self.types.payload(ty) == Some(Type::Int)
+        ) || matches!(self.types.payload(ty), Some(Type::Int | Type::VarTuple(_)))
         {
             return self.record_text(value.clone(), at).map(Some);
         }
-        Ok(None)
+        Ok(self.scalar_union_text(value))
     }
 
     /// A checked literal uses the same numeric lowering and native scalar

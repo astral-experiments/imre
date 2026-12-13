@@ -177,6 +177,7 @@ pub(crate) enum Type {
     CodecWriterClass,
     CodecWriter,
     TextOutput,
+    SqliteConnection,
     Hash,
     Poll,
     JsonDecoder,
@@ -184,7 +185,8 @@ pub(crate) enum Type {
     /// An open or closed ZIP archive retains its ordered central directory.
     ZipFile,
     ZipInfo,
-    CsvReader,
+    CsvReader(CsvRows),
+    CsvRow,
     CsvWriter,
     RegexMatch,
     RegexBytesMatch,
@@ -193,6 +195,12 @@ pub(crate) enum Type {
     JsonValue,
     JsonObject,
     None,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum CsvRows {
+    Lists,
+    Dicts,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -473,12 +481,15 @@ impl std::fmt::Display for Type {
             Self::CodecWriterClass => "type[codecs.StreamWriter]",
             Self::CodecWriter => "codecs.StreamWriter",
             Self::TextOutput => "writable text stream",
+            Self::SqliteConnection => "sqlite3.Connection",
             Self::Hash => "hashlib hash",
             Self::JsonDecoder => "json.decoder.JSONDecoder",
             Self::JsonEncoder => "json.encoder.JSONEncoder",
             Self::ZipFile => "zipfile.ZipFile",
             Self::ZipInfo => "zipfile.ZipInfo",
-            Self::CsvReader => "CSV reader",
+            Self::CsvReader(CsvRows::Lists) => "CSV reader",
+            Self::CsvReader(CsvRows::Dicts) => "csv.DictReader",
+            Self::CsvRow => "read-only CSV dictionary row",
             Self::CsvWriter => "CSV writer",
             Self::RegexMatch => "re.Match[str]",
             Self::RegexBytesMatch => "re.Match[bytes]",
@@ -1879,6 +1890,9 @@ pub(crate) enum Builtin {
     StrEncodeOptions,
     CodecEncode,
     CodecDecode,
+    SqliteConnect,
+    SqliteExecute(imre_ast::sqlite::Execute),
+    SqliteControl(imre_ast::sqlite::Control),
     Socket(SocketOp),
     CodecWriter(WriterOperation),
     Sha1Hex,
@@ -2037,6 +2051,9 @@ pub(crate) enum Builtin {
         required: bool,
     },
     CsvLineNumber,
+    CsvField {
+        required: bool,
+    },
     /// Decodes one string into a checked record, list, or string-key dictionary.
     JsonDecode(Type),
     JsonLoads,
@@ -2095,6 +2112,7 @@ pub(crate) enum Builtin {
     /// Decodes a complete TOML table into a checked record or string-key dictionary.
     TomlDecode(Type),
     TomlKeys,
+    TomllibSelect(Vec<String>),
     /// Encodes rooted concrete storage using immutable, compiler-emitted metadata.
     JsonEncode(Type),
     JsonDumps(Type),
@@ -3155,7 +3173,7 @@ impl InstanceType {
             Self::IntEnum => matches!(ty, Type::IntEnum(_)),
             Self::List => matches!(ty, Type::ListInt | Type::List(_)),
             Self::Deque => matches!(ty, Type::Deque(_)),
-            Self::Dict => matches!(ty, Type::Dict(_)),
+            Self::Dict => matches!(ty, Type::Dict(_) | Type::CsvRow),
             Self::Set => matches!(ty, Type::Set(_)),
             Self::Tuple => matches!(ty, Type::Tuple(_) | Type::VarTuple(_) | Type::CodecInfo),
             Self::SimpleNamespace => matches!(ty, Type::SimpleNamespace(_)),

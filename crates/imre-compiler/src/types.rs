@@ -411,12 +411,14 @@ impl Types {
             | Type::CodecWriterClass
             | Type::CodecWriter
             | Type::TextOutput
+            | Type::SqliteConnection
             | Type::Hash
             | Type::JsonDecoder
             | Type::JsonEncoder
             | Type::ZipFile
             | Type::ZipInfo
-            | Type::CsvReader
+            | Type::CsvRow
+            | Type::CsvReader(_)
             | Type::CsvWriter
             | Type::RegexPattern
             | Type::BinaryStruct(_)
@@ -912,6 +914,17 @@ impl Types {
         matches!(&self.0.borrow().shapes[id], Shape::Union(members) if members == &[Type::Bool, Type::Int])
     }
 
+    /// SQLite preserves the storage class of each value even within a column.
+    pub(crate) fn sqlite_row(&self) -> Type {
+        let value = Type::Union(self.intern(Shape::Union(vec![
+            Type::Str,
+            Type::Bytes,
+            Type::Int,
+            Type::Float,
+        ])));
+        self.var_tuple(self.optional(value))
+    }
+
     /// A universal newline decoder reports either one spelling, a tuple of the
     /// distinct spellings in canonical order, or None before it has seen one.
     pub(crate) fn text_newlines_result(&self) -> Type {
@@ -1027,12 +1040,16 @@ impl Types {
             | Type::CodecWriterClass
             | Type::CodecWriter
             | Type::TextOutput
+            | Type::SqliteConnection
             | Type::Hash
             | Type::JsonDecoder
             | Type::JsonEncoder
             | Type::ZipFile
             | Type::ZipInfo
-            | Type::CsvReader
+            // DictReader skips empty rows, so even a header with no
+            // names always yields a dictionary with a surplus entry.
+            | Type::CsvRow
+            | Type::CsvReader(_)
             | Type::CsvWriter
             | Type::RegexPattern
             | Type::BinaryStruct(_)
@@ -2046,12 +2063,13 @@ impl Types {
                 // The opaque payload may own an observable resource through a container.
                 Type::Tuple(_) if self.is_callback_storage(ty) => return true,
                 Type::Cursor(_)
+                | Type::SqliteConnection
                 | Type::TextIO
                 | Type::StringIO
                 | Type::HandlerLock
                 | Type::BytesIO
                 | Type::BinaryIO
-                | Type::CsvReader
+                | Type::CsvReader(_)
                 | Type::CsvWriter
                 | Type::ZipFile
                 | Type::Socket

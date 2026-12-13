@@ -155,6 +155,9 @@ impl Builtin {
                 ),
                 PreservesOwners,
             ),
+            Self::SqliteConnect | Self::SqliteExecute(_) | Self::SqliteControl(_) => {
+                Contract::new(true, PreservesLists)
+            }
             Self::Adler32 => Contract::new(false, PreservesLists),
             Self::HmacCompareDigest { text } => Contract::new(*text, PreservesLists),
             Self::ImportErrorReset => Contract::new(false, Unknown),
@@ -554,6 +557,7 @@ impl Builtin {
             | Self::CsvWriteRows
             | Self::FormatCursor { .. }
             | Self::CsvNext { .. }
+            | Self::CsvField { .. }
             | Self::JsonEncode(_)
             | Self::JsonLoads
             | Self::JsonLoadsPredicate(..)
@@ -616,6 +620,7 @@ impl Builtin {
             | Self::MathFactorial
             | Self::EnumLookup(_)
             | Self::TomlDecode(_)
+            | Self::TomllibSelect(_)
             | Self::FloatFmod
             | Self::HexFormat { .. }
             | Self::FloatFormat { .. } => Contract::new(true, PreservesLists),
@@ -1436,6 +1441,7 @@ pub(crate) const LIST_COPY_INDEX: RuntimeCall<StatusOrError, 3> = RuntimeCall {
 pub(crate) fn runtime_call_may_raise(name: &str) -> bool {
     (name.starts_with("imre_socket_")
         && !matches!(name, "imre_socket_fileno" | "imre_socket_getblocking"))
+        || name.starts_with("imre_sqlite_")
         || name.starts_with("fn_")
         || matches!(
             name,
