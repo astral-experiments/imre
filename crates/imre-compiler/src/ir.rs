@@ -3076,6 +3076,7 @@ pub(crate) enum ProcessOperation {
         bytes: bool,
     },
     GetPid,
+    System,
     GetCwd {
         bytes: bool,
     },

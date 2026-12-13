@@ -113,6 +113,7 @@ pub(super) fn symbol(name: &str) -> Option<Intrinsic> {
         "urandom" if cfg!(unix) => Intrinsic::Named("posix.urandom"),
         "umask" if cfg!(unix) => Intrinsic::Named("posix.umask"),
         "utime" if cfg!(unix) => Intrinsic::Named("posix.utime"),
+        "system" if cfg!(unix) => Intrinsic::Named("posix.system"),
         "chdir" if cfg!(unix) => Intrinsic::Fd(FdOperation::Chdir),
         "fchdir" if cfg!(unix) => Intrinsic::Named("posix.fchdir"),
         "fsync" if cfg!(unix) => Intrinsic::Named("posix.fsync"),

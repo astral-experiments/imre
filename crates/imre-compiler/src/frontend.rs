@@ -12226,6 +12226,19 @@ impl<'a> Checker<'a> {
                     .collect::<StdResult<_, _>>()?;
                 return Ok(calls::type_error(Type::None, values, message));
             }
+            Some(Binding::Intrinsic(Intrinsic::Named("posix.system"))) => {
+                let args = self.arguments_with(
+                    call,
+                    &[calls::parameter("command", Type::Str, None)],
+                    None,
+                    |checker, _, arg| checker.fspath_argument(arg),
+                )?;
+                return Ok(self.ordered_builtin(
+                    Builtin::process(ir::ProcessOperation::System),
+                    Type::Int,
+                    args,
+                ));
+            }
             Some(Binding::Intrinsic(Intrinsic::Named("posix.getpid")))
                 if call.arguments.is_empty()
                     && self.graph.session.is_stdlib_function(

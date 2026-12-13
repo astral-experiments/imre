@@ -385,6 +385,7 @@ impl Builtin {
                 | ProcessOperation::PopenDeletePoll
                 | ProcessOperation::PopenStatus { poll: true }
                 | ProcessOperation::PopenSignal
+                | ProcessOperation::System
                 | ProcessOperation::ShellOutput { .. }
                 | ProcessOperation::CheckOutput { .. }
                 | ProcessOperation::Run { .. }
