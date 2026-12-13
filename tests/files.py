@@ -704,6 +704,10 @@ REJECTED = {
     "append_mode": 'open("input.txt", "a", encoding="utf-8")',
     "encoding": 'open("input.txt", "r", encoding="latin1")',
     "dynamic_encoding": 'encoding = "utf-8"\nopen("input.txt", "r", encoding=encoding)',
+    "escaped_file_target": (
+        'with open("input.txt", "rt") as f:\n    print(f.read())\n'
+        'with open("input.txt", "rb") as f:\n    print(f.read())\nprint(f.closed)'
+    ),
     "unsupported_newline": 'open("input.txt", "r", encoding="utf-8", newline="other")',
     "read_size": 'with open("input.txt", "r", encoding="utf-8") as stream:\n    stream.read(1)',
     "readline_size": 'with open("input.txt", "r", encoding="utf-8") as stream:\n    stream.readline(2)',

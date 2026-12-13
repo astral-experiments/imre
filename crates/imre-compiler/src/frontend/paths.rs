@@ -67,8 +67,8 @@ pub(super) fn has_open_arguments(args: &ast::Arguments) -> bool {
 
 pub(super) fn file_open_mode(mode: &str) -> Option<(Type, Builtin)> {
     Some(match mode {
-        "r" => (Type::TextIO, Builtin::TextOpen(0)),
-        "w" => (Type::TextIO, Builtin::TextOpen(1)),
+        "r" | "rt" | "tr" => (Type::TextIO, Builtin::TextOpen(0)),
+        "w" | "wt" | "tw" => (Type::TextIO, Builtin::TextOpen(1)),
         "rb" => (Type::BinaryIO, Builtin::BinaryOpen(0)),
         "wb" => (Type::BinaryIO, Builtin::BinaryOpen(1)),
         "ab" => (Type::BinaryIO, Builtin::BinaryOpen(2)),
@@ -782,8 +782,6 @@ impl Checker<'_> {
         };
         // A read/write stream needs the buffered update implementation used by io.open.
         let (ty, mut builtin) = match mode {
-            "rt" | "tr" => file_open_mode("r"),
-            "wt" | "tw" => file_open_mode("w"),
             "br" => file_open_mode("rb"),
             "bw" => file_open_mode("wb"),
             "ba" => file_open_mode("ab"),

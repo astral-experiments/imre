@@ -6810,6 +6810,14 @@ impl Emitter<'_, '_> {
                 Type::Bytes,
                 &[&args[0].value, &args[1].value, &args[2].value],
             ),
+            Builtin::BytesAffix { suffix } => Value {
+                ty: Type::Bool,
+                operand: self.instruction(format!(
+                    "call i1 @imre_bytes_affix(ptr {}, ptr {}, i1 {suffix})",
+                    args[0].value.operand, args[1].value.operand
+                )),
+                small_integer: false,
+            },
             Builtin::BytesHex => self.call("imre_bytes_hex", Type::Str, &[&args[0].value]),
             Builtin::Decode => self.call("imre_bytes_decode", Type::Str, &[&args[0].value]),
             Builtin::CsvWriter { delimiter, quote } => Value {
@@ -9295,6 +9303,25 @@ impl Emitter<'_, '_> {
                 self.release_operand(&args[0]);
                 return none();
             }
+            Builtin::ListInsert => {
+                let list = &args[0].value;
+                let index = &args[1].value.operand;
+                let item = &args[2].value;
+                if list.ty == Type::ListInt {
+                    self.checked_line(format!(
+                        "call void @imre_list_insert(ptr {}, i64 {index}, i64 {})",
+                        list.operand, item.operand
+                    ));
+                } else {
+                    let word = self.word(item);
+                    self.checked_line(format!(
+                        "call void @imre_seq_insert(ptr {}, i64 {index}, i64 {word}, i32 {})",
+                        list.operand,
+                        representation_kind(item.ty, &self.module.types)
+                    ));
+                }
+                none()
+            }
             Builtin::ListClear | Builtin::ListReverse => {
                 let symbol = match (builtin, args[0].value.ty) {
                     (Builtin::ListClear, Type::ListInt) => "imre_list_clear",
@@ -11302,6 +11329,7 @@ declare ptr @imre_bytes_str(ptr)
 declare void @imre_print_bytes(ptr)
 declare i64 @imre_bytes_len(ptr)
 declare i32 @imre_bytes_compare(ptr, ptr)
+declare i1 @imre_bytes_affix(ptr, ptr, i1)
 declare i32 @imre_bytes_contains(ptr, ptr)
 declare i32 @imre_bytes_contains_int(i64, ptr)
 declare i64 @imre_bytes_get(ptr, i64)
@@ -11670,6 +11698,8 @@ declare i64 @imre_seq_get_index(ptr, i64)
 declare i64 @imre_seq_take_index_proven(ptr, i64) nounwind
 declare ptr @imre_seq_data_readonly(ptr) nounwind
 declare void @imre_seq_set_index(ptr, i64, i64, i32)
+declare void @imre_seq_insert(ptr, i64, i64, i32)
+declare void @imre_list_insert(ptr, i64, i64)
 declare i32 @imre_seq_append(ptr, i64, i32)
 declare i32 @imre_seq_append_owned(ptr, i64, i32)
 declare ptr @imre_pair_table_new()

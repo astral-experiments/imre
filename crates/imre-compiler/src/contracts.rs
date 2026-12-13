@@ -723,11 +723,13 @@ impl Builtin {
             | Self::DequeContains
             | Self::StringContains
             | Self::BytesContains
+            | Self::BytesAffix { .. }
             | Self::UnionInject
             | Self::TargetLittleEndian
             | Self::UnionProject => Contract::new(false, PreservesLists),
             Self::BisectIntSequenceBounds { .. } => Contract::new(true, PreservesLists),
             Self::Append
+            | Self::ListInsert
             | Self::AppendInWindow(_)
             | Self::BeginListAppends(_)
             | Self::FinishListAppends(_)

@@ -1869,6 +1869,9 @@ pub(crate) enum Builtin {
     Decode,
     DecodeAscii,
     DecodeLatin1,
+    BytesAffix {
+        suffix: bool,
+    },
     BytesHex,
     BytesInterpolate,
     FloatDivmod,
@@ -1954,6 +1957,7 @@ pub(crate) enum Builtin {
     StringSliceEqual,
     Append,
     Pop,
+    ListInsert,
     ListClear,
     ListReverse,
     IsNone,

@@ -6784,13 +6784,13 @@ impl<'a> Checker<'a> {
         let captured = self.hidden(manager.ty);
         let mut protected = (keep_region || !file).then(Vec::new);
         if let Some(target) = &item.optional_vars {
-            if !matches!(&**target, ast::Expr::Name(_)) {
+            let ast::Expr::Name(name) = &**target else {
                 return Err(error(
                     self.source,
                     target.as_ref(),
                     "with targets must be local names",
                 ));
-            }
+            };
             let value = if let Some(ty) = stored {
                 paths::operation(
                     ir::PathOperation::ContextEnter,
@@ -6800,7 +6800,24 @@ impl<'a> Checker<'a> {
             } else {
                 self.local(captured)
             };
-            self.assign(target, value, protected.as_mut())?;
+            if matches!(manager.ty, Type::TextIO | Type::BinaryIO)
+                && let Some(slot) = self.stored_name(name.id.as_str())
+                && self.locals[slot] != manager.ty
+                && matches!(self.locals[slot], Type::TextIO | Type::BinaryIO)
+                && !self.declared_slots.contains_key(&slot)
+                && !self.fixed_formals.contains(&slot)
+                && contexts::independent_file_targets(
+                    &self.graph.modules[self.module].parsed.syntax().body,
+                    name.id.as_str(),
+                )
+            {
+                let stores = self.replace_local(name.id.as_str(), slot, value.ty, value);
+                if let Some(body) = protected.as_mut() {
+                    body.extend(stores);
+                }
+            } else {
+                self.assign(target, value, protected.as_mut())?;
+            }
         }
         // The binding is checked even when the sealed file's cleanup region is discarded.
         let Some(protected) = protected else {
@@ -13563,6 +13580,21 @@ impl<'a> Checker<'a> {
                 });
             }
             if receiver.ty == Type::Bytes
+                && matches!(attribute.attr.as_str(), "startswith" | "endswith")
+                && let [arg] = call.arguments.args.as_ref()
+            {
+                let affix = self.expr_expected(arg, Type::Bytes)?;
+                return Ok(Expr {
+                    ty: Type::Bool,
+                    kind: ExprKind::Builtin(
+                        Builtin::BytesAffix {
+                            suffix: attribute.attr.as_str() == "endswith",
+                        },
+                        vec![receiver, affix],
+                    ),
+                });
+            }
+            if receiver.ty == Type::Bytes
                 && attribute.attr.as_str() == "hex"
                 && call.arguments.is_empty()
             {
@@ -13806,8 +13838,22 @@ impl<'a> Checker<'a> {
             }
             let mut args = Vec::new();
             let (builtin, ty) = match attribute.attr.as_str() {
-                "append" if call.arguments.args.len() == 1 => {
-                    let arg = &call.arguments.args[0];
+                "append" | "insert" => {
+                    let (operation, arg) =
+                        match (attribute.attr.as_str(), call.arguments.args.as_ref()) {
+                            ("append", [arg]) => (append, arg),
+                            ("insert", [index, arg]) => {
+                                args.push(self.expr_expected(index, Type::Int)?);
+                                (Builtin::ListInsert, arg)
+                            }
+                            _ => {
+                                return Err(error(
+                                    self.source,
+                                    call,
+                                    "expected append(value) or insert(index, value)",
+                                ));
+                            }
+                        };
                     let coerce_item = Self::coerce;
                     let value = if let Some(ValueSource::InferredListReturn(function)) = self.value_source(&receiver)
                         && let Some(inference) = self.inference
@@ -13884,7 +13930,7 @@ impl<'a> Checker<'a> {
                         }
                     };
                     args.push(value);
-                    (append, Type::None)
+                    (operation, Type::None)
                 }
                 "pop" if call.arguments.args.is_empty() => (Builtin::Pop, element),
                 "clear" if call.arguments.args.is_empty() => (Builtin::ListClear, Type::None),
@@ -13896,7 +13942,7 @@ impl<'a> Checker<'a> {
                         &format!(
                             "{}: {}",
                             attribute.attr,
-                            "supported list methods are append(value), extend(iterable), pop(), and clear()"
+                            "supported list methods are append(value), insert(index, value), extend(iterable), pop(), and clear()"
                         ),
                     ));
                 }
@@ -15022,7 +15068,7 @@ impl<'a> Checker<'a> {
                 error(
                     self.source,
                     call,
-                    "open supports literal 'r', 'w', 'rb', 'wb', 'ab', or 'xb' mode",
+                    "open supports literal 'r', 'rt', 'w', 'wt', 'rb', 'wb', 'ab', or 'xb' mode",
                 )
             })?,
         };
@@ -15092,8 +15138,8 @@ impl<'a> Checker<'a> {
         })
     }
 
-    /// POSIX writers already preserve newlines. Readers must retain CR and
-    /// CRLF while still recognizing each as a physical line terminator.
+    /// POSIX writers preserve LF. Readers distinguish universal newline
+    /// translation, untranslated universal newlines, and LF-only input.
     fn text_newline(&self, value: &ast::Expr, builtin: Builtin) -> Result<Builtin, String> {
         if !matches!(builtin, Builtin::TextOpen(_)) {
             return Err(error(
@@ -15104,9 +15150,9 @@ impl<'a> Checker<'a> {
         }
         match value {
             ast::Expr::NoneLiteral(_) => Ok(builtin),
-            ast::Expr::StringLiteral(s) if s.value.to_str().is_empty() => {
+            ast::Expr::StringLiteral(s) if matches!(s.value.to_str(), "" | "\n") => {
                 Ok(if matches!(builtin, Builtin::TextOpen(0)) {
-                    Builtin::TextOpen(4)
+                    Builtin::TextOpen(if s.value.to_str().is_empty() { 4 } else { 5 })
                 } else {
                     builtin
                 })
@@ -15114,7 +15160,7 @@ impl<'a> Checker<'a> {
             _ => Err(error(
                 self.source,
                 value,
-                "expected newline=None or an empty literal string",
+                "expected newline=None, '' or '\\n'",
             )),
         }
     }
