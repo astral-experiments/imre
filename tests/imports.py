@@ -387,7 +387,7 @@ REJECTED = {
     }, "expected int, got str"),
     "posix_chdir_checks_path": ({
         "main.py": "from posix import chdir as cd\ndef path(n: int) -> int:\n    return n\ncd(path=path('wrong'))\n",
-    }, "invalid-argument-type"),
+    }, "main.py:4:14: Imre: expected int, got str"),
     "captured_chdir_keeps_callback_checks": ({
         "main.py": (
             "from os import chdir\ndef path(n: int) -> int:\n    return n\n"
