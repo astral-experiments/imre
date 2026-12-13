@@ -16,6 +16,7 @@ python3.14 benchmarks/oss/run.py --latency-only --output benchmarks/local/latenc
 python3.14 benchmarks/oss/run.py --workload sra-tools --output benchmarks/local/sra.json
 python3.14 benchmarks/oss/run.py --workload graphaligner --output benchmarks/local/graph.json
 python3.14 benchmarks/oss/run.py --workload odgi --output benchmarks/local/odgi.json
+python3.14 benchmarks/oss/run.py --workload verkko --output benchmarks/local/verkko.json
 ```
 
 Use a new output path each time. The first full run needs curl and GitHub access
@@ -120,7 +121,7 @@ Compare the cached run with CPython to see if
 launching through Imre saves time. The standalone payback calculation uses
 the separate `--no-cache` build and direct executable timings.
 
-### Genome graphs
+### Genome graphs and alignments
 
 ODGI's [LPA fixture](https://github.com/pangenome/odgi/blob/fb43f0817d8f3b81ce854f111d6daed8c4c8cbf4/test/LPA.gfa)
 has 3,751 nodes and 5,195 links. The `-64x` jobs keep the topology of 64
@@ -138,17 +139,27 @@ order. Neither input is replicated or renumbered during preparation.
 | [MineGraph Poales chloroplast subgraph](https://github.com/hubner-lab/MineGraph/tree/b8c9ebfd7511d968d8f2ce763a39a83f2242d473/data) | 95,866 | 125,142 | Sparse IDs, interleaved segments and links, 21 paths |
 | [PHI human MHC](https://github.com/at-cg/PHI/blob/910f42890ff79837d6a89a504cb04fd4b553b0b8/test/MHC_4.gfa.gz) | 111,805 | 151,740 | Consecutive IDs, five walks |
 
-The runner compiles the [GraphAligner](graphaligner.rs) and [ODGI](odgi.rs)
-references with `rustc -O`. The former emits the map in first-seen order.
-The latter sorts and deduplicates flat arrays of 64-bit node IDs and edges.
-They process the same inputs and must pass the same output checks as Python.
+The [GraphAligner reference](graphaligner.rs) emits the map in first-seen
+order. The [ODGI reference](odgi.rs) sorts and deduplicates flat arrays of
+64-bit node IDs and edges.
+
+Verkko's four generated inputs total 2,060,368 bytes. Its 40,000 original
+alignments use two short paths and five mapping qualities. The
+[Verkko reference](verkko.rs) removes ineligible names from the selected
+set, then streams alignments and checks path nodes without allocating an
+intersection. It assumes well-formed tab-separated GAF records, paths of
+oriented node names without spaces, and mapping qualities and a threshold
+in 0–255. Longer paths and larger sets of cut nodes may change the timings.
+
+The runner builds the three references with `rustc -O`. Each processes the
+same inputs and must pass the same output checks as the Python script.
 Every six samples cover all six execution orders. Throughput divides input
-size in decimal MB by median wall seconds. Compare rates within a job,
+size across all files in decimal MB by median wall seconds. Compare rates within a job,
 since the small GraphAligner input includes 13 large path records. Lower
 Imre / Rust time is better. The report flags speedups below 3× CPython
-on the larger graphs, ESPnet transcript cleanup, vg, the larger SRA job,
+on the larger graphs, Verkko, ESPnet transcript cleanup, vg, the larger SRA job,
 `glib-gunibreak` and both Kaldi jobs.
-It also flags any larger ODGI job taking over 1.5× the Rust runtime.
+For Verkko and the larger ODGI jobs it also flags runtimes above 1.5× Rust.
 
 ## Compilation survey
 

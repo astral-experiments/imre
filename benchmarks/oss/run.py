@@ -187,7 +187,7 @@ def measure(args, spec, work, cache):
     commands = {"cpython": [sys.executable, "-I", source], "imre": [binary]}
     metadata = {}
     for job in workloads.prepare(spec, work, cache):
-        if job.graph:
+        if job.rust_inputs:
             if "rust" not in commands:
                 reference = HERE / (spec["name"] + ".rs")
                 rust = work / "reference"
@@ -200,10 +200,15 @@ def measure(args, spec, work, cache):
                 metadata["rustc"] = subprocess.check_output(
                     ["rustc", "--version"], text=True
                 ).strip()
-            metadata["input_bytes"] = job.graph.stat().st_size
-            metadata["input_sha256"] = sha256(job.graph)
-            metadata["speedup_goal"] = 3 if job.name != spec["name"] else 1
-            if spec["name"] == "odgi" and job.name != "odgi":
+            metadata["input_bytes"] = sum(p.stat().st_size for p in job.rust_inputs)
+            if len(job.rust_inputs) == 1:
+                metadata["input_sha256"] = sha256(job.rust_inputs[0])
+            else:
+                metadata["input_sha256_by_file"] = {
+                    p.name: sha256(p) for p in job.rust_inputs
+                }
+            metadata["speedup_goal"] = 1 if job.name in ("odgi", "graphaligner") else 3
+            if job.name == "verkko" or (spec["name"] == "odgi" and job.name != "odgi"):
                 metadata["rust_time_goal"] = 1.5
         elif job.name in (
             "espnet",
@@ -297,15 +302,17 @@ def report(result):
             )
     elif any(job["name"] in LATENCY for job in result["jobs"]):
         print("\nCLI latency skipped because the Clang override disables caching.")
-    graphs = [job for job in result["jobs"] if "rust" in job["wall_ns"]]
-    if graphs:
-        print("\n### Genome graph throughput\n")
+    references = [job for job in result["jobs"] if "rust" in job["wall_ns"]]
+    if references:
+        print("\n### Genome graph and alignment throughput\n")
         print(
-            "Throughput uses input MB per wall second. Lower Imre / Rust time is better.\n"
+            "Throughput uses total input MB per wall second. Lower Imre / Rust time is better.\n"
         )
+        if any(job["name"] == "verkko" for job in references):
+            print("Verkko reads four generated files, including 40,000 alignments.\n")
         print("| Job | CPython MB/s | Imre MB/s | Rust MB/s | Rust ms | Imre / Rust |")
         print("|---|---:|---:|---:|---:|---:|")
-        for job in graphs:
+        for job in references:
             cp, native, rust = (
                 median(job["wall_ns"][k]) for k in ("cpython", "imre", "rust")
             )
