@@ -12,6 +12,7 @@ collection and say little about Python projects in general.
 cargo build --workspace --release --locked
 python3.14 benchmarks/oss/run.py --output benchmarks/local/oss.json
 python3.14 benchmarks/oss/run.py --offline --survey-only --output benchmarks/local/checks.json
+python3.14 benchmarks/oss/run.py --latency-only --output benchmarks/local/latency.json
 python3.14 benchmarks/oss/run.py --workload sra-tools --output benchmarks/local/sra.json
 python3.14 benchmarks/oss/run.py --workload graphaligner --output benchmarks/local/graph.json
 python3.14 benchmarks/oss/run.py --workload odgi --output benchmarks/local/odgi.json
@@ -59,8 +60,8 @@ utterances.
 Both CPython and Imre must exit successfully with empty stderr and reproduce
 every expected digest, including stdout, even in warmup. The non-GPU digests
 come from CPython 3.14.5. Data preparation and hashing are outside the timer.
-No Python files are rewritten. The compiler checks the entire script and
-produces a standalone native executable at O3.
+The compiler checks each unchanged script and produces a standalone native
+executable at O3. Only the CLI edit measurement below changes a temporary copy.
 
 ## Reading the timings
 
@@ -78,6 +79,31 @@ means the median showed no saving. SRA and graph jobs reuse each compiled
 binary across inputs. Compare sizes before attributing a startup win
 to faster processing. The JSON includes raw times, output hashes, toolchain
 and harness hashes, and both diagnostic results per survey entry.
+
+### Native CLI latency
+
+Full runs also measure Binaryen, CMake and systemd through the native CLI.
+Use `--latency-only` to select just these three jobs, or `--workload cmake`
+to run one. Use Imre's bundled toolchain or a Linux installation with
+`/usr/bin/clang-18` that supports Imre's build cache. The optional
+`--clang` override disables executable caching, so it skips CLI latency.
+
+Each sample uses a fresh temporary `IMRE_CACHE_DIR` and three timed steps.
+
+1. **Empty cache build** measures `imre build`, including publication to the
+   cache. Run the resulting executable outside the timer and verify its outputs.
+2. **Cached run** measures `imre run` on the unchanged source, including
+   cache validation, process startup, script execution and shutdown.
+3. **Edit + run** appends one print statement to the temporary source at the
+   same path. Time the next `imre run`, including the rebuild. Require the
+   extra line on stdout and the same file outputs, then restore the source.
+
+Unexpected cache events or incorrect output fail the run. The filesystem
+cache is left warm. The table reports wall medians and the JSON records the
+samples under `latency_ns` and the standalone binary size in `executable_bytes`.
+Compare the cached run with CPython to see if
+launching through Imre saves time. The standalone payback calculation uses
+the separate `--no-cache` build and direct executable timings.
 
 ### Genome graphs
 

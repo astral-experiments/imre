@@ -1,6 +1,7 @@
 """Check and benchmark pinned, unchanged Python programs on Linux."""
 
 import argparse
+import hashlib
 import html
 import json
 import math
@@ -14,6 +15,7 @@ import tempfile
 import time
 import tomllib
 from collections import Counter
+from dataclasses import replace
 from pathlib import Path
 from statistics import median
 
@@ -24,6 +26,9 @@ import workloads
 from benchmark import executable, pin_cpu, sha256
 
 HERE = Path(__file__).resolve().parent
+LATENCY = {"binaryen", "cmake", "systemd"}
+HIT = (b"imre cache hit",)
+MISS = (b"imre cache miss", b"imre cache store")
 
 
 class Cache:
@@ -73,8 +78,27 @@ class Cache:
         return self.fetch(f"https://raw.githubusercontent.com/{source}", digest)
 
 
-def invoke(job, command, work):
-    env = {"PATH": os.defpath, "HOME": str(work), "LC_ALL": "C.UTF-8"}
+def environment(work):
+    return {"PATH": os.defpath, "HOME": str(work), "LC_ALL": "C.UTF-8"}
+
+
+def check_status(proc, trace=()):
+    messages = tuple(
+        line
+        for line in proc.stderr.splitlines()
+        if not (
+            trace == MISS
+            and line.startswith((b"imre object miss ", b"imre object hit "))
+        )
+    )
+    if proc.returncode or messages != trace:
+        raise RuntimeError(
+            f"{proc.args} exited {proc.returncode}, expected {trace}, got {proc.stderr!r}"
+        )
+
+
+def invoke(job, command, work, *, env=None, trace=()):
+    env = env or environment(work)
     for name in job.outputs:
         (work / name).unlink(missing_ok=True)
     if job.in_place:
@@ -95,10 +119,7 @@ def invoke(job, command, work):
                 stderr=subprocess.PIPE,
                 timeout=60,
             )
-            if proc.returncode or proc.stderr:
-                raise RuntimeError(
-                    f"{proc.args} exited {proc.returncode}: {proc.stderr!r}"
-                )
+            check_status(proc, trace)
         elapsed = time.perf_counter_ns() - start
     for name, expected in job.outputs.items():
         actual = sha256(work / name)
@@ -109,26 +130,54 @@ def invoke(job, command, work):
     return elapsed
 
 
+def measure_latency(args, job, work, source, flags):
+    """Time a fresh build, cached run and observable edit at the same path."""
+    original = source.read_bytes()
+    samples = {"cold_build": [], "cached_run": [], "edit_run": []}
+    run = [args.compiler, "run", *flags, source, "--"]
+    for _ in range(args.samples):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(environment(work), IMRE_CACHE_DIR=tmp, IMRE_CACHE_TRACE="1")
+            binary = work / "cold"
+            start = time.perf_counter_ns()
+            proc = subprocess.run(
+                [args.compiler, "build", *flags, source, "-o", binary],
+                cwd=work,
+                env=env,
+                capture_output=True,
+                timeout=120,
+            )
+            samples["cold_build"].append(time.perf_counter_ns() - start)
+            check_status(proc, MISS)
+            invoke(job, [binary], work)
+            samples["cached_run"].append(invoke(job, run, work, env=env, trace=HIT))
+
+            # Require new behavior, so stale executable or object reuse fails.
+            marker = b"latency edit"
+            digest = hashlib.sha256((work / "stdout").read_bytes() + marker + b"\n")
+            edited = replace(job, outputs=job.outputs | {"stdout": digest.hexdigest()})
+            try:
+                source.write_bytes(original + b"\nprint('" + marker + b"')\n")
+                samples["edit_run"].append(
+                    invoke(edited, run, work, env=env, trace=MISS)
+                )
+            finally:
+                source.write_bytes(original)
+    return samples
+
+
 def measure(args, spec, work, cache):
     source = work / Path(spec["source"]).name
     shutil.copyfile(cache.raw(spec["source"], spec["sha256"]), source)
     binary = work / "native"
+    flags = ["--quiet", "--opt-level", "3", "--runtime", args.runtime]
+    if args.clang:
+        flags.extend(["--clang", args.clang])
     start = time.perf_counter_ns()
     subprocess.run(
-        [
-            args.compiler,
-            "build",
-            "--no-cache",
-            "--opt-level",
-            "3",
-            "--runtime",
-            args.runtime,
-            "--clang",
-            args.clang,
-            source,
-            "-o",
-            binary,
-        ],
+        [args.compiler, "build", "--no-cache", *flags, source, "-o", binary],
+        cwd=work,
+        env=environment(work),
         check=True,
         stdout=subprocess.PIPE,
         timeout=120,
@@ -173,6 +222,8 @@ def measure(args, spec, work, cache):
                 ns = invoke(job, commands[key], work)
                 if sample >= 0:
                     wall[key].append(ns)
+        if job.name in LATENCY and not args.clang:
+            metadata["latency_ns"] = measure_latency(args, job, work, source, flags)
         yield dict(
             name=job.name,
             source=spec["source"],
@@ -180,6 +231,7 @@ def measure(args, spec, work, cache):
             calls=len(job.calls),
             outputs=job.outputs,
             compile_ns=compile_ns,
+            executable_bytes=binary.stat().st_size,
             wall_ns=wall,
             **metadata,
         )
@@ -215,6 +267,29 @@ def report(result):
                 f"| {link(job['source'], job['name'])} | {job['calls']} | "
                 f"{cp / 1e6:.2f} | {native / 1e6:.2f} | {speed} | {cost / 1e6:.0f} | {payback} |"
             )
+    cli = [job for job in result["jobs"] if "latency_ns" in job]
+    if cli:
+        print("\n### Native CLI latency\n")
+        print(
+            "Wall medians in ms. The edit adds one line of output to a temporary copy.\n"
+        )
+        print(
+            "| Job | CPython | Empty cache build | Cached run | Edit + run | Binary MiB |"
+        )
+        print("|---|---:|---:|---:|---:|---:|")
+        for job in cli:
+            cp = median(job["wall_ns"]["cpython"]) / 1e6
+            cold, hot, edit = (
+                median(job["latency_ns"][key]) / 1e6
+                for key in ("cold_build", "cached_run", "edit_run")
+            )
+            cached = f"{hot:.2f}" if hot < cp else f"**{hot:.2f} (no speedup)**"
+            print(
+                f"| {job['name']} | {cp:.2f} | {cold:.2f} | {cached} | {edit:.2f} | "
+                f"{job['executable_bytes'] / 2**20:.2f} |"
+            )
+    elif any(job["name"] in LATENCY for job in result["jobs"]):
+        print("\nCLI latency skipped because the Clang override disables caching.")
     graphs = [job for job in result["jobs"] if "rust" in job["wall_ns"]]
     if graphs:
         print("\n### Genome graph throughput\n")
@@ -277,7 +352,7 @@ def main():
     p.add_argument(
         "--runtime", type=Path, default=Path("target/release/libimre_runtime.a")
     )
-    p.add_argument("--clang", default="clang-18")
+    p.add_argument("--clang", help="Override the native toolchain and skip CLI latency")
     p.add_argument("--cpu", type=int)
     p.add_argument("--samples", type=int, default=6)
     subset = p.add_mutually_exclusive_group()
@@ -288,6 +363,11 @@ def main():
         "--survey-only",
         action="store_true",
         help="Only check previously blocked scripts",
+    )
+    subset.add_argument(
+        "--latency-only",
+        action="store_true",
+        help="Only run Binaryen, CMake and systemd",
     )
     p.add_argument("--cache", type=Path, default=HERE.parent / "local/oss")
     p.add_argument(
@@ -301,6 +381,8 @@ def main():
         p.error("use a new output path and a positive even sample count")
     if sys.implementation.name != "cpython":
         p.error("use the reference CPython interpreter")
+    if args.clang and args.latency_only:
+        p.error("--clang disables caching and cannot measure CLI latency")
     os.environ.pop("IMREFLAGS", None)
     os.environ.pop("IMRE_ENCODED_FLAGS", None)
     args.compiler = executable(args.compiler)
@@ -321,17 +403,24 @@ def main():
             if f.suffix in (".toml", ".py", ".rs")
         },
     )
-    if not args.workload:
+    if not args.workload and not args.latency_only:
         with tempfile.TemporaryDirectory() as tmp:
             result["survey"] = survey.run(scripts, args.compiler, Path(tmp), cache.raw)
     if not args.survey_only:
-        args.clang = executable(args.clang)
+        args.runtime = args.runtime.resolve()
+        if args.clang:
+            args.clang = executable(args.clang)
+        bundled = Path(args.compiler).parent / "imre-toolchain/bin/clang"
+        clang = args.clang or (bundled if bundled.is_file() else "/usr/bin/clang-18")
         result["clang"] = subprocess.check_output(
-            [args.clang, "--version"], text=True
+            [clang, "--version"], text=True
         ).splitlines()[0]
+        result["clang_override"] = args.clang
         result["runtime_sha256"] = sha256(args.runtime)
         for spec in specs:
             if args.workload and args.workload != spec["name"]:
+                continue
+            if args.latency_only and spec["name"] not in LATENCY:
                 continue
             with tempfile.TemporaryDirectory() as tmp:
                 result["jobs"].extend(measure(args, spec, Path(tmp), cache))
