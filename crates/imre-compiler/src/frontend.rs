@@ -6449,19 +6449,31 @@ impl<'a> Checker<'a> {
                     }
                     if let ast::Expr::Name(name) = target
                         && let Some(&slot) = self.names.get(name.id.as_str())
-                        && (matches!(
-                            self.locals[slot],
-                            Type::Cursor(_) | Type::SimpleNamespace(_)
-                        ) || !self.module_scope
-                            && self.block_depth == 1
-                            && self.local_functions.is_empty()
-                            && self.named_generators.is_empty()
-                            && !self.fixed_formals.contains(&slot)
-                            && matches!(
-                                self.locals[slot],
-                                Type::Str | Type::Bytes | Type::ListInt | Type::List(_)
-                            ))
                     {
+                        match self.locals[slot] {
+                            Type::Cursor(_) | Type::SimpleNamespace(_) => {}
+                            Type::Str | Type::Bytes | Type::ListInt | Type::List(_) => {
+                                if self.module_scope
+                                    || self.block_depth != 1
+                                    || !self.local_functions.is_empty()
+                                    || !self.named_generators.is_empty()
+                                    || self.fixed_formals.contains(&slot)
+                                {
+                                    return Err(error(
+                                        self.source,
+                                        target,
+                                        "del here requires an uncaptured local in the outermost function body",
+                                    ));
+                                }
+                            }
+                            _ => {
+                                return Err(error(
+                                    self.source,
+                                    target,
+                                    "del cannot release a local of this type",
+                                ));
+                            }
+                        }
                         if !self.assigned.contains(&slot) {
                             return Err(error(
                                 self.source,

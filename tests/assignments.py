@@ -54,6 +54,7 @@ REJECTED = {
     "conditional_field_rebind": "def f(flag: bool):\n    text = '4'\n    if flag:\n        text = int(text)\n    print(text)\nf(False)\nf(True)\n",
     "declared_field_rebind": "def f(text: str):\n    text = int(text)\n    print(text)\nf('4')\n",
     "deleted_field_read": "def f():\n    row = '4'\n    del row\n    print(row)\nf()\n",
+    "conditional_delete": "def f(flag: bool):\n    row = [1]\n    if flag:\n        del row\n    print(row)\nf(True)\n",
     "uninitialized_local_argparse": 'def f():\n    parser = argparse.ArgumentParser()\n    import argparse\n    parser.add_argument("--arg")\n    print(parser.parse_args([]).arg)\nf()\n',
     "rebound_local_argparse": 'def f():\n    import argparse\n    argparse = 7\n    parser = argparse.ArgumentParser()\n    parser.add_argument("--arg")\n    print(parser.parse_args([]).arg)\nf()\n',
     "annotated_set_rebind": 'def bad() -> None:\n    values: set[str] = {"a"}\n    values = sorted(values)\n',
