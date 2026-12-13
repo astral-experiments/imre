@@ -2454,9 +2454,14 @@ impl SourceModule {
             .then_some("__doc__")
     }
 
-    pub(crate) fn value_name_at(&self, index: usize) -> Option<&str> {
+    pub(crate) fn value_name_at(&self, definition: DefinitionId) -> Option<&str> {
+        let index = definition.statement;
         self.implicit_value_name(index)
             .or_else(|| value_name(&self.parsed.syntax().body[index]))
+            .or_else(|| {
+                let (name, _, _) = branch_initializer(&self.parsed.syntax().body[index])?;
+                (self.bindings.get(name) == Some(&Binding::Value(definition))).then_some(name)
+            })
     }
 
     fn local_value(&self, id: ModuleId, statement: &ast::Stmt) -> Option<DefinitionId> {
@@ -2464,7 +2469,7 @@ impl SourceModule {
         let Binding::Value(first) = *self.bindings.get(name)? else {
             return None;
         };
-        (first.module == id && self.value_name_at(first.statement) == Some(name)).then_some(first)
+        (first.module == id && self.value_name_at(first) == Some(name)).then_some(first)
     }
 
     pub(crate) fn rebound_target(
@@ -4523,7 +4528,18 @@ impl<'a> Loader<'a> {
                             }
                         }
                     }
+                    let entry_global = is_entry
+                        && !executable
+                        && (last_declaration.is_some_and(|last| index < last)
+                            || matches!(
+                                module_value(statement),
+                                Some(ast::Expr::Call(call)) if resolve_binding(&self.modules, id, &call.func) == Some(Binding::Intrinsic(Intrinsic::RegexCompile))
+                            ));
+                    let initializer = branch_initializer(statement).filter(|(name, _, _)| {
+                        entry_global && !self.modules[id].bindings.contains_key(*name)
+                    });
                     if let ast::Stmt::If(guard) = statement
+                        && initializer.is_none()
                         && guard
                             .elif_else_clauses
                             .last()
@@ -4549,13 +4565,6 @@ impl<'a> Loader<'a> {
                             }
                         }
                     }
-                    let entry_global = is_entry
-                        && !executable
-                        && (last_declaration.is_some_and(|last| index < last)
-                            || matches!(
-                                module_value(statement),
-                                Some(ast::Expr::Call(call)) if resolve_binding(&self.modules, id, &call.func) == Some(Binding::Intrinsic(Intrinsic::RegexCompile))
-                            ));
                     if entry_global
                         && let ast::Stmt::If(guard) = statement
                         && guard.elif_else_clauses.is_empty()
@@ -4571,7 +4580,8 @@ impl<'a> Loader<'a> {
                         continue;
                     }
                     self.scan_value_writes(id, statement)?;
-                    if let Some(name) = value_name(statement)
+                    if let Some(name) =
+                        value_name(statement).or(initializer.map(|(name, _, _)| name))
                         && (!is_entry || entry_global)
                         && self.modules[id].rebound_target(id, statement).is_none()
                     {
@@ -6238,6 +6248,27 @@ pub(crate) fn value_target(statement: &ast::Stmt) -> Option<&ast::Expr> {
 
 fn module_value(statement: &ast::Stmt) -> Option<&ast::Expr> {
     imre_ast::assignment_parts(statement).map(|(_, value)| value)
+}
+
+/// An exhaustive pair of simple stores can publish one initializer, exactly
+/// like a single assignment with a conditional expression on the right.
+pub(crate) fn branch_initializer(statement: &ast::Stmt) -> Option<(&str, &ast::Expr, &ast::Expr)> {
+    let ast::Stmt::If(guard) = statement else {
+        return None;
+    };
+    let [other] = guard.elif_else_clauses.as_slice() else {
+        return None;
+    };
+    let ([yes @ ast::Stmt::Assign(_)], [no @ ast::Stmt::Assign(_)]) =
+        (guard.body.as_slice(), other.body.as_slice())
+    else {
+        return None;
+    };
+    let name = value_name(yes)?;
+    if other.test.is_some() || value_name(no)? != name {
+        return None;
+    }
+    Some((name, module_value(yes)?, module_value(no)?))
 }
 
 /// A runtime binding introduced directly in a module-level conditional branch.
