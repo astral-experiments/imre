@@ -8,7 +8,7 @@ import json
 import re
 import shutil
 import subprocess
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from pathlib import Path
 
@@ -209,6 +209,29 @@ def utterance_manifest(work):
             key = f"spk{i % 97:02d}-utt{i:05d}"
             print(key, f"音声/{key}.wav", file=manifest)
             print(key, (i * 433 % 2017) / 8, file=lengths)
+
+
+def sized_inputs(spec, job):
+    """Use the same commands and input path for every size."""
+    for key in ("minimum", "large", "long"):
+        if key in spec and spec[key].keys() != job.outputs.keys():
+            raise ValueError(f"{job.name}: inconsistent outputs for {key}")
+    (path,) = job.rust_inputs
+    block = path.read_bytes()
+    # Galaxy's id_only mode needs a FASTA title even without any sequence.
+    path.write_bytes(b">r\n" if job.name == "galaxy-length" else b"")
+    yield replace(job, name=f"{job.name}-minimum", outputs=spec["minimum"])
+    path.write_bytes(block)
+    yield job
+    path.write_bytes(block * 64)
+    yield replace(job, name=f"{job.name}-64x", outputs=spec["large"])
+    if job.name == "galaxy-fastq":
+        with path.open("w", encoding="ascii") as out:
+            seq = "ACGT" * 37 + "AG"
+            for i in range(262_144):
+                out.write(f"read{i}\t{seq}\t{'!' * 150}\n")
+            out.write("bad\n")
+        yield replace(job, name="galaxy-fastq-150bp", outputs=spec["long"])
 
 
 def prepare(spec, work, cache):
@@ -550,7 +573,9 @@ def prepare(spec, work, cache):
     elif name == "duckdb-html":
         src = work / "src/common/tree_renderer"
         src.mkdir(parents=True)
-        (work / "html_template.html").rename(src / "html_template.html")
+        job.rust_inputs = (
+            (work / "html_template.html").rename(src / "html_template.html"),
+        )
         (work / "src/include/duckdb/common/tree_renderer").mkdir(parents=True)
         job.absolute_path_output = "stdout"
     elif name == "esp-softfloat":
@@ -562,7 +587,10 @@ def prepare(spec, work, cache):
         (work / "in").write_text(
             "".join(f">seq{i} test\nACGT\n{'A' * (i % 11)}\n" for i in range(8192))
         )
+        if name == "galaxy-length":
+            job.rust_inputs = (work / "in",)
     elif name == "galaxy-fastq":
+        job.rust_inputs = (work / "in",)
         (work / "in").write_text(
             "".join(f"read{i}\tGTCA\t!!!!\n" for i in range(8192)) + "bad\n"
         )
@@ -623,6 +651,7 @@ def prepare(spec, work, cache):
             job.in_place["include/" + path] = b"#pragma once\n// keep\r\n"
     elif name == "ucsc-bed12":
         job.stdin = work / "input"
+        job.rust_inputs = (job.stdin,)
         job.stdin.write_text(
             (
                 "chr1\t215\t1032\tBAC-A\t500\t+\t2\t215,1000,\t40,32,\n"
@@ -640,4 +669,7 @@ def prepare(spec, work, cache):
         )
     elif name in {"zephyr-strerror", "zephyr-strsignal"}:
         job.absolute_path_output = "build/out.h"
-    yield job
+    if "minimum" in spec:
+        yield from sized_inputs(spec, job)
+    else:
+        yield job

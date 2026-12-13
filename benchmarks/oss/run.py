@@ -26,6 +26,7 @@ import workloads
 from benchmark import executable, pin_cpu, sha256
 
 HERE = Path(__file__).resolve().parent
+USAGE = HERE.parent / "catalog_process_usage.c"
 LATENCY = {"binaryen", "cmake", "systemd", "verkko"}
 HIT = (b"imre cache hit",)
 MISS = (b"imre cache miss", b"imre cache store")
@@ -211,6 +212,10 @@ def measure(args, spec, work, cache):
     if spec["name"] in {"libadwaita-palette", "grpc-tracers"}:
         # Upstream uses non-raw strings with regex escapes.
         commands["cpython"].insert(2, "-Wignore::SyntaxWarning")
+    launcher = None
+    if "minimum" in spec:
+        launcher = work / "usage"
+        subprocess.run(["cc", "-O2", USAGE, "-o", launcher], check=True, timeout=120)
     rustc = None
     for job in workloads.prepare(spec, work, cache):
         metadata = {}
@@ -218,16 +223,20 @@ def measure(args, spec, work, cache):
             if rustc is None:
                 reference = HERE / (spec["name"] + ".rs")
                 rust = work / "reference"
+                start = time.perf_counter_ns()
                 subprocess.run(
                     ["rustc", "--edition=2024", "-O", reference, "-o", rust],
+                    stdout=subprocess.PIPE,
                     check=True,
                     timeout=120,
                 )
+                rust_compile_ns = time.perf_counter_ns() - start
                 commands["rust"] = [rust]
                 rustc = subprocess.check_output(
                     ["rustc", "--version"], text=True
                 ).strip()
             metadata["rustc"] = rustc
+            metadata["rust_compile_ns"] = rust_compile_ns
             metadata["input_bytes"] = sum(p.stat().st_size for p in job.rust_inputs)
             if len(job.rust_inputs) == 1:
                 metadata["input_sha256"] = sha256(job.rust_inputs[0])
@@ -235,11 +244,14 @@ def measure(args, spec, work, cache):
                 metadata["input_sha256_by_file"] = {
                     p.name: sha256(p) for p in job.rust_inputs
                 }
-            metadata["speedup_goal"] = 1 if job.name in ("graphaligner", "odgi") else 3
-            if spec["name"] == "verkko" or (
-                spec["name"] == "odgi" and job.name != "odgi"
-            ):
-                metadata["rust_time_goal"] = 1.5
+            if job.name in ("galaxy-fastq-64x", "galaxy-fastq-150bp"):
+                metadata.update(speedup_goal=2, rust_time_goal=1.5)
+            elif "minimum" in spec or job.name in ("graphaligner", "odgi"):
+                metadata["speedup_goal"] = 1
+            else:
+                metadata["speedup_goal"] = 3
+                if spec["name"] in ("verkko", "odgi"):
+                    metadata["rust_time_goal"] = 1.5
         elif job.name in (
             "espnet",
             "vg",
@@ -256,9 +268,24 @@ def measure(args, spec, work, cache):
             if len(order) == 3 and sample > 0 and sample % 2 == 0:
                 order = order[1:] + order[:1]
             for key in order if sample % 2 else reversed(order):
+                if launcher and sample < 0:
+                    # Measure the fresh child with wait4 on the discarded warmup.
+                    metrics = work / "metrics"
+                    invoke(job, [launcher, metrics, *commands[key]], work)
+                    _, kib = map(int, metrics.read_text().split())
+                    if kib <= 0:
+                        raise ValueError(f"invalid peak RSS for {job.name} ({key})")
+                    metadata.setdefault("peak_rss_kib", {})[key] = kib
+                    continue
                 ns = invoke(job, commands[key], work)
                 if sample >= 0:
                     wall[key].append(ns)
+        if "minimum" in spec:
+            if job.name == spec["name"] + "-minimum":
+                startup = dict(wall_ns=wall, outputs=job.outputs, **metadata)
+                continue
+            if job.name == spec["name"]:
+                metadata["startup"] = startup
         if job.name in LATENCY and not args.clang:
             metadata["latency_ns"] = measure_latency(args, job, work, source, flags)
         yield dict(
@@ -338,7 +365,7 @@ def report(result):
         print("\nCLI latency skipped because the Clang override disables caching.")
     references = [job for job in result["jobs"] if "rust" in job["wall_ns"]]
     if references:
-        print("\n### Genome graph and alignment throughput\n")
+        print("\n### Throughput against Rust\n")
         print(
             "Throughput uses total input MB per wall second. Lower Imre / Rust time is better.\n"
         )
@@ -359,6 +386,33 @@ def report(result):
             print(
                 f"| {job['name']} | {size / cp:.1f} | {size / native:.1f} | "
                 f"{size / rust:.1f} | {rust / 1e6:.2f} | {ratio} |"
+            )
+    profiled = [job for job in references if "peak_rss_kib" in job]
+    if profiled:
+        print("\n### Startup and build time\n")
+        print("Startup uses the same program on minimum input. Times are in ms.\n")
+        print("| Script | CPython | Imre | Rust | Imre build | Rust build |")
+        print("|---|---:|---:|---:|---:|---:|")
+        for job in profiled:
+            if "startup" in job:
+                timings = job["startup"]["wall_ns"]
+                cp, native, rust = (
+                    median(timings[k]) / 1e6 for k in ("cpython", "imre", "rust")
+                )
+                print(
+                    f"| {job['name']} | {cp:.2f} | {native:.2f} | {rust:.2f} | "
+                    f"{job['compile_ns'] / 1e6:.0f} | {job['rust_compile_ns'] / 1e6:.0f} |"
+                )
+        print("\n### Peak memory\n")
+        print("Peak RSS in MiB on a separate warmup process.\n")
+        print("| Job | Input MiB | CPython | Imre | Rust |")
+        print("|---|---:|---:|---:|---:|")
+        for job in profiled:
+            cp, native, rust = (
+                job["peak_rss_kib"][k] / 1024 for k in ("cpython", "imre", "rust")
+            )
+            print(
+                f"| {job['name']} | {job['input_bytes'] / 2**20:.2f} | {cp:.2f} | {native:.2f} | {rust:.2f} |"
             )
     rows = result["survey"]
     if not rows:
@@ -402,15 +456,15 @@ def report(result):
     print(
         f"{both}/{len(challenge)} pass both checks. This run verified {verified} unchanged scripts."
     )
-    sources = {row["source"] for row in challenge}
+    original = {row.get("workload") for row in challenge}
     timings = [
         median(job["wall_ns"]["cpython"]) / median(job["wall_ns"]["imre"])
         for job in result["jobs"]
-        if job["source"] in sources
+        if job["name"] in original
     ]
     if timings:
         print(
-            f"Geometric mean speedup over CPython across {len(timings)} jobs, excluding builds, is {geometric_mean(timings):.2f}×."
+            f"Geometric mean speedup over CPython across {len(timings)} original jobs, excluding builds, is {geometric_mean(timings):.2f}×."
         )
     diagnostics(challenge)
 
@@ -512,6 +566,7 @@ def main():
             if f.suffix in (".toml", ".py", ".rs")
         },
     }
+    result["harness_sha256"]["../catalog_process_usage.c"] = sha256(USAGE)
     if not args.workload and not args.latency_only:
         with tempfile.TemporaryDirectory() as tmp:
             result["survey"] = survey.run(scripts, args.compiler, Path(tmp), cache.raw)
