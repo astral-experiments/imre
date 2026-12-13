@@ -492,6 +492,7 @@ impl Builtin {
             | Self::IntegerPower
             | Self::ModularPower
             | Self::NegativeIntegerPower
+            | Self::FloatIntegerPower
             | Self::Decode
             | Self::DecodeAscii
             | Self::DecodeLatin1
@@ -1489,6 +1490,7 @@ pub(crate) fn runtime_call_may_raise(name: &str) -> bool {
                 | "imre_int_pow"
                 | "imre_int_modpow"
                 | "imre_int_negative_pow"
+                | "imre_float_integer_pow"
                 | "imre_patch_parse"
                 | "imre_json_index"
                 | "imre_json_key"

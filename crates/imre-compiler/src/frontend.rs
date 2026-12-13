@@ -8028,7 +8028,7 @@ impl<'a> Checker<'a> {
             });
         }
         if op == ast::Operator::Pow {
-            let (operation, ty) = self.integer_power(&left, &right, false, node)?;
+            let (operation, ty) = self.power_operation(&left, &right, false, node)?;
             return Ok(Expr {
                 ty,
                 kind: ExprKind::Builtin(
@@ -14194,6 +14194,7 @@ impl<'a> Checker<'a> {
             "sorted" => return self.sorted_call(call, None),
             "abs" => return self.abs_call(call),
             "pow" => return self.pow_call(call),
+            "round" if self.unshadowed_builtin(&call.func, name) => return self.round_call(call),
             "next" => return self.next_cursor(call),
             "iter" if call.arguments.args.len() == 1 => return self.iter_cursor(call),
             "sum" => return self.sum_call(call),

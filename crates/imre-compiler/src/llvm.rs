@@ -6257,6 +6257,11 @@ impl Emitter<'_, '_> {
             Builtin::IntegerPower => {
                 self.call("imre_int_pow", Type::Int, &[&args[0].value, &args[1].value])
             }
+            Builtin::FloatIntegerPower => self.call(
+                "imre_float_integer_pow",
+                Type::Float,
+                &[&args[0].value, &args[1].value],
+            ),
             Builtin::NegativeIntegerPower => self.call(
                 "imre_int_negative_pow",
                 Type::Float,
@@ -11335,6 +11340,7 @@ declare double @imre_math_next_steps(double, double, i64)
 declare double @imre_math_pow(double, double)
 declare double @imre_math_remainder(double, double)
 declare double @llvm.floor.f64(double)
+declare double @llvm.roundeven.f64(double)
 declare double @llvm.ceil.f64(double)
 declare { double, i32 } @llvm.frexp.f64.i32(double)
 declare double @imre_float_asin(double)
@@ -12317,6 +12323,7 @@ declare i64 @imre_random_progression(i64, i64, i64, i32)
 declare i64 @imre_ord(i64, i32)
 declare i64 @imre_int_pow(i64, i64)
 declare double @imre_int_negative_pow(i64, i64)
+declare double @imre_float_integer_pow(double, i64)
 declare i64 @imre_int_modpow(i64, i64, i64)
 declare nonnull ptr @imre_list_new()
 declare ptr @imre_list_accumulate(ptr, i64)

@@ -1664,6 +1664,7 @@ pub(crate) enum Builtin {
     IntegerPower,
     ModularPower,
     NegativeIntegerPower,
+    FloatIntegerPower,
     Int(Option<Box<FixedOrigin>>),
     Float(Option<Box<FixedOrigin>>),
     /// Represents an exact integer by its sign for a proved zero-comparison parameter.
