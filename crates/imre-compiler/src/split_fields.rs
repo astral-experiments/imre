@@ -7,6 +7,7 @@ use crate::ir::{
 use crate::reductions::count_writes;
 
 mod edit;
+mod overlap;
 mod text;
 pub(crate) use text::no_identity_observers;
 
@@ -69,7 +70,8 @@ pub(crate) fn specialize(module: &mut Module) {
             };
             value.kind = ExprKind::Builtin(op, vec![input]);
         });
-        text::specialize(function, &reads, &writes);
+        text::specialize(function, &reads, &writes, reusable);
+        overlap::specialize(function, &reads, &writes);
         if reusable {
             text::private_splits(function, &reads, &writes);
             edit::specialize(function);
