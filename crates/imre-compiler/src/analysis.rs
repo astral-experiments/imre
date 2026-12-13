@@ -555,16 +555,15 @@ impl Session {
         let exact = |ty| Self::scalar_layout(&self.db, &env, ty, ScalarMatch::Exact);
         let mut payload = None;
         for definition in definitions {
-            let store = match definition.kind(&self.db) {
+            let rhs = match definition.kind(&self.db) {
                 // The index records a loop's incoming value alongside the statements that write it.
                 DefinitionKind::LoopHeader(_) => continue,
-                DefinitionKind::Assignment(store) => store,
+                DefinitionKind::Assignment(store) if store.unpack().is_none() => {
+                    store.value(&parsed)
+                }
+                DefinitionKind::For(store) => store.target(&parsed),
                 _ => return None,
             };
-            if store.unpack().is_some() {
-                return None;
-            }
-            let rhs = store.value(&parsed);
             if rhs.is_none_literal_expr() {
                 continue;
             }
@@ -1653,6 +1652,25 @@ impl Session {
         let file = self.files[module];
         self.parameter_read(file, &self.parsed(file), expr)
             .is_some()
+    }
+
+    /// The call that supplies a name at this particular use.
+    pub(crate) fn assigned_call<'a>(
+        &self,
+        module: usize,
+        expression: &Expr,
+        parsed: &'a ParsedModuleRef,
+    ) -> Option<&'a ruff_python_ast::ExprCall> {
+        expression.as_name_expr()?;
+        let def = self.sole_binding(module, expression)?;
+        let ty_python_core::definition::DefinitionKind::Assignment(assign) = def.kind(&self.db)
+        else {
+            return None;
+        };
+        if assign.unpack().is_some() {
+            return None;
+        }
+        assign.value(parsed).as_call_expr()
     }
 
     /// The read must reach one assignment in this method's defining class.

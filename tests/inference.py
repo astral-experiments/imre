@@ -9,6 +9,11 @@ from assignments import main
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "inference"
 
 REJECTED = {
+    "mixed_list_bucket": 'd = {}\nd["x"] = []\nd["x"].append("first")\nalias = d["x"]\nalias.append(9)\n',
+    "optional_mixed_loop": 'def f():\n    i = None\n    for i in range(3): pass\n    for i in ["a"]: pass\n    print(i)\nf()\n',
+    "optional_unchecked_loop": 'def f():\n    i = None\n    for i, item in enumerate(range(0)): pass\n    return i + 1\nf()\n',
+    "handler_may_return": 'import sys\ndef stop(flag):\n    if flag:\n        return\n    sys.exit(1)\ndef f():\n    try:\n        value = int("bad")\n    except Exception:\n        stop(True)\n    print(value)\nf()\n',
+    "mixed_intersection": 'def f(xs):\n    s = set()\n    for x in xs:\n        s.add(x)\n    return s & KNOWN\nKNOWN = {"a"}\nprint(f([1]))\n',
     "conflicting_returns": 'def choose(flag: bool):\n    if flag:\n        return 1\n    return "one"\nchoose(True)\n',
     "mixed_appends": 'items = []\nitems.append("one")\nitems.append(2)\n',
     "live_loop_rebind": 'def f(xs: list[str]) -> None:\n    x = 1\n    for x in xs:\n        print(x)\n    print(x)\nf([])\n',
