@@ -644,17 +644,13 @@ impl Checker<'_> {
         call: &ast::ExprCall,
         counted: bool,
     ) -> Result<Expr, String> {
-        let (
-            [
-                pattern @ ast::Expr::StringLiteral(_),
-                ast::Expr::StringLiteral(replacement),
-                text,
-            ],
-            [],
-        ) = (
-            call.arguments.args.as_ref(),
-            call.arguments.keywords.as_ref(),
-        )
+        // The fourth positional operand in Python is count. Accept flags
+        // only by keyword so an unsupported limit cannot become a flag.
+        let [
+            pattern @ ast::Expr::StringLiteral(_),
+            ast::Expr::StringLiteral(replacement),
+            text,
+        ] = call.arguments.args.as_ref()
         else {
             return Err(error(
                 self.source,
@@ -666,12 +662,13 @@ impl Checker<'_> {
                 },
             ));
         };
-        let pattern = self.fixed_regex(pattern, 0)?;
-        self.pattern_sub(pattern, replacement, text, counted)
+        let pattern = self.fixed_regex(pattern, self.regex_flags(call, 3)?)?;
+        self.pattern_sub(call, pattern, replacement, text, counted)
     }
 
     fn pattern_sub(
         &mut self,
+        call: &ast::ExprCall,
         pattern: Expr,
         replacement: &ast::ExprStringLiteral,
         text: &ast::Expr,
@@ -684,12 +681,8 @@ impl Checker<'_> {
             .ok_or_else(|| {
                 error(
                     self.source,
-                    replacement,
-                    if counted {
-                        "re.subn requires a known nonempty match"
-                    } else {
-                        "re.sub requires a known nonempty match"
-                    },
+                    call,
+                    "regex substitution requires a fixed pattern that cannot match an empty string",
                 )
             })?;
         let template = crate::fixed_regex::replacement(replacement.value.to_str(), &groups)
@@ -858,7 +851,7 @@ impl Checker<'_> {
                 ("sub" | "subn", [ast::Expr::StringLiteral(replacement), text])
                     if receiver.ty == Type::RegexPattern =>
                 {
-                    self.pattern_sub(receiver, replacement, text, method == "subn")
+                    self.pattern_sub(call, receiver, replacement, text, method == "subn")
                 }
                 ("search", [text]) => {
                     self.pattern_search(receiver, text, Builtin::RegexSearch(None))
