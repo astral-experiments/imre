@@ -356,7 +356,7 @@ print(f"{abs(-0.125):.2%}")
             "values = sorted([1, 2], key=lambda value: float(value))\nprint(len(values))",
             "values = sorted([1, 2], reverse=1)\nprint(len(values))",
             "print(','.join([1, 2]))",
-            "print('{x}'.format('positional'))",
+            "def f(template: str) -> str:\n    return template.format(1)\nprint(f('{}'))",
             "print('{x}'.format(x=[1]))",
             "print('{x}'.format(x='first', x='second'))",
         ] {
