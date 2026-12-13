@@ -50,6 +50,15 @@ revision and toolchain, and check the input pins and CPU.
 | Kaldi score formatter | Classify 262,144 generated decimal scores by utterance name. |
 | GraphAligner graph renumbering | Verify the renumbered segments and links and the separate name map on four graph inputs. |
 | ODGI adjacency list conversion | Extract each graph's directed links and verify the sorted graph on stdout. |
+| GLib data embedding | Encode 2,048 copies of the script plus valid and malformed UTF-8 as a C string. |
+| V8 inline assembly | Convert LLVM's pinned x86-64 assembler test to C++. |
+| LLDB language enum | Read LLVM's pinned DWARF definitions and generate a header in a new directory. |
+| OpenMP microtasks | Generate switch cases for zero through 16 arguments. |
+| ESPnet manifest splitting | Balance 25,000 generated utterances with tied fractional durations across four files. Verify every partition, including Unicode paths. |
+| Verkko read selection | Filter 40,000 generated graph alignments by selection, gap membership, cut nodes and mapping quality. |
+| systemd gperf generator | Convert 1,000 generated names and two include arguments into a lookup table specification. |
+| MicroPython firmware embedding | Escape the generator's own source as a C string. |
+| simdutf NEON lookup tables | Generate and verify the complete base64 lookup tables. |
 
 The Kaldi inputs are proxies. The filter's Wall Street Journal recipe uses a
 licensed corpus. Here 44,430 of 1,174,282 held-out TED tokens are absent from
@@ -145,19 +154,7 @@ set its `workload` name in `survey.toml` and add the corresponding job
 in `workloads.toml` with reviewed inputs and output checks. The runner
 reuses the original source pin for the timed job.
 
-Probes on disposable copies during Milestone 8 identified these
-opportunities. Counts refer to the original survey groups.
-
-- **Text files (6).** Binaryen, LLVM and CMake now run unchanged with
-  native `readlines()` and `writelines()` support. The LLDB generator
-  had additional blockers.
-- **Type inference (5).** GraphAligner and ODGI now run unchanged.
-  Both need the compiler to infer types for empty dictionaries.
-- **Legacy imports (4).** Two Kaldi scripts now run unchanged with the
-  `__future__.print_function` directive.
-- **String formatting (3).** Replacing numbered fields with an f-string
-  cleared systemd's gperf generator. Wireshark needed further changes.
-
-These probes tested compiler acceptance only. Implementing a first blocker
-may reveal another one. Prefer a located rejection whenever Imre lacks a
-correct native implementation.
+Milestone 13 promotes nine survey scripts. MicroPython already passed the
+compilation check at Milestone 12. The other eight needed new compiler or
+runtime support. All 16 promoted survey scripts now have execution checks.
+The full catalog includes seven additional scripts outside the survey.

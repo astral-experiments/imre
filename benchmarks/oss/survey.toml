@@ -1,6 +1,7 @@
 # Blockers describe the first rejection on 1e014278f. Acceptance is welcome.
 
 [[script]]
+workload = "glib-data"
 source = "GNOME/glib/e33be08bda99f453e497064e9e021d6306bbeb7d/gio/data-to-c.py"
 sha256 = "8ccf8430c1695c6c8e9dcb11e98bca692ed43cc59a9535edfc95a0c9bb9d85ee"
 task = "Convert a file to a named C string array."
@@ -27,6 +28,7 @@ task = "Restore quality scores from the original FASTQ to corrected FASTA reads.
 blocker = "type inference"
 
 [[script]]
+workload = "espnet-split"
 source = "espnet/espnet/1987041040860c1efbe272c7c6e19bcaaf47fdd1/egs2/TEMPLATE/asr1/pyscripts/utils/split_scp_by_length.py"
 sha256 = "84f09051fc49f9fc677f15cb451afaea3d2c5269775390289dcd3fa6732436a4"
 task = "Partition an audio manifest into jobs balanced by utterance length."
@@ -65,6 +67,7 @@ task = "Replace out-of-vocabulary words in a speech corpus with <UNK>."
 blocker = "legacy imports"
 
 [[script]]
+workload = "lldb-enum"
 source = "llvm/llvm-project/3623fe661ae35c6c80ac221f14d85be76aa870f1/lldb/scripts/generate-sbapi-dwarf-enum.py"
 sha256 = "9579d3fc347399e6d21392f64e40ae8d296be90466df1328e05e80c16016b6bd"
 task = "Generate the LLDB source language enum from DWARF declarations."
@@ -78,6 +81,7 @@ task = "Convert a list of symbols into a Linux version script, Darwin export lis
 blocker = "text files"
 
 [[script]]
+workload = "llvm-microtasks"
 source = "llvm/llvm-project/3623fe661ae35c6c80ac221f14d85be76aa870f1/offload/utils/generate_microtask_cases.py"
 sha256 = "f6b016116927be1306c116c7b6925f2971a6f54674b65201864a1b7025da3b20"
 task = "Generate OpenMP device runtime C++ switch cases for different numbers of microtask arguments."
@@ -91,12 +95,14 @@ task = "Renumber genome graph segments and links and write the name map."
 blocker = "type inference"
 
 [[script]]
+workload = "verkko"
 source = "marbl/verkko/675c4f742e618aa8cd76aa6a579f9b35ed5104ce/src/scripts/select_unused_reads.py"
 sha256 = "902a6dfa45e429c6881c385d6c452ea7e867df457f047060d81e2c3776cc69b7"
 task = "Filter genome alignments against selected reads, gap reads and cut nodes."
 blocker = "container methods"
 
 [[script]]
+workload = "micropython"
 source = "micropython/micropython/647c8b96cae7e202c7a020395b7cfe65e5b8ce04/tools/file2h.py"
 sha256 = "0dc9fecf67fee6607d0053f7505df3b3790cec81a5ffe5e1290e539e743a5b94"
 task = "Escape multiline text as a C string for inclusion in firmware."
@@ -134,6 +140,7 @@ task = "Generate 128-bit powers of five for Rust's decimal-to-float parser."
 blocker = "legacy imports"
 
 [[script]]
+workload = "simdutf"
 source = "simdutf/simdutf/02111c468e44823cbfbfaba9cc2a48050dca57fa/scripts/base64/neon_generate_lut.py"
 sha256 = "04f9845fc54881261ef0ba6e1a7c8a3db8bbb65618d17d08faef09d0c847788d"
 task = "Generate NEON Base64 decoding lookup tables."
@@ -146,6 +153,7 @@ task = "Generate gperf lookup tables for DNS type names."
 blocker = "builtin shadowing"
 
 [[script]]
+workload = "systemd-gperf"
 source = "systemd/systemd/781d9d0789379d1ea1f2ecefb804d41e9c8b6c38/tools/generate-gperfs.py"
 sha256 = "687f400bb62424fec417814f2e3f8a2fce48c557ce00695b1ca45a9c06d35e6e"
 task = "Generate gperf lookup table inputs from lists of names."
@@ -164,6 +172,7 @@ task = "Compare Linux kernel configuration files."
 blocker = "container methods"
 
 [[script]]
+workload = "v8-asm"
 source = "v8/v8/3551594a5f6604c7e5070f408cc81d60d08ddbbf/tools/snapshot/asm_to_inline_asm.py"
 sha256 = "bf407bcb3caa4b57b49d585c5442c434663db200e651d389c0f02fdc5f58ec86"
 task = "Convert the V8 embedded assembly file into inline assembly for Windows Clang builds."

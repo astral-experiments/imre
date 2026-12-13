@@ -120,3 +120,53 @@ stdout = "2b1b5e75ff9ba8799df11239d917b1b7d1d4f59bc70723fb13a291023722ada4"
 stdout = "251457a3293e5b5014d48068c47e47cc2a55e0476082a9b5d6a6fa454c39bdd0"
 [script.mhc]
 stdout = "6e02f12fada1096e3b1984b20104215043d32f759fb0e1323a9121e878707eda"
+
+[[script]]
+name = "glib-data"
+[script.files]
+"out.c" = "50cc2620f550ab69ab08536513cfb512762e86802d2e7694101861e627c98f2d"
+
+[[script]]
+name = "espnet-split"
+[script.files]
+"out.1.scp" = "eb3a735355598df7fc6de5c795ae97de4cc56b93e8bb6ac547be06c431a6f93f"
+"out.2.scp" = "9bf890faafb92963f7ee2faa47fa298d0f0d7bf3877ecc759990b9e07e22787a"
+"out.3.scp" = "c9d5a7b70f6126ba221ff2ff1a31876125fc3d72f9e4395df8ada9041d8dd3f1"
+"out.4.scp" = "15903d01acc441faf2e5e86f80cdd4a60d968c26d2ece5ba6e4f62bd6007045e"
+
+[[script]]
+name = "lldb-enum"
+[script.files]
+"include/SBLanguages.h" = "edd1dab6b75bd505334b5e7f31e1d7124b0bda138a3b197fd96ac01cc1bfb67f"
+[[script.input]]
+source = "llvm/llvm-project/3623fe661ae35c6c80ac221f14d85be76aa870f1/llvm/include/llvm/BinaryFormat/Dwarf.def"
+sha256 = "7940ba9c7fbadcbc0f85fed569a0a4b18b2baed34b9150519039293395b9cd7a"
+
+[[script]]
+name = "llvm-microtasks"
+[script.files]
+"cases.h" = "9050af62c953bd7c9ad0ec0b6fd531032569b14d10d82f57fcb176b2c3ad1315"
+
+[[script]]
+name = "verkko"
+stdout = "61def0c000711523b4e1c477c923f6eb99d78eceeb9f20e735d7697006b5a08a"
+
+[[script]]
+name = "micropython"
+stdout = "c1423758ce831bf8b13783f1739f57b762df68deaa37a1170f27fff5c68b2434"
+
+[[script]]
+name = "simdutf"
+stdout = "cbdf7ee4006b73c06bde6e2d7e953feb6b6e526e4fb06484a50cff7e31b31a66"
+
+[[script]]
+name = "systemd-gperf"
+stdout = "d3b4b54b4dcfd4fc99b0eabd0c2d1ca8fdd665b59d1fb455408d9dd1e3b215c1"
+
+[[script]]
+name = "v8-asm"
+[script.files]
+"inline.cc" = "7da9a5aae90a5356925f7bdaf974ae6919853472bd816dabb140c2afd731ab00"
+[[script.input]]
+source = "llvm/llvm-project/3623fe661ae35c6c80ac221f14d85be76aa870f1/llvm/test/MC/X86/x86-64.s"
+sha256 = "d949c186ba7e18fb91ad12f31d0bb486619727dc3d5519ba69f5b84da2c0e0eb"

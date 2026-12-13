@@ -11,6 +11,14 @@ IMPORT = "from typing import Callable\n"
 FUNCTION = "def identity(value: int) -> int:\n    return value\n"
 
 REJECTED = {
+    "partial_noninteger_base": "from functools import partial\nprint(partial(pow, 0.5)(3))\n",
+    "partial_early_read": (
+        "from functools import partial\n"
+        "def add(n: int) -> int: return n + DELTA\n"
+        "f = partial(add, 1)\nFIRST = f()\nDELTA = 2\n"
+        "def last() -> None: pass\n"
+    ),
+    "reduce_wrong_seed": "from functools import reduce\nimport operator\nprint(reduce(operator.add, [2], 'x'))\n",
     "bare_tuple_scalar": (
         "def run() -> None:\n"
         "    def key(n: int) -> tuple: return n\n"

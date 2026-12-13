@@ -1039,6 +1039,7 @@ impl Parsers {
                         statement,
                         Some(&function.parameters),
                         function.body.as_slice(),
+                        false,
                     )),
                     _ => None,
                 })
@@ -1049,8 +1050,15 @@ impl Parsers {
                 .executable
                 .first()
                 .filter(|_| module_id == graph.entry)
-                .map(|&first| (first, None, &statements[first..]));
-            for (statement, parameters, body) in functions.chain(entry) {
+                .map(|&first| (first, None, &statements[first..], true));
+            let guarded = module.executable.iter().filter_map(|&i| {
+                let ast::Stmt::If(branch) = &statements[i] else {
+                    return None;
+                };
+                (module_id == graph.entry && graph.main_guard(module_id, &statements[i]))
+                    .then_some((i, None, branch.body.as_slice(), false))
+            });
+            for (statement, parameters, body, top_level) in functions.chain(entry).chain(guarded) {
                 let mut specialize = |start: usize, name: &ast::ExprName, ctor: &ast::ExprCall| {
                     if !ctor.arguments.args.is_empty() {
                         return Err(module
@@ -1436,10 +1444,10 @@ impl Parsers {
                     }
                     let definition = DefinitionId {
                         module: module_id,
-                        statement: if parameters.is_some() {
-                            statement
-                        } else {
+                        statement: if top_level {
                             statement + start
+                        } else {
+                            statement
                         },
                     };
                     let root = options.iter().chain(command.iter()).collect::<Vec<_>>();

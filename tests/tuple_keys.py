@@ -13,7 +13,7 @@ REJECTED = {
     "float_key": 'values: dict[tuple[float], int] = {}',
     "record_key": 'class Item:\n    value: int\n    def __init__(self, value: int) -> None:\n        self.value = value\nvalues: dict[tuple[Item], int] = {}',
     "nullable_order": 'values: list[tuple[int | None]] = [(None,), (1,)]\nsorted(values)',
-    "float_order": 'sorted([(1.0,), (2.0,)])',
+    "nested_float_order": 'sorted([((1.0,),), ((2.0,),)])',
     "mutable_order": 'sorted([([1],), ([2],)])',
     "mixed_key_shape": 'values: dict[tuple[int, str], int] = {(1, "one"): 1}\nvalues[("one", 1)] = 2',
     "tuple_mutation": 'value = (1, "one")\nvalue[0] = 2',

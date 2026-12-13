@@ -112,6 +112,7 @@ def invoke(job, command, work, *, env=None, trace=()):
         for args in job.calls:
             proc = subprocess.run(
                 [*command, *args],
+                check=False,
                 cwd=work,
                 env=env,
                 stdin=inp,
@@ -245,6 +246,11 @@ def link(source, label):
 def report(result):
     print("## Upstream Python scripts")
     if result["jobs"]:
+        scripts = {job["source"] for job in result["jobs"]}
+        print(
+            f"\nVerified outputs for {len(scripts)} unchanged scripts "
+            f"across {len(result['jobs'])} timed jobs."
+        )
         print(
             "\nWall medians include process startup and I/O. Header generators run serially. "
             "Payback counts jobs needed to cover one uncached build.\n"
@@ -387,22 +393,22 @@ def main():
     os.environ.pop("IMRE_ENCODED_FLAGS", None)
     args.compiler = executable(args.compiler)
     cache = Cache(args.cache, args.offline)
-    result = dict(
-        revision=subprocess.check_output(
+    result = {
+        "revision": subprocess.check_output(
             ["git", "rev-parse", "HEAD"], cwd=HERE, text=True
         ).strip(),
-        cpu=pin_cpu(args.cpu),
-        platform=platform.platform(),
-        python=sys.version,
-        compiler_sha256=sha256(Path(args.compiler)),
-        jobs=[],
-        survey=[],
-        harness_sha256={
+        "cpu": pin_cpu(args.cpu),
+        "platform": platform.platform(),
+        "python": sys.version,
+        "compiler_sha256": sha256(Path(args.compiler)),
+        "jobs": [],
+        "survey": [],
+        "harness_sha256": {
             f.name: sha256(f)
             for f in HERE.iterdir()
             if f.suffix in (".toml", ".py", ".rs")
         },
-    )
+    }
     if not args.workload and not args.latency_only:
         with tempfile.TemporaryDirectory() as tmp:
             result["survey"] = survey.run(scripts, args.compiler, Path(tmp), cache.raw)

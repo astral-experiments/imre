@@ -625,6 +625,18 @@ impl Checker<'_> {
             && let ast::Stmt::Assign(assign) = statement
         {
             self.expr_expected(&assign.value, self.types.list(Type::Str))?
+        } else if let ast::Stmt::Assign(assign) = statement
+            && let [ast::Expr::Name(name)] = assign.targets.as_slice()
+            && let Some(call) = assign.value.as_call_expr()
+            && self.is_defaultdict_constructor(&call.func)
+            && self.default_list_factory(call)
+            && let Some(ty) = self.inserted_nested_list(
+                name.id.as_str(),
+                true,
+                &module.parsed.syntax().body[definition.statement + 1..],
+            )
+        {
+            self.expr_expected(&assign.value, ty)?
         } else {
             self.module_assignment(statement)?
         };
@@ -634,6 +646,17 @@ impl Checker<'_> {
         let saved = self
             .globals
             .saved_function(&value)
+            .or_else(|| {
+                // Track calls through a closed partial's helper for initialization checks.
+                self.types.partial_function(value.ty)?;
+                let ExprKind::Scope { value, .. } = &value.kind else {
+                    return None;
+                };
+                let ExprKind::Callable { function, .. } = value.kind else {
+                    return None;
+                };
+                Some(function)
+            })
             .filter(|_| rebound.is_none());
         if !exact_parser
             && !frozen_predicate
@@ -1102,7 +1125,13 @@ impl ModuleValues {
                         .iter()
                         .rev()
                         .copied()
-                        .find(|&id| checkpoint.definitions.contains(&callables[id]))
+                        // Generated partial helpers have no source declaration.
+                        // Their bodies are traversed below for ordinary reads/calls.
+                        .find(|&id| {
+                            callables.get(id).is_none_or(|definition| {
+                                checkpoint.definitions.contains(definition)
+                            })
+                        })
                 };
                 collect(
                     &functions[initializer].body[checkpoint.body.clone()],
