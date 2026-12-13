@@ -369,7 +369,7 @@ pub(crate) enum Intrinsic {
     BooleanOptionalAction,
     RawDescriptionHelpFormatter,
     FutureAnnotations,
-    FuturePrintFunction,
+    FutureFeature,
     ShallowCopy,
     DeepCopy,
     TypeChecking,
@@ -1251,9 +1251,13 @@ impl IntrinsicModule {
             (Self::ImportlibUtil, "cache_from_source") => Intrinsic::CachePath { reverse: false },
             (Self::ImportlibUtil, "source_from_cache") => Intrinsic::CachePath { reverse: true },
             (Self::Future, "annotations") => Intrinsic::FutureAnnotations,
-            // Python 3 already uses function-call semantics for print. Keep
-            // the name bound so it cannot resolve as a different symbol.
-            (Self::Future, "print_function") => Intrinsic::FuturePrintFunction,
+            // Mandatory in Python 3.14. Bind the names even though importing
+            // them no longer changes how the module is compiled.
+            (
+                Self::Future,
+                "absolute_import" | "division" | "generator_stop" | "generators" | "nested_scopes"
+                | "print_function" | "unicode_literals" | "with_statement",
+            ) => Intrinsic::FutureFeature,
             (Self::Logging, "Formatter") => Intrinsic::LogFormatter,
             (Self::Time, "strptime") => Intrinsic::Named("time.strptime"),
             (Self::Time, "_STRUCT_TM_ITEMS") => Intrinsic::Named("time._STRUCT_TM_ITEMS"),
@@ -4249,10 +4253,13 @@ impl<'a> Loader<'a> {
             );
             self.modules[id].local_static_imports = imports;
         }
-        let last_definition = suite.iter().rposition(|statement| {
+        let last_declaration = suite.iter().rposition(|statement| {
             matches!(
                 statement,
-                ast::Stmt::FunctionDef(_) | ast::Stmt::ClassDef(_)
+                ast::Stmt::FunctionDef(_)
+                    | ast::Stmt::ClassDef(_)
+                    | ast::Stmt::Import(_)
+                    | ast::Stmt::ImportFrom(_)
             )
         });
         let mut executable = false;
@@ -4365,7 +4372,12 @@ impl<'a> Loader<'a> {
                     )?;
                 }
                 ast::Stmt::Import(_) | ast::Stmt::ImportFrom(_) => {
-                    if executable || !self.modules[id].entry_globals.is_empty() {
+                    if executable
+                        || self.modules[id]
+                            .entry_globals
+                            .last()
+                            .is_some_and(|&at| at >= segment)
+                    {
                         // Emit accepted prefixes before the dependency starts:
                         // a literal can fail to allocate, and a guard can raise.
                         let module = &self.modules[id];
@@ -4396,7 +4408,23 @@ impl<'a> Loader<'a> {
                                         })
                                     || self.partial_source(id) && matches!(stmt, ast::Stmt::Expr(_))
                             });
-                        if is_entry || !simple && !ordered {
+                        // Entry preludes use global slots, not the executable
+                        // list. Only split between imports and closed literals.
+                        let entry_prefix = !is_entry
+                            || !executable
+                                && module
+                                    .entry_globals
+                                    .iter()
+                                    .rev()
+                                    .take_while(|&&at| at >= segment)
+                                    .all(|&at| {
+                                        let stmt = &suite[at];
+                                        matches!(stmt, ast::Stmt::Assign(_))
+                                            && value_name(stmt).is_some()
+                                            && module_value(stmt).is_some_and(literal_export)
+                                            && module.rebound_target(id, stmt).is_none()
+                                    });
+                        if !entry_prefix || !simple && !ordered {
                             return Err(self.modules[id].error(
                                 statement,
                                 "imports must precede executable module statements",
@@ -4405,7 +4433,7 @@ impl<'a> Loader<'a> {
                         if module.is_package && !simple {
                             return Err(module.error(statement, "reading a partially initialized package requires runtime import ordering. Move this import before executable statements"));
                         }
-                        self.ordered_imports |= !simple;
+                        self.ordered_imports |= !simple || is_entry && definition_prefix;
                         self.initialization.push((id, segment..index));
                         segment = index;
                         executable = false;
@@ -4520,7 +4548,7 @@ impl<'a> Loader<'a> {
                     }
                     let entry_global = is_entry
                         && !executable
-                        && (last_definition.is_some_and(|last| index < last)
+                        && (last_declaration.is_some_and(|last| index < last)
                             || matches!(
                                 module_value(statement),
                                 Some(ast::Expr::Call(call)) if resolve_binding(&self.modules, id, &call.func) == Some(Binding::Intrinsic(Intrinsic::RegexCompile))
@@ -4566,7 +4594,7 @@ impl<'a> Loader<'a> {
                 }
             }
         }
-        if is_entry && let Some(last) = last_definition {
+        if is_entry && let Some(last) = last_declaration {
             let module = &mut self.modules[id];
             // Optional imports and type aliases keep their import-scan rules. Execute
             // their prefix in the same initializer as the intervening declarations.

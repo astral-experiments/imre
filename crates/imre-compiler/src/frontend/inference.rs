@@ -331,6 +331,16 @@ impl Checker<'_> {
         if let Some(ty) = self.graph.session.scalar_type(self.module, insertion.value) {
             return Some(ty);
         }
+        if !set && let ast::Expr::List(items) = insertion.value {
+            let (first, rest) = items.elts.split_first()?;
+            let ty = self.graph.session.scalar_type(self.module, first)?;
+            if rest
+                .iter()
+                .all(|item| self.graph.session.scalar_type(self.module, item) == Some(ty))
+            {
+                return Some(self.types.list(ty));
+            }
+        }
         if !set && let ast::Expr::Tuple(fields) = insertion.value {
             let fields = fields
                 .elts

@@ -590,6 +590,19 @@ REJECTED = {
         "main.py": "import pkg.child\n", "pkg/__init__.py": "", "pkg/other.py": "",
         "pkg/child.py": "import pkg\n" + HELPER + "observed = pkg.child.f(1)\nfrom . import other\n",
     }, "import before its binding is available"),
+    "entry_reads_late_intrinsic": ({
+        "main.py": (
+            '__all__ = ("A",)\ndef read(): return math.pi\n'
+            'class A:\n    value = read()\nimport math\nprint(A.value)\n'
+        ),
+    }, "import before its binding is available"),
+    "computed_entry_prefix": ({"main.py": "label = str(7)\nimport sys\n"}, "imports must precede"),
+    "entry_import_overwrite": ({"main.py": "sys = 3\nimport sys\n"}, "cannot be rebound"),
+    "late_future": ({"main.py": "name = 'hi'\nfrom __future__ import division\n"}, "beginning of the file"),
+    "future_feature_value": ({"main.py": "from __future__ import division as feature\nprint(feature)\n"}, "feature object"),
+    "rebound_format_template": ({
+        "main.py": 'template = "{}"\nimport sys\ntemplate = "{0!r}"\nprint(template.format("x"))\n',
+    }, "literal template"),
     "imports_after_execution": ({"main.py": "print(1)\nimport helper\n", "helper.py": HELPER}, "imports must precede"),
     "guard_reads_later_import": ({"main.py": "import helper\n", "helper.py": 'if __name__ == "helper":\n    raise ValueError(message)\nfrom child import message\n', "child.py": 'message = "late"\n'}, "imports must precede"),
     "module_computed_before_import": ({
@@ -853,6 +866,22 @@ ACCEPTED = {
                          'def expose() -> list[str]:\n    return labels\nimport visitorlib\n'),
         "visitorlib.py": ('from parentlib import expose\nshared = expose()\n'
                           'shared.append("visited")\n'),
+    },
+    "literal_entry_prefix": {
+        "main.py": (
+            '"""A command-line tool."""\n'
+            'from __future__ import absolute_import, division, print_function, with_statement, unicode_literals\n'
+            '__all__ = ("main",)\nfrom helper import f\n'
+            'template = "{}: {}"\nimport math\n'
+            'def main():\n'
+            '    rows = []\n'
+            '    for key in ["a", "b"]:\n'
+            '        rows.append([key, __all__[0]])\n'
+            '    print(rows)\n'
+            '    print(template.format(f(2), math.sqrt(9.0)))\n'
+            'main()\n'
+        ),
+        "helper.py": 'print("initialized")\n' + HELPER,
     },
     "ordered_library_effects": {
         "main.py": "from pkg.parent import value\nprint(value)\n", "pkg/__init__.py": "",
