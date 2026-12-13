@@ -2,6 +2,9 @@
 
 # These scripts must continue to pass both checks.
 accepted = [
+    "grpc/grpc/tools/run_tests/sanity/banned_functions.py",
+    "grpc/grpc/tools/run_tests/sanity/check_deprecated_grpc++.py",
+    "numpy/numpy/tools/write_release.py",
     "scipy/scipy/tools/linting/get_submodule_paths.py",
     "u-boot/u-boot/tools/patman/__main__.py",
 ]
@@ -9,6 +12,19 @@ accepted = [
 # Reviewed programs that must also match the workload catalog's expected output.
 [workloads]
 "apache/arrow/cpp/src/parquet/chunker_internal_codegen.py" = "arrow-gearhash"
+"bazelbuild/bazel/tools/build_defs/hash/sha256.py" = "bazel-sha256"
+"blender/blender/tools/utils_ide/qtcreator/externaltools/qtc_expand_tabmix.py" = "blender-tabs"
+"espressif/esp-idf/components/esp_libc/test_apps/libgcc_iram/check_libgcc_placement.py" = "esp-libgcc"
+"godotengine/godot/misc/scripts/check_ci_log.py" = "godot-ci"
+"godotengine/godot/misc/scripts/copyright_headers.py" = "godot-copyright"
+"godotengine/godot/misc/scripts/file_format.py" = "godot-format"
+"godotengine/godot/misc/scripts/header_guards.py" = "godot-headers"
+"grpc/grpc/tools/debug/core/error_ref_leak.py" = "grpc-leaks"
+"mesonbuild/meson/mesonbuild/scripts/delwithsuffix.py" = "meson-clean"
+"mesonbuild/meson/mesonbuild/scripts/vcstagger.py" = "meson-tag"
+"mesonbuild/meson/tools/ac_converter.py" = "meson-config"
+"u-boot/u-boot/lib/lwip/lwip/.github/workflows/fail_on_error.py" = "lwip-sarif"
+"zephyrproject-rtos/zephyr/scripts/ci/errno.py" = "zephyr-errno"
 
 [projects."Z3Prover/z3/67ab3505fd1c54cd2bdfae9f8aa3c93e6d5a3a11"]
 ".github/skills/shared/z3db.py" = "96fb16b44fd09436bf3bdcb3ff79dd05d35b5ce4395cb8cf8b5163d8f883b3c9"

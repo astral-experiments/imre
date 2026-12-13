@@ -1,10 +1,13 @@
 """Stage real inputs and declare the complete outputs of each timed job."""
 
 import csv
+import errno
 import gzip
+import json
 import re
 import shutil
-from dataclasses import dataclass
+import subprocess
+from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path
 
@@ -30,10 +33,11 @@ PANGENOMES = {
 class Job:
     name: str
     calls: list[list[str]]
-    outputs: dict[str, str]
+    outputs: dict[str, str | None]  # None requires the input file to be removed.
     stdin: Path | None = None
-    in_place: tuple[Path, bytes] | None = None
+    in_place: dict[str, bytes] = field(default_factory=dict)
     rust_inputs: tuple[Path, ...] = ()
+    env: dict[str, str] = field(default_factory=dict)
 
 
 def graph_inputs(work, name, cache):
@@ -223,7 +227,7 @@ def prepare(spec, work, cache):
         ]
     elif name == "cmake":
         job.calls = [["."]]
-        job.in_place = work / "CMake.qhp", cmake_keywords(work)
+        job.in_place["CMake.qhp"] = cmake_keywords(work)
     elif name == "kaldi-filt":
         kaldi_text(work)
         job.calls = [["vocab", "text"]]
@@ -237,6 +241,142 @@ def prepare(spec, work, cache):
             verkko_alignments(work, long_paths=label != name)
             yield Job(label, [[*files, "20"]], {"stdout": spec[key]}, rust_inputs=paths)
         return
+    elif name == "bazel-sha256":
+        job.calls = [[Path(spec["input"][0]["source"]).name, "digest"]]
+    elif name == "blender-tabs":
+        job.stdin = work / "tabs.cc"
+        job.stdin.write_text(
+            "".join(
+                f"int get_{i}() {{\n\treturn\t{i};\t// Étape {i} \t\n}}\n\n"
+                for i in range(2048)
+            ),
+            encoding="utf-8",
+        )
+    elif name == "esp-libgcc":
+        # Build an ELF symbol table for the real objdump. No target code runs.
+        symbols = (
+            '.section .iram0.text,"ax"\n__udivdi3: .byte 0\n'
+            '.section .dram0.data,"aw"\n__clz_tab: .byte 1\n'
+            '.section .flash.text,"ax"\n__adddf3: .byte 2\n'
+        )
+        symbols += "".join(f"helper_{i}: .byte 0\n" for i in range(4096))
+        subprocess.run(
+            ["as", "-o", work / "image.o"], input=symbols.encode(), check=True
+        )
+        job.calls = [
+            ["--objdump", "objdump", "--elf-file", "image.o", "--double-in", "flash"]
+        ]
+    elif name == "godot-ci":
+        job.calls = [["build.log"]]
+        (work / "build.log").write_text(
+            "Compiling module...\n" * 16384
+            + "\x1b[31mERROR: LeakSanitizer:\x1b[0m detected memory leaks\n"
+            + "Direct leak of 16 bytes\n#1 0x1234 (<unknown module>)\n#4 0xabcd\n"
+            + "Indirect leak of 8 bytes\n#1 0x4321 libdriver.so\n",
+            encoding="ascii",
+        )
+    elif name == "godot-copyright":
+        job.in_place = {
+            "sample.cpp": b"\n/**********/\n/* old */\n\n"
+            + b"// Keep this comment.\n" * 1024,
+            "node.h": b"\n#pragma once\n",
+        }
+        job.calls = [list(job.in_place)]
+    elif name == "godot-format":
+        body = "".join(f"int item_{i} = {i};\t\r\n" for i in range(8192))
+        job.in_place = {
+            "src.cpp": body.encode("utf-8-sig"),
+            "sample.csproj": b"<Project> \n</Project>\n",
+        }
+        job.calls = [list(job.in_place)]
+    elif name == "godot-headers":
+        body = b"".join(f"int item_{i}();\n".encode() for i in range(1024))
+        job.in_place = {
+            "legacy.h": b"#ifndef OLD_H\n#define OLD_H\n" + body + b"#endif\n",
+            "missing.h": b"/**********\n * header\n */\n\n" + body,
+        }
+        job.calls = [list(job.in_place)]
+    elif name == "grpc-leaks":
+        job.stdin = work / "refs.log"
+        with job.stdin.open("w", encoding="ascii") as log:
+            for i in range(8192):
+                print(f"error.cc:37] a{i}: create", file=log)
+                print(f"error.cc:42] realloc a{i} -> b{i}", file=log)
+                if i % 3000:
+                    print(f"error.cc:45] b{i}: 1 -> 0", file=log)
+                print("transport.cc:32] connection closed", file=log)
+    elif name == "meson-clean":
+        job.calls = [["build", "o"]]
+        for i in range(16):
+            folder = f"build/lib{i}/src"
+            (work / folder).mkdir(parents=True)
+            for ext in ("c", "o"):
+                path = f"{folder}/entry.{ext}"
+                data = f"{i}\n".encode()
+                job.in_place[path] = data
+                job.outputs[path] = sha256(data).hexdigest() if ext == "c" else None
+    elif name == "meson-tag":
+        (work / "version.in").write_bytes(b'#define VERSION "@VERSION@"\n')
+        job.calls = [
+            [
+                "version.in",
+                "version.h",
+                "unknown",
+                ".",
+                "@VERSION@",
+                r"v(.*)",
+                "printf",
+                "v2.0.0-10-gdeadbeef\n",
+            ]
+        ]
+    elif name == "meson-config":
+        source = (work / "ac_converter.py").read_text(encoding="utf-8")
+        names = re.findall(r"'(HAVE_\w+)':", source)
+        names.extend(
+            [
+                "HAVE_SYS_TYPES_H",
+                "HAVE_STDLIB_H",
+                "HAVE_OTHER",
+                "SIZEOF_VOID_P",
+                "SIZEOF_SIZE_T",
+            ]
+        )
+        (work / "config.h.meson").write_text(
+            "\n" + "".join(f"#mesondefine {token}\n" for token in names)
+        )
+        job.calls = [["config.h.meson"]]
+    elif name == "lwip-sarif":
+        warnings = [{"defaultConfiguration": {"level": "warning"}}]
+        errors = [{"defaultConfiguration": {"level": "error"}}]
+        runs = [
+            {
+                "tool": {"driver": {"rules": warnings + errors}},
+                "results": [{"ruleIndex": 0, "rule": {"index": 1}}] * 4096,
+            },
+            {
+                "tool": {
+                    "driver": {"rules": []},
+                    "extensions": [{"rules": errors + warnings}],
+                },
+                "results": [{"rule": {"index": 1}}] * 4096
+                + [{}, {"rule": {"index": 7}}],
+            },
+        ]
+        (work / "report.sarif").write_text(json.dumps({"runs": runs}), encoding="utf-8")
+        job.calls = [["report.sarif"]]
+    elif name == "zephyr-errno":
+        job.env = {"ZEPHYR_BASE": ".", "ZEPHYR_SDK_INSTALL_DIR": "."}
+        codes = [f"#define {name} {n}\n" for n, name in sorted(errno.errorcode.items())]
+        for header, rows in (
+            ("lib/libc/minimal/include/errno.h", codes),
+            (
+                "gnu/arm-zephyr-eabi/arm-zephyr-eabi/include/sys/errno.h",
+                reversed(codes),
+            ),
+        ):
+            path = work / header
+            path.parent.mkdir(parents=True)
+            path.write_text("".join(rows), encoding="ascii")
     elif name == "systemd-gperf":
         (work / "names").write_text("".join(f"CODE_{i}\n" for i in range(1000)))
         job.calls = [["error", "ERR_", "names", "<stddef.h>", '"errors.h"']]

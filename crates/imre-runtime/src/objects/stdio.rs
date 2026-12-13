@@ -257,6 +257,20 @@ fn write_piece(
 /// Both arrays cover `count` elements. Each word is rooted and matches the non-nullable kind at its index.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn imre_print_scalars(kinds: *const u8, words: *const usize, count: usize) {
+    // SAFETY: the argument descriptors and rooted values match as required.
+    unsafe { imre_print_with_end(kinds, words, count, std::ptr::null()) };
+}
+
+/// # Safety
+/// The descriptors and arguments match as in imre_print_scalars. The optional
+/// terminator is an exact string rooted for the duration of the print.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn imre_print_with_end(
+    kinds: *const u8,
+    words: *const usize,
+    count: usize,
+    end: *const crate::Str,
+) {
     // SAFETY: the generated caller provides the checked kinds and words in argument order.
     let (kinds, words) = unsafe {
         (
@@ -265,7 +279,7 @@ pub unsafe extern "C" fn imre_print_scalars(kinds: *const u8, words: *const usiz
         )
     };
     let stream = match target() {
-        None if kinds.iter().all(|&k| k == 3) => {
+        None if end.is_null() && kinds.iter().all(|&k| k == 3) => {
             // Exact strings have no conversion side effects. Batch only if
             // no write can flush or fail to encode. Otherwise commit each
             // value and separator at its original boundary.
@@ -349,7 +363,13 @@ pub unsafe extern "C" fn imre_print_scalars(kinds: *const u8, words: *const usiz
             };
             write(text, owner)?;
         }
-        write("\n", None)
+        if end.is_null() {
+            write("\n", None)
+        } else {
+            // SAFETY: compilation keeps this owner live through both writes.
+            let end = std::mem::ManuallyDrop::new(unsafe { crate::StrOwner::from_raw(end) });
+            write(&end, Some(&end))
+        }
     })();
     if let Err(error) = result {
         error.raise();

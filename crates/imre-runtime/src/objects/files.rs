@@ -261,15 +261,7 @@ impl FileState {
             return self.text_memory()?.read(None, false);
         }
         if matches!(self.stream, Some(Stream::ProcessInput)) {
-            let mut text = String::new();
-            loop {
-                let line = crate::sys::read_input_line()?;
-                if line.is_empty() {
-                    break;
-                }
-                text.push_str(&line);
-            }
-            return Ok(Str::from(text));
+            return crate::sys::read_input();
         }
         self.input()?.read_text()
     }
@@ -673,7 +665,7 @@ fn with_errno_description(error: io::Error, build: impl FnOnce(Kind, i32, &str) 
 ///
 /// # Safety
 /// Root the path and any non-null codec and policy. The frontend checks the codec and mode;
-/// mode 4 reads universal newlines without translating them.
+/// mode 4 preserves universal newlines and mode 5 reads LF-delimited lines.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn imre_text_open(
     path: *const Str,
@@ -866,12 +858,12 @@ fn state_from_file(
     let fd = file.as_raw_fd();
     let stream = match mode {
         0 if gzip => Stream::UnreadGzip { file, capacity },
-        0 | 4 => {
+        0 | 4 | 5 => {
             let mut input = Input::new(file, gzip, binary, capacity);
             if !gzip && metadata.is_file() {
                 input.read_size_hint = metadata.len().min(1024 * 1024) as usize;
             }
-            input.set_decoding(mode == 4, matches!(encoding, Some((_, "backslashreplace"))));
+            input.set_decoding(mode, matches!(encoding, Some((_, "backslashreplace"))));
             Stream::Read(input)
         }
         _ => Stream::Write(Output::new(file, capacity, binary)?),
@@ -907,13 +899,13 @@ pub(crate) fn open_file(path: &str, mode: u32) -> Result<(std::fs::File, std::fs
 pub(crate) fn file_flags(mode: u32, update: bool) -> i32 {
     let access = if update {
         libc::O_RDWR
-    } else if matches!(mode, 0 | 4) {
+    } else if matches!(mode, 0 | 4 | 5) {
         libc::O_RDONLY
     } else {
         libc::O_WRONLY
     };
     let create = match mode {
-        0 | 4 => 0,
+        0 | 4 | 5 => 0,
         1 => libc::O_CREAT | libc::O_TRUNC,
         2 => libc::O_CREAT | libc::O_APPEND,
         3 => libc::O_CREAT | libc::O_EXCL,

@@ -331,6 +331,16 @@ impl Checker<'_> {
         if let Some(ty) = self.graph.session.scalar_type(self.module, insertion.value) {
             return Some(ty);
         }
+        if !set && let ast::Expr::List(items) = insertion.value {
+            let (first, rest) = items.elts.split_first()?;
+            let ty = self.graph.session.scalar_type(self.module, first)?;
+            if rest
+                .iter()
+                .all(|item| self.graph.session.scalar_type(self.module, item) == Some(ty))
+            {
+                return Some(self.types.list(ty));
+            }
+        }
         if !set && let ast::Expr::Tuple(fields) = insertion.value {
             let fields = fields
                 .elts
@@ -339,10 +349,13 @@ impl Checker<'_> {
                 .collect::<Option<Vec<_>>>()?;
             return Some(self.types.tuple(fields));
         }
-        if !set || self.returns == Type::Unrepresented {
+        let for_loop = insertion.for_loop?;
+        if !set {
+            return self.appended_groups(insertion.value, for_loop);
+        }
+        if self.returns == Type::Unrepresented {
             return None;
         }
-        let for_loop = insertion.for_loop?;
         let item = for_loop.target.as_name_expr()?;
         let source = for_loop.iter.as_name_expr()?;
         let element = match self.locals[*self.names.get(source.id.as_str())?] {

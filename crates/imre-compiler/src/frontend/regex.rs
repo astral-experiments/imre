@@ -97,6 +97,64 @@ impl Checker<'_> {
         }
     }
 
+    /// Infer the type of a tuple appended from a loop-local match. The
+    /// assignment and actual append are checked again in source order.
+    pub(super) fn appended_groups(&self, value: &ast::Expr, loop_: &ast::StmtFor) -> Option<Type> {
+        let groups = value.as_call_expr()?.func.as_attribute_expr()?;
+        if groups.attr.as_str() != "groups" {
+            return None;
+        }
+        let search = if let Some(name) = groups.value.as_name_expr() {
+            let assignment = loop_.body.iter().rev()
+                .filter(|stmt| stmt.end() <= value.start())
+                .find_map(|stmt| {
+                    let assignment = stmt.as_assign_stmt()?;
+                    matches!(&assignment.targets[..], [ast::Expr::Name(target)] if name.id == target.id)
+                        .then_some(assignment)
+                })?;
+            &*assignment.value
+        } else {
+            &*groups.value
+        };
+        let call = search.as_call_expr()?;
+        let pattern = if matches!(
+            self.resolve(&call.func),
+            Some(Binding::Intrinsic(
+                Intrinsic::RegexSearch | Intrinsic::RegexMatchStart | Intrinsic::RegexFullMatch
+            ))
+        ) {
+            let flags = self.regex_flags(call, 2).ok()?;
+            self.fixed_regex(call.arguments.args.first()?, flags).ok()?
+        } else {
+            let method = call.func.as_attribute_expr()?;
+            if !matches!(method.attr.as_str(), "search" | "match" | "fullmatch") {
+                return None;
+            }
+            let pattern = method.value.as_name_expr()?;
+            self.local(*self.names.get(pattern.id.as_str())?)
+        };
+        let group_type = match pattern.ty {
+            Type::RegexPattern => Type::Str,
+            Type::RegexBytesPattern => Type::Bytes,
+            _ => return None,
+        };
+        let layout = self.capture_layout(&pattern)?;
+        Some(
+            self.types
+                .tuple(self.group_types(&layout, group_type).collect()),
+        )
+    }
+
+    fn group_types(&self, groups: &CaptureLayout, ty: Type) -> impl Iterator<Item = Type> {
+        groups.iter().skip(1).map(move |group| {
+            if group.required {
+                ty
+            } else {
+                self.types.optional(ty)
+            }
+        })
+    }
+
     pub(super) fn remember_regex_assignment(
         &mut self,
         stmt: &ast::Stmt,
@@ -104,13 +162,16 @@ impl Checker<'_> {
         start: usize,
         later: &[ast::Stmt],
     ) {
-        if self.block_depth != 1 || self.module_scope {
+        if self.module_scope {
             return;
         }
         let [Statement::Assign(slot, value)] = &body[start..] else {
             return;
         };
         let dictionary = matches!(value.kind, ExprKind::Builtin(Builtin::RegexGroupDict, _));
+        if dictionary && self.block_depth != 1 {
+            return;
+        }
         if !dictionary
             && !matches!(value.ty, Type::RegexPattern | Type::RegexBytesPattern)
             && !matches!(
@@ -154,6 +215,12 @@ impl Checker<'_> {
             return;
         }
         let slot = *slot;
+        if self.block_depth != 1 {
+            // This assignment dominates only the rest of the current
+            // block. A sibling arm or later iteration can use other groups.
+            self.regex_guards.push((slot, groups));
+            return;
+        }
         let reads = dictionary.then(|| groupdict_reads(later, name));
         if reads.as_ref().is_some_and(|reads| reads.escapes) {
             return;
@@ -840,22 +907,17 @@ impl Checker<'_> {
                 )
             })?;
             let slot = self.hidden(match_type);
-            let fields: Vec<_> = groups
-                .iter()
+            let fields: Vec<_> = self
+                .group_types(&groups, group_type)
                 .enumerate()
-                .skip(1)
-                .map(|(index, group)| Expr {
-                    ty: if group.required {
-                        group_type
-                    } else {
-                        self.types.optional(group_type)
-                    },
+                .map(|(index, ty)| Expr {
+                    ty,
                     kind: ExprKind::Builtin(
                         Builtin::RegexCapture {
                             operation: RegexCapture::Group,
                             known: true,
                         },
-                        vec![self.local(slot), Expr::integer(index)],
+                        vec![self.local(slot), Expr::integer(index + 1)],
                     ),
                 })
                 .collect();

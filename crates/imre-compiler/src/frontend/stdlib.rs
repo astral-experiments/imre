@@ -1029,6 +1029,18 @@ impl Checker<'_> {
             return self.literal_format(template.value.to_str(), call);
         }
         if !call.arguments.args.is_empty() {
+            // Specialize only an immutable module slot. Keep its evaluation
+            // before arguments so initialization-order checks still apply.
+            if let ExprKind::Builtin(Builtin::GlobalGet(slot), _) = &receiver.kind
+                && let Some(Binding::Value(definition)) = self.resolve(&method.value)
+                && self.globals.slot(definition, 0) == Some(*slot)
+                && let ast::Stmt::Assign(store) =
+                    &self.graph.modules[definition.module].parsed.suite()[definition.statement]
+                && let ast::Expr::StringLiteral(template) = &*store.value
+            {
+                let result = self.literal_format(template.value.to_str(), call)?;
+                return Ok(Expr::scope(vec![Statement::Expr(receiver)], result, vec![]));
+            }
             return Err(error(
                 self.source,
                 call,
@@ -1192,7 +1204,10 @@ impl Checker<'_> {
             | Type::Exception
             | Type::NamedException(_)
             | Type::ImportException
-            | Type::TimeoutExpired => Builtin::Str,
+            | Type::TimeoutExpired
+            | Type::JsonRoot
+            | Type::JsonObject
+            | Type::JsonValue => Builtin::Str,
             _ => {
                 return match self.structured_display("str", &value, at)? {
                     Some(text) => Ok(text),

@@ -1570,6 +1570,8 @@ pub(crate) enum Builtin {
     /// Publishes one fixed module binding after its initializer succeeds.
     GlobalSet(usize),
     Print,
+    PrintEnd,
+    StrListRemove,
     StderrLine,
     SysStreamWrite {
         stderr: bool,
@@ -1869,6 +1871,9 @@ pub(crate) enum Builtin {
     Decode,
     DecodeAscii,
     DecodeLatin1,
+    BytesAffix {
+        suffix: bool,
+    },
     BytesHex,
     BytesInterpolate,
     FloatDivmod,
@@ -1954,6 +1959,7 @@ pub(crate) enum Builtin {
     StringSliceEqual,
     Append,
     Pop,
+    ListInsert,
     ListClear,
     ListReverse,
     IsNone,
@@ -2090,6 +2096,7 @@ pub(crate) enum Builtin {
     JsonAdd,
     /// Compare two parsed values, observing mutations to an original root list.
     JsonEqual,
+    JsonContains,
     /// Both lookups borrow the same local JSON document and use literal integer defaults.
     JsonAddFields(String, String),
     JsonIsInt,
@@ -2905,6 +2912,7 @@ pub(crate) enum FdOperation {
     Read,
     Write,
     Open,
+    Chdir,
     Unlink,
     Remove,
     Seek,
@@ -3070,6 +3078,7 @@ pub(crate) enum ProcessOperation {
         bytes: bool,
     },
     GetPid,
+    System,
     GetCwd {
         bytes: bool,
     },

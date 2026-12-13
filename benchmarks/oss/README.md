@@ -22,7 +22,7 @@ python3.14 benchmarks/oss/run.py --workload odgi --output benchmarks/local/odgi.
 python3.14 benchmarks/oss/run.py --workload verkko --output benchmarks/local/verkko.json
 ```
 
-Use a new output path each time. The first full run needs curl and GitHub access
+The ESP-IDF job requires GNU `as` and `objdump`. Use a new output path each time. The first full run needs curl and GitHub access
 (about 130 MiB). The runner caches and verifies the downloads, including both
 GPU source archives, in `benchmarks/local/oss`. Use `--cache DIR` to share
 the files between revisions. A changed checksum stops the run, even offline.
@@ -48,6 +48,18 @@ revision and toolchain, and check the input pins and CPU.
 | systemd ACPI registry update | Process the two vendor CSV files from the systemd tree. |
 | NCBI SRA Tools quality counter | Read 10,126 alignments from vg's SAM fixture. Repeat the body 32 times with a single header for a second measurement. |
 | Binaryen name stripper | Process the 18,543-line WebAssembly text fixture for the MVP instruction optimizer, including its CHECK comments. |
+| Bazel SHA-256 wrapper | Hash the same pip wheel as the CPython installer job, using 65,536-byte reads. Check the digest file. |
+| Blender tab formatter | Read 2,048 generated functions with indentation, internal tabs and Unicode comments from stdin. |
+| ESP-IDF library placement | Assemble an ELF object with three required symbols and 4,096 helpers. Run GNU objdump to check their sections. The object is never executed. |
+| Godot CI log | Scan a generated build log for leaks. Check the warning for two suppressed reports. |
+| Godot copyright, file and header formatters | Restore two files per script before each run. Check rewritten copyright comments, BOMs, line endings and pragma guards byte for byte. |
+| gRPC reference leak detector | Read 8,192 simulated reference lifetimes on stdin. Each has a reallocation and all but three are released. |
+| Meson file cleanup | Walk a temporary build tree. Require all 16 object files to disappear and all 16 source files to remain unchanged. Restore the inputs for each run. |
+| Meson version tag | Run `printf` with a fixed version string, extract the tag and substitute it in a header. |
+| Meson configuration converter | Read a generated configuration with all 331 function names from the script, two header checks, two size checks and one unknown token. |
+| lwIP SARIF checker (U-Boot) | Scan two runs with 8,192 warnings. Check driver and extension metadata, both forms of rule index, a missing index and a diagnostic for an invalid index. |
+| Zephyr errno validation | Compare two generated headers with the host's errno definitions in opposite orders. |
+| Redis format macros | Generate the C preprocessor helpers for up to 160 arguments and check stdout. |
 | Apache Arrow Parquet table generator | Generate eight gearhash tables of 256 values each. Verify the 44,656-byte header against the [file committed alongside the script](https://github.com/apache/arrow/blob/d74964a344af7891ae101f756633555f161d4b42/cpp/src/parquet/chunker_internal_generated.h). |
 | LLVM symbol exporter | Format the 79 symbols in `lto.exports` for Linux, macOS and Windows. Run one process per format and verify all three files. |
 | CMake Qt Help generator | Rewrite `CMake.qhp` in place. The input is a proxy for the generated Qt Help project, with 893 keyword entries from CMake's command and variable manuals. Restore it before each run and verify the complete rewritten file. |
@@ -171,11 +183,19 @@ It also flags either Verkko job or any larger ODGI job taking over 1.5× the Rus
 ## Independent compilation sample
 
 Milestone 15 froze 100 distinct scripts **before checking any of them with
-Imre**. With Milestone 14 and the MD5 support in #9229, 3/100 passed in
-both modes. The catalog now runs Arrow's Parquet table generator. The
-other two were a SciPy tool that lists submodule paths and a U-Boot stub
-that prints installation instructions. A checker pass alone says nothing
-about execution or speed.
+Imre**. Milestone 16 used the first diagnostics to choose compiler
+work. The sample now measures progress on a known set of programs.
+Its projects, paths, revisions and checksums are unchanged.
+
+| Revision | Default check | Reachable-only check | Verified in CI |
+|---|---:|---:|---:|
+| [Milestone 15](https://github.com/astral-experiments/imre/commit/4b90bc882f4a2983e306d8206725b7a589347723) | 3/100 | 3/100 | 1/100 |
+| Milestone 16 | 19/100 | 19/100 | 14/100 |
+
+Five passes have no runtime checks in CI. They include two gRPC
+repository checks, NumPy's release script, a SciPy tool that lists
+submodule paths and a U-Boot installation stub. Even an output match
+establishes behavior only for the inputs exercised.
 
 We chose 20 projects new to the benchmark, covering build
 tools, databases, embedded systems, graphics, networking and scientific
@@ -230,6 +250,6 @@ set its `workload` name in `survey.toml` and add the corresponding job
 in `workloads.toml` with reviewed inputs and output checks. The runner
 reuses the original source pin for the timed job.
 
-The catalog runs 36 jobs from 25 distinct scripts. Seventeen of those
-scripts come from the survey, including CPython's installer checksum tool.
-One comes from the independent sample. Seven appear only in the catalog.
+Both modes now accept 18/30 survey scripts. The catalog runs 50 jobs
+from 39 distinct scripts. Eighteen come from the survey, fourteen from
+the independent sample and seven appear only in the catalog.

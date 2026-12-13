@@ -98,12 +98,11 @@ def check_status(proc, trace=()):
 
 
 def invoke(job, command, work, *, env=None, trace=()):
-    env = env or environment(work)
+    env = (env or environment(work)) | job.env
     for name in job.outputs:
         (work / name).unlink(missing_ok=True)
-    if job.in_place:
-        path, data = job.in_place
-        path.write_bytes(data)
+    for name, data in job.in_place.items():
+        (work / name).write_bytes(data)
     with (
         (job.stdin or Path(os.devnull)).open("rb") as inp,
         (work / "stdout").open("wb") as out,
@@ -123,6 +122,10 @@ def invoke(job, command, work, *, env=None, trace=()):
             check_status(proc, trace)
         elapsed = time.perf_counter_ns() - start
     for name, expected in job.outputs.items():
+        if expected is None:
+            if os.path.lexists(work / name):
+                raise ValueError(f"{job.name} ({command[0]}) did not remove {name}")
+            continue
         actual = sha256(work / name)
         if actual != expected:
             raise ValueError(
@@ -262,8 +265,8 @@ def link(source, label):
 
 def report(result):
     print("## Upstream Python scripts")
-    if result["jobs"]:
-        scripts = {job["source"] for job in result["jobs"]}
+    scripts = {job["source"] for job in result["jobs"]}
+    if scripts:
         print(
             f"\nVerified outputs for {len(scripts)} unchanged scripts "
             f"across {len(result['jobs'])} timed jobs."
@@ -341,6 +344,7 @@ def report(result):
     if not rows:
         return
     sample = result["sample"]
+    verified = sum(r["source"] in scripts for r in sample)
     passed = sum(r["default"] is None for r in sample)
     reachable = sum(r["reachable"] is None for r in sample)
     projects = {tuple(r["source"].split("/", 2)[:2]) for r in sample}
@@ -349,7 +353,7 @@ def report(result):
         f"{passed}/{len(sample)} scripts pass the default check, "
         f"{reachable}/{len(sample)} with reachable-only checking. "
         f"This sample covers {len(projects)} projects. "
-        "The checks do not execute code. Only catalog entries get output checks."
+        f"This run executed and verified {verified} of the sampled scripts."
     )
     blockers = Counter(
         survey.first_blocker(r["default"]) for r in sample if r["default"]

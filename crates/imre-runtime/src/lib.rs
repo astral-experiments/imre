@@ -2525,6 +2525,39 @@ pub unsafe extern "C" fn imre_list_append(list: *const List, value: usize) -> i3
     }
 }
 
+/// list.insert clamps a machine-sized index, but rejects a larger Python int.
+fn insert_index(index: &Int, len: usize) -> Result<usize> {
+    let at = signed_index(index).ok_or_else(|| {
+        Error::new(
+            Kind::OverflowError,
+            "Python int too large to convert to C ssize_t",
+        )
+    })?;
+    Ok(if at < 0 {
+        len.saturating_add_signed(at)
+    } else {
+        len.min(at as usize)
+    })
+}
+
+/// # Safety
+/// The caller roots an integer list and both integer arguments.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn imre_list_insert(list: *const List, index: usize, value: usize) {
+    // SAFETY: growth and moving the suffix cannot invoke user code.
+    let result = unsafe {
+        let owner = &*list;
+        owner.0.with_mut(|words| {
+            let at = insert_index(&Int::borrow(index), words.len())?;
+            if try_append_int(words, &Int::borrow(value), &owner.0.flags) {
+                words[at..].rotate_right(1);
+            }
+            Ok(())
+        })
+    };
+    finish(result, ());
+}
+
 /// Spare storage borrowed by a checked loop that appends immediate integers.
 #[repr(C)]
 pub struct ListAppendWindow {

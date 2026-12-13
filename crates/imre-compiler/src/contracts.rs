@@ -385,6 +385,7 @@ impl Builtin {
                 | ProcessOperation::PopenDeletePoll
                 | ProcessOperation::PopenStatus { poll: true }
                 | ProcessOperation::PopenSignal
+                | ProcessOperation::System
                 | ProcessOperation::ShellOutput { .. }
                 | ProcessOperation::CheckOutput { .. }
                 | ProcessOperation::Run { .. }
@@ -571,6 +572,7 @@ impl Builtin {
             | Self::JsonGetReceiver
             | Self::JsonAdd
             | Self::JsonEqual
+            | Self::JsonContains
             | Self::JsonAddFields(_, _)
             | Self::JsonDumps(_)
             | Self::JsonDump(_)
@@ -722,11 +724,13 @@ impl Builtin {
             | Self::DequeContains
             | Self::StringContains
             | Self::BytesContains
+            | Self::BytesAffix { .. }
             | Self::UnionInject
             | Self::TargetLittleEndian
             | Self::UnionProject => Contract::new(false, PreservesLists),
             Self::BisectIntSequenceBounds { .. } => Contract::new(true, PreservesLists),
             Self::Append
+            | Self::ListInsert
             | Self::AppendInWindow(_)
             | Self::BeginListAppends(_)
             | Self::FinishListAppends(_)
@@ -811,6 +815,8 @@ impl Builtin {
             | Self::DequeDelete { .. }
             | Self::Pop
             | Self::Print
+            | Self::PrintEnd
+            | Self::StrListRemove
             | Self::SortRestore
             | Self::StderrLine
             | Self::SysStdin
@@ -1458,6 +1464,7 @@ pub(crate) fn runtime_call_may_raise(name: &str) -> bool {
                 | "imre_seq_len_fast"
                 | "imre_seq_len"
                 | "imre_str_list_nonempty"
+                | "imre_str_list_remove"
                 | "imre_union_truthy"
                 | "imre_seq_reverse"
                 | "imre_sort_detach"
@@ -1482,6 +1489,9 @@ pub(crate) fn runtime_call_may_raise(name: &str) -> bool {
                 | "imre_int_negative_pow"
                 | "imre_patch_parse"
                 | "imre_json_index"
+                | "imre_json_key"
+                | "imre_json_subscript"
+                | "imre_json_text"
                 | "imre_json_slice"
                 | "imre_json_decoder_decode"
                 | "imre_exception_args"

@@ -594,6 +594,23 @@ pub unsafe extern "C" fn imre_bytes_compare(left: *const Bytes, right: *const By
     unsafe { (&*left).cmp(&*right) as i32 }
 }
 
+/// # Safety
+/// The caller roots the immutable byte strings throughout this comparison.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn imre_bytes_affix(
+    bytes: *const Bytes,
+    affix: *const Bytes,
+    suffix: bool,
+) -> bool {
+    // SAFETY: the compiler checked both exact bytes operands.
+    let (bytes, affix) = unsafe { (&*bytes, &*affix) };
+    if suffix {
+        bytes.ends_with(affix)
+    } else {
+        bytes.starts_with(affix)
+    }
+}
+
 pub(crate) fn bytes_contains(haystack: &[u8], needle: &[u8]) -> bool {
     memchr::memmem::find(haystack, needle).is_some()
 }

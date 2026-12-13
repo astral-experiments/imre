@@ -378,6 +378,28 @@ pub unsafe extern "C" fn imre_str_list_contains(needle: *const Str, list: *const
 }
 
 /// # Safety
+/// Both inputs are rooted. The list contains only exact native string owners.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn imre_str_list_remove(list: *const Object, needle: *const Str) {
+    // SAFETY: string equality cannot reenter the list. Remove its first match
+    // and publish the new length before dropping the transferred owner.
+    let result = unsafe {
+        object(list).0.with_mut(|storage| {
+            let words = storage.sequence_mut()?;
+            let index = words
+                .values
+                .iter()
+                .position(|&word| *(word as *const Str) == *needle)
+                .ok_or_else(|| Error::new(Kind::ValueError, "list.remove(x): x not in list"))?;
+            let word = words.values.remove(index);
+            words.update_header();
+            Ok(StrOwner::from_raw(word as *const Str))
+        })
+    };
+    finish(result.map(drop), ());
+}
+
+/// # Safety
 /// The list holds nonnullable handles, never packed value structs. Keep both
 /// inputs rooted and the selected element live until the caller finishes the
 /// read. Zero signals an indexing or materialization error.
@@ -640,6 +662,29 @@ pub unsafe extern "C" fn imre_seq_append(value: *const Object, word: usize, kind
         })
     };
     finish(appended.map(|()| 1), 0)
+}
+
+/// # Safety
+/// The caller roots the receiver, integer index and element of the checked kind.
+/// The element preserves acyclicity, as for imre_seq_append.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn imre_seq_insert(
+    value: *const Object,
+    index: usize,
+    word: usize,
+    kind: u32,
+) {
+    // SAFETY: materializing private storage and moving rooted slots cannot invoke user code.
+    let result = unsafe {
+        object(value).0.with_mut(|storage| {
+            let words = storage.sequence_mut()?;
+            let at = crate::insert_index(&Int::borrow(index), words.values.len())?;
+            append_sequence_word::<false>(words, word, kind).map_err(|_| Error::allocation())?;
+            words.values[at..].rotate_right(1);
+            Ok(())
+        })
+    };
+    finish(result, ());
 }
 
 /// Publish an empty typed list before releasing the elements of the old buffer.

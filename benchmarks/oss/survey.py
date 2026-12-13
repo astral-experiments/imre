@@ -87,7 +87,7 @@ def first_blocker(error):
     """Group repeated reasons, keeping the original diagnostics in the artifact."""
     message = error.split(" ", 1)[1]
     for prefix in (
-        "standard-library imports and shadowing are unsupported",
+        "unsupported standard-library import",
         "unsupported sealed standard-library export",
     ):
         if message.startswith(prefix):
