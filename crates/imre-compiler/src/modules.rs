@@ -4372,6 +4372,9 @@ impl<'a> Loader<'a> {
                     )?;
                 }
                 ast::Stmt::Import(_) | ast::Stmt::ImportFrom(_) => {
+                    // A class initializer can call a function that reads an
+                    // import. Static resolution alone cannot prove it ran.
+                    self.ordered_imports |= is_entry && definition_prefix;
                     if executable
                         || self.modules[id]
                             .entry_globals
@@ -4433,7 +4436,7 @@ impl<'a> Loader<'a> {
                         if module.is_package && !simple {
                             return Err(module.error(statement, "reading a partially initialized package requires runtime import ordering. Move this import before executable statements"));
                         }
-                        self.ordered_imports |= !simple || is_entry && definition_prefix;
+                        self.ordered_imports |= !simple;
                         self.initialization.push((id, segment..index));
                         segment = index;
                         executable = false;

@@ -592,7 +592,7 @@ REJECTED = {
     }, "import before its binding is available"),
     "entry_reads_late_intrinsic": ({
         "main.py": (
-            '__all__ = ("A",)\ndef read(): return math.pi\n'
+            '__all__ = ("A",)\nimport sys\ndef read(): return math.pi\n'
             'class A:\n    value = read()\nimport math\nprint(A.value)\n'
         ),
     }, "import before its binding is available"),
