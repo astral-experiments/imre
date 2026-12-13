@@ -473,6 +473,17 @@ impl Session {
         self.inferred_definitions(module, target, false)
     }
 
+    pub(crate) fn assigned_none(&self, module: usize, target: &Expr) -> bool {
+        let Some(mut definitions) = self.inferred_local_definitions(module, target) else {
+            return false;
+        };
+        let parsed = self.parsed(self.files[module]);
+        definitions.any(|definition| {
+            matches!(definition.kind(&self.db), ty_python_core::definition::DefinitionKind::Assignment(store)
+                if store.unpack().is_none() && store.value(&parsed).is_none_literal_expr())
+        })
+    }
+
     pub(crate) fn assigned_text_list(&self, module: usize, target: &Expr) -> bool {
         let Some(mut definitions) = self.inferred_definitions(module, target, true) else {
             return false;

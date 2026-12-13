@@ -3633,6 +3633,7 @@ fn function_imports(
                 match alias.name.as_str() {
                     "importlib.metadata" => (alias, "importlib.metadata", None, "importlib"),
                     "fnmatch" => (alias, "fnmatch", None, "fnmatch"),
+                    "argparse" => (alias, "argparse", None, "argparse"),
                     "re" => (alias, "re", None, "re"),
                     _ => continue,
                 }

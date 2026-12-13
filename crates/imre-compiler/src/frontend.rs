@@ -5791,6 +5791,9 @@ impl<'a> Checker<'a> {
         let mut fallthrough_field = None;
         // Checking an unplaced body still needs the current statement for narrowing.
         let mut discarded = Vec::new();
+        // Slots allocated by the current run of plain stores cannot be
+        // incoming loop values or bindings from a different branch.
+        let mut first_store = self.locals.len();
         for (index, statement) in statements.iter().enumerate() {
             let mut fresh = None;
             if let ast::Stmt::Assign(assignment) = statement
@@ -5882,6 +5885,9 @@ impl<'a> Checker<'a> {
                 && self.name_generator(name, generator, body)?
             {
                 true
+            } else if let Some(stores) = self.convert_fresh_text(statement, first_store)? {
+                statements::append_block(body, stores);
+                true
             } else if !self.module_scope
                 && self.block_depth == 1
                 && fresh.is_some()
@@ -5906,6 +5912,9 @@ impl<'a> Checker<'a> {
                 self.present_fields.truncate(depth);
                 result?
             };
+            if !statement.is_assign_stmt() {
+                first_store = self.locals.len();
+            }
             let lowered = &mut body[ops..];
             fallthrough_field = records::fallthrough_field(lowered);
             self.fixed_tuple = enclosing_tuple;
@@ -6431,10 +6440,18 @@ impl<'a> Checker<'a> {
                     }
                     if let ast::Expr::Name(name) = target
                         && let Some(&slot) = self.names.get(name.id.as_str())
-                        && matches!(
+                        && (matches!(
                             self.locals[slot],
                             Type::Cursor(_) | Type::SimpleNamespace(_)
-                        )
+                        ) || !self.module_scope
+                            && self.block_depth == 1
+                            && self.local_functions.is_empty()
+                            && self.named_generators.is_empty()
+                            && !self.fixed_formals.contains(&slot)
+                            && matches!(
+                                self.locals[slot],
+                                Type::Str | Type::Bytes | Type::ListInt | Type::List(_)
+                            ))
                     {
                         if !self.assigned.contains(&slot) {
                             return Err(error(
