@@ -2397,10 +2397,10 @@ impl Emitter<'_, '_> {
             ir::Node::Statement(Statement::Assign(slot, value)) => match value.kind {
                 ExprKind::Builtin(Builtin::SplitIntSource(mask), _) => field_masks[*slot] |= mask,
                 ExprKind::Builtin(Builtin::SplitRowSource { .. }, _) => {
-                    self.line(format!("%text_fields{slot} = alloca [12 x i64]"));
+                    text_fields[*slot] = text_fields[*slot].max(12);
                 }
                 ExprKind::Builtin(Builtin::SplitTextSource { fields: count, .. }, _) => {
-                    text_fields[*slot] = text_fields[*slot].max(count)
+                    text_fields[*slot] = text_fields[*slot].max(1 + count * 2)
                 }
                 _ => {}
             },
@@ -2473,12 +2473,9 @@ impl Emitter<'_, '_> {
                 ));
             }
         }
-        for (slot, fields) in text_fields.into_iter().enumerate() {
-            if fields != 0 {
-                self.line(format!(
-                    "%text_fields{slot} = alloca [{} x i64]",
-                    1 + fields * 2
-                ));
+        for (slot, words) in text_fields.into_iter().enumerate() {
+            if words != 0 {
+                self.line(format!("%text_fields{slot} = alloca [{words} x i64]"));
             }
         }
         if function.returns != Type::None {
