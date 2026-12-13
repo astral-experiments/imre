@@ -1570,6 +1570,8 @@ pub(crate) enum Builtin {
     /// Publishes one fixed module binding after its initializer succeeds.
     GlobalSet(usize),
     Print,
+    PrintEnd,
+    StrListRemove,
     StderrLine,
     SysStreamWrite {
         stderr: bool,

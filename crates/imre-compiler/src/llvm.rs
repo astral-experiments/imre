@@ -9322,6 +9322,10 @@ impl Emitter<'_, '_> {
                 }
                 none()
             }
+            Builtin::StrListRemove => {
+                self.void_call("imre_str_list_remove", &[&args[0].value, &args[1].value]);
+                none()
+            }
             Builtin::ListClear | Builtin::ListReverse => {
                 let symbol = match (builtin, args[0].value.ty) {
                     (Builtin::ListClear, Type::ListInt) => "imre_list_clear",
@@ -9583,19 +9587,12 @@ impl Emitter<'_, '_> {
                         WordKind::Object | WordKind::Union
                     ) =>
             {
-                let kinds = self.byte_array(
-                    args.iter()
-                        .map(|arg| {
-                            u8::try_from(representation_kind(arg.value.ty, &self.module.types))
-                                .expect("checked print operands have non-nullable word kinds")
-                        })
-                        .collect(),
-                );
-                let words = self.argument_words(&args);
-                self.checked_line(format!(
-                    "call void @imre_print_scalars(ptr @{kinds}, ptr {words}, i64 {})",
-                    args.len()
-                ));
+                self.print_scalars(&args, None);
+                none()
+            }
+            Builtin::PrintEnd => {
+                let (end, values) = args.split_last().unwrap();
+                self.print_scalars(values, Some(&end.value.operand));
                 none()
             }
             Builtin::Print => {
@@ -9624,6 +9621,25 @@ impl Emitter<'_, '_> {
             self.release(field);
         }
         result
+    }
+
+    fn print_scalars(&mut self, args: &[Operand], end: Option<&str>) {
+        let kinds = self.byte_array(
+            args.iter()
+                .map(|arg| {
+                    u8::try_from(representation_kind(arg.value.ty, &self.module.types))
+                        .expect("checked print operands have non-nullable word kinds")
+                })
+                .collect(),
+        );
+        let words = self.argument_words(args);
+        let size = args.len();
+        self.checked_line(match end {
+            Some(end) => format!(
+                "call void @imre_print_with_end(ptr @{kinds}, ptr {words}, i64 {size}, ptr {end})"
+            ),
+            None => format!("call void @imre_print_scalars(ptr @{kinds}, ptr {words}, i64 {size})"),
+        });
     }
 
     /// Store evaluated operands in their native word representations for a borrowed ABI call.
@@ -12029,6 +12045,7 @@ declare i64 @imre_int_binary(i64, i64, i32)
 declare i32 @imre_int_compare(i64, i64)
 declare void @imre_print_int(i64)
 declare void @imre_print_scalars(ptr, ptr, i64)
+declare void @imre_print_with_end(ptr, ptr, i64, ptr)
 declare void @imre_print_bool(i32)
 declare void @imre_print_none()
 declare ptr @imre_str_static_literal(ptr, i64)
@@ -12244,6 +12261,7 @@ declare i32 @imre_str_truthy(ptr)
 declare i32 @imre_bytes_truthy(ptr)
 declare i32 @imre_str_contains(ptr, ptr)
 declare i32 @imre_str_list_contains(ptr, ptr)
+declare void @imre_str_list_remove(ptr, ptr)
 declare i32 @imre_int_list_contains(i64, ptr)
 declare void @imre_enum_display_table(ptr, i64, ptr)
 declare i64 @imre_enum_lookup(ptr, i64, i64)

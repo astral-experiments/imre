@@ -261,15 +261,7 @@ impl FileState {
             return self.text_memory()?.read(None, false);
         }
         if matches!(self.stream, Some(Stream::ProcessInput)) {
-            let mut text = String::new();
-            loop {
-                let line = crate::sys::read_input_line()?;
-                if line.is_empty() {
-                    break;
-                }
-                text.push_str(&line);
-            }
-            return Ok(Str::from(text));
+            return crate::sys::read_input();
         }
         self.input()?.read_text()
     }

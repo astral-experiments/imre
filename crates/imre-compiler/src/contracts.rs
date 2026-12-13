@@ -815,6 +815,8 @@ impl Builtin {
             | Self::DequeDelete { .. }
             | Self::Pop
             | Self::Print
+            | Self::PrintEnd
+            | Self::StrListRemove
             | Self::SortRestore
             | Self::StderrLine
             | Self::SysStdin
@@ -1462,6 +1464,7 @@ pub(crate) fn runtime_call_may_raise(name: &str) -> bool {
                 | "imre_seq_len_fast"
                 | "imre_seq_len"
                 | "imre_str_list_nonempty"
+                | "imre_str_list_remove"
                 | "imre_union_truthy"
                 | "imre_seq_reverse"
                 | "imre_sort_detach"

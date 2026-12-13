@@ -378,6 +378,28 @@ pub unsafe extern "C" fn imre_str_list_contains(needle: *const Str, list: *const
 }
 
 /// # Safety
+/// Both inputs are rooted. The list contains only exact native string owners.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn imre_str_list_remove(list: *const Object, needle: *const Str) {
+    // SAFETY: string equality cannot reenter the list. Remove its first match
+    // and publish the new length before dropping the transferred owner.
+    let result = unsafe {
+        object(list).0.with_mut(|storage| {
+            let words = storage.sequence_mut()?;
+            let index = words
+                .values
+                .iter()
+                .position(|&word| *(word as *const Str) == *needle)
+                .ok_or_else(|| Error::new(Kind::ValueError, "list.remove(x): x not in list"))?;
+            let word = words.values.remove(index);
+            words.update_header();
+            Ok(StrOwner::from_raw(word as *const Str))
+        })
+    };
+    finish(result.map(drop), ());
+}
+
+/// # Safety
 /// The list holds nonnullable handles, never packed value structs. Keep both
 /// inputs rooted and the selected element live until the caller finishes the
 /// read. Zero signals an indexing or materialization error.

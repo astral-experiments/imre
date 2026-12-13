@@ -7780,6 +7780,15 @@ impl<'a> Checker<'a> {
                 .inferred_optional_payload(self.module, target)
         {
             self.coerce(value, self.types.optional(payload), target)?
+        } else if value.ty == Type::Str
+            && self.graph.modules[self.module].is_program_source()
+            && self.graph.session.assigned_text_list(self.module, target)
+        {
+            let union = self
+                .types
+                .union(&[Type::Str, self.types.list(Type::Str)])
+                .unwrap();
+            self.coerce(value, union, target)?
         } else if let Some(signature) = self.types.method_signature(value.ty) {
             self.coerce(value, signature, target)?
         } else {
@@ -8728,7 +8737,12 @@ impl<'a> Checker<'a> {
                 Intrinsic::Environ | Intrinsic::EnvironBytes => {
                     return Err(self.unsupported_builtin("environment mapping", expression));
                 }
-                Intrinsic::Stdin => return Err(self.unsupported_builtin("sys.stdin", expression)),
+                Intrinsic::Stdin => {
+                    return Ok(Expr {
+                        ty: Type::TextIO,
+                        kind: ExprKind::Builtin(Builtin::SysStdin, vec![]),
+                    });
+                }
                 Intrinsic::Stdout => return Ok(self.stdout_value()),
                 Intrinsic::OriginalStdout | Intrinsic::Stderr => {
                     return Ok(Expr {
@@ -13946,6 +13960,10 @@ impl<'a> Checker<'a> {
                 "pop" if call.arguments.args.is_empty() => (Builtin::Pop, element),
                 "clear" if call.arguments.args.is_empty() => (Builtin::ListClear, Type::None),
                 "index" => return self.list_index(receiver, element, call),
+                "remove" if element == Type::Str && call.arguments.args.len() == 1 => {
+                    args.push(self.expr_expected(&call.arguments.args[0], Type::Str)?);
+                    (Builtin::StrListRemove, Type::None)
+                }
                 _ => {
                     return Err(error(
                         self.source,
@@ -13979,6 +13997,37 @@ impl<'a> Checker<'a> {
     }
 
     fn named_builtin_call(&mut self, call: &ast::ExprCall, name: &str) -> Result<Expr, String> {
+        if name == "print"
+            && let [end] = call.arguments.keywords.as_slice()
+            && end.arg.as_deref() == Some("end")
+        {
+            let mut values = Vec::new();
+            for arg in &call.arguments.args {
+                let value = self.evaluated_argument(arg)?;
+                if !matches!(
+                    value.ty,
+                    Type::Str
+                        | Type::StrLiteral(_)
+                        | Type::Bytes
+                        | Type::Int
+                        | Type::Bool
+                        | Type::Float
+                        | Type::None
+                ) {
+                    return Err(error(
+                        self.source,
+                        arg,
+                        "print with end= requires concrete scalar arguments",
+                    ));
+                }
+                values.push(value);
+            }
+            values.push(self.expr_expected(&end.value, Type::Str)?);
+            return Ok(Expr {
+                ty: Type::None,
+                kind: ExprKind::Builtin(Builtin::PrintEnd, values),
+            });
+        }
         // Passing stderr as a positional value displays the open text stream.
         if matches!(name, "print" | "repr" | "str")
             && call.arguments.keywords.is_empty()

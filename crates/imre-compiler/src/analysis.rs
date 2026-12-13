@@ -470,6 +470,26 @@ impl Session {
         module: usize,
         target: &Expr,
     ) -> Option<impl Iterator<Item = ty_python_core::definition::Definition<'_>>> {
+        self.inferred_definitions(module, target, false)
+    }
+
+    pub(crate) fn assigned_text_list(&self, module: usize, target: &Expr) -> bool {
+        let Some(mut definitions) = self.inferred_definitions(module, target, true) else {
+            return false;
+        };
+        let parsed = self.parsed(self.files[module]);
+        definitions.any(|definition| {
+            matches!(definition.kind(&self.db), ty_python_core::definition::DefinitionKind::Assignment(store)
+                if store.unpack().is_none() && self.is_string_list(module, store.value(&parsed)))
+        })
+    }
+
+    fn inferred_definitions(
+        &self,
+        module: usize,
+        target: &Expr,
+        include_module: bool,
+    ) -> Option<impl Iterator<Item = ty_python_core::definition::Definition<'_>>> {
         let name = target.as_name_expr()?;
         let file = self.files[module];
         let index = ty_python_core::semantic_index(&self.db, self.db.program_file(file));
@@ -477,11 +497,13 @@ impl Session {
         let table = index.place_table(scope);
         let id = table.symbol_id(name.id.as_str())?;
         let symbol = table.symbol(id);
-        if index.scope(scope).kind() != ty_python_core::scope::ScopeKind::Function
-            || !symbol.is_local()
-            || !symbol.is_reassigned()
-            || symbol.is_declared()
-        {
+        let eligible = if scope.is_global() {
+            include_module
+        } else {
+            index.scope(scope).kind() == ty_python_core::scope::ScopeKind::Function
+                && symbol.is_local()
+        };
+        if !eligible || !symbol.is_reassigned() || symbol.is_declared() {
             return None;
         }
         Some(

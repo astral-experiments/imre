@@ -265,11 +265,6 @@ impl Checker<'_> {
         value: &ast::Expr,
         (expected, declaration): (Type, Option<TypeDeclaration>),
     ) -> Result<Expr, String> {
-        if expected == Type::TextIO
-            && let Some(stream) = self.stream_rhs(value)?
-        {
-            return Ok(stream);
-        }
         if self.inference.is_some() && expected == Type::JsonObject && target.is_attribute_expr() {
             // Keep a mutable owner until the resolved target decides its storage.
             self.document_annotation_value(value, expected, documents::MAP)
@@ -507,11 +502,7 @@ impl Checker<'_> {
             }
             let scalar_item = context
                 .filter(|(ty, _)| target.is_subscript_expr() && ty.builtin_scalar_name().is_some());
-            let value = if context.is_none()
-                && let Some(stream) = self.stream_rhs(rhs)?
-            {
-                stream
-            } else if inferred_parameter {
+            let value = if inferred_parameter {
                 // Both recognized conversions have a concrete RHS; the previous
                 // list element type must not constrain the new local's result.
                 self.typed_expr(rhs)?
