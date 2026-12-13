@@ -211,6 +211,7 @@ def measure(args, spec, work, cache):
             "sra-tools-32x",
             "kaldi-filt",
             "kaldi-scores",
+            "glib-gunibreak",
         ):
             metadata["speedup_goal"] = 3
         wall = {key: [] for key in commands}

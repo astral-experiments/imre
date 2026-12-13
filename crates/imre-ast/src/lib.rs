@@ -56,6 +56,7 @@ pub mod comprehension;
 pub mod epoll;
 pub mod exceptions;
 pub mod executable;
+pub mod format_grammar;
 pub mod indentation;
 pub mod layout;
 pub mod lzma;

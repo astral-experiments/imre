@@ -194,23 +194,44 @@ pub(crate) fn extension_start(spelling: &[u8]) -> usize {
 }
 
 /// # Safety
+/// Root a live str or bytes path of the indicated tag.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn imre_posix_isfile(path: *const (), bytes: u32) -> u32 {
+    // SAFETY: the caller roots the spelling throughout the metadata query.
+    let path = unsafe { Spelling::borrow(path, bytes) };
+    // Follow symlinks and return false on any stat failure, including embedded NUL.
+    u32::from(std::path::Path::new(std::ffi::OsStr::from_bytes(path.bytes())).is_file())
+}
+
+/// # Safety
 /// Root a str or bytes handle and a fresh zeroed two-field tuple of the corresponding type.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn imre_posix_splitext(path: *const (), bytes: u32, out: *mut *const ()) {
+pub unsafe extern "C" fn imre_posix_split(
+    path: *const (),
+    bytes: u32,
+    extension: u32,
+    out: *mut *const (),
+) {
     // SAFETY: the caller roots the argument with its exact string or bytes tag.
     let path = unsafe { Spelling::borrow(path, bytes) };
     let spelling = path.bytes();
-    let cut = extension_start(spelling);
+    let (end, start) = if extension != 0 {
+        let cut = extension_start(spelling);
+        (cut, cut)
+    } else {
+        let (head, tail) = split(spelling);
+        (head.len(), spelling.len() - tail.len())
+    };
     // Keep both slices owned here until the complete tuple can be published.
-    let parts = path.slice(0..cut).and_then(|root| {
-        let ext = path.slice(cut..spelling.len())?;
-        Some((root, ext))
+    let parts = path.slice(0..end).and_then(|head| {
+        let tail = path.slice(start..spelling.len())?;
+        Some((head, tail))
     });
-    if let Some((root, ext)) = parts {
+    if let Some((head, tail)) = parts {
         // SAFETY: the fresh tuple has two pointer-width slots and takes both owners.
         unsafe {
-            out.write(root.into_raw());
-            out.add(1).write(ext.into_raw());
+            out.write(head.into_raw());
+            out.add(1).write(tail.into_raw());
         }
     } else {
         sequence_allocation_failed();

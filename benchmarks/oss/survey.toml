@@ -116,6 +116,7 @@ task = "Convert an adjacency list into an ordered genome graph in GFA format."
 blocker = "type inference"
 
 [[script]]
+workload = "cpython-md5"
 source = "python/cpython/5607950ef232dad16d75c0cf53101d9649d89115/Tools/msi/generate_md5.py"
 sha256 = "657066af2bfea6102f52289218c493f09f04734e09bf3a06aab3469ba9b46d1c"
 task = "Print a table of installer filenames, sizes and MD5 digests."

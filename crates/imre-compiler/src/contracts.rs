@@ -613,6 +613,7 @@ impl Builtin {
             | Self::EnumLookup(_)
             | Self::TomlDecode(_)
             | Self::FloatFmod
+            | Self::HexFormat { .. }
             | Self::FloatFormat { .. } => Contract::new(true, PreservesLists),
             Self::Abs
             | Self::DefaultFactoryEnabled
@@ -638,7 +639,6 @@ impl Builtin {
             | Self::ExceptionCause
             | Self::ExceptionOrigin(_)
             | Self::ExceptionSuppressContext
-            | Self::HexFormat { .. }
             | Self::GlobalGet(_)
             | Self::BoundedCursorValue { .. }
             | Self::IntBounded { .. }

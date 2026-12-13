@@ -2,6 +2,7 @@
 
 use crate::StrOwner;
 mod expandtabs;
+mod hex;
 mod labels;
 pub(crate) mod legacy;
 mod lowercase;
@@ -317,26 +318,6 @@ pub unsafe extern "C" fn imre_ord(mut word: usize, mut kind: u32) -> usize {
         Ok(Int::from_usize(code as usize).into_raw())
     })();
     finish(result, 0)
-}
-
-/// # Safety
-/// The caller roots the integer and supplies a bounded literal width. BigInt's
-/// formatter pads signed magnitudes, including zeroes after a negative sign.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn imre_int_hex_format(value: usize, width: u32, flags: u32) -> *const Str {
-    // SAFETY: the native integer owner stays live until formatting completes.
-    let value = unsafe { Int::borrow(value) };
-    let big = value.big();
-    let n = big.as_ref();
-    let width = width as usize;
-    let output = match flags {
-        0 => format!("{n:width$x}"),
-        1 => format!("{n:0width$x}"),
-        2 => format!("{n:width$X}"),
-        3 => format!("{n:0width$X}"),
-        _ => unreachable!("invalid hexadecimal format flags"),
-    };
-    StrOwner::into_raw(StrOwner::new(Str::from(output)))
 }
 
 /// Returns Python's substring membership for two exact strings.

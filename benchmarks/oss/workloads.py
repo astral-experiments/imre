@@ -206,6 +206,8 @@ def prepare(spec, work, cache):
     job = Job(name, [[]], outputs)
     if name == "binaryen":
         job.calls = [["optimize-instructions-mvp.wast"]]
+    elif name == "cpython-md5":
+        job.calls = [[Path(spec["input"][0]["source"]).name]]
     elif name == "llvm":
         job.calls = [
             [f"--format={fmt}", "lto.exports", fmt] for fmt in ("linux", "mac", "win")
@@ -225,6 +227,16 @@ def prepare(spec, work, cache):
     elif name == "systemd-gperf":
         (work / "names").write_text("".join(f"CODE_{i}\n" for i in range(1000)))
         job.calls = [["error", "ERR_", "names", "<stddef.h>", '"errors.h"']]
+        yield job
+        # Reproduce generate-arphrd-list.sh with Clang's sorted macro order.
+        header = (work / "if_arp.h").read_text(encoding="ascii")
+        names = sorted(re.findall(r"^#define[ \t]+ARPHRD_(\w+)", header, re.M))
+        (work / "arphrd-list.txt").write_text("\n".join(names) + "\n", encoding="ascii")
+        job = Job(
+            "systemd-arphrd",
+            [["arphrd", "ARPHRD_", "arphrd-list.txt", "<linux/if_arp.h>"]],
+            {"stdout": spec["arphrd_stdout"]},
+        )
     elif name == "llvm-microtasks":
         job.calls = [["--max_args", "16", "--output", "cases.h"]]
     elif name == "micropython":
@@ -238,6 +250,16 @@ def prepare(spec, work, cache):
         source = cache.raw(spec["source"], spec["sha256"]).read_bytes()
         (work / "data").write_bytes(source * 2048 + b"\xff\r\n\xc3\xa9\xe2\x82")
         job.calls = [["data", "source", "out.c"]]
+        yield job
+        for item in spec["input"]:
+            header = Path(item["source"])
+            dest = f"{header.stem}_as_data.h"
+            yield Job(
+                f"glib-{header.stem}",
+                [[header.name, f"{header.stem}_code", dest]],
+                {"stdout": outputs["stdout"], dest: item["output_sha256"]},
+            )
+        return
     elif name == "v8-asm":
         job.calls = [["x86-64.s", "inline.cc"]]
     elif name == "lldb-enum":

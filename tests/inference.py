@@ -11,6 +11,10 @@ FIXTURES = Path(__file__).resolve().parent / "fixtures" / "inference"
 REJECTED = {
     "conflicting_returns": 'def choose(flag: bool):\n    if flag:\n        return 1\n    return "one"\nchoose(True)\n',
     "mixed_appends": 'items = []\nitems.append("one")\nitems.append(2)\n',
+    "live_loop_rebind": 'def f(xs: list[str]) -> None:\n    x = 1\n    for x in xs:\n        print(x)\n    print(x)\nf([])\n',
+    "annotated_loop_rebind": 'def f(xs: list[str]) -> None:\n    x: int = 1\n    for x in xs:\n        print(x)\nf([])\n',
+    "finally_loop_rebind": 'def f(xs: list[str]) -> None:\n    x = 1\n    try:\n        for x in xs:\n            print(x)\n    finally:\n        print(x)\nf([])\n',
+    "captured_loop_rebind": 'def f() -> None:\n    x = 1\n    it = (str(x) + "!" for i in range(3))\n    for x in it:\n        print(x)\nf()\n',
     "dead_mixed_append": 'items = []\nitems.append(1)\nif False:\n    items.append("one")\n',
     "aliased_append": 'items = []\nalias = items\nitems.append("one")\nalias.append(2)\n',
     "inferred_dict_alias": 'd = {}\nalias = d\nd["x"] = 1\nalias["y"] = "two"\n',

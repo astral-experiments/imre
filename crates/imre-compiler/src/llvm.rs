@@ -3236,19 +3236,18 @@ impl Emitter<'_, '_> {
                 self.release_operand(&at);
                 continue;
             }
-            if let Some((integer, radix)) = integer_string_argument(expression) {
+            if let Some((format, integer)) = integer_string_argument(expression) {
                 let integer = self.operand(integer);
                 let buffer = self.entry_alloca("[40 x i8]");
-                let value = &integer.value.operand;
-                let owner = self.instruction(match radix {
-                    IntegerField::Decimal => format!(
-                        "call ptr @imre_int_str_part_into(i64 {value}, ptr {buffer}, ptr {part})"
-                    ),
-                    IntegerField::Hex { width, upper } => format!(
-                        "call ptr @imre_int_hex_part_into(i64 {value}, i32 {width}, i32 {}, ptr {buffer}, ptr {part})",
-                        u32::from(upper)
-                    ),
-                });
+                let (style, flags) = if let Builtin::HexFormat { width, .. } = format {
+                    ("hex", format!("i32 {width}, i32 {}, ", format.hex_flags()))
+                } else {
+                    ("str", String::new())
+                };
+                let owner = self.instruction(format!(
+                    "call ptr @imre_int_{style}_part_into(i64 {}, {flags}ptr {buffer}, ptr {part})",
+                    integer.value.operand
+                ));
                 self.release_operand(&integer);
                 if !integer.value.small_integer {
                     // Borrowed digits use null. The boxed conversion reports an error
@@ -10602,44 +10601,16 @@ fn concat_leaves<'e>(emitter: &Emitter<'_, '_>, expression: &'e Expr) -> Vec<&'e
     result
 }
 
-enum IntegerField {
-    Decimal,
-    Hex { width: u8, upper: bool },
-}
-
-/// Small values must fit the builder's 40-byte scratch span. Other
-/// specifications stay on the general scalar formatting path.
-fn integer_string_argument(expression: &Expr) -> Option<(&Expr, IntegerField)> {
-    let ExprKind::Builtin(op, args) = &expression.kind else {
-        return None;
-    };
-    let value = args.first()?;
-    if value.ty != Type::Int {
-        return None;
-    }
-    match (op, args.as_slice()) {
-        (Builtin::Str, [_]) => Some((value, IntegerField::Decimal)),
-        (Builtin::FormatField(_), [_, spec]) => {
-            let ExprKind::Str(spec) = &spec.kind else {
-                return None;
-            };
-            let padding = spec.strip_suffix(['x', 'X'])?;
-            let width = if padding.is_empty() {
-                0
-            } else if padding.starts_with('0') && padding.len() <= 3 {
-                padding.parse::<u8>().ok()?
-            } else {
-                return None;
-            };
-            (width <= 40).then_some((
-                value,
-                IntegerField::Hex {
-                    width,
-                    upper: spec.ends_with('X'),
-                },
-            ))
-        }
-        _ => None,
+/// Small integers with these formats always fit the 40-byte conversion scratch.
+fn integer_string_argument(expression: &Expr) -> Option<(&Builtin, &Expr)> {
+    if let ExprKind::Builtin(op, args) = &expression.kind
+        && matches!(op, Builtin::Str | Builtin::HexFormat { width: 0..=40, .. })
+        && let [value] = args.as_slice()
+        && value.ty == Type::Int
+    {
+        Some((op, value))
+    } else {
+        None
     }
 }
 
@@ -11061,7 +11032,8 @@ declare ptr @imre_path_parent(ptr)
 declare ptr @imre_posix_join(ptr, i64, i32)
 declare ptr @imre_posix_join_error(i32)
 declare ptr @imre_posix_component(ptr, i32, i32)
-declare void @imre_posix_splitext(ptr, i32, ptr)
+declare void @imre_posix_split(ptr, i32, i32, ptr)
+declare i32 @imre_posix_isfile(ptr, i32)
 declare ptr @imre_posix_relpath(ptr, i32, ptr, i32)
 declare ptr @imre_posix_normalize(ptr, i32, i32)
 declare i64 @imre_posix_commonpath(ptr, i32)

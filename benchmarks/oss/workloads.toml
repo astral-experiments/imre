@@ -94,6 +94,13 @@ sha256 = "d8cf68d94b266edff307cd0fe7924525d187ca7fbc7ff9104c157fb61245b28a"
 name = "kaldi-scores"
 stdout = "4973524ac893c1470fa67edd71b5eb15be2a456dd0609285a9e87dc31b7116b2"
 
+[[script]]
+name = "cpython-md5"
+stdout = "d450292fdbd98a5f40142f47fcc9ae36d5805005dcaabd19cd76bd95df4cda72"
+[[script.input]]
+source = "python/cpython/5607950ef232dad16d75c0cf53101d9649d89115/Lib/ensurepip/_bundled/pip-26.1.1-py3-none-any.whl"
+sha256 = "99cb1c2899893b075ff56e4ed0af55669a955b49ad7fb8d8603ecdaf4ed653fb"
+
 # Both graph tools process LPA, 64 disjoint copies of LPA, Poales and MHC.
 [[script]]
 name = "graphaligner"
@@ -125,6 +132,14 @@ stdout = "6e02f12fada1096e3b1984b20104215043d32f759fb0e1323a9121e878707eda"
 name = "glib-data"
 [script.files]
 "out.c" = "50cc2620f550ab69ab08536513cfb512762e86802d2e7694101861e627c98f2d"
+[[script.input]]
+source = "GNOME/glib/e33be08bda99f453e497064e9e021d6306bbeb7d/glib/gconstructor.h"
+sha256 = "e5e54aaa6b9815fff4e16bc2826bbd3816a6ed81072014816dfc36f51d9dc8ba"
+output_sha256 = "3632a96f9f6cd312ef679668a192660aa27c8b9dc7e3c970290a928997bc4938"
+[[script.input]]
+source = "GNOME/glib/e33be08bda99f453e497064e9e021d6306bbeb7d/glib/gunibreak.h"
+sha256 = "dccdaba111c7093e1952a41f9b1246d67816e4277122b58eb1cf058a18d8ba66"
+output_sha256 = "26741fe9738c3e14af00d3cdfaccbb9910078a73cea80bf0c01d227fd4fae891"
 
 [[script]]
 name = "espnet-split"
@@ -162,6 +177,10 @@ stdout = "cbdf7ee4006b73c06bde6e2d7e953feb6b6e526e4fb06484a50cff7e31b31a66"
 [[script]]
 name = "systemd-gperf"
 stdout = "d3b4b54b4dcfd4fc99b0eabd0c2d1ca8fdd665b59d1fb455408d9dd1e3b215c1"
+arphrd_stdout = "34761bd643b4b0fde8970dd4e2e92ef5f0c3839ced8ae6bb222adc5d8d75fd9f"
+[[script.input]]
+source = "torvalds/linux/adc218676eef25575469234709c2d87185ca223a/include/uapi/linux/if_arp.h"
+sha256 = "be4336c5d79350d74609a48266d106e0c003f6ae8047e5878ba5b274f58912be"
 
 [[script]]
 name = "v8-asm"

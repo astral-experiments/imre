@@ -1,6 +1,8 @@
 //! Lower f-strings and literal format templates in Python evaluation order.
 use super::*;
 
+mod template;
+
 #[derive(Default)]
 struct Parts {
     literals: String,
@@ -150,103 +152,6 @@ impl Checker<'_> {
             }
         }
         Ok(parts.finish())
-    }
-
-    /// Bind all arguments once, then render literal fields in template order.
-    /// Even unused arguments are evaluated before a failing conversion.
-    pub(super) fn positional_format(
-        &mut self,
-        call: &ast::ExprCall,
-        template: &str,
-    ) -> Result<Expr, String> {
-        let mut scope = calls::ArgumentScope::default();
-        let mut args = Vec::new();
-        let positional = call.arguments.args.len();
-        let keywords = &call.arguments.keywords;
-        for arg in call
-            .arguments
-            .args
-            .iter()
-            .chain(keywords.iter().map(|kw| &kw.value))
-        {
-            let value = self.expr(arg)?;
-            if !value.ty.is_format_scalar() && !matches!(value.ty, Type::StrLiteral(_)) {
-                return Err(error(
-                    self.source,
-                    arg,
-                    &format!(
-                        "positional str.format requires scalar arguments, got {}",
-                        value.ty
-                    ),
-                ));
-            }
-            args.push(scope.hold(self, Self::string_value(value)));
-        }
-        let invalid = |message: &str| error(self.source, call, &format!("str.format: {message}"));
-        let mut parts = Parts::default();
-        let mut next = Some(0);
-        let mut pos = 0;
-        while let Some(row) = imre_ast::markup::markup(template, &mut pos).map_err(invalid)? {
-            parts.literals.push_str(&template[row.literal]);
-            let Some(name) = row.field else { continue };
-            parts.flush();
-            let name = &template[name];
-            let value = if name.is_empty() {
-                let index =
-                    next.ok_or_else(|| invalid("cannot mix automatic and numbered fields"))?;
-                next = Some(index + 1);
-                args[..positional].get(index)
-            } else if name.bytes().all(|c| c.is_ascii_digit()) {
-                if next.is_some_and(|index| index != 0) {
-                    return Err(invalid("cannot mix automatic and numbered fields"));
-                }
-                next = None;
-                args[..positional].get(
-                    name.parse::<usize>()
-                        .map_err(|_| invalid("field index too large"))?,
-                )
-            } else {
-                keywords
-                    .iter()
-                    .position(|kw| kw.arg.as_ref().is_some_and(|arg| arg.as_str() == name))
-                    .map(|index| &args[positional + index])
-            };
-            let mut value = value
-                .cloned()
-                .ok_or_else(|| invalid(&format!("missing or unsupported field {{{name}}}")))?;
-            if let Some(conversion) = row.conversion {
-                let flag = template[conversion].chars().next().unwrap();
-                if !matches!(flag, 's' | 'r' | 'a') {
-                    return Err(invalid("expected !s, !r or !a conversion"));
-                }
-                value = self.field_conversion(value, flag, call)?;
-            }
-            let spec = &template[row.spec.unwrap()];
-            if spec.contains('{') {
-                return Err(invalid("nested format specifications are unsupported"));
-            }
-            parts.values.push(Self::format_scalar(value, spec));
-        }
-        Ok(scope.finish(parts.finish()))
-    }
-
-    pub(super) fn format_scalar(value: Expr, spec: &str) -> Expr {
-        if spec.is_empty() && value.ty == Type::Str {
-            return value;
-        }
-        let (op, operands) = if spec.is_empty() {
-            // The text builder can render exact decimal integers into its scratch buffer.
-            (Builtin::Str, vec![value])
-        } else {
-            (
-                Builtin::FormatField(Default::default()),
-                vec![value, unpacking::string(spec)],
-            )
-        };
-        Expr {
-            ty: Type::Str,
-            kind: ExprKind::Builtin(op, operands),
-        }
     }
 
     fn field_format(
