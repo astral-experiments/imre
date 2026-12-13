@@ -2090,6 +2090,7 @@ pub(crate) enum Builtin {
     JsonAdd,
     /// Compare two parsed values, observing mutations to an original root list.
     JsonEqual,
+    JsonContains,
     /// Both lookups borrow the same local JSON document and use literal integer defaults.
     JsonAddFields(String, String),
     JsonIsInt,

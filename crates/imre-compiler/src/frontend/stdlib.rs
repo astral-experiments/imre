@@ -1192,7 +1192,10 @@ impl Checker<'_> {
             | Type::Exception
             | Type::NamedException(_)
             | Type::ImportException
-            | Type::TimeoutExpired => Builtin::Str,
+            | Type::TimeoutExpired
+            | Type::JsonRoot
+            | Type::JsonObject
+            | Type::JsonValue => Builtin::Str,
             _ => {
                 return match self.structured_display("str", &value, at)? {
                     Some(text) => Ok(text),

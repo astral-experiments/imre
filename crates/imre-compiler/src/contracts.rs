@@ -571,6 +571,7 @@ impl Builtin {
             | Self::JsonGetReceiver
             | Self::JsonAdd
             | Self::JsonEqual
+            | Self::JsonContains
             | Self::JsonAddFields(_, _)
             | Self::JsonDumps(_)
             | Self::JsonDump(_)
@@ -1482,6 +1483,9 @@ pub(crate) fn runtime_call_may_raise(name: &str) -> bool {
                 | "imre_int_negative_pow"
                 | "imre_patch_parse"
                 | "imre_json_index"
+                | "imre_json_key"
+                | "imre_json_subscript"
+                | "imre_json_text"
                 | "imre_json_slice"
                 | "imre_json_decoder_decode"
                 | "imre_exception_args"

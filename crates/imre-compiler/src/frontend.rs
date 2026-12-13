@@ -9136,6 +9136,21 @@ impl<'a> Checker<'a> {
                 {
                     let key = self.expr(&compare.operands[0])?;
                     let receiver = Self::string_value(self.expr(&compare.operands[1])?);
+                    if matches!(
+                        receiver.ty,
+                        Type::JsonRoot | Type::JsonValue | Type::JsonObject
+                    ) && matches!(key.ty, Type::Str | Type::StrLiteral(_))
+                    {
+                        let found = Expr {
+                            ty: Type::Bool,
+                            kind: ExprKind::Builtin(Builtin::JsonContains, vec![key, receiver]),
+                        };
+                        return Ok(if compare.ops[0] == ast::CmpOp::NotIn {
+                            Expr::not(found)
+                        } else {
+                            found
+                        });
+                    }
                     if receiver.ty == Type::Context && !matches!(key.ty, Type::ContextVar(_)) {
                         return self.context_key_error(
                             receiver,
@@ -9898,7 +9913,14 @@ impl<'a> Checker<'a> {
                 if matches!(list.ty, Type::JsonRoot | Type::JsonValue | Type::JsonObject) {
                     let ast::Expr::StringLiteral(key) = subscript.slice.as_ref() else {
                         let index = self.expr(&subscript.slice)?;
-                        if index.ty == Type::Int {
+                        if matches!(
+                            index.ty,
+                            Type::Int
+                                | Type::Str
+                                | Type::StrLiteral(_)
+                                | Type::JsonValue
+                                | Type::JsonRoot
+                        ) {
                             return Ok(Expr {
                                 ty: Type::JsonValue,
                                 kind: ExprKind::Builtin(Builtin::JsonIndex, vec![list, index]),
@@ -9907,7 +9929,7 @@ impl<'a> Checker<'a> {
                         return Err(error(
                             self.source,
                             expression,
-                            "readonly JSON lookups require a literal string key",
+                            "readonly JSON lookups require an integer, string or parsed JSON key",
                         ));
                     };
                     check_string(key, self.source)?;
@@ -14806,6 +14828,9 @@ impl<'a> Checker<'a> {
                             || matches!(
                                 arg.ty,
                                 Type::ObjectValue
+                                    | Type::JsonValue
+                                    | Type::JsonRoot
+                                    | Type::JsonObject
                                     | Type::CsvRow
                                     | Type::Exception
                                     | Type::NamedException(_)

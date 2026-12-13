@@ -5845,7 +5845,12 @@ impl Emitter<'_, '_> {
                 }
             }
             Builtin::JsonIndex => self.call(
-                "imre_json_index",
+                match args[1].value.ty {
+                    Type::Int => "imre_json_index",
+                    Type::Str | Type::StrLiteral(_) => "imre_json_key",
+                    Type::JsonValue | Type::JsonRoot => "imre_json_subscript",
+                    _ => unreachable!("checked JSON subscript"),
+                },
                 returns,
                 &[&args[0].value, &args[1].value],
             ),
@@ -5866,9 +5871,14 @@ impl Emitter<'_, '_> {
             Builtin::JsonGetReceiver => {
                 self.call("imre_json_get_receiver", returns, &[&args[0].value])
             }
-            Builtin::JsonEqual => {
+            Builtin::JsonEqual | Builtin::JsonContains => {
+                let function = if matches!(builtin, Builtin::JsonEqual) {
+                    "imre_json_equal"
+                } else {
+                    "imre_json_contains"
+                };
                 let equal = self.checked_instruction(format!(
-                    "call i32 @imre_json_equal(ptr {}, ptr {})",
+                    "call i32 @{function}(ptr {}, ptr {})",
                     args[0].value.operand, args[1].value.operand
                 ));
                 Value {
@@ -7661,6 +7671,9 @@ impl Emitter<'_, '_> {
                 self.call("imre_decimal_int_text", Type::Str, &[&args[0].value])
             }
             Builtin::Str => match args[0].value.ty {
+                Type::JsonRoot | Type::JsonObject | Type::JsonValue => {
+                    self.call("imre_json_text", Type::Str, &[&args[0].value])
+                }
                 Type::Path | Type::PurePath(_) => {
                     self.call("imre_path_text", Type::Str, &[&args[0].value])
                 }
@@ -11588,6 +11601,10 @@ declare ptr @imre_json_decoder_decode(ptr, ptr)
 declare ptr @imre_json_loads_bytes(ptr)
 declare i64 @imre_json_error_field(ptr, i32)
 declare ptr @imre_json_index(ptr, i64)
+declare ptr @imre_json_key(ptr, ptr)
+declare ptr @imre_json_subscript(ptr, ptr)
+declare i32 @imre_json_contains(ptr, ptr)
+declare ptr @imre_json_text(ptr)
 declare ptr @imre_json_slice(ptr, i64, i64, i64)
 declare ptr @imre_json_iter(ptr)
 declare ptr @imre_json_sorted_field(ptr, ptr, i64, i32)
