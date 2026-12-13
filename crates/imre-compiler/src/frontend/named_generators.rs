@@ -10,6 +10,10 @@ pub(super) struct Plan {
 }
 
 impl Plan {
+    pub(super) fn is_empty(&self) -> bool {
+        self.sites.is_empty()
+    }
+
     pub(super) fn contains(&self, expr: &ast::Expr) -> bool {
         self.inputs.contains_key(&expr.range())
     }

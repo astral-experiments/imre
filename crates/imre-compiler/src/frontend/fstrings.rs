@@ -1,6 +1,8 @@
 //! Check f-string fields in Python evaluation order before choosing their representation.
 use super::*;
 
+mod template;
+
 #[derive(Default)]
 struct Parts {
     literals: String,
@@ -192,7 +194,7 @@ impl Checker<'_> {
         &self,
         value: Expr,
         flag: char,
-        field: &ast::InterpolatedElement,
+        field: &impl Ranged,
     ) -> Result<Expr, String> {
         let op = match flag {
             's' if value.ty == Type::Str => return Ok(value),

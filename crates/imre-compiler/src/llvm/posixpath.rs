@@ -73,10 +73,18 @@ impl Emitter<'_, '_> {
                     first.operand
                 ))
             }
-            PosixPathOperation::Splitext => {
+            PosixPathOperation::IsFile => {
+                let result = self.instruction(format!(
+                    "call i32 @imre_posix_isfile(ptr {}, i32 {bytes})",
+                    first.operand
+                ));
+                self.instruction(format!("icmp ne i32 {result}, 0"))
+            }
+            PosixPathOperation::Split | PosixPathOperation::Splitext => {
+                let extension = u8::from(operation == PosixPathOperation::Splitext);
                 let tuple = self.record(returns);
                 self.checked_line(format!(
-                    "call void @imre_posix_splitext(ptr {}, i32 {bytes}, ptr {})",
+                    "call void @imre_posix_split(ptr {}, i32 {bytes}, i32 {extension}, ptr {})",
                     first.operand, tuple.operand
                 ));
                 return tuple;
@@ -124,7 +132,7 @@ except MemoryError:
             {
                 assert!(lines.next().unwrap().contains("icmp eq ptr "));
                 checked += 1;
-            } else if line.contains("call void @imre_posix_splitext(") {
+            } else if line.contains("call void @imre_posix_split(") {
                 assert!(
                     lines
                         .next()

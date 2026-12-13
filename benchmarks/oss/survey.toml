@@ -1,6 +1,7 @@
 # Blockers describe the first rejection on 1e014278f. Acceptance is welcome.
 
 [[script]]
+workload = "glib"
 source = "GNOME/glib/e33be08bda99f453e497064e9e021d6306bbeb7d/gio/data-to-c.py"
 sha256 = "8ccf8430c1695c6c8e9dcb11e98bca692ed43cc59a9535edfc95a0c9bb9d85ee"
 task = "Convert a file to a named C string array."
@@ -110,6 +111,7 @@ task = "Convert an adjacency list into an ordered genome graph in GFA format."
 blocker = "type inference"
 
 [[script]]
+workload = "cpython-md5"
 source = "python/cpython/5607950ef232dad16d75c0cf53101d9649d89115/Tools/msi/generate_md5.py"
 sha256 = "657066af2bfea6102f52289218c493f09f04734e09bf3a06aab3469ba9b46d1c"
 task = "Print a table of installer filenames, sizes and MD5 digests."
@@ -134,6 +136,7 @@ task = "Generate 128-bit powers of five for Rust's decimal-to-float parser."
 blocker = "legacy imports"
 
 [[script]]
+workload = "simdutf"
 source = "simdutf/simdutf/02111c468e44823cbfbfaba9cc2a48050dca57fa/scripts/base64/neon_generate_lut.py"
 sha256 = "04f9845fc54881261ef0ba6e1a7c8a3db8bbb65618d17d08faef09d0c847788d"
 task = "Generate NEON Base64 decoding lookup tables."
@@ -146,6 +149,7 @@ task = "Generate gperf lookup tables for DNS type names."
 blocker = "builtin shadowing"
 
 [[script]]
+workload = "systemd-gperfs"
 source = "systemd/systemd/781d9d0789379d1ea1f2ecefb804d41e9c8b6c38/tools/generate-gperfs.py"
 sha256 = "687f400bb62424fec417814f2e3f8a2fce48c557ce00695b1ca45a9c06d35e6e"
 task = "Generate gperf lookup table inputs from lists of names."

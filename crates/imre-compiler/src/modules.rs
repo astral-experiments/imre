@@ -1790,6 +1790,7 @@ impl IntrinsicModule {
             }),
             (Self::Codecs, "getwriter") => Intrinsic::CodecGetWriter,
             (Self::Hashlib, "sha1") => Intrinsic::Sha1,
+            (Self::Hashlib, "md5") => Intrinsic::NamedHash("md5"),
             (Self::Hmac, "compare_digest") => Intrinsic::HmacCompareDigest,
             (Self::Hashlib, "sha256") => Intrinsic::Sha256,
             (Self::Hashlib, "sha224") => Intrinsic::NamedHash("sha224"),
@@ -2170,10 +2171,14 @@ impl IntrinsicModule {
                 Intrinsic::StringConstant("..")
             }
             (Self::GenericPath | Self::PosixPath, "exists") => Intrinsic::OsPathExists,
+            (Self::GenericPath | Self::PosixPath, "isfile") => {
+                Intrinsic::PosixPath(PosixPathOperation::IsFile)
+            }
             (Self::PosixPath, "commonpath") => Intrinsic::PosixPath(PosixPathOperation::Commonpath),
             (Self::PosixPath, "join") => Intrinsic::PosixPath(PosixPathOperation::Join),
             (Self::PosixPath, "basename") => Intrinsic::PosixPath(PosixPathOperation::Basename),
             (Self::PosixPath, "dirname") => Intrinsic::PosixPath(PosixPathOperation::Dirname),
+            (Self::PosixPath, "split") => Intrinsic::PosixPath(PosixPathOperation::Split),
             (Self::PosixPath, "splitext") => Intrinsic::PosixPath(PosixPathOperation::Splitext),
             (Self::PosixPath, "normpath") => Intrinsic::PosixPath(PosixPathOperation::Normpath),
             (Self::PosixPath, "abspath") => Intrinsic::PosixPath(PosixPathOperation::Abspath),

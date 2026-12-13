@@ -87,7 +87,9 @@ impl Checker<'_> {
         let param = match operation {
             PosixPathOperation::Commonpath => "paths",
             PosixPathOperation::Join => "a",
-            PosixPathOperation::Normpath | PosixPathOperation::Abspath => "path",
+            PosixPathOperation::Normpath
+            | PosixPathOperation::Abspath
+            | PosixPathOperation::IsFile => "path",
             _ => "p",
         };
         let written = match (
@@ -159,10 +161,12 @@ impl Checker<'_> {
         } else {
             operation
         };
-        let ty = if operation == PosixPathOperation::Splitext {
-            self.types.tuple(vec![ty, ty])
-        } else {
-            ty
+        let ty = match operation {
+            PosixPathOperation::Split | PosixPathOperation::Splitext => {
+                self.types.tuple(vec![ty, ty])
+            }
+            PosixPathOperation::IsFile => Type::Bool,
+            _ => ty,
         };
         Ok(Expr {
             ty,

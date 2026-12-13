@@ -200,12 +200,12 @@ impl Emitter<'_, '_> {
                 Type::Str,
                 &[&args[0].value, &args[1].value, &args[2].value],
             ),
-            Builtin::HexFormat { width, zero, upper } => Value {
+            Builtin::HexFormat { width, .. } => Value {
                 ty: Type::Str,
-                operand: self.instruction(format!(
+                operand: self.checked_pointer(format!(
                     "call ptr @imre_int_hex_format(i64 {}, i32 {width}, i32 {})",
                     args[0].value.operand,
-                    u32::from(*zero) | (u32::from(*upper) << 1)
+                    builtin.hex_flags()
                 )),
                 small_integer: false,
             },

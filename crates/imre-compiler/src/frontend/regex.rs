@@ -422,8 +422,7 @@ impl Checker<'_> {
         Err(self.unsupported_builtin("re.compile", pattern))
     }
 
-    /// A greedy class with a known output shape has a single-pass collector. Other Python
-    /// patterns and call signatures use the ordinary object implementation.
+    /// Only statically known patterns with a native collector can produce a list.
     pub(super) fn regex_runs(&mut self, call: &ast::ExprCall, split: bool) -> Result<Expr, String> {
         let name = if split { "re.split" } else { "re.findall" };
         let ([pattern, text], []) = (
@@ -455,7 +454,13 @@ impl Checker<'_> {
                 )
             }
 
-            _ => return Err(self.unsupported_builtin(name, call)),
+            _ => {
+                return Err(error(
+                    self.source,
+                    pattern,
+                    &format!("{name} requires a literal str or bytes pattern"),
+                ));
+            }
         };
         let program = pattern
             .ok()

@@ -3230,11 +3230,16 @@ impl Emitter<'_, '_> {
                 self.release_operand(&at);
                 continue;
             }
-            if let Some(integer) = integer_string_argument(expression) {
+            if let Some((format, integer)) = integer_string_argument(expression) {
                 let integer = self.operand(integer);
                 let buffer = self.entry_alloca("[40 x i8]");
+                let (style, flags) = if let Builtin::HexFormat { width, .. } = format {
+                    ("hex", format!("i32 {width}, i32 {}, ", format.hex_flags()))
+                } else {
+                    ("str", String::new())
+                };
                 let owner = self.instruction(format!(
-                    "call ptr @imre_int_str_part_into(i64 {}, ptr {buffer}, ptr {part})",
+                    "call ptr @imre_int_{style}_part_into(i64 {}, {flags}ptr {buffer}, ptr {part})",
                     integer.value.operand
                 ));
                 self.release_operand(&integer);
@@ -10487,13 +10492,14 @@ fn concat_leaves<'e>(emitter: &Emitter<'_, '_>, expression: &'e Expr) -> Vec<&'e
     result
 }
 
-/// Only the sealed integer conversion can use the eager scratch formatter.
-fn integer_string_argument(expression: &Expr) -> Option<&Expr> {
-    if let ExprKind::Builtin(Builtin::Str, args) = &expression.kind
+/// Small integers with these formats always fit the 40-byte conversion scratch.
+fn integer_string_argument(expression: &Expr) -> Option<(&Builtin, &Expr)> {
+    if let ExprKind::Builtin(op, args) = &expression.kind
+        && matches!(op, Builtin::Str | Builtin::HexFormat { width: 0..=40, .. })
         && let [value] = args.as_slice()
         && value.ty == Type::Int
     {
-        Some(value)
+        Some((op, value))
     } else {
         None
     }
@@ -10917,7 +10923,8 @@ declare ptr @imre_path_parent(ptr)
 declare ptr @imre_posix_join(ptr, i64, i32)
 declare ptr @imre_posix_join_error(i32)
 declare ptr @imre_posix_component(ptr, i32, i32)
-declare void @imre_posix_splitext(ptr, i32, ptr)
+declare void @imre_posix_split(ptr, i32, i32, ptr)
+declare i32 @imre_posix_isfile(ptr, i32)
 declare ptr @imre_posix_normalize(ptr, i32, i32)
 declare i64 @imre_posix_commonpath(ptr, i32)
 declare i32 @imre_path_is_absolute(ptr)
@@ -11624,6 +11631,7 @@ declare ptr @imre_popen_selector_class(i32)
 declare void @imre_popen_set_selector(ptr)
 declare ptr @imre_float_format(double, i32, i32)
 declare ptr @imre_int_hex_format(i64, i32, i32)
+declare ptr @imre_int_hex_part_into(i64, i32, i32, ptr, ptr)
 declare double @llvm.fabs.f64(double)
 declare double @llvm.copysign.f64(double, double)
 declare double @llvm.trunc.f64(double)

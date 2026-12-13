@@ -533,17 +533,22 @@ impl FileState {
 /// Decodes a complete text stream strictly before normalizing CRLF and lone CR.
 /// File reads and captured subprocess streams share these text-mode semantics.
 pub(super) fn decode_utf8_text(bytes: Vec<u8>) -> Result<Str> {
-    decode_text(bytes, false)
+    decode_text(bytes, false, false)
 }
 
-fn decode_text(bytes: Vec<u8>, preserve_newlines: bool) -> Result<Str> {
-    let text = String::from_utf8(bytes).map_err(|error| {
-        let bounds = error.utf8_error();
-        match crate::BytesOwner::try_new(error.into_bytes()) {
-            Ok(bytes) => super::bytes::decode_owned_error(bytes, bounds),
-            Err(_) => Error::memory_error(),
+fn decode_text(bytes: Vec<u8>, preserve_newlines: bool, backslashreplace: bool) -> Result<Str> {
+    let text = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(error) if backslashreplace => super::codecs::Codec::Utf8 { signature: false }
+            .decode(error.as_bytes(), Some("backslashreplace"))?,
+        Err(error) => {
+            let bounds = error.utf8_error();
+            return Err(match crate::BytesOwner::try_new(error.into_bytes()) {
+                Ok(bytes) => super::bytes::decode_owned_error(bytes, bounds),
+                Err(_) => Error::memory_error(),
+            });
         }
-    })?;
+    };
     let text = if preserve_newlines {
         text
     } else {
@@ -654,7 +659,7 @@ fn with_errno_description(error: io::Error, build: impl FnOnce(Kind, i32, &str) 
 ///
 /// # Safety
 /// Root the path and any non-null encoding. The frontend checks the codec and mode;
-/// mode 4 reads universal newlines without translating them.
+/// read mode 4 preserves newlines and flag 8 selects UTF-8 backslash replacement.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn imre_text_open(
     path: *const Str,
@@ -663,12 +668,18 @@ pub unsafe extern "C" fn imre_text_open(
 ) -> *const Object {
     // SAFETY: the caller retains both native strings through construction.
     let (path, encoding) = unsafe { (StrOwner::acquire_word(path as usize), encoding.as_ref()) };
+    const BACKSLASH_REPLACE: u32 = 8;
+    let errors = if mode & BACKSLASH_REPLACE == 0 {
+        "strict"
+    } else {
+        "backslashreplace"
+    };
     let state = open_state_with_encoding(
         &path,
-        mode,
+        mode & !BACKSLASH_REPLACE,
         false,
         false,
-        Some((encoding.map_or("UTF-8", |name| name), "strict")),
+        Some((encoding.map_or("UTF-8", |name| name), errors)),
     );
     finish(
         state.map(|file| crate::ObjectOwner::into_raw(file.into_object())),
@@ -837,9 +848,7 @@ fn state_from_file(
             if !gzip && metadata.is_file() {
                 input.read_size_hint = metadata.len().min(1024 * 1024) as usize;
             }
-            if mode == 4 {
-                input.preserve_newlines();
-            }
+            input.set_text_policy(mode == 4, matches!(encoding, Some((_, "backslashreplace"))));
             Stream::Read(input)
         }
         _ => Stream::Write(Output::new(file, capacity, binary)?),
@@ -1071,7 +1080,7 @@ pub unsafe extern "C" fn imre_text_enter(value: *const Object) -> u32 {
     finish(result, 0)
 }
 
-/// Reads to EOF with strict UTF-8 decoding and universal newline conversion.
+/// Reads to EOF using the wrapper's UTF-8 and newline policies.
 ///
 /// # Safety
 /// `value` must be rooted TextIO and pending state must be clear. Success returns

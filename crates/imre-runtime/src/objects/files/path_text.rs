@@ -147,7 +147,7 @@ pub(super) fn read(
         if matches!(codec, Codec::Utf8 { signature: false })
             && matches!(errors, None | Some("strict"))
         {
-            return super::decode_text(data, newline.is_some());
+            return super::decode_text(data, newline.is_some(), false);
         }
         Ok(Str::from(codec.decode_stream(
             &data,

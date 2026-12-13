@@ -1751,6 +1751,7 @@ pub(crate) enum Builtin {
         width: u32,
         zero: bool,
         upper: bool,
+        prefix: bool,
     },
     FloatFormat {
         precision: u32,
@@ -2254,6 +2255,19 @@ pub(crate) enum Builtin {
 }
 
 impl Builtin {
+    pub(crate) fn hex_flags(&self) -> u32 {
+        let Self::HexFormat {
+            zero,
+            upper,
+            prefix,
+            ..
+        } = self
+        else {
+            unreachable!("checked hexadecimal field")
+        };
+        u32::from(*zero) | (u32::from(*upper) << 1) | (u32::from(*prefix) << 2)
+    }
+
     pub(crate) fn process(operation: ProcessOperation) -> Self {
         Self::Process(operation, None)
     }
@@ -2663,7 +2677,7 @@ pub(crate) enum FnmatchOperation {
     Parts,
 }
 
-/// POSIX lexical operations preserve raw str or bytes spellings.
+/// POSIX path operations preserve raw str or bytes spellings.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum PosixPathOperation {
     Join,
@@ -2671,6 +2685,8 @@ pub(crate) enum PosixPathOperation {
     Commonpath,
     Basename,
     Dirname,
+    IsFile,
+    Split,
     Splitext,
     Normpath,
     Abspath,
