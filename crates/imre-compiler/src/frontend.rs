@@ -2930,6 +2930,8 @@ struct Checker<'a> {
     returns: Type,
     /// Inferred containers can acquire a new storage layout at an outermost plain assignment.
     inferred_containers: HashSet<usize>,
+    /// Targets whose old layout cannot be read on an empty loop exit.
+    terminal_loop_targets: HashSet<TextRange>,
     /// Annotations constrain later assignments to the same lexical slot.
     declared_slots: HashMap<usize, TypeDeclaration>,
     /// Fixed formals without a source declaration, such as implicit receivers and stubs.
@@ -3052,6 +3054,7 @@ impl<'a> Checker<'a> {
             caught_exceptions: Vec::new(),
             returns: Type::None,
             inferred_containers: HashSet::new(),
+            terminal_loop_targets: HashSet::new(),
             declared_slots: HashMap::new(),
             fixed_formals: Vec::new(),
             unstored_targets: HashSet::new(),
@@ -5724,6 +5727,23 @@ impl<'a> Checker<'a> {
         }
 
         if self.block_depth == 0 && !self.module_scope {
+            if let Some(ast::Stmt::For(last)) = function.and_then(|f| f.body.last())
+                && last.orelse.is_empty()
+            {
+                let targets = match &*last.target {
+                    ast::Expr::Tuple(tuple) => tuple.elts.as_slice(),
+                    target => std::slice::from_ref(target),
+                };
+                if targets.iter().all(ast::Expr::is_name_expr) {
+                    let (reads, stores) = function_scope::expression_bindings(&last.iter);
+                    for target in targets {
+                        let name = target.as_name_expr().unwrap().id.as_str();
+                        if !reads.contains(name) && !stores.contains(name) {
+                            self.terminal_loop_targets.insert(target.range());
+                        }
+                    }
+                }
+            }
             if self.graph.python_optimization() > 0 && !self.interactive_names {
                 let (omitted, live) = unbound_locals::omitted_assert_bindings(statements);
                 self.omitted_assert_locals = omitted;
@@ -5763,6 +5783,29 @@ impl<'a> Checker<'a> {
         let mut discarded = Vec::new();
         for (index, statement) in statements.iter().enumerate() {
             let mut fresh = None;
+            if let ast::Stmt::Assign(assignment) = statement
+                && let [ast::Expr::Tuple(targets)] = assignment.targets.as_slice()
+                && let ast::Expr::Tuple(values) = &*assignment.value
+                && targets.elts.len() == values.elts.len()
+                && targets.elts.iter().all(ast::Expr::is_name_expr)
+                && values
+                    .elts
+                    .iter()
+                    .all(|v| matches!(v, ast::Expr::List(l) if l.elts.is_empty()))
+            {
+                // Supply the same layout hints as independent empty-list stores.
+                // Normal unpacking still captures the entire RHS before any store.
+                for target in &targets.elts {
+                    let name = target.as_name_expr().unwrap().id.as_str();
+                    if !self.names.contains_key(name)
+                        && let Some(element) =
+                            self.inserted_element(name, false, &statements[index + 1..])
+                    {
+                        let slot = self.declare(name, self.types.list(element), target)?;
+                        self.remember_inferred_container(slot);
+                    }
+                }
+            }
             if let ast::Stmt::Assign(assignment) = statement
                 && let [ast::Expr::Name(name)] = assignment.targets.as_slice()
                 && !self.names.contains_key(name.id.as_str())
@@ -7644,6 +7687,26 @@ impl<'a> Checker<'a> {
         };
         let existing = self.stored_name(name.id.as_str());
         let value = if let Some(slot) = existing {
+            if value.ty != self.locals[slot]
+                && self.terminal_loop_targets.contains(&target.range())
+                && self.local_functions.is_empty()
+                && self.named_generators.is_empty()
+                && !self.declared_slots.contains_key(&slot)
+                && !self.fixed_formals.contains(&slot)
+                && value.ty.builtin_scalar_name().is_some()
+                && self
+                    .coerce(value.clone(), self.locals[slot], target)
+                    .is_err()
+            {
+                // Publish the new binding and release the previous owner only
+                // after a successful pull. No empty exit, handler or finally
+                // outside this terminal loop can observe a mixed layout.
+                let stores = self.replace_local(name.id.as_str(), slot, value.ty, value);
+                if let Some(output) = output {
+                    output.extend(stores);
+                }
+                return Ok(());
+            }
             // A pulled object replaces the value in the same unannotated Python
             // binding. An empty loop leaves its previous value there.
             if value.ty == Type::Unrepresented
@@ -10819,6 +10882,9 @@ impl<'a> Checker<'a> {
             return Ok(method);
         }
 
+        if self.unshadowed_builtin(&call.func, "hex") {
+            return self.hex_call(call);
+        }
         if let Some(name) = self.unsupported_builtin_callable(&call.func) {
             return Err(self.unsupported_builtin(name, call));
         }
@@ -11796,7 +11862,7 @@ impl<'a> Checker<'a> {
                 return Err(self.unsupported_builtin("enum.Enum", call));
             }
             Some(Binding::Intrinsic(Intrinsic::BuiltinsHex)) => {
-                return Err(self.unsupported_builtin("builtins.hex", call));
+                return self.hex_call(call);
             }
             Some(Binding::Intrinsic(Intrinsic::CachedProperty)) => {
                 return Err(self.unsupported_builtin("functools.cached_property", call));
@@ -14488,19 +14554,15 @@ impl<'a> Checker<'a> {
             return Ok(length);
         }
         let (builtin, ty) = match name {
-            "bin" | "hex" | "oct" if self.unshadowed_builtin(&call.func, name) => {
+            "bin" | "oct" if self.unshadowed_builtin(&call.func, name) => {
                 if args.len() != 1
                     || !matches!(args[0].ty, Type::Int | Type::Bool)
                     || !call.arguments.keywords.is_empty()
                 {
                     return Err(self.unsupported_builtin(name, call));
                 }
-                let spec = match name {
-                    "bin" => "#b",
-                    "hex" => "#x",
-                    _ => "#o",
-                };
-                return Ok(Self::format_scalar(args.into_iter().next().unwrap(), spec));
+                let spec = if name == "bin" { "#b" } else { "#o" };
+                return self.literal_format_value(args.into_iter().next().unwrap(), spec, call);
             }
             "bytearray" if self.unshadowed_builtin(&call.func, "bytearray") => {
                 if !args.is_empty() || !call.arguments.keywords.is_empty() {
@@ -14912,7 +14974,7 @@ impl<'a> Checker<'a> {
                             return Err(error(
                                 self.source,
                                 value,
-                                "text open requires errors=None, 'strict' or 'backslashreplace'",
+                                "text open requires errors=None, 'strict' or 'backslashreplace' as a literal",
                             ));
                         }
                         errors = Some(self.expr(value)?);
@@ -15180,6 +15242,18 @@ mod tests {
             ("mode = 'r'\nopen('data', mode)", "literal string mode"),
             ("open('data', None)", "open mode must be a string"),
             ("open('data', encoding=None)", "pass the literal"),
+            (
+                "open('data', errors='ignore')",
+                "'backslashreplace' as a literal",
+            ),
+            (
+                "policy = 'strict'\nopen('data', errors=policy)",
+                "'backslashreplace' as a literal",
+            ),
+            (
+                "open('data', encoding='ascii', errors='backslashreplace')",
+                "pass the literal",
+            ),
             (
                 "open('data', encoding=1)",
                 "open encoding must be a string or None",

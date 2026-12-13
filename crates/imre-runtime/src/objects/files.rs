@@ -1103,7 +1103,7 @@ pub unsafe extern "C" fn imre_text_enter(value: *const Object) -> u32 {
     finish(result, 0)
 }
 
-/// Reads to EOF with strict UTF-8 decoding and universal newline conversion.
+/// Reads to EOF using the wrapper's UTF-8 and newline policies.
 ///
 /// # Safety
 /// `value` must be rooted TextIO and pending state must be clear. Success returns

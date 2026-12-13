@@ -7,7 +7,7 @@ use std::mem::MaybeUninit;
 
 use smallvec::SmallVec;
 
-use super::super::codecs::{Codec, StrEncoder};
+use super::super::codecs::{Codec, StrEncoder, decode_utf8_chunk, incomplete_utf8};
 use super::gzip::GzipDecoder;
 use super::{Bytes, Error, Kind, Result, Str, decode_text, errno_error};
 use crate::{BinaryOutput, StrOwner};
@@ -713,38 +713,17 @@ impl TextBuffer {
             joined = [self.carry.as_slice(), chunk].concat();
             &joined
         };
-        let escaped;
-        let mut expansion = 0;
-        let text = match str::from_utf8(bytes) {
+        let mut escaped = String::new();
+        let mut consumed = bytes.len();
+        let mut text = match str::from_utf8(bytes) {
             Ok(text) => text,
-            // CPython's incremental decoder also waits for the third byte of
-            // a surrogate encoding before rejecting it, even in strict mode.
-            Err(err)
-                if !eof
-                    && (err.error_len().is_none()
-                        || matches!(&bytes[err.valid_up_to()..], [0xed, 0xa0..=0xbf])) =>
-            {
+            Err(err) if !eof && incomplete_utf8(bytes, err) => {
+                consumed = err.valid_up_to();
                 // SAFETY: valid_up_to is the byte length of the validated prefix.
-                unsafe { str::from_utf8_unchecked(&bytes[..err.valid_up_to()]) }
+                unsafe { str::from_utf8_unchecked(&bytes[..consumed]) }
             }
             Err(_) if self.backslash_replace => {
-                // An invalid sequence earlier in the chunk must not force a
-                // partial character at the end to be decoded before its tail arrives.
-                let mut end = bytes.len();
-                if !eof {
-                    for len in 1..=3.min(bytes.len()) {
-                        let suffix = &bytes[bytes.len() - len..];
-                        if matches!(suffix, [0xed, 0xa0..=0xbf])
-                            || str::from_utf8(suffix).is_err_and(|err| err.error_len().is_none())
-                        {
-                            end -= len;
-                            break;
-                        }
-                    }
-                }
-                escaped = Codec::Utf8 { signature: false }
-                    .decode(&bytes[..end], Some("backslashreplace"))?;
-                expansion = escaped.len() - end;
+                consumed = decode_utf8_chunk(&mut escaped, bytes, Some("backslashreplace"), eof)?;
                 &escaped
             }
             Err(err) => {
@@ -759,14 +738,12 @@ impl TextBuffer {
                 return Err(super::super::bytes::decode_error(source, error));
             }
         };
-        let mut text = if eof {
-            text
-        } else {
-            text.strip_suffix('\r').unwrap_or(text)
-        };
+        if !eof && let Some(prefix) = text.strip_suffix('\r') {
+            consumed -= 1;
+            text = prefix;
+        }
         self.carry.clear();
-        self.carry
-            .extend_from_slice(&bytes[text.len() - expansion..]);
+        self.carry.extend_from_slice(&bytes[consumed..]);
         self.pos = 0;
         self.decoded.clear();
         if self.preserve_newlines {

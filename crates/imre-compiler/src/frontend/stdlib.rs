@@ -1017,8 +1017,7 @@ impl Checker<'_> {
         }))
     }
 
-    /// Evaluate every argument before rendering any field, including unused
-    /// arguments. Integer conversion stays in the runtime formatter.
+    /// Dynamic receivers support only named string and integer fields.
     pub(super) fn string_format_call(
         &mut self,
         receiver: Expr,
@@ -1026,17 +1025,18 @@ impl Checker<'_> {
         method: &ast::ExprAttribute,
     ) -> Result<Expr, String> {
         calls::reject_unpacking(call, self.source)?;
-        if !call.arguments.args.is_empty() {
-            let ast::Expr::StringLiteral(template) = &*method.value else {
-                return Err(error(
-                    self.source,
-                    call,
-                    "positional str.format requires a literal template",
-                ));
-            };
-            return self.positional_format(call, template.value.to_str());
+        if let ast::Expr::StringLiteral(template) = &*method.value {
+            return self.literal_format(template.value.to_str(), call);
         }
-        let mut fields = Vec::with_capacity(call.arguments.len());
+        if !call.arguments.args.is_empty() {
+            return Err(error(
+                self.source,
+                call,
+                "positional str.format requires a literal template",
+            ));
+        }
+        let mut fields = vec![receiver];
+        let mut layout = Vec::with_capacity(call.arguments.len());
         for keyword in &call.arguments.keywords {
             let value = self.expr(&keyword.value)?;
             match value.ty {
@@ -1049,17 +1049,9 @@ impl Checker<'_> {
                     ));
                 }
             }
-            fields.push(value);
+            fields.push(Self::string_value(value));
+            layout.push(keyword.arg.as_ref().expect("checked keyword").to_string());
         }
-        let fields = std::iter::once(receiver)
-            .chain(fields.into_iter().map(Self::string_value))
-            .collect();
-        let layout = call
-            .arguments
-            .keywords
-            .iter()
-            .map(|kw| kw.arg.as_ref().expect("checked keyword").to_string())
-            .collect();
         Ok(Expr {
             ty: Type::Str,
             kind: ExprKind::Builtin(Builtin::StringFormat(layout), fields),
@@ -1287,6 +1279,46 @@ impl Checker<'_> {
         Ok(None)
     }
 
+    /// A checked literal uses the same numeric lowering and native scalar
+    /// grammar (including Unicode alignment) as an f-string field.
+    pub(super) fn literal_format_value(
+        &mut self,
+        value: Expr,
+        spec: &str,
+        at: &ast::ExprCall,
+    ) -> Result<Expr, String> {
+        let value = Self::string_value(value);
+        if spec.is_empty() {
+            return self.scalar_field(at, ast::ConversionFlag::None, None, value);
+        }
+        if let Some(format) = NumericField::parse(spec)
+            && (matches!(value.ty, Type::Int | Type::Bool)
+                || (value.ty == Type::Float && matches!(format, NumericField::Float { .. })))
+        {
+            return self.scalar_field(at, ast::ConversionFlag::None, Some(format), value);
+        }
+        Ok(Expr {
+            ty: Type::Str,
+            kind: ExprKind::Builtin(
+                Builtin::FormatField(Default::default()),
+                vec![value, unpacking::string(spec)],
+            ),
+        })
+    }
+
+    pub(super) fn hex_call(&mut self, call: &ast::ExprCall) -> Result<Expr, String> {
+        calls::reject_unpacking(call, self.source)?;
+        let args = &call.arguments;
+        let ([arg], []) = (args.args.as_ref(), args.keywords.as_ref()) else {
+            return self.one_positional_error(call, "hex", "number", Type::Str);
+        };
+        let value = self.expr(arg)?;
+        if !matches!(value.ty, Type::Int | Type::Bool) {
+            return Err(error(self.source, arg, "hex() requires an int or bool"));
+        }
+        self.literal_format_value(value, "#x", call)
+    }
+
     /// Decimal integer fields keep their full precision. Fixed-point and
     /// percentage fields use Python's checked integer-to-float conversion.
     pub(super) fn prepare_field(
@@ -1354,7 +1386,7 @@ impl Checker<'_> {
 
     fn scalar_field(
         &mut self,
-        field: &ast::InterpolatedElement,
+        field: &impl Ranged,
         conversion: ast::ConversionFlag,
         format: Option<NumericField<'_>>,
         mut value: Expr,
@@ -1397,14 +1429,24 @@ impl Checker<'_> {
             }
             let op = match format {
                 NumericField::Decimal(sign) => return Ok(self.formatted_integer(value, sign)),
-                NumericField::Hex { width, zero, upper } => {
+                NumericField::Hex {
+                    width,
+                    zero,
+                    upper,
+                    prefix,
+                } => {
                     if value.ty == Type::Bool {
                         value = Expr {
                             ty: Type::Int,
                             kind: ExprKind::Builtin(Builtin::Int(None), vec![value]),
                         };
                     }
-                    Builtin::HexFormat { width, zero, upper }
+                    Builtin::HexFormat {
+                        width,
+                        zero,
+                        upper,
+                        prefix,
+                    }
                 }
                 NumericField::Float {
                     precision,
@@ -1597,6 +1639,7 @@ enum NumericField<'a> {
         width: u32,
         zero: bool,
         upper: bool,
+        prefix: bool,
     },
     Float {
         precision: u32,
@@ -1607,7 +1650,8 @@ enum NumericField<'a> {
 
 impl<'a> NumericField<'a> {
     fn parse(specification: &'a str) -> Option<Self> {
-        if let Some(digits) = specification.strip_suffix(['x', 'X'])
+        let unsigned = specification.strip_prefix('#').unwrap_or(specification);
+        if let Some(digits) = unsigned.strip_suffix(['x', 'X'])
             && digits.bytes().all(|b| b.is_ascii_digit())
             && let Some(width) = if digits.is_empty() {
                 Some(0)
@@ -1620,6 +1664,7 @@ impl<'a> NumericField<'a> {
                 width,
                 zero: digits.starts_with('0'),
                 upper: specification.ends_with('X'),
+                prefix: specification.starts_with('#'),
             });
         }
         let sign = specification.strip_suffix('d').unwrap_or(specification);
