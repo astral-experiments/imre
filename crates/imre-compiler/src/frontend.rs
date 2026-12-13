@@ -2931,8 +2931,8 @@ struct Checker<'a> {
     present_fields: Vec<(usize, usize)>,
     caught_exceptions: Vec<CaughtException>,
     returns: Type,
-    /// Inferred containers can acquire a new storage layout at an outermost plain assignment.
-    inferred_containers: HashSet<usize>,
+    /// Inferred owners can acquire a new storage layout at an outermost plain assignment.
+    inferred_owners: HashSet<usize>,
     /// Targets whose old layout cannot be read on an empty loop exit.
     terminal_loop_targets: HashSet<TextRange>,
     /// Annotations constrain later assignments to the same lexical slot.
@@ -3057,7 +3057,7 @@ impl<'a> Checker<'a> {
             present_fields: Vec::new(),
             caught_exceptions: Vec::new(),
             returns: Type::None,
-            inferred_containers: HashSet::new(),
+            inferred_owners: HashSet::new(),
             terminal_loop_targets: HashSet::new(),
             declared_slots: HashMap::new(),
             fixed_formals: Vec::new(),
@@ -5781,6 +5781,7 @@ impl<'a> Checker<'a> {
                 self.bound_flags.insert(name, flag);
             }
         }
+        let regex_depth = self.regex_guards.len();
         self.block_depth += 1;
         let mut falls_through = true;
         let reachable = self.reachable;
@@ -5811,7 +5812,7 @@ impl<'a> Checker<'a> {
                             self.inserted_element(name, false, &statements[index + 1..])
                     {
                         let slot = self.declare(name, self.types.list(element), target)?;
-                        self.remember_inferred_container(slot);
+                        self.remember_inferred_owner(slot);
                     }
                 }
             }
@@ -5859,7 +5860,7 @@ impl<'a> Checker<'a> {
                 if let Some(ty) = context {
                     let slot = self.declare(name.id.as_str(), ty, name)?;
                     if empty_list || empty_set {
-                        self.remember_inferred_container(slot);
+                        self.remember_inferred_owner(slot);
                     }
                 }
             }
@@ -5933,6 +5934,7 @@ impl<'a> Checker<'a> {
         }
         self.reachable = reachable;
         self.zip_sum_rhs = enclosing_sum;
+        self.regex_guards.truncate(regex_depth);
         self.block_depth -= 1;
         if self.block_depth == 0
             && let Some(site) = self.named_generators.unconsumed()
@@ -6187,7 +6189,7 @@ impl<'a> Checker<'a> {
                     )?
                 };
                 if let Some(slot) = self.names.get(name.id.as_str()) {
-                    self.inferred_containers.remove(slot);
+                    self.inferred_owners.remove(slot);
                 }
                 let document = if ty == Type::JsonObject {
                     Some(documents::MAP)
@@ -7638,29 +7640,29 @@ impl<'a> Checker<'a> {
         Ok(falls)
     }
 
-    /// A call or expression can supply its own concrete collection layout.
-    fn rebindable_container(&self, ty: Type) -> bool {
-        ty == Type::Bytes
+    /// These values can provide a fresh storage layout at a direct local assignment.
+    fn rebindable_owner(&self, ty: Type) -> bool {
+        matches!(ty, Type::Bytes | Type::Path)
             || self.types.element(ty).is_some()
             || self.types.set_element(ty).is_some()
     }
 
     /// Record fresh, unannotated function locals, including tuple-unpacking targets.
-    fn remember_inferred_container(&mut self, slot: usize) {
+    fn remember_inferred_owner(&mut self, slot: usize) {
         if !self.module_scope
             && self.block_depth == 1
             && self.local_functions.is_empty()
-            && self.rebindable_container(self.locals[slot])
+            && self.rebindable_owner(self.locals[slot])
         {
-            self.inferred_containers.insert(slot);
+            self.inferred_owners.insert(slot);
         }
     }
 
     /// Bind following source reads to the replacement slot.
     fn replacement_slot(&mut self, name: &str, old: usize, ty: Type) -> usize {
         let slot = self.hidden(ty);
-        if self.inferred_containers.remove(&old) {
-            self.inferred_containers.insert(slot);
+        if self.inferred_owners.remove(&old) {
+            self.inferred_owners.insert(slot);
         }
         self.names.insert(name.to_owned(), slot);
         slot
@@ -7755,7 +7757,7 @@ impl<'a> Checker<'a> {
         let slot =
             self.declare_binding(name.id.as_str(), value.ty, target, existing.is_some(), None)?;
         if existing.is_none() {
-            self.remember_inferred_container(slot);
+            self.remember_inferred_owner(slot);
         } else if let Some(&declaration) = self.declared_slots.get(&slot) {
             self.declare_container(&value, declaration, target);
         }

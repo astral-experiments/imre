@@ -76,6 +76,7 @@ REJECTED = {
     "regex_match_bounds": 'import re\nre.compile("x").search("text", 2)',
     "regex_backreference": 'import re\nre.compile(r"(x)\\1")',
     "regex_interior_end_anchor": 'import re\nre.compile("x$y")',
+    "regex_branch_group_arity": 'import re\ndef bad(first: bool) -> None:\n    if first:\n        match = re.match("(a)", "a")\n    else:\n        match = re.match("(a)(b)", "ab")\n    print(match.groups())',
     "regex_optional_group_as_str": 'import re\ndef bad() -> str:\n    if m := re.search("(?P<x>x)?z", "z"):\n        a, = m.groups()\n        return a\n    return ""',
     "regex_aliased_dict_as_str": 'import re\ndef bad() -> str:\n    match = re.search("(?P<x>x)", "x")\n    if match is None:\n        return ""\n    groups = match.groupdict()\n    alias = groups\n    alias["x"] = None\n    return groups["x"]',
     "regex_nested_repeat": 'import re\nre.compile("(x?)*")',

@@ -104,13 +104,16 @@ impl Checker<'_> {
         start: usize,
         later: &[ast::Stmt],
     ) {
-        if self.block_depth != 1 || self.module_scope {
+        if self.module_scope {
             return;
         }
         let [Statement::Assign(slot, value)] = &body[start..] else {
             return;
         };
         let dictionary = matches!(value.kind, ExprKind::Builtin(Builtin::RegexGroupDict, _));
+        if dictionary && self.block_depth != 1 {
+            return;
+        }
         if !dictionary
             && !matches!(value.ty, Type::RegexPattern | Type::RegexBytesPattern)
             && !matches!(
@@ -154,6 +157,12 @@ impl Checker<'_> {
             return;
         }
         let slot = *slot;
+        if self.block_depth != 1 {
+            // This assignment dominates only the rest of the current
+            // block. A sibling arm or later iteration can use other groups.
+            self.regex_guards.push((slot, groups));
+            return;
+        }
         let reads = dictionary.then(|| groupdict_reads(later, name));
         if reads.as_ref().is_some_and(|reads| reads.escapes) {
             return;

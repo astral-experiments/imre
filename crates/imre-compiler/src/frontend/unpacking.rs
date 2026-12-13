@@ -489,8 +489,8 @@ impl Checker<'_> {
                     && self.simple_parameter_conversion(name, slot, rhs)
                     && !narrowing::expression_assignments(rhs).contains(name)
             });
-            let previous = local
-                .filter(|(_, slot)| self.inferred_containers.contains(slot) || inferred_parameter);
+            let previous =
+                local.filter(|(_, slot)| self.inferred_owners.contains(slot) || inferred_parameter);
             let mut context = self.target_expectation(target, Some(rhs));
             if matches!(context, Some((Type::Callable(_), None)))
                 && let Some((_, slot)) = local
@@ -516,9 +516,9 @@ impl Checker<'_> {
                 // list element type must not constrain the new local's result.
                 self.typed_expr(rhs)?
             } else if let Some((_, old)) = previous {
-                // An empty literal still needs the old context. Other container
+                // An empty literal still needs the old context. Other path or container
                 // expressions can determine their own concrete result type.
-                self.expr_expected_if(rhs, self.locals[old], Self::rebindable_container)?
+                self.expr_expected_if(rhs, self.locals[old], Self::rebindable_owner)?
             } else if let Some((expected, _)) = scalar_item {
                 // Keep the scalar operand. Its RHS can change which container receives the store.
                 self.expr_expected_if(rhs, expected, |_, _| true)?
