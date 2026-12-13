@@ -340,21 +340,46 @@ def report(result):
     rows = result["survey"]
     if not rows:
         return
+    sample = result["sample"]
+    passed = sum(r["default"] is None for r in sample)
+    reachable = sum(r["reachable"] is None for r in sample)
+    projects = {tuple(r["source"].split("/", 2)[:2]) for r in sample}
+    print("\n### Independent script sample\n")
+    print(
+        f"{passed}/{len(sample)} scripts pass the default check, "
+        f"{reachable}/{len(sample)} with reachable-only checking. "
+        f"This sample covers {len(projects)} projects. "
+        "The checks do not execute code. Only catalog entries get output checks."
+    )
+    blockers = Counter(
+        survey.first_blocker(r["default"]) for r in sample if r["default"]
+    )
+    if blockers:
+        print("\nMost frequent first diagnostics in default mode\n")
+        for reason, count in blockers.most_common(5):
+            print(f"- {count} × {html.escape(reason)}")
+    diagnostics(sample)
+
+    print("\n### Previously blocked scripts\n")
     counts = Counter(r["blocker"] for r in rows)
     accepted = sum(r["default"] is None or r["reachable"] is None for r in rows)
     print(
         f"\n{accepted} of {len(rows)} previously blocked scripts pass at least one check. "
         "The survey checks without execution. Full runs also time promoted scripts.\n"
     )
-    print("### First blockers on the Milestone 7 baseline\n")
+    print("First blockers on the Milestone 7 baseline\n")
     print(", ".join(f"{key} ({n})" for key, n in counts.most_common()))
+    diagnostics(rows)
+
+
+def diagnostics(rows):
     print("\n<details><summary>Current compiler diagnostics</summary>\n")
     print("| Script | Default check | Reachable only |")
     print("|---|---|---|")
     for row in rows:
         source = row["source"]
         title = f"{source.split('/')[1]}/{Path(source).name}"
-        if row["default"]:
+        if row["default"] and row["default"][0].isdigit():
             source += "#L" + row["default"].split(":", 1)[0]
         first, second = (
             html.escape(row[k]).replace("|", "&#124;") if row[k] else "**Passed**"
@@ -369,11 +394,14 @@ def report(result):
 def main():
     specs = tomllib.loads((HERE / "workloads.toml").read_text())["script"]
     scripts = tomllib.loads((HERE / "survey.toml").read_text())["script"]
-    promoted = {row["workload"]: row for row in scripts if "workload" in row}
+    sample = survey.sample()
+    promoted = {row["workload"]: row for row in scripts + sample if "workload" in row}
     for spec in specs:
         if "source" not in spec:
-            pin = promoted[spec["name"]]
+            pin = promoted.pop(spec["name"])
             spec.update(source=pin["source"], sha256=pin["sha256"])
+    if promoted:
+        raise ValueError(f"Missing workload specifications for {sorted(promoted)}")
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--compiler", default="target/release/imre")
     p.add_argument(
@@ -389,7 +417,7 @@ def main():
     subset.add_argument(
         "--survey-only",
         action="store_true",
-        help="Only check previously blocked scripts",
+        help="Check the independent sample and previously blocked scripts without execution",
     )
     subset.add_argument(
         "--latency-only",
@@ -423,6 +451,7 @@ def main():
         "python": sys.version,
         "compiler_sha256": sha256(Path(args.compiler)),
         "jobs": [],
+        "sample": [],
         "survey": [],
         "harness_sha256": {
             f.name: sha256(f)
@@ -433,6 +462,7 @@ def main():
     if not args.workload and not args.latency_only:
         with tempfile.TemporaryDirectory() as tmp:
             result["survey"] = survey.run(scripts, args.compiler, Path(tmp), cache.raw)
+            result["sample"] = survey.run(sample, args.compiler, Path(tmp), cache.raw)
     if not args.survey_only:
         args.runtime = args.runtime.resolve()
         if args.clang:
