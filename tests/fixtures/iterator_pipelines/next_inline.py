@@ -15,6 +15,12 @@ def test(value: int) -> bool:
     return value > 1
 
 
+def stop(item: int) -> int:
+    if item:
+        raise StopIteration("callback")
+    return item
+
+
 def run() -> None:
     print(next((n * 2 for n in source() if test(n)), default()))
     print(next(filter(test, source()), default()))
@@ -27,6 +33,16 @@ def run() -> None:
     wanted = 4
     print(next(filter(lambda x: x == wanted, [3, 4, 5]), (wanted := 5) + 10))
     print(next((n for n in [1, 2, 3] if n == wanted), (wanted := 2) + 10))
+    try:
+        next(filter(stop, [1]))
+    except StopIteration as stopped:
+        print("filter", str(stopped))
+    try:
+        next(filter(None, map(stop, [1])))
+    except StopIteration as stopped:
+        print("map", str(stopped))
+    print(next(filter(None, map(stop, [1])), 55))
+    print(next((x for x in map(stop, [1])), 66))
     cursor = iter(range(3))
     print(next((s for s in cursor if s == 1)), next(cursor))
     try:

@@ -542,7 +542,12 @@ impl Checker<'_> {
         if let ast::Expr::Call(inner) = source
             && let Some(pipeline) = self.bound_callback_pipeline(inner)
         {
-            let input = self.callback_input(inner, None, pipeline, false)?;
+            let consumption = if rest.is_empty() {
+                pipelines::Consumption::RequiredNext
+            } else {
+                pipelines::Consumption::Normal
+            };
+            let input = self.callback_input(inner, None, pipeline, consumption)?;
             return self.next_prepared(input, rest, call);
         }
         let source = self.expr(source)?;

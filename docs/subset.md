@@ -325,6 +325,9 @@ Generator expressions, `zip`, `reversed`, `enumerate`, `map`, and `filter` compo
 It acquires the outer iterator, evaluates the default if present, then
 stops at the first yielded item. Exhaustion without a default raises
 `StopIteration`. An inline filter predicate can read surrounding locals.
+Without a default, direct map/filter chains propagate a callback's
+`StopIteration` unchanged. Imre rejects intervening adapters such as
+`enumerate` when it cannot preserve that exception.
 
 In a function, consecutive generator expressions can each have a fresh local name. Each name must appear exactly once as the next generator's leftmost iterable, the source of the next `for` loop, or the input of `sum`, `any`, or `all` in the next statement. This works in the function body and inside `with` and `try` bodies. If the compiler cannot prove the name private, use an inline expression. Assignment acquires the iterator immediately. A short circuit leaves the named generator suspended until the function exits.
 
