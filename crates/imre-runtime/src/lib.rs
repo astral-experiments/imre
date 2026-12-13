@@ -987,19 +987,6 @@ mod doctest;
 mod sys;
 mod text_output;
 
-/// Writes a UTF-8 line through the native standard-error handle.
-///
-/// # Safety
-/// The caller roots the immutable string until the write returns.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn imre_stderr_line(text: *const Str) {
-    // SAFETY: the caller owns the text for this call.
-    let text = unsafe { &*text };
-    if let Err(error) = sys::write_stderr(text, true) {
-        objects::errno_error(error).raise();
-    }
-}
-
 /// Raise encoding and descriptor errors after releasing the stdout lock.
 fn output_text(value: &str) {
     if let Err(error) = objects::stdio::write_line(value, || sys::error_text(value)) {

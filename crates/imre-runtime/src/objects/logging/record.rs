@@ -1262,6 +1262,13 @@ pub unsafe extern "C" fn imre_str_percent_int(fmt: *const Str, integer: usize) -
     unsafe { percent(&*fmt, WordKind::new(2).acquire(integer)) }
 }
 
+/// # Safety
+/// The format remains rooted. A successful return transfers an owned string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn imre_str_percent_float(fmt: &Str, value: f64) -> *const Str {
+    percent(fmt, float(value))
+}
+
 /// Format an exact text operand using the same conversions as a log message.
 ///
 /// # Safety

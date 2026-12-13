@@ -207,6 +207,7 @@ impl Builtin {
                     | TextOperation::CaseMap { .. }
                     | TextOperation::Capitalize
                     | TextOperation::Split { .. }
+                    | TextOperation::Index
                     | TextOperation::Partition
                     | TextOperation::Translate
                     | TextOperation::UrlQuote
@@ -229,6 +230,7 @@ impl Builtin {
                 },
                 PreservesLists,
             ),
+            Self::RangeIndex => Contract::new(true, PreservesLists),
             Self::SetSplitDisjoint { .. } => Contract::new(false, PreservesOwners),
             Self::PosixPath(_) => Contract::new(true, PreservesLists),
             Self::DictContains
@@ -1554,6 +1556,8 @@ pub(crate) fn runtime_call_may_raise(name: &str) -> bool {
                 | "imre_log_file_should_roll"
                 | "imre_log_file_roll"
                 | "imre_time_sleep"
+                | "imre_range_index"
+                | "imre_str_percent_float"
                 | "imre_str_percent_int"
                 | "imre_str_percent_text"
                 | "imre_str_percent_tuple"
@@ -1574,7 +1578,6 @@ pub(crate) fn runtime_call_may_raise(name: &str) -> bool {
                 | "imre_log_manager_new"
                 | "imre_log_manager"
                 | "imre_log_is_enabled"
-                | "imre_stderr_line"
                 | "imre_enum_lookup"
                 | "imre_enum_lookup_int"
                 | "imre_str_unquote"

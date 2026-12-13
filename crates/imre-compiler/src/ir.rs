@@ -1465,6 +1465,7 @@ pub(crate) enum Builtin {
     Repeat,
     WrapperAttributes(WrapperAttributes),
     CursorLengthHint,
+    RangeIndex,
     Progression {
         bounded: bool,
     },
@@ -2599,6 +2600,7 @@ pub(crate) enum TextOperation {
     StartsWith,
     EndsWith,
     Find,
+    Index,
     Partition,
     Translate,
     Unquote,

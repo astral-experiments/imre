@@ -1255,8 +1255,8 @@ impl Checker<'_> {
         if !dataclass_values::repr_supported(ty, self.types) {
             return Ok(None);
         }
-        let list = self.types.element(ty).is_some();
-        if name == "repr" || (matches!(name, "str" | "print") && list) {
+        let container = self.types.element(ty).is_some() || matches!(ty, Type::Set(_));
+        if name == "repr" || (matches!(name, "str" | "print") && container) {
             let diagnostic = if name == "print" {
                 "generated repr cannot format resource, callable, or custom-repr fields"
             } else {

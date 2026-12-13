@@ -7979,7 +7979,7 @@ impl<'a> Checker<'a> {
         }
         if op == ast::Operator::Mod
             && left.ty == Type::Str
-            && (matches!(right.ty, Type::Int | Type::Str)
+            && (matches!(right.ty, Type::Int | Type::Str | Type::Float)
                 || self.types.percent_tuple(right.ty)
                 || (matches!(right.ty, Type::Dict(_))
                     && self.types.mapping(right.ty) == Some((Type::Str, Type::ObjectValue))))
@@ -9900,6 +9900,10 @@ impl<'a> Checker<'a> {
                 {
                     let key = self.expr(&subscript.slice)?;
                     return self.record_primitive(list, "__getitem__", &[key], expression);
+                }
+                if list.ty == Type::Range && !matches!(*subscript.slice, ast::Expr::Slice(_)) {
+                    let index = self.integer_index(&subscript.slice)?;
+                    return Ok(self.range_index(list, index));
                 }
                 if let Some(element) = self.types.deque_element(list.ty) {
                     let index = self.integer_index(&subscript.slice)?;
@@ -13377,7 +13381,7 @@ impl<'a> Checker<'a> {
             {
                 return Err(self.unsupported_call(call));
             }
-            if matches!(attribute.attr.as_str(), "lower" | "upper")
+            if matches!(attribute.attr.as_str(), "lower" | "upper" | "index")
                 && matches!(receiver.ty, Type::Str | Type::StrLiteral(_))
             {
                 let value =
@@ -13999,8 +14003,10 @@ impl<'a> Checker<'a> {
 
     fn named_builtin_call(&mut self, call: &ast::ExprCall, name: &str) -> Result<Expr, String> {
         if name == "print"
-            && let [end] = call.arguments.keywords.as_slice()
-            && end.arg.as_deref() == Some("end")
+            && let [field] = call.arguments.keywords.as_slice()
+            && (field.arg.as_deref() == Some("end")
+                || (field.arg.as_deref() == Some("file")
+                    && self.resolve(&field.value) == Some(Binding::Intrinsic(Intrinsic::Stderr))))
         {
             let mut values = Vec::new();
             for arg in &call.arguments.args {
@@ -14018,15 +14024,20 @@ impl<'a> Checker<'a> {
                     return Err(error(
                         self.source,
                         arg,
-                        "print with end= requires concrete scalar arguments",
+                        "print with end= or file=sys.stderr requires concrete scalar arguments",
                     ));
                 }
                 values.push(value);
             }
-            values.push(self.expr_expected(&end.value, Type::Str)?);
+            let builtin = if field.arg.as_deref() == Some("end") {
+                values.push(self.expr_expected(&field.value, Type::Str)?);
+                Builtin::PrintEnd
+            } else {
+                Builtin::StderrLine
+            };
             return Ok(Expr {
                 ty: Type::None,
-                kind: ExprKind::Builtin(Builtin::PrintEnd, values),
+                kind: ExprKind::Builtin(builtin, values),
             });
         }
         // Passing stderr as a positional value displays the open text stream.
@@ -14091,29 +14102,23 @@ impl<'a> Checker<'a> {
                 Some(text) => self.expr_expected(text, Type::Str)?,
                 None => unpacking::string(""),
             };
-            if self.resolve(&field.value) != Some(Binding::Intrinsic(Intrinsic::Stderr)) {
-                let mut scope = calls::ArgumentScope::default();
-                let text = scope.hold(self, text);
-                let file = self.expr(&field.value)?;
-                if !matches!(file.ty, Type::TextIO | Type::StringIO) {
-                    return Err(
-                        self.unsupported_builtin("print(file=...) requires a text stream", field)
-                    );
-                }
-                let file = scope.hold(self, file);
-                // print writes its argument and terminator separately.
-                for value in [text, unpacking::string("\n")] {
-                    scope.body.push(Statement::Expr(Expr {
-                        ty: Type::Int,
-                        kind: ExprKind::Builtin(Builtin::TextWrite, vec![file.clone(), value]),
-                    }));
-                }
-                return Ok(scope.finish(Expr::none()));
+            let mut scope = calls::ArgumentScope::default();
+            let text = scope.hold(self, text);
+            let file = self.expr(&field.value)?;
+            if !matches!(file.ty, Type::TextIO | Type::StringIO) {
+                return Err(
+                    self.unsupported_builtin("print(file=...) requires a text stream", field)
+                );
             }
-            return Ok(Expr {
-                ty: Type::None,
-                kind: ExprKind::Builtin(Builtin::StderrLine, vec![text]),
-            });
+            let file = scope.hold(self, file);
+            // print writes its argument and terminator separately.
+            for value in [text, unpacking::string("\n")] {
+                scope.body.push(Statement::Expr(Expr {
+                    ty: Type::Int,
+                    kind: ExprKind::Builtin(Builtin::TextWrite, vec![file.clone(), value]),
+                }));
+            }
+            return Ok(scope.finish(Expr::none()));
         }
         if self.unshadowed_builtin(&call.func, "tuple")
             && call.arguments.keywords.is_empty()
@@ -14940,8 +14945,7 @@ impl<'a> Checker<'a> {
                 (Builtin::Len, Type::Int)
             }
             "print"
-                if !args.is_empty()
-                    && (args.len() == 1 || call.arguments.keywords.is_empty())
+                if (args.len() == 1 || call.arguments.keywords.is_empty())
                     && args.iter().all(|arg| {
                         let scalar = |ty| {
                             matches!(

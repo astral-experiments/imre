@@ -117,9 +117,25 @@ impl Checker<'_> {
 
     /// Snapshot an iterable once before acquiring its independent, bounded cursor.
     pub(super) fn range_cursor(&mut self, value: Expr) -> Expr {
+        self.range_consumer(value, None)
+    }
+
+    pub(super) fn range_index(&mut self, value: Expr, index: Expr) -> Expr {
+        self.range_consumer(value, Some(index))
+    }
+
+    fn range_consumer(&mut self, value: Expr, index: Option<Expr>) -> Expr {
         let slot = self.hidden(Type::Range);
-        let fields = (0..3).map(|i| self.range_field(slot, i)).collect();
-        let ty = self.types.cursor(Type::Int);
+        let mut fields: Vec<_> = (0..3).map(|i| self.range_field(slot, i)).collect();
+        let (ty, op) = if let Some(index) = index {
+            fields.push(index);
+            (Type::Int, Builtin::RangeIndex)
+        } else {
+            (
+                self.types.cursor(Type::Int),
+                Builtin::Progression { bounded: true },
+            )
+        };
         Expr {
             ty,
             kind: ExprKind::Scope {
@@ -127,7 +143,7 @@ impl Checker<'_> {
                 clear: vec![slot],
                 value: Box::new(Expr {
                     ty,
-                    kind: ExprKind::Builtin(Builtin::Progression { bounded: true }, fields),
+                    kind: ExprKind::Builtin(op, fields),
                 }),
             },
         }
