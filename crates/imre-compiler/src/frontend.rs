@@ -4963,7 +4963,10 @@ impl<'a> Checker<'a> {
         }
         if let ExprKind::Builtin(Builtin::UnionInject, args) = &value.kind
             && (self.types.element(args[0].ty) == Some(Type::Str)
-                || matches!(args[0].ty, Type::Str | Type::Bytes | Type::Float)
+                || matches!(
+                    args[0].ty,
+                    Type::Str | Type::Bytes | Type::Float | Type::Path
+                )
                 || args[0].ty == Type::Int && value.ty == self.types.string_or_int())
         {
             self.narrowed.insert_mut(slot, args[0].ty);
