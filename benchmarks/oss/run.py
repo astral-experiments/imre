@@ -134,8 +134,8 @@ def invoke(job, command, work, *, env=None, trace=()):
             # repository-relative suffix and verify the exact temporary prefix.
             data = (work / name).read_bytes()
             prefix = os.fsencode(work) + b"/"
-            if data.count(prefix) != 1:
-                raise ValueError(f"{job.name} missing unique absolute path in {name}")
+            if data.count(prefix) != job.absolute_path_count:
+                raise ValueError(f"{job.name} unexpected absolute path count in {name}")
             actual = hashlib.sha256(data.replace(prefix, b"./")).hexdigest()
         else:
             actual = sha256(work / name)

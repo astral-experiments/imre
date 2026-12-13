@@ -1,5 +1,6 @@
 """Stage real inputs and declare the complete outputs of each timed job."""
 
+import ast
 import csv
 import errno
 import gzip
@@ -42,6 +43,7 @@ class Job:
     stderr: str = ""
     status: int = 0
     absolute_path_output: str | None = None
+    absolute_path_count: int = 1
     creates_directory: Path | None = None
 
 
@@ -184,6 +186,19 @@ def verkko_alignments(work, long_paths=False):
         out.writelines(gaf(i, walks[i % len(walks)], 19 + i % 5) for i in reads)
 
 
+def grpc_sources(work):
+    # banned_functions.py requires a tree with over 18,000 files. Hard
+    # links save disk space while exercising every read and check.
+    src = work / "src"
+    src.mkdir()
+    sample = src / "sample.cc"
+    sample.write_text(
+        "#include <grpcpp/grpcpp.h>\nvoid example() { absl::LogInfo(); }\n"
+    )
+    for i in range(18_000):
+        (src / f"example{i}.cc").hardlink_to(sample)
+
+
 def utterance_manifest(work):
     # Repeated durations exercise both sort-key and heap tie breaking.
     with (
@@ -228,7 +243,62 @@ def prepare(spec, work, cache):
         status=spec.get("exit_status", 0),
         stderr=spec.get("stderr", ""),
     )
-    if name == "binaryen":
+    if name == "godot-dotnet":
+        for project in ("cs/src", "cs/other", "cs/.hidden"):
+            root = work / project
+            root.mkdir(parents=True)
+            (root / "demo.csproj").touch()
+        # Print each argument separately so incorrectly splitting a path fails.
+        job.creates_directory = work / "modules"
+        job.env = {"PATH": str(work)}
+        stub = work / "dotnet"
+        stub.write_text('#!/bin/sh\nprintf "%s\\n" "$GodotSkipGenerated" "$@"\n')
+        stub.chmod(0o755)
+    elif name == "grpc-banned":
+        grpc_sources(work)
+        header = work / "include/grpc/support/log.h"
+        header.parent.mkdir(parents=True)
+        header.write_text("void grpc_absl_log(void);\n")
+    elif name == "grpc-deprecated":
+        source = work / spec["source"].split("/", 3)[3]
+        constants = {
+            item.targets[0].id: ast.literal_eval(item.value)
+            for item in ast.parse(source.read_text()).body
+            if isinstance(item, ast.Assign)
+            and item.targets[0].id in {"file_template", "expected_files"}
+        }
+        for path in constants["expected_files"]:
+            header = work / path
+            header.parent.mkdir(parents=True, exist_ok=True)
+            rel = path.removeprefix("include/grpc++/")
+            guard = re.sub(r"[./]", "_", rel.upper()).replace("+", "X")
+            header.write_text(
+                constants["file_template"]
+                .replace("FILE_PATH_NAME_LOWER", rel.replace("+", "p"))
+                .replace("FILE_PATH_NAME_UPPER", guard)
+            )
+            job.outputs[path + ".expected"] = None
+        grpc_sources(work)
+        (work / "src/demo.cc").write_text("#include <grpc++/grpc++.h>\n")
+    elif name == "meson-copy":
+        (work / "inputs/sub").mkdir(parents=True)
+        (work / "inputs/name.txt").write_text("name = café\n")
+        (work / "inputs/sub/π.bin").write_bytes(bytes(range(256)) * 256)
+        job.creates_directory = work / "out"
+    elif name == "openssl-helper":
+        (work / "corpora/probe-seed").mkdir(parents=True)
+        job.creates_directory = work / "corpora/probe"
+        stub = work / "probe"
+        stub.write_text(
+            "#!/bin/sh\n"
+            'test "$#" = 5 && test "$2" = "-artifact_prefix=$4/" &&\n'
+            'test -d "$3" && test -d "$4" && test -d "$5" &&\n'
+            'printf "%s\\n" "$1" > corpora/probe/called\n'
+        )
+        stub.chmod(0o755)
+        job.absolute_path_output = "stdout"
+        job.absolute_path_count = 5
+    elif name == "binaryen":
         job.calls = [["optimize-instructions-mvp.wast"]]
     elif name == "cpython-md5":
         job.calls = [[Path(spec["input"][0]["source"]).name]]
