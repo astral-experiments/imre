@@ -13,6 +13,7 @@ mod args;
 mod asyncio;
 pub(crate) mod base32;
 mod base85;
+mod binary_struct;
 mod binascii;
 mod boxed_values;
 pub(crate) mod builtin_module_names;
@@ -194,6 +195,7 @@ enum Storage {
     ModuleNamespace(Rc<errno::Registry>),
     ModuleMember(errno::Member),
     CsvReader(Box<csv::Reader>),
+    CsvWriter(Box<csv::Writer>),
     CodecInfo(codecs::Codec),
     CodecWriterClass(codecs::writer::WriterClass),
     CodecWriter(allocator_api2::boxed::Box<codecs::writer::Writer>),
@@ -966,10 +968,17 @@ pub unsafe extern "C" fn imre_int_str_part_into(
     // SAFETY: the input is rooted. The returned owner keeps the string alive
     // while the caller uses the descriptor.
     let owner = unsafe { super::imre_int_str(value) };
+    // SAFETY: the descriptor is writable. Transfer ownership or the error sentinel.
+    unsafe { owned_part(owner, part) }
+}
+
+/// # Safety
+/// part is writable and owner is a transferred string or a pending error.
+unsafe fn owned_part(owner: *const Str, part: *mut StringPart) -> *const Str {
     if owner.is_null() {
         return std::ptr::without_provenance(1);
     }
-    // SAFETY: the descriptor is writable and disjoint from the integer.
+    // SAFETY: the caller provides a writable descriptor.
     unsafe {
         part.write(StringPart {
             data: owner.cast(),

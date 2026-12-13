@@ -201,8 +201,10 @@ impl Type {
             | Self::ContextVar(_)
             | Self::ContextToken(_)
             | Self::CsvReader
+            | Self::CsvWriter
             | Self::Patch(_)
             | Self::RegexPattern
+            | Self::BinaryStruct(_)
             | Self::RegexBytesPattern
             | Self::RegexBytesMatch
             | Self::JsonRoot
@@ -385,6 +387,7 @@ fn emit_program(
     let mut read_globals = vec![false; module.globals.len()];
     let mut extension_modules = BTreeSet::new();
     let mut uses_regex_positions = false;
+    let mut uses_regex_purge = false;
     let mut uses_sys_argv = false;
     let mut uses_orig_argv = false;
     let mut uses_linecache = false;
@@ -401,6 +404,7 @@ fn emit_program(
                     operation: RegexCapture::Start | RegexCapture::End,
                     ..
                 } => uses_regex_positions = true,
+                Builtin::RegexPurge => uses_regex_purge = true,
                 Builtin::ExtensionImport(name) => {
                     extension_modules.insert(name.clone());
                 }
@@ -491,6 +495,7 @@ fn emit_program(
         json_schema_roots: Vec::new(),
         module_reads_regex_positions: uses_regex_positions,
         uses_regex_positions: false,
+        uses_regex_purge,
         regex_literals: BTreeMap::new(),
         bytes_literals: BTreeMap::new(),
         integer_literals: BTreeMap::new(),
@@ -776,6 +781,7 @@ struct Emitter<'a, 'units> {
     json_schema_roots: Vec<Type>,
     module_reads_regex_positions: bool,
     uses_regex_positions: bool,
+    uses_regex_purge: bool,
     regex_literals: BTreeMap<Vec<u8>, usize>,
     bytes_literals: BTreeMap<Vec<u8>, usize>,
     integer_literals: BTreeMap<Vec<u8>, usize>,
@@ -4074,6 +4080,7 @@ impl Emitter<'_, '_> {
                 | Type::ContextVar(_)
                 | Type::ContextToken(_)
                 | Type::CsvReader
+                | Type::CsvWriter
                 | Type::Exception
                 | Type::NamedException(_)
                 | Type::ObjectValue
@@ -4122,6 +4129,7 @@ impl Emitter<'_, '_> {
                 | Type::Patch(_)
                 | Type::LogManager
                 | Type::RegexPattern
+                | Type::BinaryStruct(_)
                 | Type::RegexBytesPattern
                 | Type::RegexBytesMatch
                 | Type::JsonRoot
@@ -5297,10 +5305,32 @@ impl Emitter<'_, '_> {
                     small_integer: false,
                 }
             }
+            Builtin::RegexPurge => {
+                let name = self.output.global_ref("imre_purge_regex".to_owned());
+                self.line(format!("call void @{name}()"));
+                none()
+            }
+            Builtin::RegexEscape => {
+                let operand = self.instruction(format!(
+                    "call ptr @imre_regex_escape(ptr {}, i32 {})",
+                    args[0].value.operand,
+                    u32::from(returns == Type::Bytes),
+                ));
+                Value {
+                    ty: returns,
+                    operand,
+                    small_integer: false,
+                }
+            }
             Builtin::RegexSub(template) => {
+                let layout = if returns == Type::Str {
+                    "null".to_owned()
+                } else {
+                    format!("@{}", self.output.record_layout(returns))
+                };
                 let name = self.byte_array(template.clone());
                 let operand = self.checked_instruction(format!(
-                    "call ptr @imre_regex_sub(ptr {}, ptr {}, ptr @{name}, i64 {})",
+                    "call ptr @imre_regex_replace(ptr {}, ptr {}, ptr @{name}, i64 {}, ptr {layout})",
                     args[0].value.operand,
                     args[1].value.operand,
                     template.len()
@@ -5322,13 +5352,17 @@ impl Emitter<'_, '_> {
                     small_integer: false,
                 }
             }
-            Builtin::RegexSearch(_) | Builtin::RegexMatchStart(_) => {
+            Builtin::RegexSearch(_) | Builtin::RegexMatchStart(_) | Builtin::RegexFullMatch => {
                 let pointer = self.checked_instruction(format!(
                     "call ptr @imre_regex_execute(ptr {}, ptr {}, i32 {}, i32 {})",
                     args[0].value.operand,
                     args[1].value.operand,
                     u32::from(args[1].value.ty == Type::Bytes),
-                    u32::from(matches!(builtin, Builtin::RegexMatchStart(_))),
+                    match builtin {
+                        Builtin::RegexFullMatch => 2,
+                        Builtin::RegexMatchStart(_) => 1,
+                        _ => 0,
+                    },
                 ));
                 Value {
                     ty: returns,
@@ -6506,15 +6540,26 @@ impl Emitter<'_, '_> {
                     small_integer: false,
                 }
             }
-            Builtin::TextOpen(mode) => Value {
-                ty: Type::TextIO,
-                operand: self.checked_instruction(format!(
-                    "call ptr @imre_text_open(ptr {}, i32 {mode}, ptr {})",
-                    args[0].value.operand,
-                    args.get(1).map_or("null", |enc| enc.value.operand.as_str()),
-                )),
-                small_integer: false,
-            },
+            Builtin::TextOpen(mode) => {
+                let path = &args[0].value.operand;
+                let encoding = args.get(1).map_or_else(
+                    || "null".to_owned(),
+                    |enc| self.optional_object_pointer(&enc.value),
+                );
+                let call = if let Some(errors) = args.get(2) {
+                    let errors = self.optional_object_pointer(&errors.value);
+                    format!(
+                        "call ptr @imre_text_open_errors(ptr {path}, i32 {mode}, ptr {encoding}, ptr {errors})"
+                    )
+                } else {
+                    format!("call ptr @imre_text_open(ptr {path}, i32 {mode}, ptr {encoding})")
+                };
+                Value {
+                    ty: Type::TextIO,
+                    operand: self.checked_instruction(call),
+                    small_integer: false,
+                }
+            }
             Builtin::BinaryOpen(mode) => Value {
                 ty: Type::BinaryIO,
                 operand: self.checked_instruction(format!(
@@ -6524,6 +6569,42 @@ impl Emitter<'_, '_> {
                 small_integer: false,
             },
             Builtin::BinaryRead => self.call("imre_binary_read", Type::Bytes, &[&args[0].value]),
+            Builtin::BinaryStruct { layout, size, pack } => {
+                let description = self.byte_array(layout.clone());
+                let (function, input) = if *pack {
+                    let words = self.entry_alloca(format!("[{} x i64]", args.len().max(1)));
+                    for (i, arg) in args.iter().enumerate() {
+                        let word = self.word(&arg.value);
+                        let slot =
+                            self.instruction(format!("getelementptr i64, ptr {words}, i64 {i}"));
+                        self.line(format!("store i64 {word}, ptr {slot}"));
+                    }
+                    ("imre_struct_pack", words)
+                } else {
+                    let record = self.output.record_layout(returns);
+                    (
+                        "imre_struct_unpack",
+                        format!("{}, ptr @{record}", args[0].value.operand),
+                    )
+                };
+                Value {
+                    ty: returns,
+                    operand: self.checked_pointer(format!(
+                        "call ptr @{function}(ptr @{description}, i64 {}, i64 {size}, ptr {input})",
+                        layout.len()
+                    )),
+                    small_integer: false,
+                }
+            }
+            Builtin::GzipBytes { compress } => Value {
+                ty: Type::Bytes,
+                operand: self.checked_pointer(format!(
+                    "call ptr @imre_gzip_bytes(ptr {}, i32 {})",
+                    args[0].value.operand,
+                    u8::from(*compress)
+                )),
+                small_integer: false,
+            },
             Builtin::GzipOpen => Value {
                 ty: returns,
                 operand: self.checked_instruction(format!(
@@ -6673,8 +6754,36 @@ impl Emitter<'_, '_> {
                 self.line(format!("store [2 x double] {values}, ptr {}", pair.operand));
                 pair
             }
+            Builtin::BytesInterpolate => self.call(
+                "imre_bytes_interpolate",
+                Type::Bytes,
+                &[&args[0].value, &args[1].value, &args[2].value],
+            ),
             Builtin::BytesHex => self.call("imre_bytes_hex", Type::Str, &[&args[0].value]),
             Builtin::Decode => self.call("imre_bytes_decode", Type::Str, &[&args[0].value]),
+            Builtin::CsvWriter { delimiter, quote } => Value {
+                ty: returns,
+                operand: self.checked_pointer(format!(
+                    "call ptr @imre_csv_writer(ptr {}, i32 {}, i32 {}, ptr {})",
+                    args[0].value.operand,
+                    u32::from(*delimiter),
+                    u32::from(*quote),
+                    args[1].value.operand,
+                )),
+                small_integer: false,
+            },
+            Builtin::CsvWriteRow => self.call(
+                "imre_csv_write_row",
+                Type::Int,
+                &[&args[0].value, &args[1].value],
+            ),
+            Builtin::CsvWriteRows => {
+                self.checked_instruction(format!(
+                    "call i32 @imre_csv_write_rows(ptr {}, ptr {})",
+                    args[0].value.operand, args[1].value.operand
+                ));
+                none()
+            }
             Builtin::CsvReader {
                 delimiter,
                 quote,
@@ -10925,6 +11034,7 @@ declare ptr @imre_posix_join_error(i32)
 declare ptr @imre_posix_component(ptr, i32, i32)
 declare void @imre_posix_split(ptr, i32, i32, ptr)
 declare i32 @imre_posix_isfile(ptr, i32)
+declare ptr @imre_posix_relpath(ptr, i32, ptr, i32)
 declare ptr @imre_posix_normalize(ptr, i32, i32)
 declare i64 @imre_posix_commonpath(ptr, i32)
 declare i32 @imre_path_is_absolute(ptr)
@@ -10940,6 +11050,8 @@ declare ptr @imre_union_path_text(i64)
 declare ptr @imre_sysconfig_scripts()
 declare i32 @imre_path_text_exists(ptr)
 declare ptr @imre_path_info(ptr)
+declare void @imre_os_makedirs(ptr, i32, i64, i32)
+declare void @imre_disk_usage(ptr, i32, ptr)
 declare ptr @imre_path_stat(ptr, i32, i32, ptr)
 declare void @imre_path_check_stat(ptr)
 declare double @imre_stat_time(ptr, i32)
@@ -11083,6 +11195,7 @@ declare ptr @imre_byte_output_new()
 declare void @imre_byte_output_reserve_range(ptr, i64, i64, i64, i64)
 declare ptr @imre_byte_output_finish(ptr)
 declare ptr @imre_bytes_concat(ptr, ptr)
+declare ptr @imre_bytes_interpolate(ptr, ptr, ptr)
 declare ptr @imre_bytes_repeat(ptr, i64)
 declare ptr @imre_str_encode(ptr)
 declare ptr @imre_str_encode_options(ptr, ptr, ptr)
@@ -11107,6 +11220,9 @@ declare i1 @imre_hmac_compare_digest_bytes(ptr, ptr)
 declare i1 @imre_hmac_compare_digest_str(ptr, ptr)
 declare ptr @imre_sha256_hex(ptr)
 declare ptr @imre_csv_reader(ptr, i32, i32, i32, i32, i32)
+declare ptr @imre_csv_writer(ptr, i32, i32, ptr)
+declare i64 @imre_csv_write_row(ptr, ptr)
+declare i32 @imre_csv_write_rows(ptr, ptr)
 declare ptr @imre_csv_reader_terminator(ptr, i32, i32, i32, i32, i32, ptr, ptr)
 declare ptr @imre_csv_next(ptr, i32)
 declare i64 @imre_csv_line_number(ptr)
@@ -11245,6 +11361,9 @@ declare ptr @imre_binary_read(ptr)
 declare ptr @imre_binary_read_size(ptr, i64)
 declare ptr @imre_binary_readline(ptr)
 declare ptr @imre_gzip_open(ptr, i32)
+declare ptr @imre_gzip_bytes(ptr, i32)
+declare ptr @imre_struct_pack(ptr, i64, i64, ptr)
+declare ptr @imre_struct_unpack(ptr, i64, i64, ptr, ptr)
 declare i64 @imre_binary_write(ptr, ptr)
 
 @imre_signal_tripped = external global i8
@@ -11537,6 +11656,7 @@ declare ptr @imre_str_append_utf8_owned(ptr, ptr, i64)
 declare ptr @imre_str_append_literal_owned(ptr, ptr, ptr, i64)
 declare i32 @imre_str_get_part(ptr, i64, ptr, ptr)
 declare ptr @imre_int_str_part_into(i64, ptr, ptr)
+declare ptr @imre_int_hex_part_into(i64, i32, i32, ptr, ptr)
 declare ptr @imre_str_split_whitespace(ptr)
 declare void @imre_str_field_spans(ptr, ptr, i32, i32, i1)
 declare ptr @imre_str_field_at(ptr, ptr, i32)
@@ -11579,7 +11699,7 @@ declare ptr @imre_url_quote(ptr, i32, ptr, i32, ptr, ptr)
 declare ptr @imre_url_quote_plus(ptr, i32, ptr, i32, ptr, ptr)
 declare ptr @imre_url_unquote(ptr, i32, ptr, ptr)
 declare i64 @imre_url_join(ptr, i32, ptr, i32, i32)
-declare ptr @imre_parse_qsl(ptr, i32, i32, i32, ptr, ptr, i64, ptr, i32, ptr)
+declare ptr @imre_parse_query(ptr, i32, i32, i32, ptr, ptr, i64, ptr, i32, ptr)
 declare void @imre_url_split(ptr, i32, ptr, i32, i32, ptr)
 declare i64 @imre_url_property(ptr, i32, i32)
 declare ptr @imre_url_geturl(ptr, i32)
@@ -11631,7 +11751,6 @@ declare ptr @imre_popen_selector_class(i32)
 declare void @imre_popen_set_selector(ptr)
 declare ptr @imre_float_format(double, i32, i32)
 declare ptr @imre_int_hex_format(i64, i32, i32)
-declare ptr @imre_int_hex_part_into(i64, i32, i32, ptr, ptr)
 declare double @llvm.fabs.f64(double)
 declare double @llvm.copysign.f64(double, double)
 declare double @llvm.trunc.f64(double)
@@ -11640,6 +11759,7 @@ declare ptr @imre_decimal_int_text(i64)
 declare ptr @imre_bool_str(i32)
 declare ptr @imre_none_str()
 declare ptr @imre_text_open(ptr, i32, ptr)
+declare ptr @imre_text_open_errors(ptr, i32, ptr, ptr)
 declare ptr @imre_text_metadata(ptr, i32)
 declare i32 @imre_text_enter(ptr)
 declare ptr @imre_text_read(ptr)
@@ -11753,7 +11873,8 @@ declare i64 @imre_patch_source_start(ptr)
 declare ptr @imre_patch_hunk_text(ptr)
 declare ptr @imre_regex_execute(ptr, ptr, i32, i32)
 declare ptr @imre_regex_search_text(ptr, ptr, i1, i1)
-declare ptr @imre_regex_sub(ptr, ptr, ptr, i64)
+declare ptr @imre_regex_replace(ptr, ptr, ptr, i64, ptr)
+declare ptr @imre_regex_escape(ptr, i32)
 declare ptr @imre_regex_collect_runs(ptr, ptr, i32)
 declare ptr @imre_regex_collect_bytes_runs(ptr, ptr, i32)
 declare ptr @imre_regex_collect_literals(ptr, ptr, i64, i32)

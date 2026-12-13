@@ -134,17 +134,7 @@ pub unsafe extern "C" fn imre_int_hex_part_into(
         }
         return ptr::null();
     }
-    match fmt.owned(&value) {
-        Ok(owner) => {
-            // SAFETY: the descriptor is writable and the caller keeps the owner alive.
-            unsafe {
-                part.write(StringPart {
-                    data: owner.cast(),
-                    length: usize::MAX,
-                })
-            };
-            owner
-        }
-        Err(e) => e.returning(ptr::without_provenance(1)),
-    }
+    let owner = finish(fmt.owned(&value), ptr::null());
+    // SAFETY: the caller supplies the descriptor and takes the owner or error sentinel.
+    unsafe { crate::objects::owned_part(owner, part) }
 }

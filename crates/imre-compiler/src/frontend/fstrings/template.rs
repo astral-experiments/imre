@@ -113,11 +113,11 @@ impl Checker<'_> {
                 }
             };
             let mut value = Self::string_value(values[index].clone());
-            if !matches!(value.ty, Type::Str | Type::Int | Type::Bool | Type::Float) {
+            if !value.ty.is_format_scalar() {
                 return Err(error(
                     self.source,
                     call,
-                    "literal str.format fields require str, int, bool, or float",
+                    "literal str.format fields require str, int, bool, float, or bytes",
                 ));
             }
             if let Some(flag) = row.conversion {

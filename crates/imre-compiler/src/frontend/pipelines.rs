@@ -1673,6 +1673,42 @@ impl<'s> Checker<'s> {
         source: Prepared,
         node: &impl Ranged,
     ) -> Result<Expr, String> {
+        self.collect_set_items(source, node, None)
+    }
+
+    pub(super) fn intersect_set(
+        &mut self,
+        receiver: Expr,
+        arg: &ast::Expr,
+        element: Type,
+    ) -> Result<Expr, String> {
+        let input = self.expansion_input(arg, Some(element))?;
+        if let Iteration::Container {
+            iterable,
+            items: false,
+        } = &input
+            && iterable.ty == receiver.ty
+        {
+            return Ok(Expr {
+                ty: receiver.ty,
+                kind: ExprKind::Builtin(Builtin::KeyIntersection, vec![receiver, iterable.clone()]),
+            });
+        }
+        let mut scope = calls::ArgumentScope::default();
+        let left = scope.hold(self, receiver);
+        let input = self.prepare_iteration(input, arg, false)?;
+        self.hint_empty_iteration(&input, Some(element));
+        self.expect(element, self.locals[input.value], arg)?;
+        let result = self.collect_set_items(input, arg, Some(left))?;
+        Ok(scope.finish(result))
+    }
+
+    fn collect_set_items(
+        &mut self,
+        source: Prepared,
+        node: &impl Ranged,
+        intersection: Option<Expr>,
+    ) -> Result<Expr, String> {
         let element = self.locals[source.value];
         if !self.types.hashable_key(element) {
             return Err(error(
@@ -1695,10 +1731,34 @@ impl<'s> Checker<'s> {
             node,
             vec![Statement::Assign(result, empty)],
             |checker, value| {
-                Ok(vec![Statement::Expr(Expr {
+                let insert = Statement::Expr(Expr {
                     ty: Type::None,
-                    kind: ExprKind::Builtin(Builtin::SetAdd, vec![checker.local(result), value]),
-                })])
+                    kind: ExprKind::Builtin(
+                        Builtin::SetAdd,
+                        vec![checker.local(result), value.clone()],
+                    ),
+                });
+                let Some(left) = &intersection else {
+                    return Ok(vec![insert]);
+                };
+                let matches = Expr {
+                    ty: Type::Bool,
+                    kind: ExprKind::Builtin(Builtin::SetContains, vec![value, left.clone()]),
+                };
+                // CPython stops pulling after a match fills the result.
+                let complete = compare(
+                    Compare::GreaterEqual,
+                    collection_length(checker.local(result)),
+                    collection_length(left.clone()),
+                );
+                Ok(vec![Statement::If(
+                    matches,
+                    vec![
+                        insert,
+                        Statement::If(complete, vec![Statement::Break], vec![]),
+                    ],
+                    vec![],
+                )])
             },
         )?;
         Ok(Expr {

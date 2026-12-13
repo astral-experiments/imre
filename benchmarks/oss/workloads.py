@@ -92,7 +92,9 @@ def cmake_keywords(work):
     lines = ['<QtHelpProject version="1.0">', "<filterSection>", "<keywords>"]
     for manual in ("cmake-commands.7.rst", "cmake-variables.7.rst"):
         text = (work / manual).read_text(encoding="utf-8")
-        for kind, name in re.findall(r"^   /(command|variable)/([\w-]+)$", text, re.M):
+        for kind, name in re.findall(
+            r"^   /(command|variable)/([\w-]+)$", text, re.MULTILINE
+        ):
             ref = f"{kind}/{name}.html#{kind}:{name}"
             lines.append(f'    <keyword name="{kind}" ref="{ref}"/>')
     lines.extend(["</keywords>", "</filterSection>", "</QtHelpProject>"])
@@ -143,9 +145,37 @@ def transcripts(source, dest):
                 text = " ".join(text.replace("’", "'").split())
                 if text:
                     text = re.sub(
-                        r"(?<=[a-z])('(?:s|t|d|ll|re|ve|m)\b)", r" \1", text, flags=re.I
+                        r"(?<=[a-z])('(?:s|t|d|ll|re|ve|m)\b)",
+                        r" \1",
+                        text,
+                        flags=re.IGNORECASE,
                     )
                     print(text, file=out)
+
+
+def verkko_alignments(work):
+    def gaf(i, path, quality):
+        return f"r{i}\t100\t0\t100\t+\t{path}\t100\t0\t100\t99\t100\t{quality}\n"
+
+    reads = range(40_000)
+    (work / "selected").write_text("".join(f"r{i}\n" for i in reads if i % 11))
+    (work / "gaps").write_text("".join(f"r{i}\t>A<B\n" for i in reads[::7]))
+    (work / "patched").write_text(gaf(1, ">A>B_cut", 60))
+    (work / "original").write_text(
+        "".join(gaf(i, ">A<C" if i % 3 else ">A<B", 19 + i % 5) for i in reads)
+    )
+
+
+def utterance_manifest(work):
+    # Repeated durations exercise both sort-key and heap tie breaking.
+    with (
+        (work / "wav.scp").open("w", encoding="utf-8") as manifest,
+        (work / "durations").open("w", encoding="ascii") as lengths,
+    ):
+        for i in range(25_000):
+            key = f"spk{i % 97:02d}-utt{i:05d}"
+            print(key, f"音声/{key}.wav", file=manifest)
+            print(key, (i * 433 % 2017) / 8, file=lengths)
 
 
 def prepare(spec, work, cache):
@@ -178,22 +208,6 @@ def prepare(spec, work, cache):
         job.calls = [["optimize-instructions-mvp.wast"]]
     elif name == "cpython-md5":
         job.calls = [[Path(spec["input"][0]["source"]).name]]
-    elif name == "glib":
-        for item in spec["input"]:
-            header = Path(item["source"])
-            dest = f"{header.stem}_as_data.h"
-            yield Job(
-                item.get("job", name),
-                [[header.name, f"{header.stem}_code", dest]],
-                {**outputs, dest: item["output_sha256"]},
-            )
-        return
-    elif name == "systemd-gperfs":
-        # Reproduce generate-arphrd-list.sh with Clang's sorted macro order.
-        header = (work / "if_arp.h").read_text(encoding="ascii")
-        names = sorted(re.findall(r"^#define[ \t]+ARPHRD_(\w+)", header, re.M))
-        (work / "arphrd-list.txt").write_text("\n".join(names) + "\n", encoding="ascii")
-        job.calls = [["arphrd", "ARPHRD_", "arphrd-list.txt", "<linux/if_arp.h>"]]
     elif name == "llvm":
         job.calls = [
             [f"--format={fmt}", "lto.exports", fmt] for fmt in ("linux", "mac", "win")
@@ -207,6 +221,49 @@ def prepare(spec, work, cache):
     elif name == "kaldi-scores":
         kaldi_scores(work)
         job.calls = [["ratio"]]
+    elif name == "verkko":
+        verkko_alignments(work)
+        job.calls = [["selected", "gaps", "patched", "original", "20"]]
+    elif name == "systemd-gperf":
+        (work / "names").write_text("".join(f"CODE_{i}\n" for i in range(1000)))
+        job.calls = [["error", "ERR_", "names", "<stddef.h>", '"errors.h"']]
+        yield job
+        # Reproduce generate-arphrd-list.sh with Clang's sorted macro order.
+        header = (work / "if_arp.h").read_text(encoding="ascii")
+        names = sorted(re.findall(r"^#define[ \t]+ARPHRD_(\w+)", header, re.M))
+        (work / "arphrd-list.txt").write_text("\n".join(names) + "\n", encoding="ascii")
+        job = Job(
+            "systemd-arphrd",
+            [["arphrd", "ARPHRD_", "arphrd-list.txt", "<linux/if_arp.h>"]],
+            {"stdout": spec["arphrd_stdout"]},
+        )
+    elif name == "llvm-microtasks":
+        job.calls = [["--max_args", "16", "--output", "cases.h"]]
+    elif name == "micropython":
+        # The generator itself contains quotes, backslashes and blank lines.
+        shutil.copyfile(cache.raw(spec["source"], spec["sha256"]), work / "text")
+        job.calls = [["text"]]
+    elif name == "espnet-split":
+        utterance_manifest(work)
+        job.calls = [["--lengths", "durations", "wav.scp", *spec["files"]]]
+    elif name == "glib-data":
+        source = cache.raw(spec["source"], spec["sha256"]).read_bytes()
+        (work / "data").write_bytes(source * 2048 + b"\xff\r\n\xc3\xa9\xe2\x82")
+        job.calls = [["data", "source", "out.c"]]
+        yield job
+        for item in spec["input"]:
+            header = Path(item["source"])
+            dest = f"{header.stem}_as_data.h"
+            yield Job(
+                f"glib-{header.stem}",
+                [[header.name, f"{header.stem}_code", dest]],
+                {"stdout": outputs["stdout"], dest: item["output_sha256"]},
+            )
+        return
+    elif name == "v8-asm":
+        job.calls = [["x86-64.s", "inline.cc"]]
+    elif name == "lldb-enum":
+        job.calls = [["Dwarf.def", "--output", "include/SBLanguages.h"]]
     elif name == "espnet":
         job.stdin = work / "transcripts.txt"
         transcripts(work / "transcripts.csv", job.stdin)

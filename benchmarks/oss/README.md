@@ -48,12 +48,18 @@ revision and toolchain, and check the input pins and CPU.
 | CMake Qt Help generator | Rewrite `CMake.qhp` in place. The input is a proxy for the generated Qt Help project, with 893 keyword entries from CMake's command and variable manuals. Restore it before each run and verify the complete rewritten file. |
 | Kaldi vocabulary filter | Build a vocabulary from the first 128 TED talks. Replace unknown words from the following 512 talks with `<UNK>`. |
 | Kaldi score formatter | Classify 262,144 generated decimal scores by utterance name. |
-| GLib header embedding | Follow the [Meson rule](https://github.com/GNOME/glib/blob/e33be08bda99f453e497064e9e021d6306bbeb7d/gio/meson.build#L1002) for `gconstructor.h` (4,836 bytes). A separate stress test, `glib-gunibreak`, embeds GLib's `gunibreak.h` (1,682,280 bytes). Verify the complete generated C header in both jobs. |
+| GLib data embedding | For `glib-gconstructor`, follow the [Meson rule](https://github.com/GNOME/glib/blob/e33be08bda99f453e497064e9e021d6306bbeb7d/gio/meson.build#L1002) for `gconstructor.h` (4,836 bytes). A separate stress test, `glib-gunibreak`, embeds GLib's `gunibreak.h` (1,682,280 bytes). The `glib-data` job embeds 2,048 copies of the script plus valid and malformed UTF-8. |
 | CPython MD5 table | Hash the 1,812,777-byte pip wheel distributed with CPython as a proxy for a Windows installer artifact. Check the filename, digest, size and column spacing. |
 | simdutf Base64 tables | Generate the six 16-entry NEON lookup tables for regular, URL and hybrid decoding. The script takes no input. |
-| systemd gperf input | Run the [ARPHRD build step](https://github.com/systemd/systemd/blob/781d9d0789379d1ea1f2ecefb804d41e9c8b6c38/src/basic/meson.build#L126). Extract 68 hardware type names from Linux's pinned `if_arp.h` in Clang's macro order. Verify the complete gperf input. |
+| systemd gperf generator | For `systemd-arphrd`, run the [ARPHRD build step](https://github.com/systemd/systemd/blob/781d9d0789379d1ea1f2ecefb804d41e9c8b6c38/src/basic/meson.build#L126). Extract 68 hardware type names from Linux's pinned `if_arp.h` in Clang's macro order. The `systemd-gperf` job converts 1,000 generated names using two include arguments. |
 | GraphAligner graph renumbering | Verify the renumbered segments and links and the separate name map on four graph inputs. |
 | ODGI adjacency list conversion | Extract each graph's directed links and verify the sorted graph on stdout. |
+| V8 inline assembly | Convert LLVM's pinned x86-64 assembler test to C++. |
+| LLDB language enum | Read LLVM's pinned DWARF definitions and generate a header in a new directory. |
+| OpenMP microtasks | Generate switch cases for zero through 16 arguments. |
+| ESPnet manifest splitting | Balance 25,000 generated utterances with tied fractional durations across four files. Verify every partition, including Unicode paths. |
+| Verkko read selection | Filter 40,000 generated graph alignments by selection, gap membership, cut nodes and mapping quality. |
+| MicroPython firmware embedding | Escape the generator's own source as a C string. |
 
 The Kaldi inputs are proxies. The filter's Wall Street Journal recipe uses a
 licensed corpus. Here 44,430 of 1,174,282 held-out TED tokens are absent from
@@ -79,15 +85,15 @@ It does not measure a full project build.
 
 Speedup divides CPython's median by Imre's. Payback estimates how many
 identical jobs save enough time to cover one uncached compilation. A dash
-means the median showed no saving. GLib, SRA and graph jobs reuse each compiled
-binary across inputs. Compare sizes before attributing a startup win
+means the median showed no saving. Each script is compiled once for all input variants.
+Compare sizes before attributing a startup win
 to faster processing. The JSON includes raw times, output hashes, toolchain
 and harness hashes, and both diagnostic results per survey entry.
 
-The simdutf and systemd gperf jobs do little work after startup. For GLib,
-use `glib` to estimate savings in a normal build and `glib-gunibreak` to
-measure per-character formatting at scale. Meson does not embed the larger
-header.
+Use `--workload glib-data` to run all three GLib inputs and
+`--workload systemd-gperf` for both gperf inputs. Use `glib-gconstructor`
+to estimate savings in a normal build and `glib-gunibreak` to measure
+per-character formatting at scale. Meson does not embed the larger header.
 
 ### Native CLI latency
 
@@ -140,7 +146,8 @@ Every six samples cover all six execution orders. Throughput divides input
 size in decimal MB by median wall seconds. Compare rates within a job,
 since the small GraphAligner input includes 13 large path records. Lower
 Imre / Rust time is better. The report flags speedups below 3× CPython
-on the larger graphs, ESPnet, vg, the larger SRA and GLib jobs and both Kaldi jobs.
+on the larger graphs, ESPnet transcript cleanup, vg, the larger SRA job,
+`glib-gunibreak` and both Kaldi jobs.
 It also flags any larger ODGI job taking over 1.5× the Rust runtime.
 
 ## Compilation survey
@@ -154,8 +161,6 @@ set its `workload` name in `survey.toml` and add the corresponding job
 in `workloads.toml` with reviewed inputs and output checks. The runner
 reuses the original source pin for the timed job.
 
-The workload catalog now exercises eleven scripts from this survey.
-Milestone 8 added Binaryen, LLVM and CMake. Later additions include
-GraphAligner, ODGI, two Kaldi tools, GLib, CPython, simdutf and systemd's
-gperf generator. Resolving a script's first blocker may reveal another one.
-Prefer a located rejection whenever Imre lacks a correct native implementation.
+The catalog runs 34 jobs from 24 distinct scripts. Seventeen of those
+scripts come from the survey, including CPython's installer checksum tool.
+The other seven are outside the survey.

@@ -145,6 +145,7 @@ pub(crate) enum Type {
     Semaphore,
     /// An immutable compiled text pattern or one successful search and its captures.
     RegexPattern,
+    BinaryStruct(usize),
     RegexBytesPattern,
     NativeModule,
     ModuleNamespace,
@@ -184,6 +185,7 @@ pub(crate) enum Type {
     ZipFile,
     ZipInfo,
     CsvReader,
+    CsvWriter,
     RegexMatch,
     RegexBytesMatch,
     /// Immutable selections from decoded JSON. Only the object form has a source annotation.
@@ -443,6 +445,7 @@ impl std::fmt::Display for Type {
             Self::Patch(PatchKind::File) => "unidiff.PatchedFile",
             Self::Patch(PatchKind::Hunk) => "unidiff.Hunk",
             Self::RegexPattern => "re.Pattern[str]",
+            Self::BinaryStruct(_) => "struct.Struct",
             Self::RegexBytesPattern => "re.Pattern[bytes]",
             Self::NativeModule => "builtin module",
             Self::ModuleNamespace => "module namespace",
@@ -476,6 +479,7 @@ impl std::fmt::Display for Type {
             Self::ZipFile => "zipfile.ZipFile",
             Self::ZipInfo => "zipfile.ZipInfo",
             Self::CsvReader => "CSV reader",
+            Self::CsvWriter => "CSV writer",
             Self::RegexMatch => "re.Match[str]",
             Self::RegexBytesMatch => "re.Match[bytes]",
             Self::JsonRoot => "JSON document",
@@ -1855,6 +1859,7 @@ pub(crate) enum Builtin {
     DecodeAscii,
     DecodeLatin1,
     BytesHex,
+    BytesInterpolate,
     FloatDivmod,
     UrlsafeB64encode,
     Base64Translate,
@@ -2016,6 +2021,12 @@ pub(crate) enum Builtin {
         split: bool,
     },
     ExactRecord(usize),
+    CsvWriter {
+        delimiter: char,
+        quote: char,
+    },
+    CsvWriteRow,
+    CsvWriteRows,
     CsvReader {
         delimiter: char,
         quote: Option<char>,
@@ -2091,6 +2102,14 @@ pub(crate) enum Builtin {
     TextOpen(u32),
     BinaryOpen(u32),
     GzipOpen,
+    GzipBytes {
+        compress: bool,
+    },
+    BinaryStruct {
+        layout: Vec<u8>,
+        size: u32,
+        pack: bool,
+    },
     /// Compiles its literal operand with the validated pattern and flags.
     RegexCompile {
         supplied_flags: u16,
@@ -2104,6 +2123,9 @@ pub(crate) enum Builtin {
         anchored: bool,
         verbose: bool,
     },
+    RegexFullMatch,
+    RegexEscape,
+    RegexPurge,
     RegexSub(Vec<u8>),
     RegexCollect {
         program: imre_regex::Collection,
@@ -2543,7 +2565,7 @@ pub(crate) enum TextOperation {
     UrlUnquote,
     UrlSplit,
     UrlJoin,
-    ParseQsl,
+    ParseQuery,
     UrlProperty(UrlProperty),
     UrlGetUrl,
     UrlTranscode {
@@ -2632,6 +2654,8 @@ pub(crate) enum PathOperation {
     Info,
     InfoRepr,
     CheckStatPath,
+    Makedirs,
+    DiskUsage,
     Stat {
         lstat: bool,
     },
@@ -2690,6 +2714,7 @@ pub(crate) enum PosixPathOperation {
     Splitext,
     Normpath,
     Abspath,
+    Relpath,
 }
 
 /// Operations on a timed file handler and its immutable wall-clock time.

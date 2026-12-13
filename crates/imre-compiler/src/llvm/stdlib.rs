@@ -350,6 +350,14 @@ print(f"{abs(-0.125):.2%}")
     }
 
     #[test]
+    fn only_bounded_hex_fields_can_use_integer_scratch() {
+        let source = "print('{0:x} {0:02X} {0:040x} {0:041x} {0:2x}'.format(-5))";
+        let llvm = crate::compile(source, &crate::CompileOptions::default()).unwrap();
+        assert_eq!(llvm.matches("call ptr @imre_int_hex_part_into(").count(), 4);
+        assert_eq!(llvm.matches("call ptr @imre_int_hex_format(").count(), 1);
+    }
+
+    #[test]
     fn sorting_and_formatting_reject_unproved_dynamic_operations() {
         for source in [
             "values = sorted([1.0, 2.0])\nprint(len(values))",
@@ -357,6 +365,11 @@ print(f"{abs(-0.125):.2%}")
             "values = sorted([1, 2], reverse=1)\nprint(len(values))",
             "print(','.join([1, 2]))",
             "def f(template: str) -> str:\n    return template.format(1)\nprint(f('{}'))",
+            "print('{0.real}'.format(1))",
+            "print('{:{}}'.format(1, 2))",
+            "print(b'%s%s' % b'x')",
+            "print(b'%b' % 'text')",
+            "print(hex('12'))",
             "print('{x}'.format(x=[1]))",
             "print('{x}'.format(x='first', x='second'))",
         ] {

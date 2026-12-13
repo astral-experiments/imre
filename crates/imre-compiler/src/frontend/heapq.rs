@@ -84,8 +84,10 @@ impl Checker<'_> {
         let list = self.expr(&positional[0])?;
         // The in-place heap operations use bare less-than, including for NaNs.
         // Stable top-k and merge additionally require a total order.
-        let item = if self.types.element(list.ty) == Some(Type::Float) {
-            Type::Float
+        let item = if let Some(item) = self.types.element(list.ty)
+            && (item == Type::Float || self.types.float_priority(item))
+        {
+            item
         } else {
             self.heap_element(list.ty, &positional[0])?
         };
@@ -119,7 +121,7 @@ impl Checker<'_> {
                 error(
                     self.source,
                     node,
-                    "heapq requires an exact list of ordered scalar or flat tuple elements",
+                    "heapq requires an exact list of ordered scalar or flat tuple elements. Float elements or fields are supported only by in-place heap operations",
                 )
             })
     }

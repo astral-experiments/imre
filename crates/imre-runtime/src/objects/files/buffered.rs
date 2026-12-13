@@ -383,9 +383,9 @@ impl Input {
         }
     }
 
-    pub(super) fn set_text_policy(&mut self, preserve_newlines: bool, backslashreplace: bool) {
+    pub(super) fn set_decoding(&mut self, preserve_newlines: bool, backslash_replace: bool) {
         self.text.preserve_newlines = preserve_newlines;
-        self.text.backslashreplace = backslashreplace;
+        self.text.backslash_replace = backslash_replace;
     }
 
     /// Exclude read-ahead from the file or decompressor's position.
@@ -536,7 +536,7 @@ impl Input {
         let remaining = decode_text(
             bytes,
             self.text.preserve_newlines,
-            self.text.backslashreplace,
+            self.text.backslash_replace,
         )?;
         self.text.carry.clear();
         let prefix = &self.text.decoded[self.text.pos..];
@@ -695,7 +695,7 @@ pub(in crate::objects) fn decode_text_lines(bytes: &[u8], codec: Codec) -> Resul
 #[derive(Default)]
 struct TextBuffer {
     preserve_newlines: bool,
-    backslashreplace: bool,
+    backslash_replace: bool,
     decoded: String,
     line_scratch: String,
     pos: usize,
@@ -722,7 +722,7 @@ impl TextBuffer {
                 // SAFETY: valid_up_to is the byte length of the validated prefix.
                 unsafe { str::from_utf8_unchecked(&bytes[..consumed]) }
             }
-            Err(_) if self.backslashreplace => {
+            Err(_) if self.backslash_replace => {
                 consumed = decode_utf8_chunk(&mut escaped, bytes, Some("backslashreplace"), eof)?;
                 &escaped
             }

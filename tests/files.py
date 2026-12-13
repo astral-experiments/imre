@@ -678,6 +678,9 @@ ERRORS = {
 }
 
 REJECTED = {
+    "csv_writer_binary": "import csv, io\ncsv.writer(io.BytesIO())",
+    "csv_writer_numeric": "import csv, io\ncsv.writer(io.StringIO()).writerow([123])",
+    "csv_writer_option": "import csv, io\ncsv.writer(io.StringIO(), doublequote=False)",
     "unchecked_memory_stream_cast": """
         from io import BytesIO
         from typing import cast

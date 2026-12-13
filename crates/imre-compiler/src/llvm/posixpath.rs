@@ -89,6 +89,19 @@ impl Emitter<'_, '_> {
                 ));
                 return tuple;
             }
+            PosixPathOperation::Relpath => {
+                let start = &args[1].value;
+                let start_bytes = u8::from(start.ty == Type::Bytes);
+                let handle = if start.ty == Type::None {
+                    "null"
+                } else {
+                    &start.operand
+                };
+                self.checked_instruction(format!(
+                    "call ptr @imre_posix_relpath(ptr {}, i32 {bytes}, ptr {handle}, i32 {start_bytes})",
+                    first.operand
+                ))
+            }
             PosixPathOperation::Normpath | PosixPathOperation::Abspath => {
                 let absolute = u8::from(operation == PosixPathOperation::Abspath);
                 self.checked_instruction(format!(

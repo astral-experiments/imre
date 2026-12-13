@@ -417,7 +417,9 @@ impl Types {
             | Type::ZipFile
             | Type::ZipInfo
             | Type::CsvReader
+            | Type::CsvWriter
             | Type::RegexPattern
+            | Type::BinaryStruct(_)
             | Type::RegexBytesPattern
             | Type::RegexBytesMatch
             | Type::RegexMatch
@@ -707,7 +709,20 @@ impl Types {
     /// A top-level JSON key is shape-checked before sorting. JSON members
     /// inside tuples cannot use the tuple comparator's statically proven order.
     pub(crate) fn sortable_key(&self, ty: Type) -> bool {
-        ty == Type::JsonValue || self.ordered_key(ty)
+        ty == Type::JsonValue || self.ordered_key(ty) || self.float_priority(ty)
+    }
+
+    /// Flat float priorities are checked for NaN before ordering. They do
+    /// not provide the unconditional total order required by other consumers.
+    pub(crate) fn float_priority(&self, ty: Type) -> bool {
+        matches!(ty, Type::Tuple(_))
+            && self.fields(ty).is_some_and(|fields| {
+                fields.contains(&Type::Float)
+                    && fields.into_iter().all(|field| {
+                        matches!(field, Type::None | Type::Float)
+                            || (!matches!(field, Type::Tuple(_)) && self.ordered_key(field))
+                    })
+            })
     }
 
     /// A sealed total order permits native stable sorting without comparison
@@ -888,6 +903,10 @@ impl Types {
         Type::Union(self.intern(Shape::Union(vec![Type::Str, Type::Int])))
     }
 
+    pub(crate) fn int_or_float(&self) -> Type {
+        Type::Union(self.intern(Shape::Union(vec![Type::Int, Type::Float])))
+    }
+
     pub(crate) fn is_bool_or_int(&self, ty: Type) -> bool {
         let Type::Union(id) = ty else { return false };
         matches!(&self.0.borrow().shapes[id], Shape::Union(members) if members == &[Type::Bool, Type::Int])
@@ -1014,7 +1033,9 @@ impl Types {
             | Type::ZipFile
             | Type::ZipInfo
             | Type::CsvReader
+            | Type::CsvWriter
             | Type::RegexPattern
+            | Type::BinaryStruct(_)
             | Type::RegexBytesPattern
             | Type::RegexBytesMatch
             | Type::RegexMatch
@@ -2031,6 +2052,7 @@ impl Types {
                 | Type::BytesIO
                 | Type::BinaryIO
                 | Type::CsvReader
+                | Type::CsvWriter
                 | Type::ZipFile
                 | Type::Socket
                 | Type::Popen(..)

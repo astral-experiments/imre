@@ -62,10 +62,15 @@ fn repeated_join(parts: &Expr) -> Option<Expr> {
     None
 }
 
-#[derive(Clone, Copy)]
-struct SortCallback {
-    slot: usize,
-    declaration: Option<TypeDeclaration>,
+enum SortCallback {
+    Value {
+        slot: usize,
+        declaration: Option<TypeDeclaration>,
+    },
+    Immediate {
+        item: usize,
+        key: Expr,
+    },
 }
 
 fn replace_arguments(call: &ast::ExprCall) -> Option<(&ast::Expr, &ast::Expr, Option<&ast::Expr>)> {
@@ -346,11 +351,9 @@ impl Checker<'_> {
             self.sortable_key(pulled, call)
                 .inspect_err(|_| self.forget_pull_writes(&input))?;
         }
-        let object_key = callback.is_some_and(|SortCallback { slot, .. }| {
-            self.types
-                .signature(self.locals[slot])
-                .is_some_and(|(parameters, _)| parameters.as_slice() == [Type::ObjectValue])
-        });
+        let object_key = matches!(callback, Some(SortCallback::Value { slot, .. })
+            if self.types.signature(self.locals[slot])
+                .is_some_and(|(parameters, _)| parameters.as_slice() == [Type::ObjectValue]));
         let (storage, keys) = if element == Some(Type::ObjectValue)
             && pulled == Type::Str
             && (callback.is_none() || object_key)
@@ -640,7 +643,17 @@ impl Checker<'_> {
         let mut reverse = Expr::boolean(false);
         for keyword in &call.arguments.keywords {
             let value = match keyword.arg.as_ref().unwrap().as_str() {
-                "key" => self.sort_callback(&keyword.value, element)?,
+                "key" => {
+                    if let ast::Expr::Lambda(lambda) = &keyword.value {
+                        let item = self.hidden(element);
+                        clear.push(item);
+                        // Read captured locals on each key call, after exhausting the input.
+                        let key = self.immediate_lambda(lambda, vec![self.local(item)])?;
+                        callback = Some(SortCallback::Immediate { item, key });
+                        continue;
+                    }
+                    self.sort_callback(&keyword.value, element)?
+                }
                 "reverse" => self.expr_expected(&keyword.value, Type::Bool)?,
                 _ => unreachable!("keyword names were checked"),
             };
@@ -658,7 +671,7 @@ impl Checker<'_> {
                 } else {
                     None
                 };
-                callback = Some(SortCallback { slot, declaration });
+                callback = Some(SortCallback::Value { slot, declaration });
             }
             body.push(Statement::Assign(slot, value));
         }
@@ -676,7 +689,7 @@ impl Checker<'_> {
         clear: &mut Vec<usize>,
     ) -> Result<(), String> {
         let element = self.types.element(self.locals[result]).unwrap();
-        if let Some(SortCallback { slot, .. }) = callback
+        if let Some(SortCallback::Value { slot, .. }) = callback
             && let Type::CmpKey(frame, _) = self.locals[slot]
         {
             body.push(Statement::Expr(self.sort_cmp_key(
@@ -689,18 +702,12 @@ impl Checker<'_> {
             )?));
             return Ok(());
         }
-        let (source, mut operands) = if let Some(SortCallback {
-            slot: callback,
-            declaration,
-        }) = callback
-        {
-            let (parameters, key) = self.types.signature(self.locals[callback]).unwrap();
-            let [parameter] = parameters.as_slice() else {
-                return Err(error(
-                    self.source,
-                    call,
-                    "sorted key requires one positional parameter",
-                ));
+        let (source, mut operands) = if let Some(callback) = callback {
+            let key = match &callback {
+                SortCallback::Value { slot, .. } => {
+                    self.types.signature(self.locals[*slot]).unwrap().1
+                }
+                SortCallback::Immediate { key, .. } => key.ty,
             };
             self.sortable_key(key, call)?;
             let key_list = self.types.list(key);
@@ -720,21 +727,40 @@ impl Checker<'_> {
                 },
                 call,
                 |checker, value| {
-                    let key = Expr {
-                        ty: key,
-                        kind: ExprKind::Invoke {
-                            callable: Box::new(checker.local(callback)),
-                            args: ir::CallArgs::positional(vec![
-                                checker.coerce(value, *parameter, call).map_err(|error| {
-                                    error.expected_from(declaration, call.range())
-                                })?,
-                            ]),
-                        },
+                    let mut steps = Vec::new();
+                    let key = match &callback {
+                        SortCallback::Immediate { item, key } => {
+                            steps.push(Statement::Assign(*item, value));
+                            key.clone()
+                        }
+                        SortCallback::Value { slot, declaration } => {
+                            let (parameters, _) =
+                                checker.types.signature(checker.locals[*slot]).unwrap();
+                            let [parameter] = parameters.as_slice() else {
+                                return Err(error(
+                                    checker.source,
+                                    call,
+                                    "sorted key requires one positional parameter",
+                                ));
+                            };
+                            Expr {
+                                ty: key,
+                                kind: ExprKind::Invoke {
+                                    callable: Box::new(checker.local(*slot)),
+                                    args: ir::CallArgs::positional(vec![
+                                        checker.coerce(value, *parameter, call).map_err(
+                                            |error| error.expected_from(*declaration, call.range()),
+                                        )?,
+                                    ]),
+                                },
+                            }
+                        }
                     };
-                    Ok(vec![Statement::Expr(Expr {
+                    steps.push(Statement::Expr(Expr {
                         ty: Type::None,
                         kind: ExprKind::Builtin(Builtin::Append, vec![checker.local(keys), key]),
-                    })])
+                    }));
+                    Ok(steps)
                 },
             )?);
             (
@@ -827,9 +853,7 @@ impl Checker<'_> {
 
     /// Learn the callback input from the already checked iterable.
     fn sort_callback(&mut self, expression: &ast::Expr, input: Type) -> Result<Expr, String> {
-        let value = if let ast::Expr::Lambda(lambda) = expression {
-            self.lambda_value(lambda, Some(vec![input]), None)?
-        } else if let Some(Binding::Definition(definition)) = self.resolve(expression)
+        let value = if let Some(Binding::Definition(definition)) = self.resolve(expression)
             && let Some(signature) = self.functions.get(&definition).cloned()
         {
             if signature.params.len() == 1
@@ -865,7 +889,7 @@ impl Checker<'_> {
             Err(error(
                 self.source,
                 node,
-                "sorted keys require int, bool, str, bytes, or fixed tuples of ordered scalar fields",
+                "sorted keys require int, bool, str, bytes, or fixed tuples of ordered scalar fields. Float fields are supported only in flat tuples",
             ))
         }
     }
@@ -1267,8 +1291,9 @@ impl Checker<'_> {
         if spec.is_empty() {
             return self.scalar_field(at, ast::ConversionFlag::None, None, value);
         }
-        if value.ty != Type::Str
-            && let Some(format) = NumericField::parse(spec)
+        if let Some(format) = NumericField::parse(spec)
+            && (matches!(value.ty, Type::Int | Type::Bool)
+                || (value.ty == Type::Float && matches!(format, NumericField::Float { .. })))
         {
             return self.scalar_field(at, ast::ConversionFlag::None, Some(format), value);
         }

@@ -34,6 +34,12 @@ known original target retains its `func` and positional `args`; nested partials
 fill earlier placeholders in the public tuple. Public tuples containing callbacks
 and binding keyword defaults remain unsupported.
 
+A module may store a partial with a known target. In `partial(pow, base)`,
+both the base and the exponent must be integers. A negative exponent gives a
+float, and a nonnegative exponent gives an arbitrary-precision integer.
+Use `isinstance(result, int)` to narrow the result before arithmetic.
+This callback has two parameters and does not accept a modulus.
+
 | Area | Supported behavior |
 | --- | --- |
 | Modules | Closed UTF-8 source graph; imports can follow literal exports in imported modules; entry definitions precede executable statements; imported initializers run once in dependency/source order; optional docstrings |
@@ -51,8 +57,8 @@ and binding keyword defaults remain unsupported.
 | Sets | Exact `int`, `str`, string enum, `bytes`, `Path`, or immutable fixed-tuple elements; literals and `*` displays, contextual `set()`, `add`, `discard`, `in`/`not in`, `len`, and iteration with unspecified order |
 | Comprehensions | Eager list, dictionary, and set comprehensions; immediately consumed generator expressions; nested `for` clauses and truth-tested filters; isolated target bindings |
 | Tuples | Fixed tuples have one type per position; starred displays in function bodies can produce runtime-sized tuples. Literals, checked indexing, nested/starred unpacking into names, fields, and subscripts, and `len(...)`; immutable slots; value equality for immutable field shapes and lexicographic ordering for ordered scalar shapes |
-| Strings | Immutable UTF-8 text, literals, scalar, record, and list f-strings and `!r`, positional and named `str.format` fields, signed decimal integer and bounded fixed/percent formats, `textwrap.dedent`, concatenation, equality/inequality, Unicode scalar length, indexing, slicing and iteration, bounded `split`/`rsplit`, `splitlines()`, stripping, prefix/suffix checks, `find`, `partition`, `isspace`, `join(iterable)`, `replace(old, new)`, input and output |
-| Regular expressions | Fixed text patterns in `re.compile` and `re.search`, named and numbered groups, character offsets, and `re.VERBOSE` / `re.UNICODE` |
+| Strings | Immutable UTF-8 text, literals, scalar, record, and list f-strings and `!r`, named and literal positional `str.format` fields, signed decimal integer and bounded fixed/percent formats, `textwrap.dedent`, concatenation, equality/inequality, Unicode scalar length, indexing, slicing and iteration, bounded `split`/`rsplit`, `splitlines()`, stripping, prefix/suffix checks, `find`, `partition`, `isspace`, `join(iterable)`, `replace(old, new)`, input and output |
+| Regular expressions | Fixed text and bytes patterns, matching and captures, text iteration and substitution, restricted `findall` and `split`, escaping, and cache purging |
 | Bytes | Immutable bytes; literals, construction from an integer count or `list[int]`, concatenation/repetition, all value comparisons, indexing/slicing/iteration, `len`, Python byte repr, strict UTF-8 encode/decode |
 | Paths | Native POSIX `pathlib.Path`; lexical joining and components, equality, text I/O, filesystem predicates, directory creation/removal, unlink/replace, directory iterators and recursive globbing |
 | Workspaces | Stored or direct `TemporaryDirectory` and `nullcontext` scopes with typed enter values and recursive cleanup |
@@ -63,6 +69,14 @@ and binding keyword defaults remain unsupported.
 Booleans have a separate exact type: use `int(flag)` to store one in an integer list. A fresh local initialized with `rows = []` can take its element type from the first direct `rows.append(value)` statement later in the suite, including inside a loop or conditional. The same rule applies independently to each name in an assignment such as `names, sizes = [], []`. This inference supports scalar `int`, `bool`, `float`, `str`, and `bytes` operands. An empty list otherwise defaults to `list[int]` unless a typed storage, call, or return boundary supplies its element type. No annotation permits `Any`, an unrestricted union, an untyped object, or a foreign container to enter native storage. ty checks ordinary Python typing first; Imre additionally enforces exact types, definite assignment, fixed bindings, and every container write. Suppression comments cannot waive Imre's contract.
 
 If the last statement of a function is a `for` loop over a list or `zip` without `else`, a scalar loop item can reuse an unannotated local name of a different type. This requires a simple name or flat tuple of names, an iterable expression that does not use the old binding, and no local functions or named generators. The new binding takes effect only on a successful iteration.
+
+For a fresh comprehension such as `rows = [[] for _ in parts]`, an indexed
+append such as `rows[part].append(line)` can supply the inner element type.
+The checker can learn that type from a loop over a local list or unpacked
+`zip` of lists. Later writes must fit the inferred layout.
+
+In annotations, `typing.List`, `typing.Dict`, `typing.Set` and `typing.Tuple`
+accept the same type arguments as their built-in counterparts.
 
 A fresh local initialized with `{}` or `dict()` can take its concrete key and value types from the first indexed assignment later in the same suite. This works when the checker knows both scalar types. For an assignment of `set()`, a subsequent `d[key].add(item)` can supply the element type. All stores, including through aliases and across branches, must agree with the inferred layout.
 
@@ -103,11 +117,11 @@ string is a build error. Mutable aliases must agree on element storage.
 It accepts one argument on lists of ordered scalars or fixed tuples of ordered scalars.
 A local function annotated with `-> tuple` must return one inferred fixed tuple layout.
 
-`sorted(source, key=callback, reverse=condition)` returns a fresh list. Both keywords are optional. `key=None` compares the elements themselves, and `reverse` defaults to false and requires an exact `bool`. Keys may be exact integers, booleans, strings, string enums, bytes, or fixed tuples recursively containing those scalar types. A sealed record with a native `__lt__` returning `bool` may serve as a key. Tuples may also contain immutable ordered records and fields whose exact type is `None`. Nullable fields, floats and mutable containers are unsupported. Every key has the same concrete shape, and tuples compare lexicographically. Input and keyword expressions evaluate in source order, then the source is fully materialized before any key callback runs. Each key is evaluated once in input order. Sorting is stable in both directions, so equal keys retain their input order even with `reverse=True`. A callback may mutate the original source or its elements and may raise. The copy already contains all input elements when the first callback runs.
+`sorted(source, key=callback, reverse=condition)` returns a fresh list. Both keywords are optional. `key=None` compares the elements themselves, and `reverse` defaults to false and requires an exact `bool`. Keys may be exact integers, booleans, strings, string enums, bytes, or fixed tuples recursively containing those scalar types. A sealed record with a native `__lt__` returning `bool` may serve as a key. Tuples may also contain immutable ordered records and fields whose exact type is `None`. A flat tuple of ordered scalars may include float fields. NaN in any such field raises `ValueError` before reordering. Bare float keys, nested float tuples, nullable fields and mutable containers are unsupported. Every key has the same concrete shape, and tuples compare lexicographically. Input and keyword expressions evaluate in source order, then the source is fully materialized before any key callback runs. Each key is evaluated once in input order. Sorting is stable in both directions, so equal keys retain their input order even with `reverse=True`. A callback may mutate the original source or its elements and may raise. The copy already contains all input elements when the first callback runs.
 
 `values.sort(key=callback, reverse=condition)` accepts the same keys and updates the list in place. It returns `None`. Aliases observe the new order. During key evaluation the list appears empty until a callback adds elements. If a key raises, the list regains its original membership and order and the exception propagates. If keys succeed after a callback appends to the list, the sorted original elements are restored and the sort raises `ValueError`.
 
-`functools.reduce(function, iterable[, initial])` folds a native iterable from left to right. The optional seed can also be passed as `initial=`. Without it, the first item becomes the accumulator and an empty input raises `TypeError`. The binary callback can be an exact function, bound method, or noncapturing lambda. Its return value must fit the accumulator's layout on every step.
+`functools.reduce(function, iterable[, initial])` folds a native iterable from left to right. The optional seed can also be passed as `initial=`. Without it, the first item becomes the accumulator and an empty input raises `TypeError`. The binary callback can be an exact function, bound method, or noncapturing lambda. Its return value must fit the accumulator's layout on every step. Passing `operator.add` directly folds with native addition under the same constraint.
 
 `sum(source[, start])`, including `start=`, consumes exact integers and defaults to zero. Its source can be any supported concrete iterable whose yielded values are integers, including fixed tuples such as `divmod(...)`. A fixed tuple or immediate generator may also contain only booleans. Mixing integers and booleans in a fixed tuple requires explicit conversion. For example, `sum(file.passes for file in files)` counts the true values. The generator acquires its outer iterator before `start` runs, then evaluates each projection once. The start and the result are exact, arbitrary-precision integers, including for an empty generator.
 
@@ -154,13 +168,17 @@ precomputed centers, generators and mixed numeric lists are unsupported.
 `heapq` supports all five in-place operations (`heapify`, `heappush`,
 `heappop`, `heapreplace`, `heappushpop`) and their Python 3.14 `_max`
 counterparts on exact lists. Elements may be integers, booleans, strings,
-bytes, floats, or flat tuples of totally ordered fields. For a fresh local
+bytes, floats, or flat tuples of ordered scalar fields. For tuple priorities,
+`heapify` checks the whole input for NaN. Incremental operations check the
+incoming priority and root and detect unordered comparisons along the sift
+path. A NaN found during a sift raises `ValueError` and can leave the heap
+modified. Bare float heaps retain Python's strict less-than behavior for NaN. For a fresh local
 `queue = []`, a direct `heappush` can establish the element type.
 
 `nsmallest` and `nlargest` use a stable heap of up to `n` candidates.
 `merge` lazily consumes matching lists in order and accepts a boolean
-`reverse`. These operations require a total order, so float elements and
-custom key functions are unsupported.
+`reverse`. These operations require a total order, so float elements, tuples with float fields
+and custom key functions are unsupported.
 
 `map(str, source)` supports scalar values, paths, and records with a checked string conversion. Conversion happens as each item is pulled.
 
@@ -269,6 +287,10 @@ print(sum(map(lambda value: value + 1, filter(None, [0, 2, 3]))))
 ```
 
 Indirect calls evaluate and retain the callable before evaluating arguments from left to right. A call through a fixed-layout callable takes all its arguments positionally. An annotation such as `Callable[[int, str], bool]` records their types and order. Parameter and result types must match exactly; callable variance and implicit numeric conversions are not supported. Functions with keyword-only parameters cannot become callable values.
+
+A lambda supplied directly as the `key` of `sorted` or `list.sort` can
+read enclosing locals. Each invocation reads their current values after
+the input is collected, without creating an escaping closure.
 
 Noncapturing lambdas obtain parameter types from an expected callable annotation, parameter, or return type, or from the input elements of `map`, `filter`, `sorted`, or `list.sort`. Their bodies are checked against that signature. The fixed callable layout excludes captured locals, `nonlocal`, lambda defaults, variadic parameters, and keyword-only lambda parameters. `Callable[..., R]` is also rejected. The fixed-layout type system rejects `Callable` storage in imported module globals, class fields, containers, and tuples, including optional or nested storage. For example, `def use(values: dict[str, Callable[[int], int]]) -> None` still receives a build diagnostic.
 
@@ -493,7 +515,7 @@ A fixed-layout class can inherit from `collections.abc.Mapping[K, V]` or `typing
 
 `urllib.parse.quote`, `quote_plus`, and `unquote` accept strings or bytes and the native text codecs. `urlencode` accepts concrete dictionaries and sequences of key/value tuples in insertion order. It supports `doseq`, `safe`, `encoding`, `errors`, and the built-in `quote` or `quote_plus` callback. `urlunsplit` reconstructs a URL from a `SplitResult` or a fixed tuple of five strings or five byte strings.
 
-`urllib.parse.parse_qsl` returns ordered name/value pairs from text or byte queries, including repeated names. It accepts blank-value and strict-parsing flags, native codec names and error policies, a field limit, and a string or bytes separator. `urljoin` resolves relative text and byte references and preserves an explicitly empty query or fragment.
+`urllib.parse.parse_qsl` returns ordered name/value pairs from text or byte queries, including repeated names. It accepts blank-value and strict-parsing flags, native codec names and error policies, a field limit, and a string or bytes separator. `parse_qs` takes the same options and groups values under their decoded names in a dictionary of lists. Both the keys and each list retain input order. `urljoin` resolves relative text and byte references and preserves an explicitly empty query or fragment.
 
 ## Datetime and fixed UTC offsets
 
@@ -504,7 +526,7 @@ field reads, default ISO formatting, datetime comparisons, shifting a datetime b
 timedelta, and fixed-zone names and offsets are supported. Timedelta construction accepts
 int, bool, and float units, normalizes negative durations, and checks overflow.
 
-## CSV reader
+## CSV
 
 `csv.reader(lines)` returns a lazy iterator over lists of strings. The supported
 input types are a text file, a live `list[str]`, and a string (one character per
@@ -513,31 +535,49 @@ same cursor. `reader.line_num` counts physical lines, including lines pulled
 for multiline fields. Errors use `csv.Error`; the default field limit is
 131,072 characters. Excel is the supported dialect. Literal `delimiter`,
 `quotechar`, `escapechar`, `doublequote`, `skipinitialspace` and `strict`
-keywords customize it. Other dialects, writers, dictionary adapters, and
+keywords customize it. Other dialects, dictionary adapters, and
 changing the field limit are outside the subset. An explicit text `lineterminator` is validated against the dialect characters; the reader recognizes CR and LF independently of this setting. A nonstring raises `TypeError`.
 
 Use `open(path, encoding="utf-8", newline="")` or `Path.open(..., newline="")`
 to preserve original line endings inside quoted fields. The default text reader
 recognizes the same physical lines and translates their endings to `\n`.
 
+`csv.writer` accepts a native text file or `io.StringIO`. It uses minimal
+quoting and doubles embedded quotes. `delimiter` and `quotechar` must be
+literal characters. `lineterminator` can be any compatible string.
+`writerow` takes a `list[str]` and returns the character count.
+`writerows` takes a `list[list[str]]` and returns `None`. The compiler
+rejects other writer options, row types, and custom sinks.
+
 ## Fixed regular expressions
 
 Word escapes (`\w`, `\W`) use Python's Unicode alphanumeric characters plus underscore, including inside character classes.
 
-`re.compile` accepts a literal string and an optional literal `0`, `re.VERBOSE`, `re.UNICODE`, or their bitwise union. Unicode matching is already the default for text.
-`re.search(pattern, text)` accepts a literal or a compiled `re.Pattern[str]`.
-A compiled pattern has `search(text)` and `match(text)` methods. The latter
-starts at offset zero. The compiler checks each
-literal, then the executable initializes each distinct translated pattern once.
-A module-level declaration before executable statements can be shared by
-functions and imported by other modules. Rust’s `regex` and `regex-automata`
-crates implement native matching.
+`re.compile` accepts a literal text or bytes pattern with fixed flags. For text,
+Unicode matching is the default. Supported flags include `re.VERBOSE`, `re.ASCII`,
+`re.MULTILINE`, and `re.UNICODE` for text. The compiler rejects unsupported
+patterns and incompatible flag combinations.
 
-`re.sub(pattern, replacement, text)` accepts a literal pattern that cannot match
-an empty string and a literal replacement. It replaces every nonoverlapping
-match and supports Python's numbered and named capture references, unmatched
-groups, and replacement escapes. Callable replacements, counts and flags are
-outside the supported subset.
+`re.search`, `re.match`, and `re.fullmatch` accept a literal or a compiled pattern
+and a subject. A compiled pattern also has the corresponding methods. `match`
+starts at offset zero and `fullmatch` requires the match to consume the whole
+subject. `re.finditer` and `Pattern.finditer` yield matches for a fixed text
+pattern that cannot match an empty string. `re.escape` quotes special characters in
+text or bytes.
+
+The executable shares checked patterns across calls using the Rust `regex` and
+`regex-automata` crates. `re.purge()` clears cached patterns without invalidating
+existing references, matches, or iterators. `re.findall` and `re.split` require
+fixed patterns with a supported result shape. Dynamically generated patterns and
+backreferences remain unsupported for these operations.
+
+`re.sub(pattern, replacement, text)` and `re.subn(pattern, replacement, text)`
+accept a literal text pattern that cannot match an empty string and a literal text
+replacement. Compiled patterns also have `sub` and `subn` methods. Both replace
+every nonoverlapping match and support numbered and named capture references,
+unmatched groups, and replacement escapes. `subn` returns a pair containing the new
+text and the replacement count. Callable replacements, substitution limits and
+substitution flags are outside this subset.
 
 ```python
 import re
@@ -550,7 +590,7 @@ def marker(line: str) -> str | None:
     return None
 ```
 
-Search returns the leftmost match as `re.Match[str] | None`. Every match is
+A text search returns the leftmost match as `re.Match[str] | None`. Every match is
 truthy, including an empty match. `group()`, `start()` and `end()` inspect
 the whole match and also accept a literal group number or name. `group(0)`
 returns a string. A fixed pattern’s required captures return `str`, and its
@@ -559,7 +599,8 @@ optional captures return `str | None`. An empty capture returns `""`.
 a fresh mutable dictionary of named captures. Reading a required literal key
 from a local dictionary whose uses preserve its entries also yields `str`.
 Offsets count Unicode code points. An unmatched group's offsets are `-1`,
-and an unknown group raises `IndexError`. The match retains its original text.
+and an unknown group raises `IndexError`. Bytes patterns return bytes captures
+and byte offsets. Each match retains its original subject.
 
 The supported dialect includes literals, dot, simple character classes and
 ranges, alternation, named and numbered captures, noncapturing groups, and
@@ -568,9 +609,15 @@ greedy or lazy repetition. `\s` and `\S` use Python's Unicode whitespace.
 Verbose patterns ignore ASCII layout and comments outside character classes.
 Use `\A` or `^` for the start and `\Z` or `\z` for the strict end of the
 string. A terminal `$` also matches just before a final newline.
-The fixed matcher rejects dynamic patterns, bytes, additional flags,
-backreferences, lookbehind, interior `$`, word shorthands, and repetitions
-whose capture or empty-match behavior falls outside this dialect.
+In multiline mode, `^` and `$` also match at line boundaries. Unsupported forms
+include backreferences, lookaround, interior `$` without multiline mode, and
+repetitions whose capture or empty-match behavior falls outside this dialect.
+
+`re.search` and `re.match` also accept a runtime text pattern. They translate it
+on each call and raise `NotImplementedError` if it falls outside the native
+dialect. Prefer literals in loops. `fullmatch` can build a second matcher when
+a shorter first match leaves another branch to try. If this matcher exceeds
+the native engine’s size limit, the call raises `NotImplementedError`.
 
 ## Bounded unions and codec primitives
 
@@ -843,7 +890,8 @@ Raw prefixes apply only to their own literal text. Expressions inside a raw f-st
 
 A literal `str.format` template accepts automatic, numbered and named fields
 with scalar specifications, as in `"{0:02x} {label:>8s} {0}".format(n, label=s)`.
-Field values may be strings, integers, booleans or floats. Arguments evaluate
+Field values may be strings, bytes, integers, booleans or floats.
+Conversions `!s`, `!r` and `!a` use the native f-string formatter. Arguments evaluate
 once in call order before formatting, including unused arguments. Fields render
 in template order. `{{` and `}}` produce literal braces. A missing positional
 argument raises `IndexError`, a missing name raises `KeyError`, and mixing
@@ -853,11 +901,31 @@ specifications in these templates are rejected at compile time.
 Computed templates such as `url.format(filename=file, line=42)` accept only
 named string and integer arguments. An empty specification and `!s` are supported.
 
+The `bin` and `oct` builtins also accept integers and booleans.
+
+A literal bytes template can contain a single `%s` or `%b` with an exact bytes operand. Double percent signs insert a literal percent. Other bytes formatting operations fail to compile. Imre may reuse or allocate immutable results differently from CPython. Compare formatted strings and bytes by value.
+
+`print(text, file=stream)` and `print(file=stream)` accept an open text file or an `io.StringIO` stream and write a trailing newline.
+
 `textwrap.dedent(text)` removes the common prefix of spaces and tabs on nonblank lines. Each tab counts as a distinct character. Whitespace-only lines become empty as in Python 3.14. Interpolation happens before dedenting, so newlines in field values participate in the common-prefix calculation.
 
 `textwrap.indent(text, prefix, predicate=None)` preserves line endings, including CRLF and Unicode line separators. By default it prefixes lines that contain a non-whitespace character. An optional `Callable[[str], bool]` receives each complete line, including its terminator. Errors raised by the predicate stop iteration.
 
 `textwrap.TextWrapper`, `wrap`, `fill`, and `shorten` support string input, explicit wrapping options, and mutation of a wrapper between calls. Word splitting follows CPython's whitespace and hyphen rules, including its Unicode word characters. Boolean options also accept integers; when choosing how to split, CPython checks whether `break_on_hyphens` is the singleton `True`. A dynamically assembled keyword dictionary still needs the compiler's normal keyword-unpacking support.
+
+## Binary records
+
+`struct.pack`, `struct.unpack`, and `struct.calcsize` accept literal text
+formats. `struct.Struct` exposes `format`, `size`, `pack`, and `unpack`.
+The compiler computes field offsets and the unpacked tuple type.
+Formats support byte order and alignment prefixes `@ = < > !`, repeat
+counts, and padding `x`. Fields can be integers (`bBhHiIlLqQ` and native
+`nN`), floats (`fd`), booleans (`?`), or immutable bytes (`cs`).
+
+The compiler rejects dynamic formats, other codes, mutable buffers, and
+mismatched argument types or counts. Layouts have at most 256 fields and
+occupy at most 64 MiB. Integer range, character length, and buffer length
+errors raise `struct.error`. Float overflow raises `OverflowError`.
 
 ## Immutable bytes
 
@@ -890,6 +958,10 @@ On POSIX, `os.devnull` is `"/dev/null"`. `os.path.commonpath(paths)` compares pa
 On POSIX, `os.path.join(a, *parts)`, `basename(p)`, `dirname(p)`, `split(p)`, `splitext(p)`, and `isfile(path)` take strings, bytes, or native `pathlib.Path` values. Calls can also use `posixpath`, aliased modules, and imported function names. String and byte spellings preserve redundant slashes, dots, and trailing separators according to each function. A native `Path` supplies its normalized string spelling. A join accepts fixed positional components and raises `TypeError` when string and byte paths are mixed. Both split functions return pairs of strings or bytes. `isfile` follows symlinks and returns `False` if the path cannot be inspected or does not point to a regular file.
 
 `os.path.normpath(path)` removes redundant separators and dot components and collapses `..` lexically. Exactly two leading slashes survive. `os.path.abspath(path)` applies the same rules after prepending the current directory to a relative input; it does not resolve symlinks or require the path to exist. Both accept `str`, `bytes`, and native `Path`. Byte inputs produce bytes even when a path or working directory contains invalid UTF-8. Text results must be representable as Imre strings.
+
+`os.path.relpath(path, start=None)` computes the relative spelling between normalized absolute paths. An omitted start or literal `None` uses the current directory. An empty path raises `ValueError`. Both operands accept strings, bytes or native paths. Mixing byte and text spellings raises `TypeError`.
+
+`os.makedirs(name, mode=0o777, exist_ok=False)` creates missing parents and applies the requested mode only to the leaf. It takes strings, bytes and native paths.
 
 `from pathlib import Path` exposes a sealed native POSIX path type on both supported hosts. `Path()` represents the current directory; positional strings, native paths, and supported `os.PathLike` instances join left to right. Arguments are evaluated before conversion; an instance must return a string from `__fspath__`. Bytes and invalid protocol results raise `TypeError`. The `/` operator accepts a path and a string or path, including a string on the left. An absolute segment replaces the preceding path. Empty segments, repeated separators, and `.` components normalize lexically; `..` components and exactly two leading slashes remain intact. Construction and joining do not access the filesystem or resolve symlinks. `path.joinpath()` returns a fresh equal path. It accepts the same segments as the constructor. `path.with_segments()` constructs a fresh path from its supplied positional segments.
 
@@ -976,9 +1048,9 @@ The POSIX `fnmatch` module supports `fnmatch`, `fnmatchcase`, `filter`, `filterf
 
 ## UTF-8 files and process arguments
 
-`open(path)` and `open(path, "r")` read text using strict UTF-8. `open(path, "w")` creates or truncates the file and writes UTF-8. All three accept an explicit `encoding="utf-8"`. Text readers also accept a literal `errors=None`, `"strict"` or `"backslashreplace"`. The last option renders each invalid UTF-8 byte as a lowercase `\xhh` escape. The path can be a string or a native `Path`. Each call returns a sealed `typing.TextIO` handle. The handle can be passed, returned, or stored in a field or container. All aliases observe the same open or closed state.
+`open(path)` and `open(path, "r")` read text using strict UTF-8. `open(path, "w")` creates or truncates the file and writes UTF-8. All three accept an explicit `encoding="utf-8"`. Literal `errors=None` or `errors="strict"` selects the default. With `errors="backslashreplace"`, reads escape each invalid byte as `\xhh`, including when a partial sequence crosses a read boundary. The path can be a string or a native `Path`. A positional call to `open` and a call to `os.path.dirname` also accept `str | None` and raise `TypeError` for an absent path. Each call returns a sealed `typing.TextIO` handle. The handle can be passed, returned, or stored in a field or container. All aliases observe the same open or closed state.
 
-`read()` consumes the remaining file and decodes UTF-8, translating CRLF and bare CR to LF by default. Further reads at EOF return the empty string. `write(text)` writes UTF-8 and returns the number of Unicode scalar characters, including embedded NULs. `flush()` makes buffered output visible to the operating system; it does not promise durable storage. `close()` flushes and closes, marks the shared handle closed even on a close failure, and succeeds on repeated calls. `.closed` is read-only. Entering, reading, writing, or flushing a closed handle raises `ValueError`. Reading a write-only handle or writing a read-only handle raises `io.UnsupportedOperation`, which matches both `OSError` and `ValueError`.
+`read()` consumes the remaining file and decodes UTF-8 using the selected error policy. The default newline policy translates CRLF and bare CR to LF. Further reads at EOF return the empty string. `write(text)` writes UTF-8 and returns the number of Unicode scalar characters, including embedded NULs. `flush()` makes buffered output visible to the operating system; it does not promise durable storage. `close()` flushes and closes, marks the shared handle closed even on a close failure, and succeeds on repeated calls. `.closed` is read-only. Entering, reading, writing, or flushing a closed handle raises `ValueError`. Reading a write-only handle or writing a read-only handle raises `io.UnsupportedOperation`, which matches both `OSError` and `ValueError`.
 
 `open(path, "rb")`, `open(path, "wb")`, `open(path, "ab")`, and `open(path, "xb")` return a sealed `typing.BinaryIO` handle. Binary calls accept no encoding or other keyword arguments. Read mode opens an existing file, write mode creates/truncates, append mode creates if absent and appends, and exclusive-create mode raises `FileExistsError` if the path already exists. `read()` returns all remaining raw bytes without newline conversion; `write(bytes)` returns the number of bytes written. EOF returns `b""`. Binary handles support the same shared ownership, `flush`, `close`, `.closed`, and context cleanup as text handles. Their access mode survives closure: reading a write-only stream or writing a read-only stream raises `io.UnsupportedOperation` even after it closes; supported operations on a closed stream raise `ValueError`.
 
@@ -991,6 +1063,12 @@ Text files and `io.StringIO` support `readlines([hint])` and `writelines(lines)`
 `writelines(lines)` consumes a natively supported iterable of strings in order, adds no separators, and returns `None`. It checks that the stream is open even for empty input. Earlier writes remain visible if iteration or a later write fails. Imre rejects both methods on binary streams.
 
 `gzip.open(path, "rb")` and `gzip.open(path, "rt", encoding="utf-8")` accept a string or native path and expose the same buffered read operations. Concatenated gzip members form a single stream. Consuming a malformed header or trailer can raise `gzip.BadGzipFile` (an `OSError`), a truncated member can raise `EOFError`, and invalid compressed data can raise `zlib.error`.
+
+`gzip.compress(data)` and `gzip.decompress(data)` take immutable bytes.
+Compression uses level 9, a zero timestamp, and OS byte 255. Imre uses
+`zlib-rs`, so the compressed payload can differ from CPython's output.
+Decompression checks every member's checksum and length. The compiler
+rejects compression options and gzip file writes.
 
 `zipfile.ZipFile(path)` opens a ZIP archive for reading from a string or native path. The mode may be omitted or given as the literal `"r"`. Each `namelist()` returns a fresh list of names in central-directory order, preserving duplicate names without inflating file contents. A `with` statement closes the archive on all exits; aliases share the descriptor, `close()` is idempotent, and the list of names remains available after close. Invalid directories raise `zipfile.BadZipFile`.
 
@@ -1008,7 +1086,7 @@ In command mode, each `-O` raises `sys.flags.optimize` by one. `PYTHONOPTIMIZE` 
 
 ## Command-line options
 
-You can declare an `argparse.ArgumentParser` inside a function or at the top level of the entry script after any function and class definitions. Register literal arguments immediately after creating the parser. The parser must stay in that scope. An explicit `list[str]` supplies the arguments to `parse_args()`. Omitting it or passing `None` reads `sys.argv[1:]`. Imre derives a read-only namespace with a concrete field for each option. Hyphens become underscores in field names. A choice of strings gives the field a string `Literal` type. A value option without a default or `required=True` produces an optional field.
+You can declare an `argparse.ArgumentParser` inside a function, at the top level of the entry script after its definitions, or directly inside the entry script’s `if __name__ == "__main__":` block. Register literal arguments immediately after creating the parser. The parser must stay in that scope. An explicit `list[str]` supplies the arguments to `parse_args()`. Omitting it or passing `None` reads `sys.argv[1:]`. Imre derives a read-only namespace with a concrete field for each option. Hyphens become underscores in field names. A choice of strings gives the field a string `Literal` type. A value option without a default or `required=True` produces an optional field.
 
 ```python
 from argparse import ArgumentParser
@@ -1068,6 +1146,8 @@ in the native shell and returns its signed exit status and combined stdout and
 stderr. `getoutput` returns the same text alone. Both normalize CRLF and CR to
 LF and remove one final newline. The default decoder is UTF-8; UTF-8 with BOM,
 ASCII, and Latin-1 use the same codecs as native path text reads.
+
+On POSIX, `shutil.disk_usage(path)` accepts a string, bytes or a native `Path`. It queries `statvfs` and returns a tuple with `total`, `used` and `free` fields in bytes. Free space counts blocks available to the caller, which can exclude reserved blocks.
 
 On POSIX, `shutil.which(cmd, mode=os.F_OK | os.X_OK, path=None)` searches for a non-directory accessible with the requested mode. It returns an owned string, bytes, or `None`. String and native `Path` commands produce string paths, and bytes commands preserve arbitrary filename bytes. The search path accepts strings, bytes, native paths, or `None`. A command containing a directory component is checked directly. A missing `PATH` uses the platform default, an empty search path finds nothing, and empty entries in a nonempty colon-separated path search the current directory. Native string results must be representable as UTF-8. `os.F_OK`, `os.R_OK`, `os.W_OK` and `os.X_OK` are available for mode expressions.
 
@@ -1477,7 +1557,7 @@ of the same key and value types, equality ignores order. The bound `copy()`
 retains the concrete mapping type and shares its values. Changing keys during
 iteration raises `RuntimeError` if another key remained to be yielded.
 
-`collections.defaultdict[K, list[T]]` accepts `defaultdict(list)` in a typed context. A missing subscription inserts a fresh list and returns it. Further subscriptions return that same list through every alias, including a `dict[K, list[T]]` parameter. Membership, `get`, and key unions leave missing keys absent.
+`collections.defaultdict[K, list[T]]` accepts `defaultdict(list)` in a typed context. For a fresh local or module variable, a later `groups[key].append(item)` can establish both types. Annotate the variable if either type is ambiguous. A missing subscription inserts a fresh list and returns it. Further subscriptions return that same list through every alias, including a `dict[K, list[T]]` parameter. Membership, `get`, and key unions leave missing keys absent.
 
 Its `default_factory` can be read and set to `list` or `None` through a typed
 defaultdict. An explicit `__missing__(key)` call runs the list factory, then
@@ -1501,6 +1581,8 @@ The typed path supports `|` between direct `mapping.keys()` operands and sets of
 `set(cursor)` consumes a native iterator from its current position and owns each distinct element. `set` can also consume ranges, generator expressions and typed iterator pipelines directly. An empty `set()` in a conditional can take its element type from the other branch.
 
 Sets with the same checked element type support equality, inequality and f-string display. Union (`|`), intersection (`&`) and difference (`-`) on sets or dictionary key views return a fresh set. Symmetric difference, subset/superset comparisons, `remove`, `pop`, and `clear` are unsupported.
+
+`s.intersection(iterable)` accepts one iterable with the same element type. It returns a new set and stops pulling from an iterator once a match completes the intersection.
 
 After a terminating guard such as `if len(row) != 3: raise ValueError(...)`, `tuple(row)` can materialize a fixed tuple from a scalar list. A checked replacement of a list element preserves the length; a resize, rebinding, or unknown call invalidates it. Tuple types name each position, for example `tuple[str, int, list[Counter]]`; `tuple[()]` is empty. A tuple's slots cannot be reassigned, but a referenced list or instance can still be mutated. Indexes into a fixed positional layout must be in-range integer literals, optionally negative. Homogeneous runtime-sized tuples accept integer expressions and raise `IndexError` at runtime. Tuple concatenation and repetition are not supported. Tuple equality and inequality require the same concrete immutable shape accepted for dictionary keys. Ordered scalar tuple shapes additionally support lexicographic `<`, `<=`, `>`, and `>=`, including nested tuples and fields whose exact type is `None`. Nullable tuple fields permit equality but exclude ordering. Lists of matching immutable scalar tuples support `==` and `!=`. They compare lengths and then tuple values in order. Mutable tuple fields and float fields are outside this comparison.
 

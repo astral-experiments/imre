@@ -60,6 +60,7 @@ pub mod format_grammar;
 pub mod indentation;
 pub mod layout;
 pub mod lzma;
+pub mod markup;
 pub mod numbers;
 pub mod posixpath;
 pub mod providers;
