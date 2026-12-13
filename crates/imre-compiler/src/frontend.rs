@@ -8614,7 +8614,7 @@ impl<'a> Checker<'a> {
                 Intrinsic::SplitResult { .. } => {
                     return Err(self.unsupported_builtin("urllib.parse result class", expression));
                 }
-                Intrinsic::Chdir => {
+                Intrinsic::Fd(ir::FdOperation::Chdir) => {
                     return Err(self.unsupported_builtin("posix.chdir", expression));
                 }
                 Intrinsic::TracebackFormatter(name) => {
@@ -12259,6 +12259,7 @@ impl<'a> Checker<'a> {
                     kind: ExprKind::Builtin(Builtin::AccumulateCursor, operands),
                 }));
             }
+            Some(Binding::Intrinsic(Intrinsic::Named("os.walk"))) => return self.os_walk(call),
             Some(Binding::Intrinsic(Intrinsic::Named(name))) => {
                 if let Some(member) = name.strip_prefix("math.")
                     && self.graph.session.is_stdlib_function(
@@ -12341,9 +12342,6 @@ impl<'a> Checker<'a> {
             Some(Binding::Intrinsic(Intrinsic::Fd(op))) => return self.fd_call(call, op),
             Some(Binding::Intrinsic(Intrinsic::Credential(name))) => {
                 return self.credential_call(call, name);
-            }
-            Some(Binding::Intrinsic(Intrinsic::Chdir)) => {
-                return Err(self.unsupported_builtin("posix.chdir", call));
             }
             Some(Binding::Intrinsic(Intrinsic::GetCwd { bytes })) => {
                 self.arguments(call, &[], None)?;

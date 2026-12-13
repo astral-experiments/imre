@@ -2910,6 +2910,7 @@ pub(crate) enum FdOperation {
     Read,
     Write,
     Open,
+    Chdir,
     Unlink,
     Remove,
     Seek,

@@ -1035,6 +1035,27 @@ impl Checker<'_> {
         self.ordered_builtin(Builtin::Path(kind), returns, arguments)
     }
 
+    pub(super) fn os_walk(&mut self, call: &ast::ExprCall) -> Result<Expr, String> {
+        let params = [
+            parameter("top", Type::Str, None),
+            parameter("topdown", Type::Bool, Some(Expr::boolean(true))),
+            parameter("onerror", Type::None, Some(Expr::none())),
+            parameter("followlinks", Type::Bool, Some(Expr::boolean(false))),
+        ];
+        let args = self.arguments_with(call, &params, None, |checker, index, arg| {
+            if index == 0 {
+                checker.path_argument(arg)
+            } else if index == 2 && !matches!(arg, ast::Expr::NoneLiteral(_)) {
+                Err(error(checker.source, arg, "os.walk requires onerror=None"))
+            } else {
+                checker.expr_expected(arg, params[index].ty)
+            }
+        })?;
+        let names = self.types.list(Type::Str);
+        let row = self.types.tuple(vec![Type::Str, names, names]);
+        Ok(self.ordered_path_operation(PathOperation::Walk, self.types.cursor(row), args))
+    }
+
     /// Construct the iterator at the call site. Globs bind and validate their pattern
     /// now, but defer every directory scan until the consumer first requests a path.
     fn path_iterator(

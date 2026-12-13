@@ -720,7 +720,6 @@ pub(crate) enum Intrinsic {
     GetCwd {
         bytes: bool,
     },
-    Chdir,
     Strerror,
     StatResult,
     Fd(crate::ir::FdOperation),
