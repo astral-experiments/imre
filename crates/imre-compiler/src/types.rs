@@ -1884,7 +1884,7 @@ impl Types {
             .or_else(|| self.var_tuple_element(ty))
             .or_else(|| self.readable_set_element(ty))
             .or((ty == Type::Str).then_some(Type::Str))
-            .or((ty == Type::Bytes).then_some(Type::Int))
+            .or(matches!(ty, Type::Bytes | Type::ByteArray).then_some(Type::Int))
             .or_else(|| {
                 self.mapping(ty).map(|(key, value)| {
                     if items {

@@ -4776,7 +4776,7 @@ impl<'a> Checker<'a> {
         }
         if !matches!(
             receiver.ty,
-            Type::Str | Type::Bytes | Type::JsonRoot | Type::JsonValue
+            Type::Str | Type::Bytes | Type::ByteArray | Type::JsonRoot | Type::JsonValue
         ) && self.types.element(receiver.ty).is_none()
         {
             return Err(error(
@@ -9987,7 +9987,7 @@ impl<'a> Checker<'a> {
                         None,
                     ));
                 }
-                if matches!(list.ty, Type::Str | Type::Bytes) {
+                if matches!(list.ty, Type::Str | Type::Bytes | Type::ByteArray) {
                     let index = self.expr_expected(&subscript.slice, Type::Int)?;
                     let (ty, builtin) = if list.ty == Type::Str {
                         (Type::Str, Builtin::StringGet)
@@ -14753,7 +14753,14 @@ impl<'a> Checker<'a> {
                 return self.literal_format_value(args.into_iter().next().unwrap(), spec, call);
             }
             "bytearray" if self.unshadowed_builtin(&call.func, "bytearray") => {
-                if !args.is_empty() || !call.arguments.keywords.is_empty() {
+                if !matches!(
+                    args.as_slice(),
+                    [] | [Expr {
+                        ty: Type::Bytes,
+                        ..
+                    }]
+                ) || !call.arguments.keywords.is_empty()
+                {
                     return Err(self.unsupported_builtin("bytearray", call));
                 }
                 (Builtin::ByteArrayNew, Type::ByteArray)

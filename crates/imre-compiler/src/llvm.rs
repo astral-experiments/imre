@@ -6744,7 +6744,10 @@ impl Emitter<'_, '_> {
             Builtin::UrlsafeB64encode => {
                 self.call("imre_urlsafe_b64encode", Type::Bytes, &[&args[0].value])
             }
-            Builtin::ByteArrayNew => self.call("imre_bytearray_new", Type::ByteArray, &[]),
+            Builtin::ByteArrayNew => match args.first() {
+                None => self.call("imre_bytearray_new", Type::ByteArray, &[]),
+                Some(source) => self.call("imre_bytearray_copy", Type::ByteArray, &[&source.value]),
+            },
             Builtin::ByteArrayReverse => {
                 self.line(format!(
                     "call void @imre_bytearray_reverse(ptr {})",
@@ -8573,6 +8576,7 @@ impl Emitter<'_, '_> {
                         Type::JsonRoot | Type::JsonValue => "imre_json_slice",
                         Type::Str => "imre_str_slice",
                         Type::Bytes => "imre_bytes_slice",
+                        Type::ByteArray => "imre_bytearray_slice",
                         Type::ListInt => "imre_list_slice",
                         Type::List(_) => "imre_seq_slice",
                         _ => unreachable!("slice receiver was checked"),
@@ -10570,11 +10574,13 @@ impl Emitter<'_, '_> {
                 small_integer: true,
             },
             Type::Str => self.call("imre_str_get", Type::Str, &[table, index]),
-            Type::Bytes => {
+            Type::Bytes | Type::ByteArray => {
                 // Successful bytes are canonical tagged integers in 1..=511;
                 // zero uniquely signals failure, so no pending-state poll is needed.
-                let index = self.index_word(index, nonnegative);
-                let function = if nonnegative {
+                let index = self.index_word(index, nonnegative && table.ty == Type::Bytes);
+                let function = if table.ty == Type::ByteArray {
+                    "imre_bytearray_get"
+                } else if nonnegative {
                     "imre_bytes_get_index"
                 } else {
                     "imre_bytes_get"
@@ -11362,6 +11368,9 @@ declare i32 @imre_bytearray_extend(ptr, ptr)
 declare i32 @imre_bytearray_extend_bytes(ptr, ptr)
 declare void @imre_bytearray_reverse(ptr)
 declare i64 @imre_bytearray_len(ptr)
+declare ptr @imre_bytearray_copy(ptr)
+declare ptr @imre_bytearray_slice(ptr, i64, i64, i64)
+declare i64 @imre_bytearray_get(ptr, i64)
 declare ptr @imre_bytearray_snapshot(ptr)
 declare ptr @imre_byte_output_new()
 declare void @imre_byte_output_reserve_range(ptr, i64, i64, i64, i64)
