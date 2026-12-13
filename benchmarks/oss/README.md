@@ -1,10 +1,13 @@
 # Upstream Python programs
 
-These benchmarks test Imre on unchanged tools from open-source projects. The
-[workload catalog](workloads.toml) and [compilation survey](survey.toml) pin
-each script by Git commit and SHA-256. Selection favored useful, standalone
-programs with standard library imports. The counts measure progress on this
-collection and say little about Python projects in general.
+These benchmarks test unchanged tools from open-source projects. We pin
+each script by Git commit and SHA-256 and track three separate measures.
+
+| Collection | What counts as a pass |
+|---|---|
+| [Independent sample](sample.toml) | Imre accepts the script in the indicated check mode. |
+| [Previously blocked scripts](survey.toml) | Imre accepts a script that failed both modes in Milestone 7. |
+| [Workload catalog](workloads.toml) | Both the standalone executable and CPython reproduce the expected outputs. |
 
 ## Run on Linux
 
@@ -45,6 +48,7 @@ revision and toolchain, and check the input pins and CPU.
 | systemd ACPI registry update | Process the two vendor CSV files from the systemd tree. |
 | NCBI SRA Tools quality counter | Read 10,126 alignments from vg's SAM fixture. Repeat the body 32 times with a single header for a second measurement. |
 | Binaryen name stripper | Process the 18,543-line WebAssembly text fixture for the MVP instruction optimizer, including its CHECK comments. |
+| Apache Arrow Parquet table generator | Generate eight gearhash tables of 256 values each. Verify the 44,656-byte header against the [file committed alongside the script](https://github.com/apache/arrow/blob/d74964a344af7891ae101f756633555f161d4b42/cpp/src/parquet/chunker_internal_generated.h). |
 | LLVM symbol exporter | Format the 79 symbols in `lto.exports` for Linux, macOS and Windows. Run one process per format and verify all three files. |
 | CMake Qt Help generator | Rewrite `CMake.qhp` in place. The input is a proxy for the generated Qt Help project, with 893 keyword entries from CMake's command and variable manuals. Restore it before each run and verify the complete rewritten file. |
 | Kaldi vocabulary filter | Build a vocabulary from the first 128 TED talks. Replace unknown words from the following 512 talks with `<UNK>`. |
@@ -69,8 +73,9 @@ We generate scores of both signs with one music utterance per three speech
 utterances.
 
 Both CPython and Imre must exit successfully with empty stderr and reproduce
-every expected digest, including stdout, even in warmup. The non-GPU digests
-come from CPython 3.14.5. Data preparation and hashing are outside the timer.
+every expected digest, including stdout, even in warmup. The digests outside
+the GPU and Arrow jobs come from CPython 3.14.5. Data preparation and output
+hashing are outside the timer.
 The compiler checks each unchanged script and produces a standalone native
 executable at O3. Only the CLI edit measurement below changes a temporary copy.
 
@@ -163,7 +168,58 @@ on the larger graphs, both Verkko jobs, ESPnet transcript cleanup, vg, the large
 SRA job, `glib-gunibreak` and both Kaldi jobs.
 It also flags either Verkko job or any larger ODGI job taking over 1.5× the Rust runtime.
 
-## Compilation survey
+## Independent compilation sample
+
+Milestone 15 froze 100 distinct scripts **before checking any of them with
+Imre**. With Milestone 14 and the MD5 support in #9229, 3/100 passed in
+both modes. The catalog now runs Arrow's Parquet table generator. The
+other two were a SciPy tool that lists submodule paths and a U-Boot stub
+that prints installation instructions. A checker pass alone says nothing
+about execution or speed.
+
+We chose 20 projects new to the benchmark, covering build
+tools, databases, embedded systems, graphics, networking and scientific
+computing. Nineteen contributed scripts. The [pins](sample.toml) include
+curl, which had no eligible paths.
+
+| Scripts per project | Projects |
+|---:|---|
+| 6 | Arrow, Bazel, Blender, DuckDB, ESP-IDF, Godot, gRPC, Meson, NumPy, OpenCV, PyTorch, SciPy, U-Boot, Z3, Zephyr |
+| 4 | Zstandard |
+| 3 | Kubernetes |
+| 2 | OpenSSL |
+| 1 | Git |
+
+[The selector](select_sample.py) ranks regular `.py` files by the SHA-256 of
+their repository-relative path. In sorted project order it takes one eligible
+script per project each round, skipping duplicate contents. Scripts must
+compile on CPython 3.14.5, fit in 64 KiB, and have a main guard or a shebang
+with a top-level loop or call. Every explicit import must be absolute with a
+top-level name in `sys.stdlib_module_names`. The selector skips common test,
+example and vendor paths. It uses Git objects directly, without executing
+the scripts or consulting Imre.
+
+This samples small tools in the chosen projects. The import filter misses
+dynamic imports, external commands and required data. A file can be a
+wrapper or a stub. The pass rate cannot estimate coverage of all Python
+programs or of individual stdlib APIs.
+
+CI downloads just the 100 pinned files (764,278 bytes total) for this
+sample and runs `imre check` with and without `--reachable-only`.
+The `sample` array records the first diagnostic in each mode. A
+`stdlib/` prefix identifies a location in Imre's embedded modules. Fixing
+a first error may uncover further blockers. Add new passes in both modes to
+`accepted` in the manifest to catch regressions. When adding a reviewed
+script to the workload catalog, move it from `accepted` to `workloads`
+and assign the corresponding job name. To replay the selection
+itself, supply Git repositories containing the pinned commits under
+`DIR/OWNER/REPO` and run the following on Linux.
+
+```sh
+python3.14 benchmarks/oss/select_sample.py DIR
+```
+
+## Previously blocked scripts
 
 Thirty scripts from 23 projects failed both ordinary and
 `--reachable-only` checks on [Milestone 7](https://github.com/astral-experiments/imre/commit/1e014278fe56bce90f466d64e71263f2ef18d895).
@@ -174,6 +230,6 @@ set its `workload` name in `survey.toml` and add the corresponding job
 in `workloads.toml` with reviewed inputs and output checks. The runner
 reuses the original source pin for the timed job.
 
-The catalog runs 34 jobs from 24 distinct scripts. Seventeen of those
+The catalog runs 36 jobs from 25 distinct scripts. Seventeen of those
 scripts come from the survey, including CPython's installer checksum tool.
-The other seven are outside the survey.
+One comes from the independent sample. Seven appear only in the catalog.

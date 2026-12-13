@@ -190,6 +190,7 @@ impl Type {
             | Self::CodecWriterClass
             | Self::CodecWriter
             | Self::TextOutput
+            | Self::SqliteConnection
             | Self::Hash
             | Self::JsonDecoder
             | Self::JsonEncoder
@@ -200,7 +201,8 @@ impl Type {
             | Self::WeakProxy(_)
             | Self::ContextVar(_)
             | Self::ContextToken(_)
-            | Self::CsvReader
+            | Self::CsvRow
+            | Self::CsvReader(_)
             | Self::CsvWriter
             | Self::Patch(_)
             | Self::RegexPattern
@@ -1904,6 +1906,7 @@ impl Emitter<'_, '_> {
             Type::List(_) => self.sequence_helper("imre_seq_len_fast"),
             Type::VarTuple(_) => "imre_tuple_len",
             Type::Dict(_) | Type::ReadOnlyObjectMapping => "imre_dict_len",
+            Type::CsvRow => "imre_csv_row_len",
             Type::Deque(_) => "imre_deque_len",
             Type::Set(_) | Type::StringKeys | Type::FrozenStrings => "imre_set_len",
             _ => unreachable!("a word-sized container has a known length helper"),
@@ -4095,6 +4098,7 @@ impl Emitter<'_, '_> {
                 | Type::CodecWriterClass
                 | Type::CodecWriter
                 | Type::TextOutput
+                | Type::SqliteConnection
                 | Type::Hash
                 | Type::JsonDecoder
                 | Type::JsonEncoder
@@ -4105,7 +4109,7 @@ impl Emitter<'_, '_> {
                 | Type::WeakProxy(_)
                 | Type::ContextVar(_)
                 | Type::ContextToken(_)
-                | Type::CsvReader
+                | Type::CsvReader(_)
                 | Type::CsvWriter
                 | Type::Exception
                 | Type::NamedException(_)
@@ -4155,6 +4159,7 @@ impl Emitter<'_, '_> {
                 | Type::Patch(_)
                 | Type::LogManager
                 | Type::RegexPattern
+                | Type::CsvRow
                 | Type::BinaryStruct(_)
                 | Type::RegexBytesPattern
                 | Type::RegexBytesMatch
@@ -5883,6 +5888,7 @@ impl Emitter<'_, '_> {
                     small_integer: false,
                 }
             }
+            Builtin::TomllibSelect(path) => self.tomllib_select(path, returns, &args),
             Builtin::TomlKeys => self.call("imre_toml_keys", Type::StringKeys, &[&args[0].value]),
             Builtin::JsonDecode(schema) | Builtin::TomlDecode(schema) => {
                 let format = if matches!(builtin, Builtin::TomlDecode(_)) {
@@ -6873,6 +6879,20 @@ impl Emitter<'_, '_> {
                     small_integer: false,
                 }
             }
+            Builtin::CsvField { required } => {
+                let index = &args[1].value;
+                let key = if index.ty == Type::None {
+                    "null"
+                } else {
+                    &index.operand
+                };
+                let word = self.checked_instruction(format!(
+                    "call i64 @imre_csv_field(ptr {}, ptr {key}, i32 {})",
+                    args[0].value.operand,
+                    u32::from(*required),
+                ));
+                self.decode_word(word, returns)
+            }
             Builtin::CsvLineNumber => {
                 self.call("imre_csv_line_number", Type::Int, &[&args[0].value])
             }
@@ -6931,6 +6951,22 @@ impl Emitter<'_, '_> {
                 returns,
                 &[&args[0].value, &args[1].value, &args[2].value],
             ),
+            Builtin::SqliteConnect => self.call("imre_sqlite_connect", returns, &[&args[0].value]),
+            Builtin::SqliteExecute(mode) => {
+                let params = args.get(2).map_or("null", |p| p.value.operand.as_str());
+                let result = self.checked_instruction(format!(
+                    "call i64 @imre_sqlite_execute(ptr {}, ptr {}, ptr {params}, i32 {})",
+                    args[0].value.operand, args[1].value.operand, *mode as u32
+                ));
+                self.decode_word(result, returns)
+            }
+            Builtin::SqliteControl(op) => {
+                self.checked_line(format!(
+                    "call void @imre_sqlite_control(ptr {}, i32 {})",
+                    args[0].value.operand, *op as u32
+                ));
+                none()
+            }
             Builtin::Socket(op) => self.socket_operation(*op, &args, returns),
             Builtin::HmacCompareDigest { text } => self.call(
                 if *text {
@@ -11295,6 +11331,8 @@ declare ptr @imre_sha1_hex(ptr)
 declare i1 @imre_hmac_compare_digest_bytes(ptr, ptr)
 declare i1 @imre_hmac_compare_digest_str(ptr, ptr)
 declare ptr @imre_sha256_hex(ptr)
+declare i64 @imre_csv_row_len(ptr)
+declare i64 @imre_csv_field(ptr, ptr, i32)
 declare ptr @imre_csv_reader(ptr, i32, i32, i32, i32, i32)
 declare ptr @imre_csv_writer(ptr, i32, i32, ptr)
 declare i64 @imre_csv_write_row(ptr, ptr)
@@ -11387,6 +11425,9 @@ declare void @imre_codec_writer_set_encoding(ptr, ptr)
 declare ptr @imre_codec_writer_stream(ptr)
 declare ptr @imre_codec_writer_errors(ptr)
 declare void @imre_codec_writer_set_errors(ptr, ptr)
+declare ptr @imre_sqlite_connect(ptr)
+declare i64 @imre_sqlite_execute(ptr, ptr, ptr, i32)
+declare void @imre_sqlite_control(ptr, i32)
 declare ptr @imre_hash_new(ptr, ptr, i1)
 declare ptr @imre_hash_algorithms_available()
 declare ptr @imre_hash_algorithms_guaranteed()
@@ -11564,6 +11605,7 @@ declare i64 @imre_json_project_index(ptr, i64, i32, ptr)
 declare i32 @imre_json_truth(ptr)
 declare i32 @imre_json_null(ptr)
 declare ptr @imre_toml_decode(ptr, ptr)
+declare i64 @imre_tomllib_select(ptr, ptr, i64, ptr)
 declare ptr @imre_toml_keys(ptr)
 declare ptr @imre_json_encode(i64, ptr, i64, i32)
 declare ptr @imre_json_dumps(i64, ptr, i64, i32, i32, i32, i32, i64, ptr)

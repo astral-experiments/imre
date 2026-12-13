@@ -638,6 +638,10 @@ unsafe fn write_repr_with(
                             matched.write_repr(output)?;
                             Ok(None)
                         }
+                        Storage::CsvRow(row) => {
+                            row.write_repr(output)?;
+                            Ok(None)
+                        }
                         Storage::RegexMatch(matched) => {
                             matched.write_repr(output)?;
                             Ok(None)

@@ -12,8 +12,8 @@ use ruff_text_size::{Ranged, TextRange, TextSize};
 use crate::analysis::{CheckedDiagnostic, Session};
 use crate::frontend::phase::Diagnostic;
 use crate::ir::{
-    Builtin, CopyOperation, FnmatchOperation, PosixPathOperation, SysEncoding, UnicodeProperty,
-    WrapperAttributes,
+    Builtin, CopyOperation, CsvRows, FnmatchOperation, PosixPathOperation, SysEncoding,
+    UnicodeProperty, WrapperAttributes,
 };
 use crate::watch::FileSystem;
 
@@ -307,6 +307,7 @@ pub(crate) enum IntrinsicModule {
     CodecsNative,
     Socket,
     SocketNative,
+    Sqlite,
     Hashlib,
     Blake2,
     Sha3,
@@ -584,6 +585,7 @@ pub(crate) enum Intrinsic {
     CodecGetWriter,
     CodecBom(&'static [u8]),
     CodecNativeBom(&'static [u8], &'static [u8]),
+    SqliteError(imre_ast::exceptions::Kind),
     HashNew,
     HashFileDigest,
     HmacCompareDigest,
@@ -598,7 +600,7 @@ pub(crate) enum Intrinsic {
     StringIo,
     BadZipFile,
     BadGzipFile,
-    CsvReader,
+    CsvReader(CsvRows),
     CsvWriter,
     FormatterParser,
     FormatterFieldNameSplit,
@@ -649,6 +651,7 @@ pub(crate) enum Intrinsic {
     Chain,
     AbstractSet,
     TomllibLoad,
+    TomllibLoads,
     TomlDecodeError,
     ZlibError,
     Adler32,
@@ -940,6 +943,7 @@ impl IntrinsicModule {
             "_codecs" => Some(Self::CodecsNative),
             "socket" => Some(Self::Socket),
             "_socket" => Some(Self::SocketNative),
+            "sqlite3" => Some(Self::Sqlite),
             "hashlib" => Some(Self::Hashlib),
             "_blake2" => Some(Self::Blake2),
             "_sha3" => Some(Self::Sha3),
@@ -1140,6 +1144,20 @@ impl IntrinsicModule {
             return Some(Binding::IntrinsicModule(Self::ImreToml));
         }
         let symbol = match (self, name) {
+            (Self::Sqlite, "Connection") => Intrinsic::Named("sqlite3.Connection"),
+            (Self::Sqlite, "connect") => Intrinsic::Named("sqlite3.connect"),
+            (Self::Sqlite, error) => {
+                use imre_ast::exceptions::Kind;
+                Intrinsic::SqliteError(match error {
+                    "Error" => Kind::SqliteError,
+                    "DatabaseError" => Kind::SqliteDatabaseError,
+                    "ProgrammingError" => Kind::SqliteProgrammingError,
+                    "OperationalError" => Kind::SqliteOperationalError,
+                    "IntegrityError" => Kind::SqliteIntegrityError,
+                    "DataError" => Kind::SqliteDataError,
+                    _ => return None,
+                })
+            }
             (Self::Array, "array") => Intrinsic::NominalClass("array.array"),
             (Self::Numbers, "Number") => Intrinsic::Number,
             (Self::Numbers, "Rational") => Intrinsic::Named("numbers.Rational"),
@@ -1880,7 +1898,8 @@ impl IntrinsicModule {
             (Self::Io, "TextIOBase") => Intrinsic::TEXT_IO_BASE,
             (Self::Io, "StringIO") => Intrinsic::StringIo,
             (Self::Zipfile, "BadZipFile") => Intrinsic::BadZipFile,
-            (Self::Csv, "reader") => Intrinsic::CsvReader,
+            (Self::Csv, "reader") => Intrinsic::CsvReader(CsvRows::Lists),
+            (Self::Csv, "DictReader") => Intrinsic::CsvReader(CsvRows::Dicts),
             (Self::Csv, "writer") => Intrinsic::CsvWriter,
             (Self::StringFormatting, "formatter_parser") => Intrinsic::FormatterParser,
             (Self::StringFormatting, "formatter_field_name_split") => {
@@ -2049,6 +2068,7 @@ impl IntrinsicModule {
             (Self::Itertools, "starmap") => Intrinsic::LazyAdapter(Adapter::StarMap),
             (Self::Itertools, "chain") => Intrinsic::Chain,
             (Self::CollectionsAbc, "Set") => Intrinsic::AbstractSet,
+            (Self::Tomllib, "loads") => Intrinsic::TomllibLoads,
             (Self::Tomllib, "load") => Intrinsic::TomllibLoad,
             (Self::Tomllib, "TOMLDecodeError") => Intrinsic::TomlDecodeError,
             (Self::Zlib, "compressobj") => Intrinsic::Named("zlib.compressobj"),

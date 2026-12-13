@@ -168,7 +168,10 @@ impl Checker<'_> {
                 _ => {}
             }
         }
-        let mut value = self.expr(expr)?;
+        let enclosing = self.discarded_result.replace(expr.range());
+        let result = self.expr(expr);
+        self.discarded_result = enclosing;
+        let mut value = result?;
         // Only a direct call selects one implementation; a dispatched override may return.
         let continues = !self.terminating_call(&value);
         if self.inference.is_some() && self.discarded_function_body() {

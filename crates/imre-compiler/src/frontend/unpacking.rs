@@ -618,6 +618,13 @@ impl Checker<'_> {
                 }
                 let receiver = self.expr(&subscript.value)?;
                 self.keep_module_list_layout(&receiver);
+                if receiver.ty == Type::CsvRow {
+                    return Err(error(
+                        self.source,
+                        subscript,
+                        "csv.DictReader rows are read-only",
+                    ));
+                }
                 if receiver.ty == Type::Unrepresented {
                     return Err(self.classified_error(
                         Kind::UnsupportedRepresentation,

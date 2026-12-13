@@ -515,7 +515,9 @@ impl Checker<'_> {
                 kind: ExprKind::Builtin(Builtin::DequeIter { reverse: false }, vec![cursor]),
             });
         }
-        if cursor.ty != Type::CsvReader && self.types.cursor_element(cursor.ty).is_none() {
+        if !matches!(cursor.ty, Type::CsvReader(_))
+            && self.types.cursor_element(cursor.ty).is_none()
+        {
             return Err(error(
                 self.source,
                 call,
@@ -550,10 +552,10 @@ impl Checker<'_> {
         rest: &[ast::Expr],
         call: &ast::ExprCall,
     ) -> Result<Expr, String> {
-        let prepared = if source.ty == Type::CsvReader {
+        let prepared = if matches!(source.ty, Type::CsvReader(_)) {
             if rest.is_empty() {
                 return Ok(Expr {
-                    ty: self.types.list(Type::Str),
+                    ty: self.csv_row_type(source.ty),
                     kind: ExprKind::Builtin(Builtin::CsvNext { required: true }, vec![source]),
                 });
             }

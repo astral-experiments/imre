@@ -1597,11 +1597,8 @@ impl<'s> Checker<'s> {
     }
 
     pub(super) fn prepare_csv_reader(&mut self, reader: Expr) -> Prepared {
-        self.prepare_pull_iterator(
-            reader,
-            self.types.list(Type::Str),
-            Builtin::CsvNext { required: false },
-        )
+        let row = self.csv_row_type(reader.ty);
+        self.prepare_pull_iterator(reader, row, Builtin::CsvNext { required: false })
     }
 
     fn prepare_pull_iterator(
@@ -2123,7 +2120,7 @@ impl<'s> Checker<'s> {
         } else {
             self.json_iteration(iterable)
         };
-        if !reverse && iterable.ty == Type::CsvReader {
+        if !reverse && matches!(iterable.ty, Type::CsvReader(_)) {
             return Ok(self.prepare_csv_reader(iterable));
         }
         if !reverse

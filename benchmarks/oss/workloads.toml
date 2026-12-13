@@ -54,7 +54,12 @@ scaled_stdout = "97e879673c3c5dd95f78e9b31f13b0a7cb7d6251f8f9e9d98025247cc1e20ea
 source = "vgteam/vg/14201518194a9e108a3329d1f2dae9ba62d66615/test/alignment/sample1.fa.fastq.sam"
 sha256 = "702f719bfddcb0cdfa7122f06b7c4595d8f07487eabc6e5a1520df5466c08db2"
 
-# Promoted workloads retain their original source pins in survey.toml.
+# Promoted workloads retain their original source pins in sample.toml or survey.toml.
+[[script]]
+name = "arrow-gearhash"
+# SHA-256 of the header committed alongside the pinned generator.
+files."chunker_internal_generated.h" = "5a92515b92f09dd702b5b599fb72d92882eb4f615f14b40ff910c476136f1ae4"
+
 [[script]]
 name = "binaryen"
 stdout = "5b25d36bd4cbcdf2758394dc5edf4f5f7204d3df5bf5518237f7ba14f7a79b3f"

@@ -131,6 +131,7 @@ mod sign_parameters;
 pub(crate) use sign_parameters::only_compares_zero;
 mod single_dispatch;
 mod socket;
+mod sqlite;
 mod statements;
 mod stdlib;
 pub(crate) use stdlib::literal_replace_mismatch;
@@ -140,6 +141,7 @@ mod sys;
 mod text;
 mod time;
 mod timed_handlers;
+mod tomllib;
 mod truthiness;
 mod tuple_index;
 mod typing;
@@ -2875,6 +2877,7 @@ struct CaughtException {
 
 struct Checker<'a> {
     frame: LexicalFrame,
+    discarded_result: Option<TextRange>,
     unhighlighted_call: Option<TextRange>,
     wrapper_link: std::cell::Cell<bool>,
     // These reads exist only while validating a statically impossible isinstance arm.
@@ -3009,6 +3012,7 @@ impl<'a> Checker<'a> {
     ) -> Self {
         Self {
             frame: LexicalFrame::Named(ast::name::Name::new_static("<module>")),
+            discarded_result: None,
             unhighlighted_call: None,
             wrapper_link: Default::default(),
             unevaluated_views: Vec::new(),
@@ -4069,6 +4073,11 @@ impl<'a> Checker<'a> {
         };
         let mut concrete = self.types.payload(expected).unwrap_or(expected);
 
+        if declaration.is_some()
+            && let Some(value) = self.tomllib_expression(expression, Some(concrete))?
+        {
+            return coerce(self, value, expected, expression);
+        }
         if matches!(expected, Type::ContextVar(_))
             && let ast::Expr::Call(call) = expression
             && self.resolve(&call.func) == Some(Binding::Intrinsic(Intrinsic::ContextVar))
@@ -5484,9 +5493,9 @@ impl<'a> Checker<'a> {
         };
         if matches!(
             iterable.ty,
-            Type::TextIO | Type::StringIO | Type::BinaryIO | Type::BytesIO | Type::CsvReader
+            Type::TextIO | Type::StringIO | Type::BinaryIO | Type::BytesIO | Type::CsvReader(_)
         ) {
-            let input = if iterable.ty == Type::CsvReader {
+            let input = if matches!(iterable.ty, Type::CsvReader(_)) {
                 self.prepare_csv_reader(iterable)
             } else {
                 self.prepare_file_lines(iterable)
@@ -7171,6 +7180,7 @@ impl<'a> Checker<'a> {
             Some(Binding::Intrinsic(Intrinsic::TomlDecodeError)) => Some(30),
             Some(Binding::Intrinsic(Intrinsic::JsonDecodeError)) => Some(31),
             Some(Binding::Intrinsic(Intrinsic::StatisticsError)) => Some(99),
+            Some(Binding::Intrinsic(Intrinsic::SqliteError(kind))) => Some(kind as u32),
             Some(Binding::Intrinsic(Intrinsic::StructError)) => Some(100),
             Some(Binding::Intrinsic(Intrinsic::UnidiffParseError)) => Some(52),
             Some(_) => None,
@@ -9745,7 +9755,7 @@ impl<'a> Checker<'a> {
                         | Type::JsonEncoder
                         | Type::ZipFile
                         | Type::ZipInfo
-                        | Type::CsvReader
+                        | Type::CsvReader(_)
                         | Type::Exception
                         | Type::NamedException(_)
                         | Type::ObjectValue
@@ -9779,6 +9789,9 @@ impl<'a> Checker<'a> {
                 return Ok(result);
             }
             ast::Expr::Subscript(subscript) => {
+                if let Some(value) = self.tomllib_expression(expression, None)? {
+                    return Ok(value);
+                }
                 if let Some(ty) = self.environ_item_type(&subscript.value) {
                     let key = self.expr_expected(&subscript.slice, ty)?;
                     return Ok(Expr {
@@ -9852,6 +9865,9 @@ impl<'a> Checker<'a> {
                         Type::ObjectValue,
                         vec![list, key],
                     ));
+                }
+                if list.ty == Type::CsvRow {
+                    return self.csv_field(list, &subscript.slice, true);
                 }
                 if list.ty == Type::ReadOnlyObjectMapping {
                     let key = self.expr_expected(&subscript.slice, Type::Str)?;
@@ -10483,7 +10499,9 @@ impl<'a> Checker<'a> {
                 if let Type::SimpleNamespace(id) = receiver.ty {
                     return self.namespace_attribute(receiver, id, attribute);
                 }
-                if receiver.ty == Type::CsvReader && attribute.attr.as_str() == "line_num" {
+                if matches!(receiver.ty, Type::CsvReader(_))
+                    && attribute.attr.as_str() == "line_num"
+                {
                     return Ok(Expr {
                         ty: Type::Int,
                         kind: ExprKind::Builtin(Builtin::CsvLineNumber, vec![receiver]),
@@ -10913,6 +10931,7 @@ impl<'a> Checker<'a> {
         // evaluated. Check such chains in that order without retaining a full
         // expression and call-dispatch frame for every intermediate receiver.
         // Every queued call has already been checked for a static binding.
+        let terminal = call;
         let mut chain = Vec::new();
         while binding.is_none()
             && let ast::Expr::Attribute(method) = &*call.func
@@ -10930,7 +10949,14 @@ impl<'a> Checker<'a> {
             if matches!(value.ty, Type::StrLiteral(_)) {
                 value = literals::view(value, Type::Str);
             }
+            if sqlite::cursor(&value) {
+                value = self.sqlite_fetch(value, call)?;
+                continue;
+            }
             value = self.call_with_binding(call, Some(value), None)?;
+        }
+        if sqlite::cursor(&value) && self.discarded_result != Some(terminal.range()) {
+            return Err(error(self.source, terminal, sqlite::CURSOR));
         }
         Ok(value)
     }
@@ -11614,29 +11640,14 @@ impl<'a> Checker<'a> {
         if let ast::Expr::Attribute(method) = &*call.func
             && method.attr.as_str() == "keys"
             && let ast::Expr::Call(load) = &*method.value
-            && self.resolve(&load.func) == Some(Binding::Intrinsic(Intrinsic::TomllibLoad))
+            && let Some(Binding::Intrinsic(op @ (Intrinsic::TomllibLoad | Intrinsic::TomllibLoads))) =
+                self.resolve(&load.func)
         {
             self.reject_builtin_keywords(call)?;
-            self.reject_builtin_keywords(load)?;
-            let [stream] = load.arguments.args.as_ref() else {
-                return Err(error(
-                    self.source,
-                    load,
-                    "tomllib.load requires one binary stream",
-                ));
-            };
             if !call.arguments.args.is_empty() {
                 return Err(error(self.source, call, "keys() takes no arguments"));
             }
-            let stream = self.expr_expected(stream, Type::BinaryIO)?;
-            let bytes = Expr {
-                ty: Type::Bytes,
-                kind: ExprKind::Builtin(Builtin::BinaryRead, vec![stream]),
-            };
-            let text = Expr {
-                ty: Type::Str,
-                kind: ExprKind::Builtin(Builtin::Decode, vec![bytes]),
-            };
+            let text = self.tomllib_input(load, op)?;
             return Ok(Expr {
                 ty: Type::StringKeys,
                 kind: ExprKind::Builtin(Builtin::TomlKeys, vec![text]),
@@ -11780,6 +11791,16 @@ impl<'a> Checker<'a> {
                 return Ok(self.ordered_builtin(
                     Builtin::Socket(ir::SocketOp::GetFqdn),
                     Type::Str,
+                    args,
+                ));
+            }
+            Some(Binding::Intrinsic(Intrinsic::Named(
+                "sqlite3.connect" | "sqlite3.Connection",
+            ))) => {
+                let args = self.arguments(call, &[parameter("database", Type::Str, None)], None)?;
+                return Ok(self.ordered_builtin(
+                    Builtin::SqliteConnect,
+                    Type::SqliteConnection,
                     args,
                 ));
             }
@@ -12421,7 +12442,9 @@ impl<'a> Checker<'a> {
             Some(Binding::Intrinsic(Intrinsic::InspectGetattrStatic)) => {
                 return self.static_attribute(call);
             }
-            Some(Binding::Intrinsic(Intrinsic::CsvReader)) => return self.csv_reader(call),
+            Some(Binding::Intrinsic(Intrinsic::CsvReader(rows))) => {
+                return self.csv_reader(call, rows);
+            }
             Some(Binding::Intrinsic(Intrinsic::CsvWriter)) => return self.csv_writer(call),
             Some(Binding::Intrinsic(Intrinsic::FormatterParser)) => {
                 return self.format_cursor(call, false);
@@ -12667,6 +12690,11 @@ impl<'a> Checker<'a> {
             binding
         {
             return self.json_loads(call, operation == Intrinsic::JsonLoad);
+        }
+        if let Some(Binding::Intrinsic(op @ (Intrinsic::TomllibLoad | Intrinsic::TomllibLoads))) =
+            binding
+        {
+            return self.tomllib_select(call, op, vec![], None);
         }
         if matches!(binding, Some(Binding::Intrinsic(Intrinsic::TomlDecode))) {
             return self.toml_decode(call);
@@ -13063,6 +13091,19 @@ impl<'a> Checker<'a> {
                     Some((receiver, id)),
                 );
             }
+            if receiver.ty == Type::CsvRow {
+                if attribute.attr.as_str() == "get"
+                    && let [key] = call.arguments.args.as_ref()
+                    && call.arguments.keywords.is_empty()
+                {
+                    return self.csv_field(receiver, key, false);
+                }
+                return Err(error(
+                    self.source,
+                    call,
+                    "CSV rows support subscripting and get(key) only",
+                ));
+            }
             if receiver.ty == Type::CsvWriter {
                 return self.csv_write(call, attribute.attr.as_str(), receiver);
             }
@@ -13167,6 +13208,9 @@ impl<'a> Checker<'a> {
                     .arguments(call, &params, Some(receiver))
                     .map_err(|_| self.unsupported_builtin("int.to_bytes", call))?;
                 return Ok(self.ordered_builtin(Builtin::IntToBytes, Type::Bytes, args));
+            }
+            if receiver.ty == Type::SqliteConnection {
+                return self.sqlite_method(receiver, method, call);
             }
             if receiver.ty == Type::Hash {
                 return self.hash_method(receiver, attribute, call);
@@ -14727,6 +14771,7 @@ impl<'a> Checker<'a> {
                         Type::Str
                             | Type::Bytes
                             | Type::ByteArray
+                            | Type::CsvRow
                             | Type::StringIterable
                             | Type::ListInt
                             | Type::List(_)
@@ -14761,6 +14806,7 @@ impl<'a> Checker<'a> {
                             || matches!(
                                 arg.ty,
                                 Type::ObjectValue
+                                    | Type::CsvRow
                                     | Type::Exception
                                     | Type::NamedException(_)
                                     | Type::ImportException
