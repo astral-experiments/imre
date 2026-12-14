@@ -5,6 +5,7 @@ import csv
 import errno
 import gzip
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -674,6 +675,25 @@ def prepare(spec, work, cache):
         )
     elif name in {"zephyr-strerror", "zephyr-strsignal"}:
         job.absolute_path_output = "build/out.h"
+    elif name == "numpy-release":
+        notes = work / "doc/source/release/2.3.2-notes.rst"
+        notes.parent.mkdir(parents=True)
+        notes.write_text("NumPy 2.3.2\n===========\n\nFix π.\n", encoding="utf-8")
+        job.creates_directory = work / "release"
+        # Keep the real cp. Require the copy to exist and capture Pandoc's arguments.
+        job.env = {"PATH": str(work) + os.pathsep + os.defpath}
+        stub = work / "pandoc"
+        stub.write_text('#!/bin/sh\ntest -f "$4" && printf "%s\\n" "$@" > release/README.md\n')
+        stub.chmod(0o755)
+    elif name == "scipy-submodules":
+        modules = work / ".gitmodules"
+        modules.write_text(
+            '[submodule "a"]\r\n\tpath = scipy/lib a\r\n'
+            '[submodule "b"]\n\tpath = vendor/π\n path = ignored\n',
+            encoding="utf-8",
+        )
+        job.absolute_path_output = "stdout"
+        job.absolute_path_count = 4
     if "minimum" in spec:
         yield from sized_inputs(spec, job)
     else:

@@ -508,3 +508,30 @@ stdout = "cb1d9a30bc4ab8a397f39b7d786bb82aca0b816077eefc35d7c822017d75f6a5"
 [[script.input]]
 source = "facebook/zstd/2a704a1c0f13a427081651d3e0e1380adbab3999/lib/zstd.h"
 sha256 = "8cac87a578a1e28275f25b2ec1f41d228b9f48bbb434ed92dc085571fcd85ef8"
+
+[[script]]
+name = "numpy-release"
+args = ["2.3.2"]
+[script.files]
+"release/README.rst" = "e3f10e930057ec46b58e2ab9de9f41e7ae8ef2f88db3476c673addc91e762e0a"
+"release/README.md" = "97f6e7cc3dd9fdd99da9d4dbfc985af62da2a6053a47a8c8dedeec693c5de776"
+
+[[script]]
+name = "scipy-submodules"
+in_tree = true
+stdout = "22a7293da19482f9088ee78695f2fb0a7ffb31ad39b13c8366adaa3391fec848"
+
+[[script]]
+name = "uboot-patman-stub"
+exit_status = 1
+stderr = """
+patman is no longer part of U-Boot. It is now maintained as a
+separate package called 'patch-manager'.
+
+Install it with:
+
+    pip install patch-manager
+
+Documentation: https://deinde.dev/patman
+
+"""

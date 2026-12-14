@@ -198,9 +198,7 @@ Its projects, paths, revisions and checksums are unchanged.
 | Milestone 18 | 23/100 | 23/100 | 20/100 |
 
 Milestone 18 adds six runtime checks from the frozen sample. The original
-projects, revisions, paths and script checksums are unchanged. The three
-accepted scripts still without a runtime check are NumPy's release script,
-SciPy's submodule path listing and a U-Boot installation stub.
+projects, revisions, paths and script checksums are unchanged.
 
 | Tool | Inputs and checks |
 |---|---|
@@ -213,6 +211,15 @@ SciPy's submodule path listing and a U-Boot installation stub.
 
 The Godot and OpenSSL checks exercise the wrappers without installing the
 .NET SDK or running a fuzzer. Timings include the child processes.
+
+Milestone 20 adds runtime checks for the three scripts that previously passed
+compilation alone.
+
+| Tool | Inputs and checks |
+|---|---|
+| NumPy release notes | Copy synthetic Unicode release notes using the system `cp`. A local Pandoc stub requires the copied file and records its arguments in place of Markdown. Check both output files. |
+| SciPy submodule paths | Read a synthetic `.gitmodules` with mixed line endings, spaces and Unicode. Verify all four paths in order after checking and normalizing the temporary directory prefix. |
+| U-Boot patman stub | Require empty stdout, the exact installation notice on stderr and exit status 1. The script installs nothing and exercises no patch-management logic. |
 
 An output match establishes behavior only for the inputs exercised.
 
