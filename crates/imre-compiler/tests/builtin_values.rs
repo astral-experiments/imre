@@ -70,18 +70,30 @@ print(message(Entry("root", 20, "log.py", 1, "ok", (), None)), message(False), m
 }
 
 #[test]
-fn findall_reports_the_invalid_pattern() {
+fn builtin_errors_point_to_the_failing_operand() {
     for (source, expected) in [
         (
-            "print(re.compile('[').findall('abc'))",
+            "import re\nprint(re.compile('[').findall('abc'))",
             "2:18: Imre: unclosed regex character class",
         ),
         (
-            "re.compile(r'[(?=](?=ok)').findall('=ok')",
+            "import re\nre.compile(r'[(?=](?=ok)').findall('=ok')",
             "2:19: Imre: unsupported regex lookahead `(?=...)`",
         ),
+        (
+            "import bisect\nbisect.bisect_left([1, 2], 2, key=abs)",
+            "2:35: Imre: bisect.bisect_left only supports key=None",
+        ),
+        (
+            "import base64\nbase64.b32decode(casefold=3, s=b'MY======')",
+            "2:27: Imre: expected bool, got int",
+        ),
+        (
+            "from itertools import accumulate\nprint(list(accumulate([1, 2], 3)))",
+            "2:31: Imre: expected None or (int, int) -> int, got int",
+        ),
     ] {
-        let error = imre_compiler::check(&format!("import re\n{source}")).unwrap_err();
+        let error = imre_compiler::check(source).unwrap_err();
         assert!(error.ends_with(expected), "{error}");
     }
 }

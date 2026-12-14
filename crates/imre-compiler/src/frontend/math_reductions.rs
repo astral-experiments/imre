@@ -16,9 +16,6 @@ impl Checker<'_> {
         start: Expr,
         convert: bool,
     ) -> Result<Expr, String> {
-        if !matches!(start.ty, Type::Int | Type::Float) {
-            return Err(self.unsupported_builtin("math.prod", call));
-        }
         let tuple = matches!(&input, Iteration::Container { iterable, .. } if matches!(iterable.ty,Type::Tuple(_)));
         let nonempty = matches!(&input, Iteration::Container { iterable, .. } if iterable.is_nonempty_list_literal());
         let mut scope = calls::ArgumentScope::default();

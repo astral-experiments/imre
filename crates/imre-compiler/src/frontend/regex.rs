@@ -575,11 +575,10 @@ impl Checker<'_> {
                     &format!("{name} has no native collector for this pattern"),
                 )
             })?;
-        let text = self.expr(text)?;
-        if text.ty != kind {
-            return Err(self.unsupported_builtin(name, call));
-        }
-        Ok(self.regex_collection_expr(program, split, kind, text))
+        let subject = self.expr(text)?;
+        self.expect(kind, subject.ty, text)
+            .map_err(Failure::unsupported_operand)?;
+        Ok(self.regex_collection_expr(program, split, kind, subject))
     }
 
     /// A bound findall/split with a proven literal layout can use exactly the
@@ -615,13 +614,9 @@ impl Checker<'_> {
                 crate::fixed_regex::collection(&layout.0, !split, kind == Type::Bytes)
             })
             .ok_or_else(|| self.unsupported_builtin(method, call))?;
-        let text = Self::string_value(
-            self.expr(subject)
-                .map_err(|_| self.unsupported_builtin(method, call))?,
-        );
-        if text.ty != kind {
-            return Err(self.unsupported_builtin(method, call));
-        }
+        let text = Self::string_value(self.expr(subject).map_err(Failure::unsupported_operand)?);
+        self.expect(kind, text.ty, subject)
+            .map_err(Failure::unsupported_operand)?;
         let value = self.regex_collection_expr(program, split, kind, text);
         Ok(Expr {
             ty: value.ty,

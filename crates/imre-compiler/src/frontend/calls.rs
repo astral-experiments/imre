@@ -302,6 +302,15 @@ pub(super) struct Parameter {
     pub sign_only: bool,
 }
 
+impl Parameter {
+    /// Locate a bound operand when its constraint depends on another argument.
+    pub(super) fn site(&self, call: &ast::ExprCall, index: usize) -> TextRange {
+        self.kind
+            .known_argument(&call.arguments, index, &self.name)
+            .map_or_else(|| call.range(), Ranged::range)
+    }
+}
+
 /// A source call binds the declaration's parameters after any bound receiver.
 pub(super) enum CallParameters<'a> {
     Source {

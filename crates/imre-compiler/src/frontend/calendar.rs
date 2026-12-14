@@ -167,9 +167,7 @@ impl Checker<'_> {
         let args = self
             .arguments_with(call, &params, None, |checker, _, source| {
                 let value = checker.expr(source)?;
-                if value.ty != Type::Int {
-                    return Err(checker.unsupported_builtin(name, source));
-                }
+                checker.expect(Type::Int, value.ty, source)?;
                 Ok(value)
             })
             .map_err(Failure::unsupported_operand)?;
