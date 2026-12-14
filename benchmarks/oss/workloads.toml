@@ -134,6 +134,30 @@ stdout = "251457a3293e5b5014d48068c47e47cc2a55e0476082a9b5d6a6fa454c39bdd0"
 stdout = "6e02f12fada1096e3b1984b20104215043d32f759fb0e1323a9121e878707eda"
 
 [[script]]
+name = "substring-equality"
+source = "roctubre/data-structures-algorithms/396bde5da4c26dff6a044db94f6f7483ba47d3f6/data_structures/3.4_substring_equality.py"
+sha256 = "6cdb5ee909cc36219bd519222cf8b5a44ce7676eba62ff32ef97f6457b0349ba"
+stdout = "051e283e73edb80bbdebf973688b435a600872c944e851fc242486b6935999d5"
+
+[[script]]
+name = "merging-tables"
+source = "roctubre/data-structures-algorithms/396bde5da4c26dff6a044db94f6f7483ba47d3f6/data_structures/2.3_merging_tables.py"
+sha256 = "be85caa6327389e8afe50dd1bfe3fad65ffcbc9b6687361aff3fec1b134bc1c2"
+stdout = "042023b12530cc958d0af11a86bc6345145b17160e57d9252f2296d32fff2e9a"
+[script.minimum]
+stdout = "603ac6078c962211cf4c5cfea4328600fc7abeaa1ab104a67f03cb3947f60a51"
+
+[[script]]
+name = "keon-crossings"
+source = "keon/algorithms/bd1d152f9ec7331c69be662831610b003b10fc7a/algorithms/data_structures/fenwick_tree.py"
+sha256 = "414ce0c86bc585f419532523b454f086260441ee5b4cc51c244b8c66d05d6846"
+driver = "keon-crossings.py"
+[script.poales]
+stdout = "1fb110e5f40ce0562ac398816f7fed83d60afd82da841cdf17c0e02d04f3e18c"
+[script.mhc]
+stdout = "3348134b159e3e97fbff0888f23cf422b389a0eabe33ffbe562846fb518d5f56"
+
+[[script]]
 name = "glib-data"
 [script.files]
 "out.c" = "50cc2620f550ab69ab08536513cfb512762e86802d2e7694101861e627c98f2d"
@@ -207,6 +231,21 @@ name = "bazel-sha256"
 [[script.input]]
 source = "python/cpython/5607950ef232dad16d75c0cf53101d9649d89115/Lib/ensurepip/_bundled/pip-26.1.1-py3-none-any.whl"
 sha256 = "99cb1c2899893b075ff56e4ed0af55669a955b49ad7fb8d8603ecdaf4ed653fb"
+
+[[script]]
+name = "bazel-log4j-merge"
+driver = "bazel-log4j-merge.py"
+source = "bazelbuild/bazel/241f456ccc8c3114e1459b4e915d8a2573e27221/src/tools/singlejar/data/log4j2_plugins_gen.py"
+sha256 = "e2866f715810ab4c2f7c40d4d5f57458edac2cfcceaa4964fb275c1b4a9206b0"
+args = ["merged.dat", "log4j-core-2.24.3.jar", "log4j-layout-template-json-2.24.3.jar"]
+[script.files]
+"merged.dat" = "bbb719f1a1e7388cdf422fb2b82bb3137b429ab438d05e838d160a422052d0de"
+[[script.input]]
+source = "https://repo.maven.apache.org/maven2/org/apache/logging/log4j/log4j-core/2.24.3/log4j-core-2.24.3.jar"
+sha256 = "7eb4084596ae25bd3c61698e48e8d0ab65a9260758884ed5cbb9c6e55c44a56a"
+[[script.input]]
+source = "https://repo.maven.apache.org/maven2/org/apache/logging/log4j/log4j-layout-template-json/2.24.3/log4j-layout-template-json-2.24.3.jar"
+sha256 = "53e89d35be783d0d47de319dcfeed5b2ea16b0b39929a302f2b7e681efaf18ec"
 
 [[script]]
 name = "blender-tabs"

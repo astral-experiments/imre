@@ -194,8 +194,16 @@ def measure(args, spec, work, cache):
     source = work / (relative if spec.get("in_tree") else relative.name)
     source.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(pin, source)
+    driver = spec.get("driver")
+    if driver:
+        source = source.with_name(driver)
+        if source.exists():
+            raise ValueError(f"Driver would overwrite upstream module: {driver}")
+        shutil.copyfile(HERE / driver, source)
     binary = source.with_name("native")
     flags = ["--quiet", "--opt-level", "3", "--runtime", args.runtime]
+    if driver:
+        flags.append("--reachable-only")
     if args.clang:
         flags.extend(["--clang", args.clang])
     start = time.perf_counter_ns()
@@ -208,7 +216,11 @@ def measure(args, spec, work, cache):
         timeout=120,
     )
     compile_ns = time.perf_counter_ns() - start
-    commands = {"cpython": [sys.executable, "-I", source], "imre": [binary]}
+    # A driver needs its own directory on sys.path to import the pinned module.
+    commands = {
+        "cpython": [sys.executable, "-Es" if driver else "-I", source],
+        "imre": [binary],
+    }
     if spec["name"] in {"libadwaita-palette", "grpc-tracers"}:
         # Upstream uses non-raw strings with regex escapes.
         commands["cpython"].insert(2, "-Wignore::SyntaxWarning")
@@ -219,6 +231,8 @@ def measure(args, spec, work, cache):
     rustc = None
     for job in workloads.prepare(spec, work, cache):
         metadata = {}
+        if driver:
+            metadata.update(driver=driver, driver_sha256=sha256(source))
         if job.rust_inputs:
             if rustc is None:
                 reference = HERE / (spec["name"] + ".rs")
@@ -311,12 +325,14 @@ def link(source, label):
 
 
 def report(result):
-    print("## Upstream Python scripts")
-    scripts = {job["source"] for job in result["jobs"]}
-    if scripts:
+    print("## Upstream Python workloads")
+    scripts = {job["source"] for job in result["jobs"] if "driver" not in job}
+    modules = {job["source"] for job in result["jobs"] if "driver" in job}
+    if result["jobs"]:
         print(
-            f"\nVerified outputs for {len(scripts)} unchanged scripts "
-            f"across {len(result['jobs'])} timed jobs."
+            f"\n- Unchanged standalone scripts — {len(scripts)}\n"
+            f"- Unchanged modules imported by local drivers — {len(modules)}\n"
+            f"- Timed jobs with verified outputs — {len(result['jobs'])}"
         )
         print(
             "\nWall medians include process startup and I/O. Header generators run serially. "
@@ -336,8 +352,9 @@ def report(result):
                 speed = f"**{speed} (slower than CPython)**"
             elif cp / native < job.get("speedup_goal", 1):
                 speed = f"**{speed} (below {job['speedup_goal']}× goal)**"
+            label = job["name"] + (" (imported module)" if "driver" in job else "")
             print(
-                f"| {link(job['source'], job['name'])} | {job['calls']} | "
+                f"| {link(job['source'], label)} | {job['calls']} | "
                 f"{cp / 1e6:.2f} | {native / 1e6:.2f} | {speed} | {cost / 1e6:.0f} | {payback} |"
             )
     cli = [job for job in result["jobs"] if "latency_ns" in job]

@@ -8,7 +8,7 @@ each script by Git commit and SHA-256 and track four separate measures.
 | [Independent sample](sample.toml) | Imre accepts the script in the indicated check mode. |
 | [Previously blocked scripts](survey.toml) | Imre accepts a script that failed both modes in Milestone 7. |
 | [Milestone 17 challenge](challenge.toml) | Imre accepts a script that failed both modes in Milestone 16. We count output verification separately. |
-| [Workload catalog](workloads.toml) | Both the standalone executable and CPython reproduce the expected outputs. |
+| [Workload catalog](workloads.toml) | Both the standalone executable and CPython reproduce the expected outputs. Imported modules are counted separately. |
 
 ## Run on Linux
 
@@ -23,7 +23,8 @@ python3.14 benchmarks/oss/run.py --workload odgi --output benchmarks/local/odgi.
 python3.14 benchmarks/oss/run.py --workload verkko --output benchmarks/local/verkko.json
 ```
 
-The ESP-IDF job requires GNU `as` and `objdump`. Use a new output path each time. The first full run needs curl and GitHub access
+The ESP-IDF job requires GNU `as` and `objdump`. Use a new output path each time.
+The first full run needs curl and access to GitHub and Maven Central
 (about 130 MiB). The runner caches and verifies the downloads, including both
 GPU source archives, in `benchmarks/local/oss`. Use `--cache DIR` to share
 the files between revisions. A changed checksum stops the run, even offline.
@@ -50,6 +51,7 @@ revision and toolchain, and check the input pins and CPU.
 | NCBI SRA Tools quality counter | Read 10,126 alignments from vg's SAM fixture. Repeat the body 32 times with a single header for a second measurement. |
 | Binaryen name stripper | Process the 18,543-line WebAssembly text fixture for the MVP instruction optimizer, including its CHECK comments. |
 | Bazel SHA-256 wrapper | Hash the same pip wheel as the CPython installer job, using 65,536-byte reads. Check the digest file. |
+| Bazel Log4j cache merger (imported module) | A [local driver](bazel-log4j-merge.py) uses Bazel’s reader and writer to merge 249 plugins from the Log4j Core and JSON Template Layout 2.24.3 JARs from Maven Central. Verify the entire 24,557-byte cache. The independent sample checks Bazel’s CLI separately. |
 | Blender tab formatter | Read 2,048 generated functions with indentation, internal tabs and Unicode comments from stdin. |
 | ESP-IDF library placement | Assemble an ELF object with three required symbols and 4,096 helpers. Run GNU objdump to check their sections. The object is never executed. |
 | Godot CI log | Scan a generated build log for leaks. Check the warning for two suppressed reports. |
@@ -72,6 +74,9 @@ revision and toolchain, and check the input pins and CPU.
 | systemd gperf generator | For `systemd-arphrd`, run the [ARPHRD build step](https://github.com/systemd/systemd/blob/781d9d0789379d1ea1f2ecefb804d41e9c8b6c38/src/basic/meson.build#L126). Extract 68 hardware type names from Linux's pinned `if_arp.h` in Clang's macro order. The `systemd-gperf` job converts 1,000 generated names using two include arguments. |
 | GraphAligner graph renumbering | Verify the renumbered segments and links and the separate name map on four graph inputs. |
 | ODGI adjacency list conversion | Extract each graph's directed links and verify the sorted graph on stdout. |
+| Keon Fenwick tree (imported module) | A [local driver](keon-crossings.py) counts edge crossings between two layers ordered by node ID. It uses the same directed links as ODGI on Poales and MHC. Expected counts are 10,672,446 and 25,870 respectively. |
+| Merging tables | Run a standalone union-find exercise on PHI's MHC graph. Use each segment's sequence length as its initial table size and each link, in source order, as a merge. Verify the entire series of 151,740 running maxima. The final component contains 5,180,039 bases. |
+| Substring equality | Run a standalone hashing exercise on the first 250,000 bases of PHI's CHM13 MHC walk. Generate 198,744 comparisons of 16, 32 or 64 bases between successive occurrences of an eight-base sequence. Direct byte comparisons verify every answer, including 2,853 matches. |
 | V8 inline assembly | Convert LLVM's pinned x86-64 assembler test to C++. |
 | LLDB language enum | Read LLVM's pinned DWARF definitions and generate a header in a new directory. |
 | OpenMP microtasks | Generate switch cases for zero through 16 arguments. |
@@ -93,6 +98,12 @@ the GPU and Arrow jobs come from CPython 3.14.5. Data preparation and output
 hashing are outside the timer.
 The compiler checks each unchanged script and produces a standalone native
 executable at O3. Only the CLI edit measurement below changes a temporary copy.
+
+For entries with a `driver`, the runner copies that file next to the pinned
+upstream module. It compiles the driver with `--reachable-only` and runs CPython
+with `-Es` so the driver can import its sibling. Timings include the driver.
+The JSON records both file hashes. These jobs do not count toward standalone
+script coverage.
 
 ## Reading the timings
 
@@ -168,10 +179,21 @@ The reference expects GAF records with oriented nodes, no spaces in the
 paths, and mapping quality in 0–255. Both inputs exercise the quality threshold and exclude reads used to patch gaps.
 The expected outputs contain 16,622 and 45,781 alignments respectively.
 
-For these graphs, the runner compiles three Rust references with `rustc -O`.
+For these graphs, the runner compiles six Rust references with `rustc -O`.
 [GraphAligner](graphaligner.rs) emits the map in first-seen order.
 [ODGI](odgi.rs) sorts and deduplicates flat arrays of 64-bit node IDs and
-edges. [Verkko](verkko.rs) removes excluded reads from the eligible set and
+edges. The [crossing counter](keon-crossings.rs) mirrors the Python driver
+and Keon's `construct()`. Both sort edge pairs, build a Fenwick tree by
+adding each destination frequency, then query and remove each edge.
+[Merging tables](merging-tables.rs) uses union by rank,
+path halving and machine-sized unsigned integers. Like the Python script's
+`input()` loop, it flushes each answer before reading the next query. This
+I/O can dominate the cost of merging. The startup control uses the first link
+between the first two segments.
+[Substring equality](substring-equality.rs) computes the same two polynomial
+prefix hashes and powers as the upstream script, using 64-bit unsigned
+integers. It reads the query file at once and buffers its answers.
+[Verkko](verkko.rs) removes excluded reads from the eligible set and
 streams the alignments, stopping at the first cut node in each candidate
 path. Each reference must pass the same output checks as Python.
 Every six samples cover all six execution orders. Throughput divides input
@@ -179,8 +201,9 @@ size in decimal MB by median wall seconds. For Verkko the size includes
 all four input files. Compare rates within a job,
 since the small GraphAligner input includes 13 large path records. Lower
 Imre / Rust time is better. The report flags speedups below 3× CPython
-on the larger graphs, both Verkko jobs, ESPnet transcript cleanup, vg, the larger
-SRA job, `glib-gunibreak` and both Kaldi jobs.
+on the larger graphs, substring equality, both Verkko jobs, ESPnet
+transcript cleanup, vg, the larger SRA job, `glib-gunibreak` and both
+Kaldi jobs.
 It also flags either Verkko job or any larger ODGI job taking over 1.5× the Rust runtime.
 
 ## Independent compilation sample
@@ -269,9 +292,10 @@ set its `workload` name in `survey.toml` and add the corresponding job
 in `workloads.toml` with reviewed inputs and output checks. The runner
 reuses the original source pin for the timed job.
 
-Both modes accept 18/30 survey scripts. The catalog runs 88 jobs from
-72 distinct scripts. Eighteen come from the survey, twenty from the
-independent sample, 27 from the challenge and seven appear only in the catalog.
+Both modes accept 18/30 survey scripts. The catalog runs 93 timed jobs
+covering 74 standalone scripts and two modules imported by local drivers.
+Of the standalone scripts, 18 come from the survey, 20 from the independent
+sample, 27 from the challenge and nine appear only in the catalog.
 
 ## Milestone 17 challenge
 

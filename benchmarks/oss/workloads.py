@@ -53,6 +53,10 @@ def graph_inputs(work, name, cache):
     shutil.copyfile(cache.raw(*LPA), source)
     yield "small", name, graph_input(source, name)
     yield "large", f"{name}-64x", replicate_lpa(source, name, 64)
+    yield from pangenome_inputs(work, name, cache)
+
+
+def pangenome_inputs(work, name, cache):
     for key, pin in PANGENOMES.items():
         source = work / f"{key}.gfa"
         with gzip.open(cache.raw(*pin)) as inp, source.open("wb") as out:
@@ -70,6 +74,76 @@ def graph_input(source, name):
                 row = line.split("\t", 4)
                 print(row[1], row[3], file=out)
     return dest
+
+
+def merging_tables(spec, work, cache):
+    """Weight each MHC segment by its sequence length and merge linked segments."""
+    weights = []
+    links = []
+    with gzip.open(cache.raw(*PANGENOMES["mhc"]), "rt", encoding="ascii") as inp:
+        for line in inp:
+            if line.startswith("S\t"):
+                row = line.rstrip("\n").split("\t", 3)
+                if int(row[1]) != len(weights) + 1 or row[2] == "*":
+                    raise ValueError(
+                        "Expected consecutive MHC IDs and segment sequences"
+                    )
+                weights.append(str(len(row[2])))
+            elif line.startswith("L\t"):
+                row = line.split("\t", 4)
+                links.append(f"{row[1]} {row[3]}\n")
+    # The first link joins segments 1 and 2.
+    path = work / "tables.txt"
+    for label, counts, queries, outputs in (
+        (f"{spec['name']}-minimum", weights[:2], links[:1], spec["minimum"]),
+        (spec["name"], weights, links, {"stdout": spec["stdout"]}),
+    ):
+        with path.open("w", encoding="ascii") as out:
+            print(len(counts), len(queries), file=out)
+            print(" ".join(counts), file=out)
+            out.writelines(queries)
+        yield Job(label, [[]], outputs, stdin=path, rust_inputs=(path,))
+
+
+def substring_equality(spec, work, cache):
+    """Test extensions of recurring eight-base seeds on the CHM13 MHC walk."""
+    segments = {}
+    with gzip.open(cache.raw(*PANGENOMES["mhc"])) as inp:
+        for line in inp:
+            if line.startswith(b"S\t"):
+                row = line.rstrip(b"\n").split(b"\t", 3)
+                segments[row[1]] = row[2]
+            elif line.startswith(b"W\tCHM13\t"):
+                walk = line.rstrip(b"\n").split(b"\t")[6]
+                if not walk.startswith(b">") or b"<" in walk:
+                    raise ValueError("Expected forward segments in CHM13 walk")
+                sequence = b"".join(segments[n] for n in walk[1:].split(b">"))[:250_000]
+                break
+        else:
+            raise ValueError("Missing CHM13 walk")
+
+    previous = {}
+    queries = []
+    expected = sha256()
+    lengths = (16, 32, 64)
+    for b in range(len(sequence) - max(lengths) + 1):
+        seed = sequence[b : b + 8]
+        a = previous.get(seed)
+        previous[seed] = b
+        if a is not None:
+            length = lengths[b % len(lengths)]
+            queries.append(f"{a} {b} {length}\n")
+            equal = sequence[a : a + length] == sequence[b : b + length]
+            expected.update(b"Yes\n" if equal else b"No\n")
+    if expected.hexdigest() != spec["stdout"]:
+        raise ValueError("Direct substring comparisons differ from pinned answers")
+    path = work / "queries.txt"
+    with path.open("w", encoding="ascii") as out:
+        print(sequence.decode("ascii"), len(queries), sep="\n", file=out)
+        out.writelines(queries)
+    return Job(
+        spec["name"], [[]], {"stdout": spec["stdout"]}, stdin=path, rust_inputs=(path,)
+    )
 
 
 def replicate_lpa(source, name, copies):
@@ -243,6 +317,16 @@ def prepare(spec, work, cache):
         outputs["stdout"] = sha256(b"").hexdigest()
         yield Job(name, calls, outputs)
         return
+    if name == "merging-tables":
+        yield from merging_tables(spec, work, cache)
+        return
+    if name == "substring-equality":
+        yield substring_equality(spec, work, cache)
+        return
+    if name == "keon-crossings":
+        for key, label, path in pangenome_inputs(work, name, cache):
+            yield Job(label, [[path.name]], spec[key], rust_inputs=(path,))
+        return
     if name in ("graphaligner", "odgi"):
         for key, label, path in graph_inputs(work, name, cache):
             args = (
@@ -255,8 +339,12 @@ def prepare(spec, work, cache):
         return
 
     for item in spec.get("input", []):
-        path = cache.raw(item["source"], item["sha256"])
-        shutil.copyfile(path, work / Path(item["source"]).name)
+        source = item["source"]
+        if source.startswith("https://repo.maven.apache.org/maven2/"):
+            path = cache.fetch(source, item["sha256"])
+        else:
+            path = cache.raw(source, item["sha256"])
+        shutil.copyfile(path, work / Path(source).name)
     outputs = {"stdout": spec.get("stdout", sha256(b"").hexdigest())}
     outputs.update(spec.get("files", {}))
     job = Job(
