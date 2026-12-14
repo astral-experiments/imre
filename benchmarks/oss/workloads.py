@@ -37,7 +37,7 @@ class Job:
     outputs: dict[str, str | None]  # None requires the input file to be removed.
     stdin: Path | None = None
     in_place: dict[str, bytes] = field(default_factory=dict)
-    rust_inputs: tuple[Path, ...] = ()
+    inputs: tuple[Path, ...] = ()
     env: dict[str, str] = field(default_factory=dict)
     cwd: Path | None = None
     stderr: str = ""
@@ -102,7 +102,7 @@ def merging_tables(spec, work, cache):
             print(len(counts), len(queries), file=out)
             print(" ".join(counts), file=out)
             out.writelines(queries)
-        yield Job(label, [[]], outputs, stdin=path, rust_inputs=(path,))
+        yield Job(label, [[]], outputs, stdin=path, inputs=(path,))
 
 
 def substring_equality(spec, work, cache):
@@ -142,7 +142,7 @@ def substring_equality(spec, work, cache):
         print(sequence.decode("ascii"), len(queries), sep="\n", file=out)
         out.writelines(queries)
     return Job(
-        spec["name"], [[]], {"stdout": spec["stdout"]}, stdin=path, rust_inputs=(path,)
+        spec["name"], [[]], {"stdout": spec["stdout"]}, stdin=path, inputs=(path,)
     )
 
 
@@ -290,7 +290,7 @@ def sized_inputs(spec, job):
     for key in ("minimum", "large", "long"):
         if key in spec and spec[key].keys() != job.outputs.keys():
             raise ValueError(f"{job.name}: inconsistent outputs for {key}")
-    (path,) = job.rust_inputs
+    (path,) = job.inputs
     block = path.read_bytes()
     # Galaxy's id_only mode needs a FASTA title even without any sequence.
     path.write_bytes(b">r\n" if job.name == "galaxy-length" else b"")
@@ -325,7 +325,7 @@ def prepare(spec, work, cache):
         return
     if name == "keon-crossings":
         for key, label, path in pangenome_inputs(work, name, cache):
-            yield Job(label, [[path.name]], spec[key], rust_inputs=(path,))
+            yield Job(label, [[path.name]], spec[key], inputs=(path,))
         return
     if name in ("graphaligner", "odgi"):
         for key, label, path in graph_inputs(work, name, cache):
@@ -335,7 +335,7 @@ def prepare(spec, work, cache):
                 else ["-a", path.name]
             )
             hashes = {"stdout": sha256(b"").hexdigest(), **spec[key]}
-            yield Job(label, [args], hashes, rust_inputs=(path,))
+            yield Job(label, [args], hashes, inputs=(path,))
         return
 
     for item in spec.get("input", []):
@@ -431,7 +431,7 @@ def prepare(spec, work, cache):
         paths = tuple(work / file for file in files)
         for label, key in [(name, "stdout"), (name + "-walks", "walks_stdout")]:
             verkko_alignments(work, long_paths=label != name)
-            yield Job(label, [[*files, "20"]], {"stdout": spec[key]}, rust_inputs=paths)
+            yield Job(label, [[*files, "20"]], {"stdout": spec[key]}, inputs=paths)
         return
     elif name == "bazel-sha256":
         job.calls = [[Path(spec["input"][0]["source"]).name, "digest"]]
@@ -661,9 +661,7 @@ def prepare(spec, work, cache):
     elif name == "duckdb-html":
         src = work / "src/common/tree_renderer"
         src.mkdir(parents=True)
-        job.rust_inputs = (
-            (work / "html_template.html").rename(src / "html_template.html"),
-        )
+        job.inputs = ((work / "html_template.html").rename(src / "html_template.html"),)
         (work / "src/include/duckdb/common/tree_renderer").mkdir(parents=True)
         job.absolute_path_output = "stdout"
     elif name == "esp-softfloat":
@@ -676,9 +674,9 @@ def prepare(spec, work, cache):
             "".join(f">seq{i} test\nACGT\n{'A' * (i % 11)}\n" for i in range(8192))
         )
         if name == "galaxy-length":
-            job.rust_inputs = (work / "in",)
+            job.inputs = (work / "in",)
     elif name == "galaxy-fastq":
-        job.rust_inputs = (work / "in",)
+        job.inputs = (work / "in",)
         (work / "in").write_text(
             "".join(f"read{i}\tGTCA\t!!!!\n" for i in range(8192)) + "bad\n"
         )
@@ -720,11 +718,18 @@ def prepare(spec, work, cache):
             * 2048
         )
     elif name == "pytorch-hsa":
+        if spec["large"].keys() != job.outputs.keys():
+            raise ValueError(f"{name} has inconsistent output checks between sizes")
         for gpu_name in ("gfx942", "gfx950"):
             folder = work / "hsa" / gpu_name / "fmha_v3_bwd"
             folder.mkdir(parents=True)
             (folder / "z-1.co").write_bytes(bytes(range(256)) * 64)
             (folder / "a.co").write_bytes(bytes(range(17)))
+        job.inputs = tuple(sorted((work / "hsa").rglob("*.co")))
+        yield job
+        for path in job.inputs:
+            path.write_bytes(path.read_bytes() * 64)
+        job = replace(job, name="pytorch-hsa-64x", outputs=spec["large"])
     elif name == "pytorch-ref":
         job.env = {"GITHUB_REF": "refs/heads/dev/π", "GITHUB_OUTPUT": "output"}
         job.in_place["output"] = b"preexisting=yes\n"
@@ -739,7 +744,7 @@ def prepare(spec, work, cache):
             job.in_place["include/" + path] = b"#pragma once\n// keep\r\n"
     elif name == "ucsc-bed12":
         job.stdin = work / "input"
-        job.rust_inputs = (job.stdin,)
+        job.inputs = (job.stdin,)
         job.stdin.write_text(
             (
                 "chr1\t215\t1032\tBAC-A\t500\t+\t2\t215,1000,\t40,32,\n"

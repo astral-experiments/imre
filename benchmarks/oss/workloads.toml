@@ -451,6 +451,9 @@ args = ["--hsa-dir", "hsa", "--output", "out/aiter.h"]
 stdout = "1939234d30278b8db8673ce2bf02223e3d35ed06fb2ab111d5de723ad57999ea"
 [script.files]
 "out/aiter.h" = "7d18478f911c93d8083e37b7a54b54eea2520fddf92a460677dcc62771850df0"
+[script.large]
+stdout = "1939234d30278b8db8673ce2bf02223e3d35ed06fb2ab111d5de723ad57999ea"
+"out/aiter.h" = "d8d9d2bb2c494a52b31808488eaefb64144d9231feb15d0d087cd27c4562af67"
 
 [[script]]
 name = "pytorch-ref"

@@ -27,3 +27,30 @@ try:
     print(",".join(str(n) for n in data[::0]))
 except ValueError as error:
     print(error)
+
+
+def sliced(data: bytes, start: int | None, stop: int | None):
+    print("界".join(str(n) for n in data[start:stop:1]))
+
+
+huge = 1 << 100
+sliced(b"abc", -huge, huge)
+sliced(b"abc", 2, 1)
+sliced(b"abc", -2, None)
+sliced(b"", None, -1)
+
+
+def start(items: list[bytearray]) -> int:
+    items[0].append(20)
+    items[0] = bytearray(b"new")
+    return 1
+
+
+def stop(items: list[bytearray]) -> int:
+    print(items[0][2])
+    return 100
+
+
+# Keep the original bytearray alive and observe its length after both bounds.
+items = [bytearray(b"\x01\x02")]
+print(separator(items[0]).join(str(n) for n in items[0][start(items):stop(items)]))
