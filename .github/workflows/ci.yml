@@ -51,7 +51,7 @@ jobs:
     if: needs.scope.outputs.release_artifacts == 'true'
     uses: ./.github/workflows/build-release-binaries.yml
     with:
-      include_macos: ${{ github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'ci:macos') }}
+      include_macos: ${{ github.event_name == 'workflow_dispatch' || startsWith(github.head_ref, 'release/') || contains(github.event.pull_request.labels.*.name, 'ci:macos') }}
 
   linux-arm64:
     needs: scope
