@@ -5939,11 +5939,20 @@ impl Emitter<'_, '_> {
                 self.call(function, returns, &[&args[0].value])
             }
             Builtin::JsonLen => self.call("imre_json_len", returns, &[&args[0].value]),
-            Builtin::JsonGet { key, empty_list } => self.json_get(key, *empty_list, returns, &args),
+            Builtin::JsonGet { key, empty_list } => {
+                self.json_get(key.as_deref(), *empty_list, returns, &args)
+            }
             Builtin::JsonAdd => {
                 self.call("imre_json_add", returns, &[&args[0].value, &args[1].value])
             }
             Builtin::JsonAddFields(a, b) => self.json_add_fields(a, b, &args),
+            Builtin::JsonSetField(_) => {
+                self.checked_status(format!(
+                    "call i32 @imre_json_set_field(ptr {}, ptr {}, ptr {})",
+                    args[1].value.operand, args[2].value.operand, args[0].value.operand
+                ));
+                none()
+            }
             Builtin::JsonGetReceiver => {
                 self.call("imre_json_get_receiver", returns, &[&args[0].value])
             }
@@ -11779,6 +11788,7 @@ declare i64 @imre_json_len(ptr)
 declare i64 @imre_json_get(ptr, ptr, i64, i32, i32, i64)
 declare ptr @imre_json_add(ptr, ptr)
 declare i32 @imre_json_equal(ptr, ptr)
+declare i32 @imre_json_set_field(ptr, ptr, ptr)
 declare ptr @imre_json_get_receiver(ptr)
 declare ptr @imre_json_add_fields(ptr, ptr, i64, i64, ptr, i64, i64)
 declare i32 @imre_json_is_int(ptr)

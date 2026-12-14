@@ -2102,9 +2102,9 @@ pub(crate) enum Builtin {
     HashBytes,
     HashRecord,
     FractionHash(usize, usize),
-    /// A dictionary with a read-only JSON receiver and a literal string key.
+    /// For a nonliteral key the second operand is its string owner.
     JsonGet {
-        key: String,
+        key: Option<String>,
         empty_list: bool,
     },
     JsonAdd,
@@ -2114,8 +2114,10 @@ pub(crate) enum Builtin {
     /// Both lookups borrow the same local JSON document and use literal integer defaults.
     JsonAddFields(String, String),
     JsonIsInt,
-    /// Bind the JSON object method before an effectful default is evaluated.
+    /// Bind the JSON object method before effectful arguments are evaluated.
     JsonGetReceiver,
+    /// Stores into a private parsed root used only for serialization.
+    JsonSetField(ruff_text_size::TextRange),
     JsonIndex,
     JsonIter,
     JsonSortedField(String),

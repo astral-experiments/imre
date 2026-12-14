@@ -725,6 +725,28 @@ impl Checker<'_> {
                         vec![value, receiver, key],
                     ));
                 }
+                let json_index =
+                    if receiver.ty == Type::JsonRoot && !subscript.slice.is_slice_expr() {
+                        let index = self.expr(&subscript.slice)?;
+                        if matches!(index.ty, Type::Str | Type::StrLiteral(_)) {
+                            if !matches!(receiver.kind, ExprKind::Local(_)) {
+                                return Err(error(self.source, subscript, json::UPDATE_TARGET));
+                            }
+                            let key = self.coerce(index, Type::Str, &*subscript.slice)?;
+                            let value =
+                                self.coerce(value, Type::JsonValue, value_site.unwrap_or(target))?;
+                            break 'place Statement::Expr(Expr {
+                                ty: Type::None,
+                                kind: ExprKind::Builtin(
+                                    Builtin::JsonSetField(subscript.range()),
+                                    vec![value, receiver, key],
+                                ),
+                            });
+                        }
+                        Some(index)
+                    } else {
+                        None
+                    };
                 let receiver = self.json_mutation_receiver(receiver, subscript)?;
                 if matches!(receiver.ty, Type::ListInt | Type::List(_))
                     && let ast::Expr::Slice(slice) = &*subscript.slice
@@ -759,7 +781,9 @@ impl Checker<'_> {
                 {
                     return Err(error);
                 }
-                let index = if matches!(receiver.ty, Type::Deque(_)) {
+                let index = if let Some(index) = json_index {
+                    self.coerce(index, Type::Int, &*subscript.slice)?
+                } else if matches!(receiver.ty, Type::Deque(_)) {
                     self.integer_index(&subscript.slice)?
                 } else if let Some(owner) = owner
                     && self.types.mapping(receiver.ty).is_some()

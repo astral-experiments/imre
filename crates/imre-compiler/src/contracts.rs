@@ -742,6 +742,7 @@ impl Builtin {
             | Self::FinishListAppends(_)
             | Self::GetInAppendWindow(..)
             | Self::GetBoundedInAppendWindow { .. }
+            | Self::JsonSetField(_)
             | Self::JoinBufferAppend
             | Self::SortByKeys(_) => Contract::new(true, PreservesOwners),
             Self::ListSpread
@@ -994,6 +995,9 @@ impl Builtin {
             }
             Self::TupleGet => {
                 matches!(args, [tuple, index] if index.ty == Type::Int && types.homogeneous_tuple_element(tuple.ty) == Some(result))
+            }
+            Self::JsonSetField(_) => {
+                signature(&[Type::JsonValue, Type::JsonRoot, Type::Str], Type::None)
             }
             Self::JoinBufferNew => {
                 types.element(result) == Some(Type::Str)

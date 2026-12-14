@@ -1290,6 +1290,11 @@ fn lower_graph(
             })
             .collect::<HashSet<_>>();
         for (slot, function) in functions.iter().chain([&entry]).enumerate() {
+            json::check_updates(
+                function,
+                graph,
+                owners.get(slot).copied().unwrap_or(graph.entry),
+            )?;
             let checked =
                 callables::validate_storage(function, &types, &mut dictionaries, |value| {
                     match &value.kind {

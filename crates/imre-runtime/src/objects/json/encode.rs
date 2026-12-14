@@ -653,6 +653,16 @@ impl Encoder<'_> {
                     self.document(&view, view.index, depth)
                 })?,
                 JSON_VIEW => object(word as *const Object).0.with(|storage| {
+                    if let Storage::Dictionary(fields) = storage {
+                        // A privately updated root is an ordered mapping of JSON views.
+                        self.emit_prefix()?;
+                        return self.dictionary(
+                            fields.document_entries().map(|(k, v)| (k, v, schema)),
+                            depth,
+                            |a, b| a.cmp(b),
+                            |out, key| out.string(key),
+                        );
+                    }
                     let Storage::Json(view) = storage else {
                         unreachable!("checked JSON view")
                     };

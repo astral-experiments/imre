@@ -10,6 +10,7 @@ mod deep_values;
 pub(in crate::objects) mod document;
 mod keys;
 mod strings;
+mod update;
 mod values;
 mod writer;
 
@@ -1146,7 +1147,7 @@ pub unsafe extern "C" fn imre_json_is_int(value: *const Object) -> u32 {
 }
 
 /// # Safety
-/// The compiler roots the checked receiver, static UTF-8 key, and tagged fallback.
+/// The compiler roots the receiver, UTF-8 key bytes, and tagged fallback.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn imre_json_get(
     value: *const Object,
