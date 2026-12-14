@@ -2237,6 +2237,7 @@ impl IntrinsicModule {
             (Self::PosixPath, "splitext") => Intrinsic::PosixPath(PosixPathOperation::Splitext),
             (Self::PosixPath, "normpath") => Intrinsic::PosixPath(PosixPathOperation::Normpath),
             (Self::PosixPath, "relpath") => Intrinsic::PosixPath(PosixPathOperation::Relpath),
+            (Self::PosixPath, "realpath") => Intrinsic::PosixPath(PosixPathOperation::Realpath),
             (Self::PosixPath, "abspath") => Intrinsic::PosixPath(PosixPathOperation::Abspath),
             (Self::UrllibRobotParser, "RobotFileParser") => {
                 Intrinsic::Named("urllib.robotparser.RobotFileParser")

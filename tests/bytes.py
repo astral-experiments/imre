@@ -31,6 +31,7 @@ REJECTED = {
     "bytes_string_annotation": 'value: bytes = "wrong"\n',
     "bytes_bool_count": "print(bytes(True))\n",
     "bytes_bool_element": "print(bytes([True]))\n",
+    "from_bytes_order": 'def read(order: str) -> int:\n    return int.from_bytes(b"ab", order)\n',
     "bytes_string_constructor": 'print(bytes("text"))\n',
     "bytes_tuple_noninteger": 'print(bytes((1, "two")))\n',
     "bytes_keywords": "print(bytes(source=3))\n",

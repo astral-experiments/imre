@@ -1600,6 +1600,25 @@ pub unsafe extern "C" fn imre_json_contains(key: *const Str, value: *const Objec
 }
 
 /// # Safety
+/// The caller roots a JSON view through the integer conversion.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn imre_json_int_parse_hex(value: *const Object) -> usize {
+    // SAFETY: only the parsed integer or conversion error escapes the borrow.
+    let result = unsafe {
+        with_view(value, |view| {
+            let text = view.as_string().ok_or_else(|| {
+                Error::new(
+                    Kind::TypeError,
+                    "int() can't convert non-string with explicit base",
+                )
+            })?;
+            crate::integer_text::parse_radix(text, 16)
+        })
+    };
+    finish(result.map(Int::into_raw), 1)
+}
+
+/// # Safety
 /// The caller roots a JSON view. Top-level strings display without quotes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn imre_json_text(value: *const Object) -> *const Str {

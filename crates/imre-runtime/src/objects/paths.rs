@@ -880,6 +880,25 @@ pub unsafe extern "C" fn imre_path_absolute(path: *const Object) -> *const Objec
 }
 
 /// # Safety
+/// Root an immutable string owner through the call. Success transfers a
+/// resolved string, retaining missing components as in non-strict Path.resolve.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn imre_posix_realpath(path: *const Str) -> *const Str {
+    // SAFETY: borrow the caller's owner without dropping its reference.
+    let path = std::mem::ManuallyDrop::new(unsafe { StrOwner::from_raw(path) });
+    let resolved = resolve(&path, false).and_then(|result| {
+        // Path.resolve can retain an already resolved owner. realpath builds
+        // a result string even when the text of the path is unchanged.
+        if StrOwner::ptr_eq(&result, &path) {
+            try_owned_string(&result)
+        } else {
+            Ok(result)
+        }
+    });
+    finish(resolved.map(StrOwner::into_raw), std::ptr::null())
+}
+
+/// # Safety
 /// Root an exact Path with clear pending error state. Success transfers a new
 /// absolute Path owner; strict lookup failures preserve their OS error category.
 #[unsafe(no_mangle)]
