@@ -1605,6 +1605,10 @@ optional values. All constructor calls and later writes must fit the
 same field type, including writes through a subclass. If callers provide
 too little information, annotate the field or constructor parameter.
 Incompatible uses and cyclic ownership produce compile errors.
+The source checker rejects direct tuple initializers whose expanded type
+would exceed 16,384 element slots. For example, in
+`self.pair = (self.previous, self.previous)`, the checker counts the
+slots of the earlier tuple twice.
 
 Initialize each field exactly once. An initializer can compute local values,
 read fields it has already set, check assertions, and initialize inherited

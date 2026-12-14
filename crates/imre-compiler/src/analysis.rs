@@ -1205,8 +1205,14 @@ impl Session {
         } else {
             HashMap::new()
         };
-        inferred_shapes::check(&parsed.syntax().body, parsed.tokens().len())
-            .map_err(|error| format!("{path}: {error}"))?;
+        inferred_shapes::check(&parsed.syntax().body, parsed.tokens()).map_err(
+            |(node, reason)| {
+                format!(
+                    "{path}:{}",
+                    crate::frontend::diagnostic_message(source, node, reason)
+                )
+            },
+        )?;
         Ok((parsed, spreads))
     }
 
