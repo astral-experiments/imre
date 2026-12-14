@@ -1458,7 +1458,7 @@ mod tests {
 
     #[test]
     fn checked_print_keeps_the_input_in_encoding_errors() {
-        use super::super::stdio::{imre_print_scalars, imre_sys_stdout_clear, imre_sys_stdout_set};
+        use super::super::stdio::{imre_print_values, imre_sys_stdout_clear, imre_sys_stdout_set};
 
         let directory = Directory::new();
         let path = directory.0.join("print.txt");
@@ -1483,7 +1483,13 @@ mod tests {
             assert!(!file.is_null());
             let file = crate::ObjectOwner::from_raw(file);
             imre_sys_stdout_set(crate::ObjectOwner::as_ptr(&file) as usize);
-            imre_print_scalars(kinds.as_ptr(), words.as_ptr(), words.len());
+            imre_print_values(
+                kinds.as_ptr(),
+                words.as_ptr(),
+                words.len(),
+                std::ptr::null(),
+                0,
+            );
             imre_sys_stdout_clear();
         }
         let error = super::super::exceptions::take_pending().unwrap();

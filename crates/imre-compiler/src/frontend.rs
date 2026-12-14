@@ -4779,7 +4779,7 @@ impl<'a> Checker<'a> {
         }
         if !matches!(
             receiver.ty,
-            Type::Str | Type::Bytes | Type::JsonRoot | Type::JsonValue
+            Type::Str | Type::Bytes | Type::ByteArray | Type::JsonRoot | Type::JsonValue
         ) && self.types.element(receiver.ty).is_none()
         {
             return Err(error(
@@ -5249,6 +5249,7 @@ impl<'a> Checker<'a> {
             }
             input => input,
         };
+        let item_layout = self.finditer_layout(&input, loop_);
         let mut item_strings = None;
         if let Iteration::Container {
             iterable,
@@ -5313,7 +5314,15 @@ impl<'a> Checker<'a> {
                         .set_value_source(slot, Some(ValueSource::LiteralStrings(domain)));
                 }
                 let keep = emit && !checker.discarded_function_body();
+                let depth = checker.regex_guards.len();
+                if let Some(layout) = item_layout
+                    && let Some(name) = target.as_name_expr()
+                    && let Some(&slot) = checker.names.get(name.id.as_str())
+                {
+                    checker.regex_guards.push((slot, layout));
+                }
                 checker.lower_block(&loop_.body, keep.then_some(body))?;
+                checker.regex_guards.truncate(depth);
                 Ok(keep && !checker.discarded_function_body())
             },
         )
@@ -5794,6 +5803,9 @@ impl<'a> Checker<'a> {
         let mut fallthrough_field = None;
         // Checking an unplaced body still needs the current statement for narrowing.
         let mut discarded = Vec::new();
+        // Slots allocated by the current run of plain stores cannot be
+        // incoming loop values or bindings from a different branch.
+        let mut first_store = self.locals.len();
         for (index, statement) in statements.iter().enumerate() {
             let mut fresh = None;
             if let ast::Stmt::Assign(assignment) = statement
@@ -5885,6 +5897,9 @@ impl<'a> Checker<'a> {
                 && self.name_generator(name, generator, body)?
             {
                 true
+            } else if let Some(stores) = self.convert_fresh_text(statement, first_store)? {
+                statements::append_block(body, stores);
+                true
             } else if !self.module_scope
                 && self.block_depth == 1
                 && fresh.is_some()
@@ -5909,6 +5924,9 @@ impl<'a> Checker<'a> {
                 self.present_fields.truncate(depth);
                 result?
             };
+            if !statement.is_assign_stmt() {
+                first_store = self.locals.len();
+            }
             let lowered = &mut body[ops..];
             fallthrough_field = records::fallthrough_field(lowered);
             self.fixed_tuple = enclosing_tuple;
@@ -6434,11 +6452,31 @@ impl<'a> Checker<'a> {
                     }
                     if let ast::Expr::Name(name) = target
                         && let Some(&slot) = self.names.get(name.id.as_str())
-                        && matches!(
-                            self.locals[slot],
-                            Type::Cursor(_) | Type::SimpleNamespace(_)
-                        )
                     {
+                        match self.locals[slot] {
+                            Type::Cursor(_) | Type::SimpleNamespace(_) => {}
+                            Type::Str | Type::Bytes | Type::ListInt | Type::List(_) => {
+                                if self.module_scope
+                                    || self.block_depth != 1
+                                    || !self.local_functions.is_empty()
+                                    || !self.named_generators.is_empty()
+                                    || self.fixed_formals.contains(&slot)
+                                {
+                                    return Err(error(
+                                        self.source,
+                                        target,
+                                        "del here requires an uncaptured local in the outermost function body",
+                                    ));
+                                }
+                            }
+                            _ => {
+                                return Err(error(
+                                    self.source,
+                                    target,
+                                    "del cannot release a local of this type",
+                                ));
+                            }
+                        }
                         if !self.assigned.contains(&slot) {
                             return Err(error(
                                 self.source,
@@ -7982,7 +8020,7 @@ impl<'a> Checker<'a> {
         }
         if op == ast::Operator::Mod
             && left.ty == Type::Str
-            && (matches!(right.ty, Type::Int | Type::Str)
+            && (matches!(right.ty, Type::Int | Type::Str | Type::Float)
                 || self.types.percent_tuple(right.ty)
                 || (matches!(right.ty, Type::Dict(_))
                     && self.types.mapping(right.ty) == Some((Type::Str, Type::ObjectValue))))
@@ -7993,7 +8031,7 @@ impl<'a> Checker<'a> {
             });
         }
         if op == ast::Operator::Pow {
-            let (operation, ty) = self.integer_power(&left, &right, false, node)?;
+            let (operation, ty) = self.power_operation(&left, &right, false, node)?;
             return Ok(Expr {
                 ty,
                 kind: ExprKind::Builtin(
@@ -9431,7 +9469,14 @@ impl<'a> Checker<'a> {
                     });
                 }
                 if let [op @ (ast::CmpOp::Eq | ast::CmpOp::NotEq)] = compare.ops.as_ref()
-                    && values.iter().all(|v| v.ty == Type::SourceModule)
+                    && (values.iter().all(|v| v.ty == Type::SourceModule)
+                        || values.iter().any(|v| v.ty == Type::None)
+                            && values.iter().any(|v| {
+                                matches!(
+                                    self.types.payload(v.ty).unwrap_or(v.ty),
+                                    Type::RegexMatch | Type::RegexBytesMatch
+                                )
+                            }))
                 {
                     return Ok(Self::identity_result(values, *op == ast::CmpOp::NotEq));
                 }
@@ -9723,6 +9768,7 @@ impl<'a> Checker<'a> {
                         && matches!(right, Type::Str | Type::StrLiteral(_));
                     let ordered = numeric
                         || strings
+                        || ty.is_posix_path() && right.is_posix_path()
                         || matches!(
                             ty,
                             Type::Bytes
@@ -9903,6 +9949,10 @@ impl<'a> Checker<'a> {
                     let key = self.expr(&subscript.slice)?;
                     return self.record_primitive(list, "__getitem__", &[key], expression);
                 }
+                if list.ty == Type::Range && !matches!(*subscript.slice, ast::Expr::Slice(_)) {
+                    let index = self.integer_index(&subscript.slice)?;
+                    return Ok(self.range_index(list, index));
+                }
                 if let Some(element) = self.types.deque_element(list.ty) {
                     let index = self.integer_index(&subscript.slice)?;
                     return Ok(Expr {
@@ -9919,6 +9969,24 @@ impl<'a> Checker<'a> {
                             .deferred_names(self.module, subscript.slice.range());
                     }
                     return Err(self.unsupported_builtin("a runtime generic alias", subscript));
+                }
+                if matches!(list.ty, Type::RegexMatch | Type::RegexBytesMatch) {
+                    return self.regex_capture(
+                        list,
+                        "group",
+                        std::slice::from_ref(&subscript.slice),
+                        subscript,
+                    );
+                }
+                if matches!(
+                    self.types.payload(list.ty),
+                    Some(Type::RegexMatch | Type::RegexBytesMatch)
+                ) {
+                    return Err(error(
+                        self.source,
+                        subscript,
+                        "guard the match subscript with `if match` or `if match is not None`",
+                    ));
                 }
                 if list.ty == Type::Context {
                     return self.context_subscript(list, &subscript.slice);
@@ -9990,7 +10058,7 @@ impl<'a> Checker<'a> {
                         None,
                     ));
                 }
-                if matches!(list.ty, Type::Str | Type::Bytes) {
+                if matches!(list.ty, Type::Str | Type::Bytes | Type::ByteArray) {
                     let index = self.expr_expected(&subscript.slice, Type::Int)?;
                     let (ty, builtin) = if list.ty == Type::Str {
                         (Type::Str, Builtin::StringGet)
@@ -13381,7 +13449,7 @@ impl<'a> Checker<'a> {
             {
                 return Err(self.unsupported_call(call));
             }
-            if matches!(attribute.attr.as_str(), "lower" | "upper")
+            if matches!(attribute.attr.as_str(), "lower" | "upper" | "index")
                 && matches!(receiver.ty, Type::Str | Type::StrLiteral(_))
             {
                 let value =
@@ -14003,8 +14071,10 @@ impl<'a> Checker<'a> {
 
     fn named_builtin_call(&mut self, call: &ast::ExprCall, name: &str) -> Result<Expr, String> {
         if name == "print"
-            && let [end] = call.arguments.keywords.as_slice()
-            && end.arg.as_deref() == Some("end")
+            && let [field] = call.arguments.keywords.as_slice()
+            && (field.arg.as_deref() == Some("end")
+                || (field.arg.as_deref() == Some("file")
+                    && self.resolve(&field.value) == Some(Binding::Intrinsic(Intrinsic::Stderr))))
         {
             let mut values = Vec::new();
             for arg in &call.arguments.args {
@@ -14022,15 +14092,20 @@ impl<'a> Checker<'a> {
                     return Err(error(
                         self.source,
                         arg,
-                        "print with end= requires concrete scalar arguments",
+                        "print with end= or file=sys.stderr requires concrete scalar arguments",
                     ));
                 }
                 values.push(value);
             }
-            values.push(self.expr_expected(&end.value, Type::Str)?);
+            let builtin = if field.arg.as_deref() == Some("end") {
+                values.push(self.expr_expected(&field.value, Type::Str)?);
+                Builtin::PrintEnd
+            } else {
+                Builtin::StderrLine
+            };
             return Ok(Expr {
                 ty: Type::None,
-                kind: ExprKind::Builtin(Builtin::PrintEnd, values),
+                kind: ExprKind::Builtin(builtin, values),
             });
         }
         // Passing stderr as a positional value displays the open text stream.
@@ -14095,29 +14170,23 @@ impl<'a> Checker<'a> {
                 Some(text) => self.expr_expected(text, Type::Str)?,
                 None => unpacking::string(""),
             };
-            if self.resolve(&field.value) != Some(Binding::Intrinsic(Intrinsic::Stderr)) {
-                let mut scope = calls::ArgumentScope::default();
-                let text = scope.hold(self, text);
-                let file = self.expr(&field.value)?;
-                if !matches!(file.ty, Type::TextIO | Type::StringIO) {
-                    return Err(
-                        self.unsupported_builtin("print(file=...) requires a text stream", field)
-                    );
-                }
-                let file = scope.hold(self, file);
-                // print writes its argument and terminator separately.
-                for value in [text, unpacking::string("\n")] {
-                    scope.body.push(Statement::Expr(Expr {
-                        ty: Type::Int,
-                        kind: ExprKind::Builtin(Builtin::TextWrite, vec![file.clone(), value]),
-                    }));
-                }
-                return Ok(scope.finish(Expr::none()));
+            let mut scope = calls::ArgumentScope::default();
+            let text = scope.hold(self, text);
+            let file = self.expr(&field.value)?;
+            if !matches!(file.ty, Type::TextIO | Type::StringIO) {
+                return Err(
+                    self.unsupported_builtin("print(file=...) requires a text stream", field)
+                );
             }
-            return Ok(Expr {
-                ty: Type::None,
-                kind: ExprKind::Builtin(Builtin::StderrLine, vec![text]),
-            });
+            let file = scope.hold(self, file);
+            // print writes its argument and terminator separately.
+            for value in [text, unpacking::string("\n")] {
+                scope.body.push(Statement::Expr(Expr {
+                    ty: Type::Int,
+                    kind: ExprKind::Builtin(Builtin::TextWrite, vec![file.clone(), value]),
+                }));
+            }
+            return Ok(scope.finish(Expr::none()));
         }
         if self.unshadowed_builtin(&call.func, "tuple")
             && call.arguments.keywords.is_empty()
@@ -14130,6 +14199,7 @@ impl<'a> Checker<'a> {
             "sorted" => return self.sorted_call(call, None),
             "abs" => return self.abs_call(call),
             "pow" => return self.pow_call(call),
+            "round" if self.unshadowed_builtin(&call.func, name) => return self.round_call(call),
             "next" => return self.next_cursor(call),
             "iter" if call.arguments.args.len() == 1 => return self.iter_cursor(call),
             "sum" => return self.sum_call(call),
@@ -14758,7 +14828,14 @@ impl<'a> Checker<'a> {
                 return self.literal_format_value(args.into_iter().next().unwrap(), spec, call);
             }
             "bytearray" if self.unshadowed_builtin(&call.func, "bytearray") => {
-                if !args.is_empty() || !call.arguments.keywords.is_empty() {
+                if !matches!(
+                    args.as_slice(),
+                    [] | [Expr {
+                        ty: Type::Bytes,
+                        ..
+                    }]
+                ) || !call.arguments.keywords.is_empty()
+                {
                     return Err(self.unsupported_builtin("bytearray", call));
                 }
                 (Builtin::ByteArrayNew, Type::ByteArray)
@@ -14937,8 +15014,7 @@ impl<'a> Checker<'a> {
                 (Builtin::Len, Type::Int)
             }
             "print"
-                if !args.is_empty()
-                    && (args.len() == 1 || call.arguments.keywords.is_empty())
+                if (args.len() == 1 || call.arguments.keywords.is_empty())
                     && args.iter().all(|arg| {
                         let scalar = |ty| {
                             matches!(
@@ -15133,7 +15209,7 @@ impl<'a> Checker<'a> {
                 error(
                     self.source,
                     call,
-                    "open supports literal 'r', 'rt', 'w', 'wt', 'rb', 'wb', 'ab', or 'xb' mode",
+                    "open supports literal 'r', 'rt', 'w', 'wt', 'a', 'at', 'rb', 'wb', 'ab', or 'xb' mode",
                 )
             })?,
         };

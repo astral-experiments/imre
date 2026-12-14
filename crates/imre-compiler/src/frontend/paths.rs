@@ -69,6 +69,7 @@ pub(super) fn file_open_mode(mode: &str) -> Option<(Type, Builtin)> {
     Some(match mode {
         "r" | "rt" | "tr" => (Type::TextIO, Builtin::TextOpen(0)),
         "w" | "wt" | "tw" => (Type::TextIO, Builtin::TextOpen(1)),
+        "a" | "at" | "ta" => (Type::TextIO, Builtin::TextOpen(2)),
         "rb" => (Type::BinaryIO, Builtin::BinaryOpen(0)),
         "wb" => (Type::BinaryIO, Builtin::BinaryOpen(1)),
         "ab" => (Type::BinaryIO, Builtin::BinaryOpen(2)),
@@ -786,7 +787,6 @@ impl Checker<'_> {
             "bw" => file_open_mode("wb"),
             "ba" => file_open_mode("ab"),
             "bx" => file_open_mode("xb"),
-            "a" | "at" | "ta" => Some((Type::TextIO, Builtin::TextOpen(2))),
             "x" | "xt" | "tx" => Some((Type::TextIO, Builtin::TextOpen(3))),
             _ => file_open_mode(mode),
         }

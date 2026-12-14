@@ -15,6 +15,9 @@ from imports import require_success, run, write_files
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "module_values"
 ERRORS = {"initialization_error": "ValueError", "entry_error": "ValueError"}
 REJECTED = {
+    "early_branch_read": {"main.py": 'def read() -> str:\n    return VALUE\nBEFORE = read()\nif BEFORE:\n    VALUE = "yes"\nelse:\n    VALUE = "no"\ndef last() -> None:\n    pass\n'},
+    "incomplete_branch_value": {"main.py": 'import sys\nif len(sys.argv) > 1:\n    VALUE = "yes"\ndef read() -> str:\n    return VALUE\nprint(read())\n'},
+    "branch_layout_conflict": {"main.py": 'import sys\nif len(sys.argv) > 1:\n    VALUE = "yes"\nelse:\n    VALUE = 42\ndef read() -> str:\n    return VALUE\nprint(read())\n'},
     "metadata_local_before_import": {
         "main.py": "import importlib.metadata as info\ndef lookup() -> str:\n    result = info.version('example')\n    import importlib.metadata as info\n    return result\nprint(lookup())\n",
     },

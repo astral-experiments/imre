@@ -142,7 +142,7 @@ pub(super) fn collection_length(source: Expr) -> Expr {
 pub(super) fn indexed_item(source: Expr, index: Expr, element: Type, take: bool) -> Expr {
     let get = match source.ty {
         Type::VarTuple(_) => Builtin::TupleIndex,
-        Type::Bytes => Builtin::BytesGet,
+        Type::Bytes | Type::ByteArray => Builtin::BytesGet,
         _ if take => Builtin::SequenceTakeInBounds,
         Type::List(_) | Type::Tuple(_) => Builtin::SequenceGetInBounds,
         _ => Builtin::ListGet(None),
@@ -2219,7 +2219,7 @@ impl<'s> Checker<'s> {
             || self.types.element(ty).is_some()
             || self.types.var_tuple_element(ty).is_some()
             || fields.is_some()
-            || ty == Type::Bytes;
+            || matches!(ty, Type::Bytes | Type::ByteArray);
         if indexed {
             let index = self.indexed_pull(source, reverse, &mut acquire, &mut clear);
             let cursor = index.slot;

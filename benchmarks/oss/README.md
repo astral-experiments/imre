@@ -1,12 +1,13 @@
 # Upstream Python programs
 
 These benchmarks test unchanged tools from open-source projects. We pin
-each script by Git commit and SHA-256 and track three separate measures.
+each script by Git commit and SHA-256 and track four separate measures.
 
 | Collection | What counts as a pass |
 |---|---|
 | [Independent sample](sample.toml) | Imre accepts the script in the indicated check mode. |
 | [Previously blocked scripts](survey.toml) | Imre accepts a script that failed both modes in Milestone 7. |
+| [Milestone 17 challenge](challenge.toml) | Imre accepts a script that failed both modes in Milestone 16. We count output verification separately. |
 | [Workload catalog](workloads.toml) | Both the standalone executable and CPython reproduce the expected outputs. |
 
 ## Run on Linux
@@ -78,13 +79,15 @@ revision and toolchain, and check the input pins and CPU.
 | Verkko read selection | Filter generated graph alignments by selection, gap membership, cut nodes and mapping quality. Check two sizes and path distributions. |
 | MicroPython firmware embedding | Escape the generator's own source as a C string. |
 
+The [Milestone 17 challenge](#milestone-17-challenge) adds further catalog entries.
+
 The Kaldi inputs are proxies. The filter's Wall Street Journal recipe uses a
 licensed corpus. Here 44,430 of 1,174,282 held-out TED tokens are absent from
 the vocabulary. The Broadcast News recipe computes scores during training.
 We generate scores of both signs with one music utterance per three speech
 utterances.
 
-Both CPython and Imre must exit successfully with empty stderr and reproduce
+Both CPython and Imre must return the expected exit status and stderr and reproduce
 every expected digest, including stdout, even in warmup. The digests outside
 the GPU and Arrow jobs come from CPython 3.14.5. Data preparation and output
 hashing are outside the timer.
@@ -191,6 +194,7 @@ Its projects, paths, revisions and checksums are unchanged.
 |---|---:|---:|---:|
 | [Milestone 15](https://github.com/astral-experiments/imre/commit/4b90bc882f4a2983e306d8206725b7a589347723) | 3/100 | 3/100 | 1/100 |
 | Milestone 16 | 19/100 | 19/100 | 14/100 |
+| Milestone 17 | 19/100 | 19/100 | 14/100 |
 
 Five passes have no runtime checks in CI. They include two gRPC
 repository checks, NumPy's release script, a SciPy tool that lists
@@ -250,6 +254,44 @@ set its `workload` name in `survey.toml` and add the corresponding job
 in `workloads.toml` with reviewed inputs and output checks. The runner
 reuses the original source pin for the timed job.
 
-Both modes now accept 18/30 survey scripts. The catalog runs 50 jobs
-from 39 distinct scripts. Eighteen come from the survey, fourteen from
-the independent sample and seven appear only in the catalog.
+Both modes accept 18/30 survey scripts. The catalog runs 77 jobs from
+66 distinct scripts. Eighteen come from the survey, fourteen from the
+independent sample, 27 from the challenge and seven appear only in the catalog.
+
+## Milestone 17 challenge
+
+We picked [32 more tools](challenge.toml) from 18 projects because a small
+source edit let each run on the [Milestone 16 compiler](https://github.com/astral-experiments/imre/commit/1390c0e2eff76403d2361499b4a814ccb4552238).
+All 32 originals failed both checks. This deliberate selection measures
+progress on common blockers. It does not estimate general Python coverage.
+The pins do not overlap the earlier collections.
+
+The target was 16 unchanged scripts passing both checks and matching CPython
+in CI. Milestone 17 verifies 27/32. The challenge pins list the purpose of
+each script. The JSON report records the first error in each mode for the
+remaining scripts. A `workload` name requires acceptance in both modes and
+links the script to its timing and output checks.
+
+| Workloads | What we check |
+|---|---|
+| Blender build options, DuckDB HTML, libadwaita palette, Zephyr error and signal tables | Use CMake, HTML, SCSS and headers from the same upstream commits as the scripts. Check the complete generated files or stdout. |
+| Wireshark ignore filter | Filter 4,098 paths with the project's pinned configuration. |
+| Galaxy FASTA filtering, FASTA length and FASTQ conversion, UCSC BED12 conversion | Process 8,192 generated records per tool. Include empty sequence lines, a malformed tabular row and multiple BED blocks. |
+| PyTorch CI refs, header wrapping and GPU embedding, DuckDB artifact merging | Check append behavior, untouched and rewritten files, sorted binary inputs, Unicode names and overlapping output paths. |
+| Blender C assets and comment conversion, Autocycler navigation, NumPy documentation | Check binary contents, rewritten text and editor output. |
+| FreeType, Tesseract, LLVM | Generate trigonometric, activation and control-flow tables or code. |
+| Clang, ESP-IDF, GCC, gRPC, libvirt | Summarize a scan log, check symbols, compare parameter and tracer documentation, fix includes and merge service sections. |
+
+The ESP-IDF, GCC parameter and gRPC include jobs must exit with status 1.
+ESP-IDF must identify both forbidden helpers on stderr. gRPC must rewrite
+the include despite its failure status. All other jobs require empty stderr. Two upstream regex literals trigger a CPython syntax warning
+which the runner suppresses for those scripts. DuckDB and both Zephyr
+generators include an absolute path in the output. We verify the temporary
+directory prefix occurs exactly once and replace it with `./` before hashing.
+No source edits are used. Most inputs are synthetic and each job exercises
+specific paths through its tool.
+
+Five tools still fail compilation. The first blockers are gRPC's custom
+`defaultdict` factory, a possible empty match in libvirt's export generator,
+an untyped LLDB lambda, an integer passed to a float parameter in Zephyr's
+thermistor tool and the UART generator's `w+b` mode.
