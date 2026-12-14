@@ -371,12 +371,16 @@ and UTF-32 with or without a byte order mark. A document supports string keys,
 integer indices, length, truth tests and iteration. A key or index may
 come from another parsed value, as in `rules[result["ruleIndex"]]`.
 A string membership test checks object keys, array elements or substrings.
-`str(value)` and `print(value)` display the decoded value. Array iteration yields values and object iteration
+`str(value)`, `print(value)` and default f-string fields such as `f"{value}"`
+display the decoded value. For a plain or decoded string, `int(value, 16)`
+and `int(value, base=16)` parse hexadecimal text. A non-string JSON value
+raises `TypeError` and invalid digits raise `ValueError`.
+Array iteration yields values and object iteration
 yields keys in insertion order. Two parsed values support `==` and `!=`:
 list order matters, dictionary key order does not, and numbers compare by value.
 Select a value into a concrete scalar or
 `dict[str, Any]` at a checked boundary. The latter is a read-only JSON view,
-with literal-key `.get()`, scalar or empty-list defaults, and nested iteration.
+with `.get()` on string keys, scalar or empty-list defaults, and nested iteration.
 Original array roots keep their mutable list identity. Malformed JSON raises
 `json.JSONDecodeError`, with the original decoded `doc`, short `msg`, character
 offset `pos`, and one-based `lineno` and `colno`. The standard decoder uses a heap stack for
@@ -418,6 +422,30 @@ compares dictionary keys before converting them to JSON strings.
 Defaults match Python's separators, escaping and nonfinite number spellings.
 Dynamic hooks, arbitrary mapping keys, and general `Any` remain outside this
 boundary.
+
+To edit a parsed object and serialize it again, keep the destination
+in a local assigned once from `json.load` or `json.loads`. For example,
+
+```python
+import json
+
+
+def merge(base: str, patch: str, key: str) -> str:
+    result = json.loads(base)
+    change = json.loads(patch).get(key)
+    if change is not None:
+        result[key] = change
+    return json.dumps(result)
+```
+
+Here a missing key or a null patch value leaves the destination unchanged.
+Replacing a key keeps its position. A new key goes last. The destination
+must be an object when an update executes.
+
+Imre rejects aliases and reads of the edited destination beyond direct
+`json.dump` or `json.dumps` calls. Read fields from a separate input as
+in the example. Nested object updates are also rejected.
+
 
 `dataclasses.asdict(instance)` can snapshot an exact dataclass with string,
 integer, boolean, float or nullable scalar fields. Nested mutable fields and
@@ -1113,7 +1141,12 @@ bytes appended during a loop. Slicing copies into an independent bytearray.
 `", ".join(str(b) for b in buffer)` can use precomputed decimal spellings
 for bytes and bytearrays when the builtin conversion is unshadowed.
 
-`bytes()` returns empty bytes; `bytes(count)` creates that many zero bytes; `bytes(list_of_ints)` checks each integer is in 0 through 255; and `bytes(existing_bytes)` preserves its value. Counts must fit a native signed index before the nonnegative check: negative representable counts raise `ValueError`, unrepresentable counts raise `OverflowError`, and out-of-range list values raise `ValueError`. Booleans do not satisfy these exact integer inputs. Other iterable constructors and the string-plus-encoding constructor are outside this milestone.
+`bytes(text, "utf-8")` encodes a string. The second argument must be a
+literal UTF-8 codec name. `int.from_bytes(data)` reads immutable bytes as an
+unsigned big-endian integer. A second positional argument can specify the
+literal `"big"` or `"little"`. The result has no fixed width.
+
+`bytes()` returns empty bytes; `bytes(count)` creates that many zero bytes; `bytes(list_of_ints)` checks each integer is in 0 through 255; and `bytes(existing_bytes)` preserves its value. Counts must fit a native signed index before the nonnegative check: negative representable counts raise `ValueError`, unrepresentable counts raise `OverflowError`, and out-of-range list values raise `ValueError`. Booleans do not satisfy these exact integer inputs. Other iterable constructors are unsupported.
 
 For `needle in data` and `needle not in data`, a bytes needle searches for a contiguous subsequence (an empty needle always matches). An integer or bool tests for one byte. Integers outside 0 through 255 raise `ValueError`, even for empty data. Exact `None`, text, float, list, tuple, dictionary and set needles raise `TypeError`. User-defined index or buffer protocols and mutable buffer exporters such as `bytearray`, `memoryview` and `array.array` are outside this subset.
 
@@ -1149,6 +1182,10 @@ and `iglob` are unsupported.
 On POSIX, `os.path.join(a, *parts)`, `basename(p)`, `dirname(p)`, `split(p)`, `splitext(p)`, and `isfile(path)` take strings, bytes, or native `pathlib.Path` values. Calls can also use `posixpath`, aliased modules, and imported function names. String and byte spellings preserve redundant slashes, dots, and trailing separators according to each function. A native `Path` supplies its normalized string spelling. A join accepts fixed positional components and raises `TypeError` when string and byte paths are mixed. Both split functions return pairs of strings or bytes. `isfile` follows symlinks and returns `False` if the path cannot be inspected or does not point to a regular file.
 
 `os.path.normpath(path)` removes redundant separators and dot components and collapses `..` lexically. Exactly two leading slashes survive. `os.path.abspath(path)` applies the same rules after prepending the current directory to a relative input; it does not resolve symlinks or require the path to exist. Both accept `str`, `bytes`, and native `Path`. Byte inputs produce bytes even when a path or working directory contains invalid UTF-8. Text results must be representable as Imre strings.
+
+`os.path.realpath(filename)` accepts a string or native `Path`. It returns
+an absolute string, resolving symlinks and preserving missing components.
+Only the default non-strict mode is supported.
 
 `os.path.relpath(path, start=None)` computes the relative spelling between normalized absolute paths. An omitted start or literal `None` uses the current directory. An empty path raises `ValueError`. Both operands accept strings, bytes or native paths. Mixing byte and text spellings raises `TypeError`.
 

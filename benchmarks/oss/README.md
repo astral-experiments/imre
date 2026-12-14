@@ -196,6 +196,7 @@ Its projects, paths, revisions and checksums are unchanged.
 | Milestone 16 | 19/100 | 19/100 | 14/100 |
 | Milestone 17 | 19/100 | 19/100 | 14/100 |
 | Milestone 18 | 23/100 | 23/100 | 20/100 |
+| Milestone 20 | 25/100 | 25/100 | 25/100 |
 
 Milestone 18 adds six runtime checks from the frozen sample. The original
 projects, revisions, paths and script checksums are unchanged.
@@ -276,8 +277,8 @@ set its `workload` name in `survey.toml` and add the corresponding job
 in `workloads.toml` with reviewed inputs and output checks. The runner
 reuses the original source pin for the timed job.
 
-Both modes accept 18/30 survey scripts. The catalog runs 89 jobs from
-72 distinct scripts. Eighteen come from the survey, twenty from the
+Both modes accept 18/30 survey scripts. The catalog runs 95 jobs from
+77 distinct scripts. Eighteen come from the survey, 25 from the
 independent sample, 27 from the challenge and seven appear only in the catalog.
 
 ## Milestone 17 challenge
@@ -374,3 +375,29 @@ joined string. It reads contiguous bytearray slices while formatting
 each row and reuses the finished string for the enclosing template
 when it has a single owner. An alias that reads individual list items
 keeps the ordinary native list.
+
+## Milestone 20 JSON tools
+
+Both scripts now compile unchanged. They read data pinned to the same upstream revision as the script.
+Use `--workload bazel-lock` or `--workload esp-rom` to replay them.
+
+- **Bazel** merges its 700,054-byte checked-in `MODULE.bazel.lock` into
+  a simulated fresh resolution. The fresh lock has one fewer registry
+  entry, stale extension facts and no version map. The merge must keep
+  the changed registry, replace the facts and insert the empty version
+  map. A minimum-input control checks missing and null overrides, Unicode
+  keys and nested values. The `-32x` stress job repeats each of the five
+  extensions' facts 32 times under distinct IDs. Both inputs total
+  20,323,086 bytes. We check the complete output, including indentation,
+  key order and trailing newline.
+- **ESP-IDF** generates GDB commands for all 11 targets in `roms.json`
+  and a warning for an unknown target. We use a Unicode directory name
+  for the symbol files and verify all 12 invocations' combined stdout.
+  Neither GDB nor firmware is needed.
+
+The [Bazel reference](bazel-lock.rs) parses both documents with
+`serde_json` insertion order enabled, moves the selected fields and
+pretty-prints to a buffered file. Its Rust build time includes dependencies
+built from the [locked versions](Cargo.lock) in a fresh target directory.
+The advisory goals on `bazel-lock-32x` are at least 2× CPython's speed
+and at most 2× Rust's wall time.
