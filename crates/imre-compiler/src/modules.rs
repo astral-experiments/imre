@@ -3302,6 +3302,12 @@ impl SourceGraph {
         if entry.file_name().and_then(|value| value.to_str()) == Some("__init__.py") {
             return Err("use a program module or package __main__.py as the entry source".into());
         }
+        // Launchers and dotted script basenames have no importable module name.
+        // Dots in a filename do not introduce parent packages.
+        let importable = extension.is_some()
+            && entry
+                .file_stem()
+                .is_some_and(|stem| !stem.as_encoded_bytes().contains(&b'.'));
         let inferred = module_root.is_none();
         let root = if let Some(root) = module_root {
             fs.canonicalize(root)
@@ -3311,7 +3317,7 @@ impl SourceGraph {
                 .parent()
                 .ok_or("entry source has no parent")?
                 .to_path_buf();
-            while extension.is_some() && site_probes.is_file(&mut fs, root.join("__init__.py")) {
+            while importable && site_probes.is_file(&mut fs, root.join("__init__.py")) {
                 root = root
                     .parent()
                     .ok_or("package has no module root")?
@@ -3334,17 +3340,15 @@ impl SourceGraph {
                     .ok_or("module paths must be valid UTF-8")
             })
             .collect::<Result<Vec<_>, _>>()?;
-        // An extensionless script cannot be imported by its filename. In particular,
-        // a console launcher named `tool` must not displace an installed `tool` package.
-        let name = if extension.is_none() {
-            "__main__".to_owned()
-        } else {
+        let name = if importable {
             parts.join(".")
+        } else {
+            "__main__".to_owned()
         };
         let source = ModuleText::disk(&entry, bytes)?;
         let mut loader = Loader::new(root, &options.extension_paths, None, fs)?;
         loader.reachable_only = reachable_only;
-        if inferred {
+        if inferred && importable {
             loader.inputs.missing.push(loader.root.join("__init__.py"));
         }
         let id = loader.add_source(entry.clone(), entry, name.clone(), false, source)?;
@@ -6322,6 +6326,23 @@ mod native_tests {
         ] {
             let error = crate::compile(source, &options).unwrap_err();
             assert!(error.contains(reason), "{error}");
+        }
+    }
+
+    #[test]
+    fn dots_in_entry_basenames_do_not_name_packages_or_shadow_imports() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        fs::create_dir(root.join("pkg")).unwrap();
+        fs::write(root.join("pkg/__init__.py"), "").unwrap();
+        fs::write(root.join("pkg/table.py"), "value = 3\n").unwrap();
+        for basename in ["2.3_merging_tables.py", "pkg.table.py"] {
+            let entry = root.join(basename);
+            fs::write(&entry, "from pkg.table import value\nprint(value)\n").unwrap();
+            let graph = SourceGraph::load(&entry, None, &[]).unwrap();
+            assert_eq!(graph.modules[graph.entry].name, "__main__");
+            assert_ne!(graph.by_name["pkg.table"], graph.entry);
+            assert_eq!(graph.entry_filename, entry);
         }
     }
 

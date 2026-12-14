@@ -358,7 +358,7 @@ For simple filters and projections over a text stream or `enumerate(stream)`, Im
 
 `reversed` accepts concrete lists, Unicode strings, bytes, ranges, and homogeneous fixed tuples. A reversed list captures its starting index at construction, then reads live elements at descending indexes. Appended tail elements are not visited; an index outside the current list bounds exhausts the iterator when the next item is requested. String traversal yields Unicode scalar strings, and reversed ranges preserve arbitrary-precision bounds. Dictionaries, sets, generator expressions, and other iterator pipelines cannot be passed to `reversed`.
 
-`min(expr for item in source)` and `max(expr for item in source)` consume a single generator of exact integers. They evaluate each yielded value once and keep the first minimum or maximum. An empty generator raises `ValueError`.
+`min(values)` and `max(values)` accept a single iterable of exact integers, including a list, range, or generator expression. They visit each item once and keep the first minimum or maximum. With no default, an empty iterable raises `ValueError`.
 
 `any` and `all` truth-test yielded values and return a boolean. `any` stops at the first true value and returns false for an empty input; `all` stops at the first false value and returns true for an empty input. Skipped elements, conversions, filters, and strict-zip probes do not execute. All source expressions still must type-check.
 
@@ -1585,7 +1585,33 @@ class Counter:
 
 Ordinary class bodies contain field annotations without defaults, typed methods, and optional docstrings. An instance method's first positional parameter is named `self`; its exact class type is inferred, or an explicit annotation must name that class. Other parameter and return types follow the same inference rules as direct functions; an initializer must return `None`. Method calls use the receiver's exact class and a fixed implementation. Passing or returning an instance preserves its identity, and aliases observe field replacement. Ordinary classes use identity for `==` and `!=`; distinct nominal classes compare unequal.
 
-An ordinary class requires `__init__(...) -> None`, including a class with no fields. Its body may make straight-line local and field assignments, check assertions, and initialize inherited fields with `super().__init__`. Every declared field must be assigned exactly once. Expressions may use constructor arguments, locals and already initialized fields; the receiver itself cannot escape or be rebound. Conditionals, loops, explicit returns, and direct later calls to `__init__` are rejected.
+For a class without class-level field declarations, Imre can infer fields
+from direct assignments in `__init__`.
+
+```python
+class Series:
+    def __init__(self, samples):
+        self.samples = samples
+        self.peak = max(self.samples)
+
+series = Series([4, 9, 2])
+print(series.peak)
+```
+
+Here the constructor call gives `samples` the type `list[int]`, so the
+second assignment stores an `int`. Inference supports scalars, enums,
+fixed class instances, typed lists, tuples, sets, dictionaries, and
+optional values. All constructor calls and later writes must fit the
+same field type, including writes through a subclass. If callers provide
+too little information, annotate the field or constructor parameter.
+Incompatible uses and cyclic ownership produce compile errors.
+
+Initialize each field exactly once. An initializer can compute local values,
+read fields it has already set, check assertions, and initialize inherited
+fields with `super().__init__`. Once all fields are set, it can run loops to
+populate their containers. Initialization must hold even if a loop runs
+zero times or a branch is skipped. A partially initialized receiver cannot
+escape, including through a call to a base initializer.
 
 When a checked guard narrows an optional record stored in a mutable field, each subsequent attribute read checks the current field; clearing it through an alias produces the usual `AttributeError`.
 

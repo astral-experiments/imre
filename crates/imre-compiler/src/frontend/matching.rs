@@ -870,7 +870,7 @@ impl Checker<'_> {
                         "class patterns require a declared field",
                     )
                 })?;
-            let ty = self.classes.fields[id][field];
+            let ty = self.read_field_type(id, field)?;
             let slot = self.hidden(ty);
             let mut child = self.pattern(&keyword.pattern, self.local(slot), success)?;
             child.body.insert(
