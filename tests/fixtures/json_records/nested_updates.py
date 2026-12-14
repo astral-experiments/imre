@@ -163,3 +163,22 @@ def partial_dump() -> None:
 
 
 partial_dump()
+
+
+def release_notes(raw: str, expected: str) -> None:
+    doc = json.loads('{"notes":"' + raw + '","file":{}}')
+    doc["file"]["digest"] = "abc"
+    # Dump both before and after the first read of the notes.
+    ascii_dump = json.dumps(doc)
+    unicode_dump = json.dumps(doc, ensure_ascii=False)
+    notes: str = doc["notes"]
+    header = '{"notes": '
+    end = ', "file": {"digest": "abc"}}'
+    assert notes == expected
+    assert ascii_dump == header + json.dumps(expected) + end
+    assert unicode_dump == header + json.dumps(expected, ensure_ascii=False) + end
+    assert json.dumps(doc) == ascii_dump
+
+
+release_notes(r"Title\r\n\t\"\\\f\b" * 80, 'Title\r\n\t"\\\f\b' * 80)
+release_notes(r"\u0052\/é" * 80, "R/é" * 80)

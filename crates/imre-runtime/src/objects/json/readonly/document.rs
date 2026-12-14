@@ -1,13 +1,14 @@
 //! Mutable TOML/JSON views reuse native ordered dictionaries and list storage.
 //! A subscript or shallow spread retains the same nested container owner.
 
+use super::strings::JsonString;
 use crate::StrOwner;
 use ::toml::de::{DeTable, DeValue};
 use imre_ast::document::DocumentOp as Op;
 use std::collections::{HashMap, HashSet};
 
 use super::{KeyMemo, Node, Nodes, View};
-use crate::objects::mappings::{dict_set, imre_dict_delete, imre_dict_new, try_lookup};
+use crate::objects::mappings::{dict_set, document_map, imre_dict_delete, try_lookup};
 use crate::objects::{Error, Int, Kind, Object, Storage, StorageCell, Str, Words, object};
 
 #[derive(Clone)]
@@ -18,7 +19,7 @@ pub(in crate::objects) enum Value {
     Float(f64),
     // Preserve NaN identity from the source view for container equality.
     Nan(Option<crate::shared::Shared<f64>>),
-    String(StrOwner),
+    String(JsonString),
     Datetime(Str),
     Array(crate::ObjectOwner),
     Table(crate::ObjectOwner),
@@ -93,20 +94,7 @@ impl Value {
     fn table(
         pairs: impl Iterator<Item = Result<(StrOwner, crate::ObjectOwner), Error>>,
     ) -> Result<Self, Error> {
-        // SAFETY: a fresh string/object dictionary transfers one owner.
-        let dict = unsafe { crate::ObjectOwner::from_raw(imre_dict_new(3, 5)) };
-        for pair in pairs {
-            let (key, value) = pair?;
-            // SAFETY: the three owners root the exact mapping, string, and document.
-            unsafe {
-                dict_set(
-                    crate::ObjectOwner::as_ptr(&dict),
-                    StrOwner::as_ptr(&key) as usize,
-                    crate::ObjectOwner::as_ptr(&value) as usize,
-                )?
-            };
-        }
-        Ok(Self::Table(dict))
+        document_map(pairs).map(Self::Table)
     }
     pub(in crate::objects) fn items(source: &Object) -> Vec<(StrOwner, crate::ObjectOwner)> {
         // SAFETY: this operation copies all owners before traversing child values.
@@ -134,7 +122,7 @@ impl Value {
             )),
             Self::Float(x) => Node::Float(*x),
             Self::Nan(v) => Node::Nan(v.clone()),
-            Self::String(x) => Node::string(x.clone()),
+            Self::String(x) => Node::String(x.clone()),
             Self::Datetime(x) => Node::Datetime(super::copy_text(x)?),
             Self::Array(_) | Self::Table(_) => unreachable!("container requires child nodes"),
         })
@@ -218,7 +206,8 @@ impl Value {
     /// A writable result needs all descendants. Scan once, then publish native
     /// containers directly from the validated arena, with no read-only handles.
     fn parse_json(text: &str, owner: impl FnOnce() -> Option<StrOwner>) -> Result<Self, Error> {
-        let nodes = super::deep::validated_nodes::<false>(text, owner, Default::default())?;
+        let nodes =
+            super::deep::validated_nodes::<false>(text, owner, super::deep::arena_hint(text))?;
         Self::from_nodes(&nodes, nodes.len() - 1, 0)
     }
 
@@ -247,7 +236,7 @@ impl Value {
             Node::Integer(x) => Self::Integer(x.clone()),
             Node::Float(x) => Self::Float(*x),
             Node::Nan(v) => Self::Nan(v.clone()),
-            Node::String(x) => Self::String(StrOwner::clone(x)),
+            Node::String(x) => Self::String(x.clone()),
             Node::Datetime(x) => Self::Datetime(x.clone()),
             Node::Array(a) => Self::array(
                 a.iter()
@@ -268,7 +257,7 @@ impl Value {
         }
 
         Ok(match node {
-            DeValue::String(value) => Self::String(string(value.as_ref())?),
+            DeValue::String(value) => Self::String(string(value.as_ref())?.into()),
             DeValue::Integer(value) => Self::Integer(Int::new(
                 num_bigint::BigInt::parse_bytes(value.as_str().as_bytes(), value.radix())
                     .ok_or_else(|| Error::new(Kind::TomlDecodeError, "invalid integer"))?,
@@ -449,7 +438,7 @@ pub unsafe extern "C" fn imre_document_v2(op: Op, a: usize, b: usize, c: usize) 
             Op::Null => Value::Null.word(),
             Op::EmptyMap => Value::table(std::iter::empty())?.word(),
             Op::EmptyList => Value::array(std::iter::empty())?.word(),
-            Op::FromStr => Value::String(crate::StrOwner::acquire_word(a)).word(),
+            Op::FromStr => Value::String(crate::StrOwner::acquire_word(a).into()).word(),
             Op::FromBool => Value::Bool(a != 0).word(),
             Op::FromInt => Value::Integer((*Int::borrow(a)).clone()).word(),
             Op::FromFloat => Value::Float(f64::from_bits(a as u64)).word(),
@@ -480,7 +469,7 @@ pub unsafe extern "C" fn imre_document_v2(op: Op, a: usize, b: usize, c: usize) 
                 let Value::String(s) = doc(a) else {
                     return Err(Error::new(Kind::TypeError, "expected a document string"));
                 };
-                StrOwner::into_raw(s) as usize
+                StrOwner::into_raw(s.into()) as usize
             }
             Op::RequireMap | Op::RequireList => {
                 if op == Op::RequireMap {
@@ -623,7 +612,7 @@ pub unsafe extern "C" fn imre_document_v2(op: Op, a: usize, b: usize, c: usize) 
                 }
                 ptr(crate::ObjectOwner::acquire_word(a))
             }
-            Op::EqualsStr => usize::from(matches!(doc(a), Value::String(text) if *text == str_(b))),
+            Op::EqualsStr => usize::from(matches!(doc(a), Value::String(text) if text.as_str() == str_(b))),
             Op::GetItem => {
                 let target = doc(a).item_target(false)?;
                 crate::objects::mappings::imre_dict_get(crate::ObjectOwner::as_ptr(&target), b)
@@ -638,7 +627,7 @@ pub unsafe extern "C" fn imre_document_v2(op: Op, a: usize, b: usize, c: usize) 
                     s.sequence_storage()
                         .values
                         .iter()
-                        .any(|&item| matches!(doc(item), Value::String(text) if *text == str_(a)))
+                        .any(|&item| matches!(doc(item), Value::String(text) if text.as_str() == str_(a)))
                 }),
                 scalar => {
                     return Err(Error::new(

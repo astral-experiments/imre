@@ -273,15 +273,14 @@ struct Encoder<'a> {
     stream: Option<&'a mut FileState>,
 }
 
-/// Length safe to copy verbatim in either escaping mode. Stop at the
-/// start of a block containing any special character. Every preceding
-/// byte is ASCII, so the result always ends on a UTF-8 boundary.
-fn plain_ascii_prefix(bytes: &[u8]) -> usize {
+/// Recognizes strings that need no escaping in either JSON output mode. Checking
+/// eight bytes at a time lets ordinary names and URLs use one bulk copy.
+fn plain_ascii(bytes: &[u8]) -> bool {
     const ONES: u64 = 0x0101_0101_0101_0101;
     const HIGH: u64 = 0x8080_8080_8080_8080;
     let has_zero = |word: u64| word.wrapping_sub(ONES) & !word & HIGH != 0;
     let (chunks, remainder) = bytes.as_chunks::<8>();
-    for (i, chunk) in chunks.iter().enumerate() {
+    for chunk in chunks {
         let word = u64::from_ne_bytes(*chunk);
         if word & HIGH != 0
             || word.wrapping_sub(0x2020_2020_2020_2020) & !word & HIGH != 0
@@ -289,14 +288,12 @@ fn plain_ascii_prefix(bytes: &[u8]) -> usize {
             || has_zero(word ^ 0x5c5c_5c5c_5c5c_5c5c)
             || has_zero(word ^ 0x7f7f_7f7f_7f7f_7f7f)
         {
-            return i * 8;
+            return false;
         }
     }
-    chunks.len() * 8
-        + remainder
-            .iter()
-            .take_while(|&&byte| (b' '..=b'~').contains(&byte) && byte != b'"' && byte != b'\\')
-            .count()
+    remainder
+        .iter()
+        .all(|&byte| (b' '..=b'~').contains(&byte) && byte != b'"' && byte != b'\\')
 }
 
 impl Encoder<'_> {
@@ -681,7 +678,7 @@ impl Encoder<'_> {
                             Value::Integer(v) => self.integer(v),
                             Value::Float(v) => self.float(*v),
                             Value::Nan(_) => self.float(f64::NAN),
-                            Value::String(v) => self.string(v),
+                            Value::String(v) => v.write(&mut self.output, self.ensure_ascii),
                             Value::Datetime(_) => self.document(&value.view()?, 0, depth),
                         },
                         _ => unreachable!("checked document storage"),
@@ -1109,7 +1106,7 @@ pub(crate) fn write_string(
     value: &str,
     ensure_ascii: bool,
 ) -> Result<(), Error> {
-    if plain_ascii_prefix(value.as_bytes()) == value.len() {
+    if plain_ascii(value.as_bytes()) {
         reserve_output(output, value.len().saturating_add(2))?;
         output.push('"');
         output.push_str(value);
@@ -1120,20 +1117,19 @@ pub(crate) fn write_string(
     output.push('"');
     let mut rest = value;
     while !rest.is_empty() {
-        let (plain, escaped) = rest.split_at(plain_ascii_prefix(rest.as_bytes()));
-        reserve_output(output, plain.len())?;
-        output.push_str(plain);
-
-        // Consume a small block before looking for another plain span.
-        // This avoids rescanning for each of several adjacent escapes.
-        let (block, tail) = escaped.split_at(escaped.ceil_char_boundary(32.min(escaped.len())));
-        if output.capacity() - output.len() < 6 * block.len() {
-            // Reserve only the actual escaped size under memory pressure.
-            let needed = block.chars().map(|c| escaped_len(c, ensure_ascii)).sum();
+        // At most six output bytes per input byte. Checking one UTF-8 chunk
+        // at a time bounds spare capacity outside the per-character loop.
+        let (chunk, tail) = rest.split_at(rest.floor_char_boundary(rest.len().min(4096)));
+        if 6 * chunk.len() > output.capacity() - output.len() {
+            // A worst-case reservation can fail even when the escaped chunk fits.
+            let needed = chunk
+                .chars()
+                .map(|character| escaped_len(character, ensure_ascii))
+                .sum();
             reserve_output(output, needed)?;
         }
-        for c in block.chars() {
-            push_character(output, c, ensure_ascii);
+        for character in chunk.chars() {
+            push_character(output, character, ensure_ascii);
         }
         rest = tail;
     }
@@ -1189,21 +1185,19 @@ mod tests {
     fn plain_ascii_checks_every_byte_and_chunk_boundary() {
         for length in 0..=25 {
             let mut bytes = vec![b'x'; length];
-            assert_eq!(plain_ascii_prefix(&bytes), length);
+            assert!(plain_ascii(&bytes));
             for index in 0..length {
                 for byte in 0..=u8::MAX {
                     bytes[index] = byte;
                     let expected = (b' '..=b'~').contains(&byte) && byte != b'"' && byte != b'\\';
-                    let n = plain_ascii_prefix(&bytes);
-                    if expected {
-                        assert_eq!(n, length);
-                    } else {
-                        assert!(n <= index && index - n < 8, "{bytes:?}");
-                    }
+                    assert_eq!(plain_ascii(&bytes), expected, "{bytes:?}");
                 }
                 bytes[index] = b'x';
             }
         }
+        assert!(!plain_ascii(b"\x1f       "));
+        assert!(!plain_ascii(b"!\"!!!!!!"));
+        assert!(!plain_ascii(b"]\\]]]]]]"));
     }
 
     #[test]

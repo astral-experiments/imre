@@ -2873,6 +2873,28 @@ pub extern "C" fn imre_dict_new(key_kind: u32, value_kind: u32) -> *const Object
     ))))
 }
 
+/// Move parsed entries directly into a private, ordered dictionary.
+pub(super) fn document_map(
+    pairs: impl Iterator<Item = Result<(StrOwner, crate::ObjectOwner), Error>>,
+) -> Result<crate::ObjectOwner, Error> {
+    let mut mapping = TableOwner::try_new(Mapping::new(StrOwner::KIND, WordKind::OBJECT.raw()))?;
+    let Tables::Str(table) = &mut mapping.tables else {
+        unreachable!("string keys")
+    };
+    table.reserve(pairs.size_hint().0)?;
+    for pair in pairs {
+        let (key, value) = pair?;
+        let old = table.insert(key, crate::ObjectOwner::as_ptr(&value) as usize)?;
+        crate::ObjectOwner::into_raw(value);
+        if let Some((_, word)) = old {
+            // SAFETY: replacing a duplicate key returns the previous owned value.
+            drop(unsafe { crate::ObjectOwner::from_raw(word as *const Object) });
+        }
+    }
+    crate::ObjectOwner::try_new(Object(StorageCell::new(Storage::Dictionary(mapping))))
+        .map_err(|_| Error::allocation())
+}
+
 /// Best-effort initial capacity for a loop inserting distinct range keys.
 /// Cap at 2^20 ordered entries (32 MiB). No hash buckets are allocated.
 ///
@@ -4712,6 +4734,29 @@ mod tests {
 
     fn integer(value: i64) -> usize {
         Int::small(value).unwrap().into_raw()
+    }
+
+    #[test]
+    fn document_map_replaces_in_place_and_releases_partial_results() {
+        use crate::objects::json::readonly::document::Value;
+        let first = Value::Null.object();
+        let last = Value::Bool(true).object();
+        let entries = || {
+            [("a", &first), ("b", &first), ("a", &last)]
+                .into_iter()
+                .map(|(k, v)| Ok((StrOwner::new(Str::new(k)), v.clone())))
+        };
+        {
+            let map = document_map(entries()).ok().expect("document dictionary");
+            let pairs = Value::items(&map);
+            assert_eq!(pairs.len(), 2);
+            assert_eq!((pairs[0].0.as_str(), pairs[1].0.as_str()), ("a", "b"));
+            assert!(Shared::ptr_eq(&pairs[0].1, &last));
+            assert!(Shared::ptr_eq(&pairs[1].1, &first));
+        }
+        assert!(document_map(entries().chain([Err(Error::allocation())])).is_err());
+        assert_eq!(Shared::strong_count(&first), 1);
+        assert_eq!(Shared::strong_count(&last), 1);
     }
 
     #[test]

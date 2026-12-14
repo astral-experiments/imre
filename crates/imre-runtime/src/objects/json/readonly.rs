@@ -561,14 +561,7 @@ fn string(raw: &RawValue, source: Source<'_>) -> Result<Str, serde_json::Error> 
     while let Some((plain, escaped)) = rest.split_once('\\') {
         out.push_str(plain);
         let (ch, used) = match escaped.as_bytes()[0] {
-            b'"' => ('"', 1),
-            b'\\' => ('\\', 1),
             b'/' => ('/', 1),
-            b'b' => ('\x08', 1),
-            b'f' => ('\x0c', 1),
-            b'n' => ('\n', 1),
-            b'r' => ('\r', 1),
-            b't' => ('\t', 1),
             b'u' => {
                 let first = u16::from_str_radix(&escaped[1..5], 16).unwrap();
                 if (0xd800..=0xdbff).contains(&first) {
@@ -581,7 +574,10 @@ fn string(raw: &RawValue, source: Source<'_>) -> Result<Str, serde_json::Error> 
                     (char::from_u32(u32::from(first)).unwrap(), 5)
                 }
             }
-            _ => unreachable!("validated JSON escape"),
+            b => (
+                char::from(super::quoted::short_escape(b).expect("validated JSON escape")),
+                1,
+            ),
         };
         out.push(ch);
         rest = &escaped[used..];
