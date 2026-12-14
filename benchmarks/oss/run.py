@@ -239,6 +239,20 @@ def measure_latency(args, job, work, source, flags):
     return samples
 
 
+def engine_order(commands, sample):
+    order = tuple(commands)
+    if len(order) == 3:
+        # Each permutation ends where the next starts, including warmup (-1).
+        # In six samples each engine follows itself and each peer twice.
+        a, b, c = order
+        cycle = ((a, b, c), (c, b, a), (a, c, b), (b, a, c), (c, a, b), (b, c, a))
+        return cycle[sample % len(cycle)]
+    if len(order) > 3 and sample > 0:
+        offset = (sample // 2) % len(order)
+        order = order[offset:] + order[:offset]
+    return order if sample % 2 else order[::-1]
+
+
 def measure(args, spec, work, cache):
     pin = cache.raw(spec["source"], spec["sha256"])
     relative = Path(spec["source"].split("/", 3)[3])
@@ -366,13 +380,9 @@ def measure(args, spec, work, cache):
                 verify_case(case, commands, work) for case in job.checks
             ]
         wall = {key: [] for key in commands}
-        order = list(commands)
         samples = args.samples or spec.get("samples", 6)
         for sample in range(-1, samples):
-            # Balance pairwise order and rotate which engines run first.
-            if len(order) >= 3 and sample > 0 and sample % 2 == 0:
-                order = order[1:] + order[:1]
-            for key in order if sample % 2 else reversed(order):
+            for key in engine_order(commands, sample):
                 if launcher and sample < 0:
                     # Measure the fresh child with wait4 on the discarded warmup.
                     metrics = work / "metrics"
