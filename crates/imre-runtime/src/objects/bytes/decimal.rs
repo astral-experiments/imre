@@ -76,19 +76,38 @@ impl<'a> DecimalRow<'a> {
         // SAFETY: the row fills this spare capacity with valid UTF-8 and sets the length below.
         let mut spare = &mut unsafe { text.spare_capacity_mut() }[..self.len];
         put(&mut spare, self.prefix.as_bytes());
-        for (i, &b) in self.data.iter().enumerate() {
-            if i != 0 {
-                match self.separator.as_bytes() {
-                    [a, b] => put(&mut spare, &[*a, *b]),
-                    sep => put(&mut spare, sep),
-                }
-            }
+        let mut bytes = self.data.iter();
+        let spelling = |b: u8| {
             let digits = &DIGITS[b as usize];
-            match digits.len {
-                1 => put(&mut spare, &digits.bytes[..1]),
-                2 => put(&mut spare, &digits.bytes[..2]),
-                _ => put(&mut spare, &digits.bytes),
+            &digits.bytes[..usize::from(digits.len)]
+        };
+        if let Some(&first) = bytes.next() {
+            put(&mut spare, spelling(first));
+        }
+        let sep = self.separator.as_bytes();
+        // Up to five separator bytes and three digits fit in one store. Advance
+        // by the actual width so later writes replace the padding. Leave at least
+        // the final byte for an exact copy, since it may also be the inline tag.
+        if sep.len() <= 5 {
+            let mut padded = [0; 8];
+            padded[..sep.len()].copy_from_slice(sep);
+            let low = u64::from_le_bytes(padded);
+            while spare.len() > 8
+                && let Some(&b) = bytes.next()
+            {
+                let Digits {
+                    bytes: [a, b, c],
+                    len,
+                } = DIGITS[b as usize];
+                let digits = u32::from_le_bytes([a, b, c, 0]);
+                let word = low | (u64::from(digits) << (8 * sep.len()));
+                spare[..8].write_copy_of_slice(&word.to_le_bytes());
+                spare = &mut spare[sep.len() + usize::from(len)..];
             }
+        }
+        for &b in bytes {
+            put(&mut spare, sep);
+            put(&mut spare, spelling(b));
         }
         put(&mut spare, self.suffix.as_bytes());
         assert!(spare.is_empty());
@@ -111,7 +130,7 @@ mod tests {
     #[test]
     fn measured_lengths_match_utf8_writes_across_inline_capacity() {
         let bytes: Vec<u8> = (0..=255).collect();
-        for sep in ["", ",", "é", "🐍"] {
+        for sep in ["", ",", "é", "🐍", "·雪", "·雪|"] {
             for n in (0..32).chain([bytes.len()]) {
                 let data = &bytes[..n];
                 let row = DecimalRow::new("[", sep, data, "雪").unwrap();
