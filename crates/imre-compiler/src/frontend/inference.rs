@@ -2777,6 +2777,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn imported_field_chains_do_not_require_recursive_member_lookup() {
+        use std::fmt::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let mut source = "class C:\n    def __init__(self, x):\n        self.f0 = x\n".to_owned();
+        for i in 1..=128 {
+            writeln!(source, "        self.f{i} = self.f{} + 1", i - 1).unwrap();
+        }
+        std::fs::write(dir.path().join("model.py"), source).unwrap();
+        let entry = dir.path().join("main.py");
+        std::fs::write(&entry, "from model import C\nprint(C(1).f128)\n").unwrap();
+        crate::check_file(&entry, None).unwrap();
+    }
+
+    #[test]
     fn inferred_fields_preserve_exact_types_and_inherited_offsets() {
         let source = include_str!("../../../../tests/fixtures/classes/inferred_fields.py");
         let mut graph = SourceGraph::single(source).unwrap();

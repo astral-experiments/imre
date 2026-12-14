@@ -124,6 +124,15 @@ impl SourceContract {
             }
             None
         };
+        let diagnostics = owner.as_deref().unwrap_or(&graph.session);
+        for (id, segment) in graph.initializers(true) {
+            infer_constructor_scopes(
+                &diagnostics.db,
+                diagnostics.files[id],
+                segment.start,
+                segment.end,
+            );
+        }
         Ok(Self {
             skipped,
             overloads,
@@ -3229,6 +3238,33 @@ fn dormant_returns(
             )
         })
     })
+}
+
+/// A file check can start at the last field read in the entry module. For
+/// stores like `self.b = self.a + 1` this recursively requests every preceding
+/// field. Let ty check constructor bodies in definition order first so each
+/// lookup reuses the previous RHS. The file check still owns all diagnostics.
+#[salsa::tracked]
+fn infer_constructor_scopes(db: &dyn Db, file: File, start: usize, end: usize) {
+    struct Constructors<'db>(SemanticModel<'db>);
+    impl<'a> Visitor<'a> for Constructors<'_> {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            if let Stmt::FunctionDef(function) = stmt {
+                if function.name.as_str() == "__init__"
+                    && let Some(store) = function.body.iter().find_map(Stmt::as_assign_stmt)
+                {
+                    // An expression type query checks its entire enclosing scope.
+                    store.value.inferred_type(&self.0);
+                }
+                return;
+            }
+            walk_stmt(self, stmt);
+        }
+        fn visit_expr(&mut self, _: &'a Expr) {}
+    }
+    let source = db.program_file(file);
+    let parsed = ruff_db::parsed::parsed_module(db, source.python_file(db)).load(db);
+    Constructors(SemanticModel::new(db, source)).visit_body(&parsed.syntax().body[start..end]);
 }
 
 /// Fixed diagnostics and declaration diagnostics share one ty query and
