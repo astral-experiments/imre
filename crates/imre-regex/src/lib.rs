@@ -512,6 +512,7 @@ fn translate_with_flags(
         dotall,
         true,
     )
+    .map_err(|error| error.message)
 }
 
 /// Character and case rules for Python pattern escapes.
@@ -556,6 +557,28 @@ struct Escapes {
     bracketed_word: bool,
 }
 
+#[derive(Debug)]
+pub struct PatternError {
+    pub message: String,
+    /// Byte range in the original pattern, before translation.
+    pub range: Option<std::ops::Range<usize>>,
+}
+
+impl From<String> for PatternError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            range: None,
+        }
+    }
+}
+
+impl From<&str> for PatternError {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
+}
+
 /// Translate a Python pattern with its byte and Unicode escape rules.
 pub fn translate_pattern(
     pattern: &str,
@@ -563,7 +586,7 @@ pub fn translate_pattern(
     alphabet: Alphabet,
     dotall: bool,
     literal_guards: bool,
-) -> Result<FixedPattern, String> {
+) -> Result<FixedPattern, PatternError> {
     translate_pattern_with_line_mode(pattern, verbose, alphabet, dotall, literal_guards, false)
 }
 
@@ -575,7 +598,7 @@ pub fn translate_pattern_with_line_mode(
     dotall: bool,
     literal_guards: bool,
     multiline: bool,
-) -> Result<FixedPattern, String> {
+) -> Result<FixedPattern, PatternError> {
     let parsed = regular_pattern(
         pattern,
         verbose,
@@ -584,7 +607,7 @@ pub fn translate_pattern_with_line_mode(
         literal_guards,
         multiline,
     )?;
-    fixed_pattern(parsed, alphabet == Alphabet::Bytes, multiline)
+    fixed_pattern(parsed, alphabet == Alphabet::Bytes, multiline).map_err(Into::into)
 }
 
 /// Translate a regular Python pattern, preserving its declared capture slots.
@@ -595,7 +618,7 @@ fn regular_pattern(
     dotall: bool,
     literal_guards: bool,
     multiline: bool,
-) -> Result<TokenizedPattern, String> {
+) -> Result<TokenizedPattern, PatternError> {
     let mut parsed = tokenize(
         pattern,
         verbose,
@@ -646,7 +669,7 @@ fn tokenize(
     mut dotall: bool,
     literal_guards: bool,
     multiline: bool,
-) -> Result<TokenizedPattern, String> {
+) -> Result<TokenizedPattern, PatternError> {
     let mut escapes = Escapes {
         alphabet,
         bracketed_word: false,
@@ -702,6 +725,12 @@ fn tokenize(
                 if extension {
                     if input.next_if_eq(&':').is_some() {
                         output.push_str("?:");
+                    } else if input.next_if_eq(&'=').is_some() {
+                        let end = pattern.len() - input.chars.as_str().len();
+                        return Err(PatternError {
+                            message: "unsupported regex lookahead `(?=...)`".into(),
+                            range: Some(end - "(?=".len()..end),
+                        });
                     } else if matches!(input.peek(), Some('a' | 'u' | 'i' | 's' | 'x' | '-')) {
                         let enable = input.next_if_eq(&'-').is_none();
                         let flag = input.next().ok_or("expected scoped flag")?;
@@ -856,7 +885,8 @@ fn tokenize(
                         return Err(syntax_error(
                             &input,
                             "min repeat greater than max repeat".into(),
-                        ));
+                        )
+                        .into());
                     }
                     output.push('}');
                 }
@@ -866,7 +896,7 @@ fn tokenize(
                     } else {
                         "nothing to repeat"
                     };
-                    return Err(syntax_error(&input, message.into()));
+                    return Err(syntax_error(&input, message.into()).into());
                 }
                 // Modifiers must be adjacent even in verbose mode.
                 if input.next_if_eq(&'?').is_some() {
