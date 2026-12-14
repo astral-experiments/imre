@@ -1907,6 +1907,16 @@ annotation_in_class(value, graph,module,classes,types,owner)
         {
             none_defaults.push(index);
         }
+        // Bind TOML-hashed records in the same representation as their
+        // fields so alias checks see the original operand at the call site.
+        let ty = if ty == Some(Type::JsonObject)
+            && method.is_some_and(|m| {
+                m.generated_initializer(classes) && classes.definitions[m.class].toml_hash
+            }) {
+            Some(documents::MAP)
+        } else {
+            ty
+        };
         if ty == Some(Type::JsonObject) {
             document_parameters.push(index);
         }
@@ -10066,7 +10076,7 @@ impl<'a> Checker<'a> {
                         return Err(error(
                             self.source,
                             expression,
-                            "readonly JSON lookups require an integer, string or parsed JSON key",
+                            "document lookups require an integer, string or parsed key",
                         ));
                     };
                     check_string(key, self.source)?;
@@ -13316,6 +13326,12 @@ impl<'a> Checker<'a> {
                 && attribute.attr.as_str() == "encode"
             {
                 return self.str_encode(Self::string_value(receiver), call);
+            }
+            if receiver.ty == Type::Bytes && attribute.attr.as_str() == "split" {
+                let params = text::split_parameters(self.types.optional(Type::Bytes));
+                let args = self.arguments(call, &params, Some(receiver))?;
+                let returns = self.types.list(Type::Bytes);
+                return Ok(self.ordered_builtin(Builtin::BytesSplit, returns, args));
             }
             if receiver.ty == Type::Bytes && attribute.attr.as_str() == "decode" {
                 if call.arguments.keywords.is_empty() {

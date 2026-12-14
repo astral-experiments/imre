@@ -37,8 +37,9 @@ pub(super) enum Node {
     Bool(bool),
     Integer(Int),
     Float(f64),
-    /// The default decoder reuses a single NaN object, observable in container equality.
-    ConstantNan,
+    /// JSON shares one NaN (None). TOML creates a fresh NaN for each token.
+    /// Keep its identity across slices and concatenation for container equality.
+    Nan(Option<crate::shared::Shared<f64>>),
     String(strings::JsonString),
     Datetime(Str),
     Array(Vec<usize>),
@@ -79,7 +80,7 @@ impl Node {
     fn truth(&self) -> bool {
         match self {
             Self::Null => false,
-            Self::Datetime(_) | Self::ConstantNan => true,
+            Self::Datetime(_) | Self::Nan(_) => true,
             Self::Bool(value) => *value,
             Self::Array(items) => !items.is_empty(),
             Self::Deferred(array) => array.truth(),
@@ -90,13 +91,16 @@ impl Node {
         }
     }
 
-    fn kind(&self) -> &'static str {
+    pub(super) fn kind(&self) -> &'static str {
         match self {
             Self::Null => "NoneType",
-            Self::Datetime(_) => "datetime",
+            // TOML stores the normalized Python ISO representation.
+            Self::Datetime(v) if v.contains(' ') => "datetime.datetime",
+            Self::Datetime(v) if v.contains(':') => "datetime.time",
+            Self::Datetime(_) => "datetime.date",
             Self::Bool(_) => "bool",
             Self::Integer(_) => "int",
-            Self::Float(_) | Self::ConstantNan => "float",
+            Self::Float(_) | Self::Nan(_) => "float",
             Self::String(_) => "str",
             Self::Array(_) | Self::Deferred(_) => "list",
             Self::Object(_) => "dict",
@@ -198,11 +202,12 @@ pub(in crate::objects) struct View {
 }
 
 impl View {
-    pub(in crate::objects) fn as_string(&self) -> Option<&str> {
-        if let Node::String(s) = &self.nodes[self.index] {
-            Some(s.as_str())
-        } else {
-            None
+    /// Top-level str() differs from repr() for these scalars.
+    pub(in crate::objects) fn display_text(&self) -> Option<&str> {
+        match &self.nodes[self.index] {
+            Node::String(s) => Some(s.as_str()),
+            Node::Datetime(t) => Some(t.as_str()),
+            _ => None,
         }
     }
 
@@ -328,7 +333,7 @@ impl View {
         };
         let float = |node: &Node| match node {
             Node::Float(v) => Some(Ok(*v)),
-            Node::ConstantNan => Some(Ok(f64::NAN)),
+            Node::Nan(v) => Some(Ok(v.as_deref().copied().unwrap_or(f64::NAN))),
             _ => integer(node).map(|v| crate::floats::int_to_float(&v)),
         };
         let node = if let (Some(a), Some(b)) = (integer(left), integer(right)) {
@@ -465,9 +470,10 @@ impl View {
                 Ok(items as usize)
             }
             (7, Node::Bool(value)) => Ok(usize::from(*value) + usize::from(optional)),
-            (8, Node::Float(_) | Node::ConstantNan) => {
+            (8, Node::Float(_) | Node::Nan(_)) => {
                 let value = match node {
                     Node::Float(v) => *v,
+                    Node::Nan(Some(v)) => **v,
                     _ => f64::NAN,
                 };
                 Ok(if optional {
@@ -490,7 +496,7 @@ impl View {
                 ][mode as usize];
                 Err(Error::new(
                     Kind::TypeError,
-                    format!("expected {expected}, got {} from JSON", node.kind()),
+                    format!("expected {expected}, got {} from document", node.kind()),
                 ))
             }
             _ => unreachable!("checked JSON selection mode"),
@@ -621,7 +627,7 @@ fn push_node(
 
 fn number(raw: &str) -> Node {
     match raw {
-        "NaN" => Node::ConstantNan,
+        "NaN" => Node::Nan(None),
         "Infinity" => Node::Float(f64::INFINITY),
         "-Infinity" => Node::Float(f64::NEG_INFINITY),
         _ if raw.contains(['.', 'e', 'E']) => {
@@ -1270,7 +1276,7 @@ pub unsafe extern "C" fn imre_json_object_keys(value: *const Object) -> *const O
             Node::Object(fields) => collect_keys::<true>(fields),
             node => Err(Error::new(
                 Kind::TypeError,
-                format!("expected dict, got {} from JSON", node.kind()),
+                format!("expected dict, got {} from document", node.kind()),
             )),
         })
     };
@@ -1606,13 +1612,13 @@ pub unsafe extern "C" fn imre_json_int_parse_hex(value: *const Object) -> usize 
     // SAFETY: only the parsed integer or conversion error escapes the borrow.
     let result = unsafe {
         with_view(value, |view| {
-            let text = view.as_string().ok_or_else(|| {
-                Error::new(
+            let Node::String(text) = &view.nodes[view.index] else {
+                return Err(Error::new(
                     Kind::TypeError,
                     "int() can't convert non-string with explicit base",
-                )
-            })?;
-            crate::integer_text::parse_radix(text, 16)
+                ));
+            };
+            crate::integer_text::parse_radix(text.as_str(), 16)
         })
     };
     finish(result.map(Int::into_raw), 1)

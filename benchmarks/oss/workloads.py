@@ -46,6 +46,7 @@ class Job:
     absolute_path_output: str | None = None
     absolute_path_count: int = 1
     creates_directory: Path | None = None
+    input_pins: dict[str, dict[str, str]] = field(default_factory=dict)
 
 
 def graph_inputs(work, name, cache):
@@ -306,10 +307,77 @@ def sized_inputs(spec, job):
         yield replace(job, name="galaxy-fastq-150bp", outputs=spec["long"])
 
 
+def uv_locks(spec, work, cache):
+    name = spec["name"]
+    pins = spec["input"]
+    locks = [cache.raw(item["source"], item["sha256"]) for item in pins]
+    if name == "uv-trampoline":
+        workspace, current, stale = locks
+        shutil.copyfile(workspace, work / "Cargo.lock")
+        trampoline = "crates/uv-trampoline/Cargo.lock"
+        (work / trampoline).parent.mkdir(parents=True)
+        yield Job(
+            name,
+            [[]],
+            {"stdout": spec["stdout"]},
+            in_place={trampoline: current.read_bytes()},
+            input_pins={"workspace": pins[0], "trampoline": pins[1]},
+        )
+        yield Job(
+            name + "-mismatch",
+            [[]],
+            {"stdout": spec["mismatch_stdout"]},
+            in_place={trampoline: stale.read_bytes()},
+            input_pins={"workspace": pins[0], "trampoline": pins[2]},
+            status=1,
+            stderr=spec["mismatch_stderr"],
+        )
+        return
+
+    # Recreate the two upstream lockfile diffs without a remote or user hooks.
+    env = {
+        "PATH": os.defpath,
+        "HOME": str(work),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_ATTR_NOSYSTEM": "1",
+        "GH_REPOSITORY": "astral-sh/uv",
+    }
+
+    def git(*args):
+        subprocess.run(["git", *args], cwd=work, env=env, check=True, timeout=30)
+
+    git("init", "-q", "--template=")
+    git("config", "user.name", "Benchmark")
+    git("config", "user.email", "benchmark@example.invalid")
+    for lock in locks:
+        shutil.copyfile(lock, work / "Cargo.lock")
+        git("add", "Cargo.lock")
+        git("commit", "-qm", "Cargo.lock")
+
+    refs = dict(zip(("HEAD~2", "HEAD^", "HEAD"), pins, strict=True))
+    for suffix, base, head, status in (
+        ("", "HEAD^", "HEAD", 0),
+        ("-unchanged", "HEAD", "HEAD", 0),
+        ("-rejected", "HEAD~2", "HEAD^", 1),
+    ):
+        yield Job(
+            name + suffix,
+            [[base, head]],
+            {"stdout": spec["rejected_stdout"] if status else sha256(b"").hexdigest()},
+            input_pins={"base": refs[base], "head": refs[head]},
+            status=status,
+            env=env,
+        )
+
+
 def prepare(spec, work, cache):
     owner, project, rev, _ = spec["source"].split("/", 3)
     repo = f"{owner}/{project}"
     name = spec["name"]
+    if name in ("uv-trampoline", "uv-lock-changes"):
+        yield from uv_locks(spec, work, cache)
+        return
     if repo in gpu.ARCHIVES:
         calls, outputs = gpu.prepare(repo, rev, work, cache.fetch)
         outputs["stdout"] = sha256(b"").hexdigest()

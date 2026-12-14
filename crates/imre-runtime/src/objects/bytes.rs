@@ -12,7 +12,7 @@ use ruff_python_literal::escape::{AsciiEscape, Escape};
 
 use super::exceptions::{Error, Kind, Result, finish};
 use super::sequences::{SliceIndices, decimal_slice};
-use super::words::{OwnedWord, WordKind};
+use super::words::{OwnedWord, WordKind, Words};
 use super::{Bytes, Int, List, Object, Storage, StorageCell, Str, fail};
 
 /// Reserves an entire immutable result before copying any bytes into it.
@@ -527,26 +527,25 @@ pub(super) fn write_quoted_repr(
     output.write_char(quote)
 }
 
-/// CPython gives the empty bytes literal and every possible one-byte slice a
-/// fixed identity. Build the complete alphabet together so all copies can use it.
-pub(super) fn copied_bytes(data: &[u8]) -> crate::BytesOwner {
-    static ALPHABET: std::sync::LazyLock<[crate::BytesOwner; 257]> =
-        std::sync::LazyLock::new(|| {
-            std::array::from_fn(|i| {
-                crate::BytesOwner::new(if i == 256 { Vec::new() } else { vec![i as u8] })
-            })
-        });
-    let index = match data {
-        [] => 256,
-        [byte] => usize::from(*byte),
-        _ => {
-            let mut value = allocate(data.len())
-                .unwrap_or_else(|_| fail("MemoryError", "bytes allocation failed"));
-            value.extend_from_slice(data);
-            return crate::BytesOwner::new(value);
-        }
+/// CPython shares the empty byte string and each possible one-byte field.
+/// Publish each entry only after both its buffer and owner are allocated.
+fn try_copied_bytes(data: &[u8]) -> Result<crate::BytesOwner> {
+    use std::sync::OnceLock;
+    static ALPHABET: [OnceLock<crate::BytesOwner>; 257] = [const { OnceLock::new() }; 257];
+    let slot = match data {
+        [] => &ALPHABET[256],
+        [byte] => &ALPHABET[usize::from(*byte)],
+        _ => return owned_input(data),
     };
-    crate::BytesOwner::clone(&ALPHABET[index])
+    if let Some(owner) = slot.get() {
+        return Ok(owner.clone());
+    }
+    let fresh = owned_input(data)?;
+    Ok(slot.get_or_init(|| fresh).clone())
+}
+
+pub(super) fn copied_bytes(data: &[u8]) -> crate::BytesOwner {
+    try_copied_bytes(data).unwrap_or_else(|_| fail("MemoryError", "bytes allocation failed"))
 }
 
 /// # Safety
@@ -995,6 +994,78 @@ pub(crate) fn owned_input(value: &[u8]) -> Result<crate::BytesOwner> {
     let mut bytes = allocate(value.len())?;
     bytes.extend_from_slice(value);
     crate::BytesOwner::try_new(bytes).map_err(|_| Error::memory_error())
+}
+
+fn split_bytes(source: &crate::BytesOwner, sep: Option<&[u8]>, limit: usize) -> Result<Words> {
+    let mut parts = Words::new(8);
+    let mut push = |field: &[u8]| -> Result<()> {
+        parts
+            .values
+            .try_reserve(1)
+            .map_err(|_| Error::memory_error())?;
+        let part = if field.len() == source.len() {
+            source.clone()
+        } else {
+            try_copied_bytes(field)?
+        };
+        parts
+            .values
+            .push(crate::BytesOwner::into_raw(part) as usize);
+        Ok(())
+    };
+    if let Some(sep) = sep {
+        if sep.is_empty() {
+            return Err(Error::new(Kind::ValueError, "empty separator"));
+        }
+        let mut start = 0;
+        for end in memchr::memmem::find_iter(source.as_slice(), sep).take(limit) {
+            push(&source[start..end])?;
+            start = end + sep.len();
+        }
+        push(&source[start..])?;
+    } else {
+        // Python's bytes whitespace includes vertical tab. At the limit,
+        // discard leading whitespace but preserve the entire remaining tail.
+        let space = |b: &u8| matches!(*b, b' ' | b'\t'..=b'\r');
+        let mut rest = source.as_slice();
+        let mut remaining = limit;
+        while let Some(start) = rest.iter().position(|b| !space(b)) {
+            rest = &rest[start..];
+            if remaining == 0 {
+                push(rest)?;
+                break;
+            }
+            let end = rest.iter().position(space).unwrap_or(rest.len());
+            push(&rest[..end])?;
+            rest = &rest[end..];
+            remaining -= 1;
+        }
+    }
+    Ok(parts)
+}
+
+/// # Safety
+/// Both byte handles and the integer stay rooted. A null separator means None.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn imre_bytes_split(
+    value: *const Bytes,
+    separator: *const Bytes,
+    maxsplit: usize,
+) -> *const Object {
+    // SAFETY: These inputs are immutable and remain live through the split.
+    let (source, sep, maxsplit) = unsafe {
+        (
+            crate::acquire_bytes(value as usize),
+            separator.as_ref(),
+            Int::borrow(maxsplit),
+        )
+    };
+    finish(
+        super::text::split_limit(&maxsplit)
+            .and_then(|limit| split_bytes(&source, sep.map(Vec::as_slice), limit))
+            .map(|parts| crate::ObjectOwner::into_raw(parts.into_object())),
+        std::ptr::null(),
+    )
 }
 
 /// A borrowed slice must become the immutable byte object in the exception arguments.

@@ -1,4 +1,41 @@
 [[script]]
+name = "uv-trampoline"
+cargo_bin = "uv-locks"
+source = "astral-sh/uv/0c1b869685cb586f0eca1fcaeb91721732fe9c4f/scripts/check-trampoline-version-consistency.py"
+sha256 = "29e5fca6ffdda841f8f12b124a65fed992b1a593523261062ff7c62230b405bf"
+in_tree = true
+stdout = "d31efa624425fc18e3cc517341d86a253996abc942c7fc3a03ebdb3d36374ec3"
+mismatch_stdout = "f1ca9c2f4611f2722ef0d757d0053729a6fde9a5ca825c1e9c3c261192be1e14"
+mismatch_stderr = "\n::error::windows crate version mismatch! workspace uses 0.61.3 but uv-trampoline uses 0.59.0\n"
+[[script.input]]
+source = "astral-sh/uv/0c1b869685cb586f0eca1fcaeb91721732fe9c4f/Cargo.lock"
+sha256 = "b64f347102e482405817a5922e8853cbb3ecdb655d14fa59f1e18d9fc0e793f3"
+[[script.input]]
+source = "astral-sh/uv/0c1b869685cb586f0eca1fcaeb91721732fe9c4f/crates/uv-trampoline/Cargo.lock"
+sha256 = "90a94c5f2a452bc0dd11031b65353cd6612239952a1eef5703e49a7cd8f1300d"
+[[script.input]]
+source = "astral-sh/uv/591f38c25e577d29bb4fd0dde7cdb614f3129bfc/crates/uv-trampoline/Cargo.lock"
+sha256 = "250352000ed38ffd3d7087b0f7fa9bbac94e2c7b7b94d81753cc9818cc03b8e8"
+
+[[script]]
+name = "uv-lock-changes"
+cargo_bin = "uv-locks"
+source = "astral-sh/uv/0c1b869685cb586f0eca1fcaeb91721732fe9c4f/scripts/check-cargo-lock-changes.py"
+sha256 = "72b2ba18baf2735bf52bf577c502bdbbb1a67843a85a64c11361215f24d73a7c"
+in_tree = true
+rejected_stdout = "ace002bb03b9451022abf5ea7d9bc55feafb088ed24edb4b2e854bed56196129"
+# Chronological snapshots bracketing PRs #23754 and #23527.
+[[script.input]]
+source = "astral-sh/uv/89f38182698a8808c53100f5213b3e3672f89c3f/Cargo.lock"
+sha256 = "05637ee3c93f62de529fd9b75c730024266c623e09bfa0b7e794478f96f3052b"
+[[script.input]]
+source = "astral-sh/uv/43755f5278ad798d87065bf4ae83b21ec9510f78/Cargo.lock"
+sha256 = "527cdac553a3d50e9b8b43700addfce71da537fc88b915dba2471d06602c4967"
+[[script.input]]
+source = "astral-sh/uv/0c1b869685cb586f0eca1fcaeb91721732fe9c4f/Cargo.lock"
+sha256 = "b64f347102e482405817a5922e8853cbb3ecdb655d14fa59f1e18d9fc0e793f3"
+
+[[script]]
 name = "harfbuzz"
 source = "harfbuzz/harfbuzz/455633725467978788ac9742984d4fa23675aa44/src/gen-gpu-shader-artifacts.py"
 sha256 = "ac9abe2d6ad65339c9822279be1c67e0ac5e5c0aec29ad35ceb57565b798fb2c"
@@ -226,6 +263,7 @@ stdout = "27236ef3898fa153d06c92ae8c4ba07e5f8f5ac6a92d5f14a1e8364d6a3bb6d5"
 
 [[script]]
 name = "bazel-lock"
+cargo_bin = "bazel-lock"
 args = ["generated", "checked", "out"]
 [script.files]
 "out" = "359344c47852a888b141eae4eb1654548b4f245aa31fd8af65783d68a8c6fa9d"

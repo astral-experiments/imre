@@ -1881,6 +1881,7 @@ pub(crate) enum Builtin {
         suffix: bool,
     },
     BytesHex,
+    BytesSplit,
     /// Separator, bytes or bytearray, and optional start and stop bounds.
     JoinDecimalBytes,
     BytesInterpolate,
@@ -2124,7 +2125,7 @@ pub(crate) enum Builtin {
     JsonIter,
     JsonSortedField(String),
     JsonLen,
-    /// A literal-key path rooted in a readonly JSON owner. The result type selects
+    /// A literal-key path rooted in a read-only document owner. The result type selects
     /// an owned view, an exact scalar, or comparison with a supplied string literal.
     JsonSelect(Vec<String>),
     /// Bind a private field of a stable JSON object, then check the
@@ -2454,6 +2455,7 @@ pub(crate) enum DocumentOp {
     WriteToml,
     BoxNullMap,
     FreezeMap,
+    ParseTomllib,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

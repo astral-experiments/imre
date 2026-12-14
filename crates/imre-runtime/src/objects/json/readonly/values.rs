@@ -36,7 +36,7 @@ pub(in crate::objects) unsafe fn key_order(
                 Node::Integer(i) => Ok(Key::Integer(i.clone())),
                 Node::Bool(b) => Ok(Key::Integer(crate::Int::from(i64::from(*b)))),
                 Node::Float(f) if !f.is_nan() => Ok(Key::Float(*f)),
-                Node::Float(_) | Node::ConstantNan => Err(Error::new(
+                Node::Float(_) | Node::Nan(_) => Err(Error::new(
                     crate::Kind::TypeError,
                     "NaN cannot be a JSON sort key",
                 )),
@@ -77,7 +77,7 @@ impl View {
     /// of a floating point NaN is false even for the same operand.
     pub(super) fn equal_operand(&self, right: &Self) -> Result<bool, Error> {
         let is_nan = |view: &Self| {
-            matches!(&view.nodes[view.index], Node::ConstantNan)
+            matches!(&view.nodes[view.index], Node::Nan(_))
                 || matches!(&view.nodes[view.index], Node::Float(f) if f.is_nan())
         };
         if is_nan(self) || is_nan(right) {
@@ -125,7 +125,8 @@ impl View {
             return Ok(true);
         }
         Ok(match (left, right) {
-            (Node::Null, Node::Null) | (Node::ConstantNan, Node::ConstantNan) => true,
+            (Node::Null, Node::Null) | (Node::Nan(None), Node::Nan(None)) => true,
+            (Node::Nan(Some(a)), Node::Nan(Some(b))) => crate::shared::Shared::ptr_eq(a, b),
             (Node::Datetime(a), Node::Datetime(b)) => super::super::toml::datetimes_equal(a, b),
             (Node::String(a), Node::String(b)) => a.as_str() == b.as_str(),
             (Node::Float(a), Node::Float(b)) => a == b,
@@ -215,7 +216,7 @@ impl View {
             Node::Float(f) => output
                 .write_str(&crate::floats::render(*f))
                 .map_err(|_| Error::allocation())?,
-            Node::ConstantNan => output.write_str("nan").map_err(|_| Error::allocation())?,
+            Node::Nan(_) => output.write_str("nan").map_err(|_| Error::allocation())?,
             Node::String(s) => crate::objects::exceptions::write_quoted_repr(s, output)
                 .map_err(|_| Error::allocation())?,
             Node::Deferred(array) => array.try_view()?.try_write_repr(output)?,

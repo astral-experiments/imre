@@ -729,7 +729,7 @@ impl Checker<'_> {
                     return Err(error(
                         self.source,
                         subscript,
-                        "cannot assign a field or item of a read-only JSON view. Update the parsed root or construct a typed dict or list",
+                        "cannot assign a field or item of a read-only document view. Construct a typed dict or list",
                     ));
                 }
                 let json_index =
@@ -1700,7 +1700,7 @@ mod tests {
         let source = "import json\ndoc = json.loads('{}')\ndoc['child']['key'] = doc['value']\n";
         let error = crate::check(source).unwrap_err();
         assert!(
-            error.contains("cannot assign a field or item of a read-only JSON view"),
+            error.contains("cannot assign a field or item of a read-only document view"),
             "{error}"
         );
     }

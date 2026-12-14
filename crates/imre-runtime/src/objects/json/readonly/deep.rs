@@ -522,7 +522,7 @@ mod tests {
         };
         assert_eq!(&text[cursor.pos..], "   tail");
         assert_eq!(nodes.last().unwrap().lookup("x"), Some(4));
-        assert!(matches!(nodes[0], Node::ConstantNan));
+        assert!(matches!(nodes[0], Node::Nan(None)));
         assert!(matches!(nodes[1], Node::Float(f64::INFINITY)));
         assert!(matches!(nodes[2], Node::Float(f64::NEG_INFINITY)));
         assert!(matches!(nodes[3], Node::Float(f64::INFINITY)));
