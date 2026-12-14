@@ -292,7 +292,7 @@ set its `workload` name in `survey.toml` and add the corresponding job
 in `workloads.toml` with reviewed inputs and output checks. The runner
 reuses the original source pin for the timed job.
 
-Both modes accept 18/30 survey scripts. The catalog runs 95 timed jobs
+Both modes accept 18/30 survey scripts. The catalog runs 94 timed jobs
 covering 74 standalone scripts and two modules imported by local drivers.
 Of the standalone scripts, 18 come from the survey, 20 from the independent
 sample, 27 from the challenge and nine appear only in the catalog.
@@ -391,3 +391,34 @@ joined string. It reads contiguous bytearray slices while formatting
 each row and reuses the finished string for the enclosing template
 when it has a single owner. An alias that reads individual list items
 keeps the ordinary native list.
+
+## Unannotated constructors
+
+The two standalone programs come from the same
+[algorithms repository](https://github.com/roctubre/data-structures-algorithms/tree/396bde5da4c26dff6a044db94f6f7483ba47d3f6/data_structures).
+Both keep their upstream source and filenames. Their constructors illustrate
+two common ways a field acquires a type. The union-find caller supplies
+a list of row counts. The substring solver builds integer lists in its
+initializer, then fills them in a loop.
+
+| Program and input | CPython (ms) | Imre (ms) | Rust (ms) |
+| --- | ---: | ---: | ---: |
+| Table merges, 151,740 MHC links | 279.81 | 87.66 | 52.57 |
+| Substring equality, 198,744 CHM13 queries | 365.46 | 49.12 | 11.88 |
+| Imported Keon tree, Poales crossings | 405.18 | 44.25 | 9.52 |
+| Imported Keon tree, MHC crossings | 270.44 | 32.71 | 7.36 |
+| Imported Bazel merger, two Log4j JARs | 29.70 | 2.54 | — |
+
+These are median process wall times from six runs per implementation on
+one AMD EPYC core with CPython 3.14.5. The
+[CI run](https://github.com/astral-experiments/imre/actions/runs/49326656557)
+records input and output hashes, individual samples, and compilation cost
+in its `upstream-python` artifact. Timings include startup and I/O.
+Compilation took 225 ms for table merges and 250 ms for substring equality.
+On these inputs, the runtime savings repay compilation after two executions
+for table merges and one for substring equality.
+
+Bazel's result measures a short-lived build tool invocation. It gives
+little information about sustained plugin-processing throughput. The
+original Bazel CLI still fails compilation. The independent sample remains
+at 23/100 compiling and 20/100 with verified end-to-end runs.
