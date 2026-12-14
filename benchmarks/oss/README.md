@@ -110,13 +110,19 @@ script coverage.
 
 ## Reading the timings
 
-Each job uses one warmup and six samples per implementation on a pinned
-CPU. The order alternates. Wall time includes process startup, file
-I/O and shutdown. The GPU jobs launch a **fresh process for each header**
+Jobs use one warmup and six samples per implementation on a pinned CPU.
+The short uv and Ruff release checksum jobs use 30 samples. Use `--samples`
+to override these defaults. The order alternates. Wall time includes process
+startup, file I/O and shutdown. The GPU jobs launch a **fresh process for each header**
 in sequence. A parallel or incremental build can save much less elapsed time.
 The LLVM job exercises all three formats in sequence. A typical LLVM build
 uses only its target platform's format. The table covers these steps alone.
 It does not measure a full project build.
+
+The runner waits for process exit and uses a separate alarm for the timeout.
+Earlier versions used CPython's timed wait, which could sleep for an extra
+millisecond after stderr closed. Rerun both revisions with the same harness
+when comparing short jobs or jobs that launch many processes.
 
 Speedup divides CPython's median by Imre's. Payback estimates how many
 identical jobs save enough time to cover one uncached compilation. A dash

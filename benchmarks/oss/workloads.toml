@@ -1,5 +1,6 @@
 [[script]]
 name = "uv-checksums"
+samples = 30
 source = "astral-sh/uv/0c1b869685cb586f0eca1fcaeb91721732fe9c4f/scripts/patch-dist-manifest-checksums.py"
 sha256 = "3c20c9b25b86353907a5ec62c4d8462ad16e8d2675e595a7c95fe6cf9a816adf"
 cargo_bin = "dist-checksums"
@@ -13,6 +14,7 @@ sha256 = "61f32dc9c534687c49562f1d033fdf4cb5e00792ed38661b4f160a55971a65ac"
 
 [[script]]
 name = "ruff-checksums"
+samples = 30
 source = "astral-sh/ruff/d2d83ab1b059d55a9e2a9255ed14d1ef5ac19b55/scripts/patch-dist-manifest-checksums.py"
 sha256 = "72326f9f9e4093d29d598a2d43538648f739151d9c4eb0f65bb4aa8bdcda533c"
 cargo_bin = "dist-checksums"

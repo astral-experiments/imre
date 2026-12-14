@@ -9,6 +9,7 @@ import os
 import platform
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -103,6 +104,29 @@ def check_status(proc, trace=(), status=0, stderr="", *, traceback=False):
         )
 
 
+def run_timed(command, *, timeout, **kwargs):
+    """Block on child exit. CPython's timed wait can sleep 1 ms after pipe EOF."""
+
+    def expired(signum, frame):
+        raise subprocess.TimeoutExpired(command, timeout)
+
+    if any(signal.getitimer(signal.ITIMER_REAL)):
+        raise RuntimeError("benchmark needs the process alarm")
+    # Arm only after launch so we can kill and reap the child on timeout.
+    with subprocess.Popen(command, **kwargs) as child:
+        previous = signal.signal(signal.SIGALRM, expired)
+        try:
+            signal.setitimer(signal.ITIMER_REAL, timeout)
+            stdout, stderr = child.communicate()
+        except BaseException:
+            child.kill()
+            raise
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous)
+        return subprocess.CompletedProcess(command, child.returncode, stdout, stderr)
+
+
 def execute(job, command, work, *, env=None, trace=(), traceback=False):
     env = (env or environment(work)) | job.env
     if job.creates_directory and job.creates_directory.exists():
@@ -117,9 +141,8 @@ def execute(job, command, work, *, env=None, trace=(), traceback=False):
     ):
         start = time.perf_counter_ns()
         for args in job.calls:
-            proc = subprocess.run(
+            proc = run_timed(
                 [*command, *args],
-                check=False,
                 cwd=job.cwd or work,
                 env=env,
                 stdin=inp,
@@ -180,7 +203,7 @@ def measure_latency(args, job, work, source, flags):
     original = source.read_bytes()
     samples = {"cold_build": [], "cold_run": [], "cached_run": [], "edit_run": []}
     run = [args.compiler, "run", *flags, source, "--"]
-    for _ in range(args.samples):
+    for _ in range(args.samples or 6):
         with tempfile.TemporaryDirectory() as tmp:
             env = dict(
                 environment(work), IMRE_CACHE_DIR=tmp + "/build", IMRE_CACHE_TRACE="1"
@@ -344,7 +367,8 @@ def measure(args, spec, work, cache):
             ]
         wall = {key: [] for key in commands}
         order = list(commands)
-        for sample in range(-1, args.samples):
+        samples = args.samples or spec.get("samples", 6)
+        for sample in range(-1, samples):
             # Balance pairwise order and rotate which engines run first.
             if len(order) >= 3 and sample > 0 and sample % 2 == 0:
                 order = order[1:] + order[:1]
@@ -640,7 +664,7 @@ def main():
     )
     p.add_argument("--clang", help="Override the native toolchain and skip CLI latency")
     p.add_argument("--cpu", type=int)
-    p.add_argument("--samples", type=int, default=6)
+    p.add_argument("--samples", type=int, help="Override the per-workload sample count")
     subset = p.add_mutually_exclusive_group()
     subset.add_argument(
         "--workload", choices=[s["name"] for s in specs], help="Only run this script"
@@ -663,7 +687,9 @@ def main():
         "--output", type=Path, required=True, help="New file for raw JSON measurements"
     )
     args = p.parse_args()
-    if args.output.exists() or args.samples < 2 or args.samples % 2:
+    if args.output.exists() or (
+        args.samples is not None and (args.samples < 2 or args.samples % 2)
+    ):
         p.error("use a new output path and a positive even sample count")
     if sys.implementation.name != "cpython":
         p.error("use the reference CPython interpreter")
