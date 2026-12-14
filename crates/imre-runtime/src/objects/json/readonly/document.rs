@@ -23,6 +23,49 @@ pub(in crate::objects) enum Value {
     Table(crate::ObjectOwner),
 }
 
+fn snapshot_view(nodes: Vec<Node>, index: usize) -> Result<View, Error> {
+    Ok(View {
+        nodes: Nodes::Snapshot(
+            crate::shared::Shared::try_new(nodes).map_err(|_| Error::allocation())?,
+        ),
+        index,
+    })
+}
+
+/// Build the immutable tree directly. The parser validates even unused fields
+/// and bounds the nesting depth before this recursive walk.
+fn tomllib_view(text: &str) -> Result<View, Error> {
+    fn append(nodes: &mut Vec<Node>, value: &DeValue<'_>) -> Result<usize, Error> {
+        let node = match value {
+            DeValue::Array(values) => {
+                Node::Array(super::copy_entries(values, |v| append(nodes, v.get_ref()))?)
+            }
+            DeValue::Table(table) => {
+                let mut fields = Vec::new();
+                fields
+                    .try_reserve_exact(table.len())
+                    .map_err(|_| Error::allocation())?;
+                for (key, value) in table {
+                    let key = Str::try_new(key.get_ref()).map_err(|_| Error::allocation())?;
+                    fields.push((key, append(nodes, value.get_ref())?));
+                }
+                // tomllib does not intern keys across different tables.
+                Node::Object(
+                    KeyMemo::default()
+                        .fields(fields)
+                        .map_err(|_| Error::allocation())?,
+                )
+            }
+            scalar => Value::from_toml(scalar)?.scalar_node()?,
+        };
+        super::append_copy(nodes, node)
+    }
+    let root = super::super::toml::parse_tomllib(text)?;
+    let mut nodes = Vec::new();
+    let index = append(&mut nodes, &root)?;
+    snapshot_view(nodes, index)
+}
+
 impl Value {
     pub(in crate::objects) fn object(self) -> crate::ObjectOwner {
         crate::ObjectOwner::new(Object(StorageCell::new(Storage::Document(self))))
@@ -79,6 +122,20 @@ impl Value {
             })
         }
     }
+    fn scalar_node(&self) -> Result<Node, Error> {
+        Ok(match self {
+            Self::Null => Node::Null,
+            Self::Bool(x) => Node::Bool(*x),
+            Self::Integer(x) => Node::Integer(x.clone()),
+            Self::Float(x) if x.is_nan() => Node::Nan(Some(
+                crate::shared::Shared::try_new(*x).map_err(|_| Error::allocation())?,
+            )),
+            Self::Float(x) => Node::Float(*x),
+            Self::String(x) => Node::string(x.clone()),
+            Self::Datetime(x) => Node::Datetime(super::copy_text(x)?),
+            Self::Array(_) | Self::Table(_) => unreachable!("container requires child nodes"),
+        })
+    }
     fn snapshot(
         &self,
         nodes: &mut Vec<Node>,
@@ -102,14 +159,6 @@ impl Value {
             return Ok(*index);
         }
         let node = match self {
-            Self::Null => Node::Null,
-            Self::Bool(x) => Node::Bool(*x),
-            Self::Integer(x) => Node::Integer(x.clone()),
-            Self::Float(x) => Node::Float(*x),
-            Self::String(x) => Node::string(x.clone()),
-            Self::Datetime(x) => {
-                Node::Datetime(Str::try_new(x.as_str()).map_err(|_| Error::allocation())?)
-            }
             Self::Array(owner) => {
                 // SAFETY: the document roots its exact list and every child throughout the snapshot.
                 let children = unsafe {
@@ -149,10 +198,9 @@ impl Value {
                         .map_err(|_| Error::allocation())?,
                 )
             }
+            scalar => scalar.scalar_node()?,
         };
-        nodes.try_reserve(1).map_err(|_| Error::allocation())?;
-        let index = nodes.len();
-        nodes.push(node);
+        let index = super::append_copy(nodes, node)?;
         if let Some(key) = identity {
             shared.try_reserve(1).map_err(|_| Error::allocation())?;
             shared.insert(key, index);
@@ -162,12 +210,7 @@ impl Value {
     pub(in crate::objects) fn view(&self) -> Result<View, Error> {
         let mut nodes = Vec::new();
         let index = self.snapshot(&mut nodes, &mut HashMap::new(), 0)?;
-        Ok(View {
-            nodes: Nodes::Snapshot(
-                crate::shared::Shared::try_new(nodes).map_err(|_| Error::allocation())?,
-            ),
-            index,
-        })
+        snapshot_view(nodes, index)
     }
     fn from_json(view: &View, index: usize) -> Result<Self, Error> {
         Self::from_json_at(view, index, 0)
@@ -196,7 +239,7 @@ impl Value {
             Node::Bool(x) => Self::Bool(*x),
             Node::Integer(x) => Self::Integer(x.clone()),
             Node::Float(x) => Self::Float(*x),
-            Node::ConstantNan => Self::Float(f64::NAN),
+            Node::Nan(v) => Self::Float(v.as_deref().copied().unwrap_or(f64::NAN)),
             Node::String(x) => Self::String(StrOwner::clone(x)),
             Node::Datetime(x) => Self::Datetime(x.clone()),
             Node::Array(a) => Self::array(
@@ -496,6 +539,7 @@ pub unsafe extern "C" fn imre_document(op: u32, a: usize, b: usize, c: usize) ->
             )?
             .word(),
             29 => doc(a).view()?.into_handle() as usize,
+            30 => View::try_handle(Storage::Json(tomllib_view(str_(a))?))? as usize,
             _ => unreachable!("valid document opcode"),
         })
     };
@@ -505,6 +549,27 @@ pub unsafe extern "C" fn imre_document(op: u32, a: usize, b: usize, c: usize) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tomllib_view_preserves_order_and_validates_unread_values() {
+        let view = tomllib_view("z = 2\na = ['text', false, 2026-01-02]")
+            .ok()
+            .expect("mixed TOML array");
+        let Node::Object(fields) = &view.nodes[view.index] else {
+            panic!()
+        };
+        assert_eq!(fields[0].0, "z");
+        assert_eq!(fields[1].0, "a");
+        let Node::Array(items) = &view.nodes[fields[1].1] else {
+            panic!()
+        };
+        assert!(matches!(view.nodes[items[0]], Node::String(_)));
+        assert!(matches!(view.nodes[items[1]], Node::Bool(false)));
+        assert!(matches!(view.nodes[items[2]], Node::Datetime(_)));
+        for data in ["z = 2\na = {q = 1,}", "z = 2\na = 04:10"] {
+            assert!(tomllib_view(data).is_err_and(|e| e.is_kind(Kind::TomlDecodeError)));
+        }
+    }
 
     #[test]
     fn cycle_check_traverses_deep_shared_children_once() {

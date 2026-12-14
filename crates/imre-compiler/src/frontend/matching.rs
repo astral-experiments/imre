@@ -119,7 +119,7 @@ impl Checker<'_> {
             return Err(error(
                 self.source,
                 &*branch.subject,
-                "match requires an exact type selected from JSON",
+                "match requires an exact type selected from a parsed document",
             ));
         }
         let subject = self.hidden(value.ty);

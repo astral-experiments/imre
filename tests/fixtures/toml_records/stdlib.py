@@ -10,6 +10,15 @@ def counts(text: str) -> dict[str, list[int]]:
     return parse(text)
 
 
+def show(text: str) -> None:
+    print(parse(text)["x"])
+
+
+show("x=1")
+show("x='hello'")
+print(parse("x=[true, 1]"))
+print(parse("v=2020-01-01")["v"])
+
 project = "date = 2025-12-31\n[project]\nversion = 2\ndependencies = ['a', 'ß']"
 print(names(project))
 print(counts("a = []\nb = [0xff, 999999999999999999999]"))

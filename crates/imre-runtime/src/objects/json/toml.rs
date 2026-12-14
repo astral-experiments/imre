@@ -210,6 +210,15 @@ fn tomllib_syntax(text: &str) -> Result<(), &'static str> {
     if text.starts_with('\u{feff}') {
         return Err("unexpected byte order mark");
     }
+    // The parser has already validated TOML 1.1. Each extension excluded
+    // by 1.0 needs an inline table, an escape, or a colon followed by a
+    // minute digit. Only tokenize again if one of those may be present.
+    let bytes = text.as_bytes();
+    if !memchr::memchr3_iter(b'{', b'\\', b':', bytes)
+        .any(|i| bytes[i] != b':' || bytes.get(i + 1).is_some_and(u8::is_ascii_digit))
+    {
+        return Ok(());
+    }
     let source = toml_parser::Source::new(text);
     let mut brackets = Vec::new();
     let mut previous = None;
@@ -291,7 +300,7 @@ fn tomllib_parse_error(text: &str, error: ::toml::de::Error) -> String {
 
 /// Enforce CPython 3.14 syntax on the whole document even when only
 /// a subset of values will be materialized.
-fn parse_tomllib(text: &str) -> Result<DeValue<'_>, Error> {
+pub(super) fn parse_tomllib(text: &str) -> Result<DeValue<'_>, Error> {
     let parse = || -> Result<_, String> {
         let table = DeTable::parse(text).map_err(|err| tomllib_parse_error(text, err))?;
         tomllib_syntax(text)?;
@@ -429,6 +438,26 @@ fn utc_instant(text: &str) -> Option<(i64, u8, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tomllib_rejects_each_grammar_extension_but_accepts_the_same_bytes_in_text() {
+        for doc in [
+            "\u{feff}a=1",
+            "a={b=1,}",
+            "a={b=1\n}",
+            r#"a="\e""#,
+            r#"a="\x61""#,
+            "a=12:34",
+            "a=2026-01-01 12:34",
+            "a=2026-01-01t12:34Z",
+        ] {
+            assert!(parse_tomllib(doc).is_err(), "{doc}");
+            assert!(
+                parse_tomllib(&format!("value='''{doc}'''")).is_ok(),
+                "{doc}"
+            );
+        }
+    }
 
     #[test]
     fn tomllib_checks_the_exact_runtime_layout() {

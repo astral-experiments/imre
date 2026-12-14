@@ -486,6 +486,7 @@ impl Builtin {
                 PreservesLists,
             ),
             Self::BytesGet
+            | Self::BytesSplit
             | Self::WrapperAttributes(_)
             | Self::Chr
             | Self::UnicodePropertyOfOrdinal(_)

@@ -515,16 +515,17 @@ impl Encoder<'_> {
             Node::Null => self.append("null"),
             Node::Datetime(_) => {
                 self.emit_prefix()?;
+                let name = node.kind().trim_start_matches("datetime.");
                 Err(Error::new(
                     Kind::TypeError,
-                    "Object of type datetime is not JSON serializable",
+                    format!("Object of type {name} is not JSON serializable"),
                 ))
             }
             Node::Bool(value) => self.append(if *value { "true" } else { "false" }),
             Node::String(text) => text.write(&mut self.output, self.ensure_ascii),
             Node::Integer(value) => self.integer(value),
             Node::Float(value) => self.float(*value),
-            Node::ConstantNan => self.float(f64::NAN),
+            Node::Nan(_) => self.float(f64::NAN),
             Node::Deferred(array) => {
                 let v = array.try_view()?;
                 self.document(v, v.index, depth)

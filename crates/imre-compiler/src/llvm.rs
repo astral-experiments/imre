@@ -6925,6 +6925,17 @@ impl Emitter<'_, '_> {
                     &args[3].value,
                 ],
             ),
+            Builtin::BytesSplit => {
+                let separator = self.optional_object_pointer(&args[1].value);
+                Value {
+                    ty: returns,
+                    operand: self.checked_instruction(format!(
+                        "call ptr @imre_bytes_split(ptr {}, ptr {separator}, i64 {})",
+                        args[0].value.operand, args[2].value.operand,
+                    )),
+                    small_integer: false,
+                }
+            }
             Builtin::BytesHex => self.call("imre_bytes_hex", Type::Str, &[&args[0].value]),
             Builtin::Decode => self.call("imre_bytes_decode", Type::Str, &[&args[0].value]),
             Builtin::CsvWriter { delimiter, quote } => Value {
@@ -11513,6 +11524,7 @@ declare ptr @imre_bytes_decode_splitlines(ptr)
 declare ptr @imre_bytes_hex(ptr)
 declare ptr @imre_join_decimal_bytes_slice(ptr, ptr, i64, i64)
 declare ptr @imre_join_decimal_bytearray_slice(ptr, ptr, i64, i64)
+declare ptr @imre_bytes_split(ptr, ptr, i64)
 declare ptr @imre_bytes_decode(ptr)
 declare ptr @imre_bytes_decode_ascii(ptr)
 declare ptr @imre_bytes_decode_latin1(ptr)

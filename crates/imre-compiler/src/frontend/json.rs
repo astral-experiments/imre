@@ -400,7 +400,7 @@ pub(super) fn compare(
         error(
             source,
             node,
-            "JSON comparisons require == or != with another parsed value or a literal string",
+            "comparisons of parsed values require == or != with another parsed value or a literal string",
         )
     };
     let [left, right]: [Expr; 2] = values.try_into().map_err(|_| invalid())?;
@@ -532,7 +532,7 @@ impl Checker<'_> {
             return Err(error(
                 self.source,
                 node,
-                "lists of readonly JSON object views cannot be mutated",
+                "lists of read-only document object views cannot be mutated",
             ));
         }
         if value.ty == Type::JsonRoot {
@@ -554,7 +554,7 @@ impl Checker<'_> {
                 return Err(error(
                     self.source,
                     call,
-                    "JSON get takes a key and optional default",
+                    "get() on a parsed table takes a key and optional default",
                 ));
             }
         };
@@ -564,7 +564,11 @@ impl Checker<'_> {
         } else {
             let value = self.expr(key)?;
             if !matches!(value.ty, Type::Str | Type::StrLiteral(_)) {
-                return Err(error(self.source, key, "JSON get requires a string key"));
+                return Err(error(
+                    self.source,
+                    key,
+                    "get() on a parsed table requires a string key",
+                ));
             }
             (None, Some(value))
         };
@@ -585,7 +589,7 @@ impl Checker<'_> {
                     return Err(error(
                         self.source,
                         call,
-                        "JSON get requires a scalar or empty list default",
+                        "get() on a parsed table requires a scalar or empty list default",
                     ));
                 }
                 Some(default)

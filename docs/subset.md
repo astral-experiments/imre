@@ -497,13 +497,35 @@ Integer fields accept integer tokens of arbitrary precision, excluding booleans,
 
 The checked CPython implementation lives in `stdlib/imre/json.py`. Add `stdlib` to Python's import path when running the same source, for example `PYTHONPATH=stdlib python3 program.py` from this repository. The native compiler recognizes the sealed import without executing that module. It rejects a first-party file that shadows the intrinsic namespace.
 
-## Typed TOML boundary
+## Reading TOML
 
 `tomllib.loads(text)` and `tomllib.load(stream)` use CPython 3.14's TOML
 1.0 grammar. `load` reads a binary file or `io.BytesIO` from its current
-position to EOF. Imre infers the result type from a string literal or
-a fresh `io.BytesIO` containing a bytes literal. For runtime input, annotate
-the receiving variable or the function's return type.
+position to EOF. You can read a lockfile without declaring every field in it.
+
+```python
+import tomllib
+
+
+def locked_windows_version(path: str) -> str | None:
+    with open(path, "rb") as f:
+        lock = tomllib.load(f)
+    for package in lock.get("package", []):
+        if package.get("name") == "windows":
+            return package.get("version")
+    return None
+```
+
+When the table layout is unknown at compile time, `lock` is a native
+read-only view. You can index it, use `.get()`, and iterate over tables and
+arrays after the file closes. Unrelated fields can have different types.
+In this example, a missing version returns `None`. An integer version raises
+`TypeError` because Imre checks the annotated return type. Date and time
+values keep their type. You can test them for equality or call `str()`
+on them. Passing them directly to `json.dumps` raises `TypeError`.
+
+To obtain mutable containers, annotate the receiving variable or return
+type. Imre can also infer concrete types from literals.
 
 ```python
 import tomllib
@@ -517,13 +539,13 @@ with open("counts.toml", "rb") as source:
     counts: dict[str, int] = tomllib.load(source)
 ```
 
-Supported results are `int`, `float`, `bool`, `str`, homogeneous lists and
+Supported concrete results are `int`, `float`, `bool`, `str`, homogeneous lists and
 `dict[str, T]`, nested as needed. The document root is always a dictionary.
 Literal key lookups directly after the call can select a field from a mixed
 table. Imre validates the whole document and converts only the selected value
 to native storage. A missing key raises `KeyError`. Runtime values that
-disagree with the declared type raise `TypeError`. Exposing dates or times,
-custom `parse_float` callbacks and untyped runtime results are unsupported.
+disagree with the declared type raise `TypeError`. Concrete schemas cannot declare date or time
+fields. Custom `parse_float` callbacks are unsupported.
 
 An immediate `.keys()` on either call needs no type annotation. It supports
 string membership, length, truth testing and iteration in insertion order
@@ -1125,6 +1147,8 @@ errors raise `struct.error`. Float overflow raises `OverflowError`.
 ## Immutable bytes
 
 `bytes.startswith(prefix)` and `bytes.endswith(suffix)` accept one bytes argument.
+
+`data.split(sep=None, maxsplit=-1)` returns a `list[bytes]` without decoding the input. A bytes separator such as `b"\0"` preserves empty fields, including one after a trailing separator. An empty separator raises `ValueError`. Omitting `sep` or passing `None` splits on runs of ASCII whitespace. Both arguments may be passed by name. A nonnegative integer `maxsplit` limits the number of splits. A limit outside the signed index range raises `OverflowError`.
 
 The MD5, SHA-1, SHA-2 (224, 256, 384 and 512) and SHA-3 (224, 256, 384 and 512) constructors accept exact bytes in typed code. Pass the initial bytes positionally, as `data=`, or as `string=`. Supplying both names raises `TypeError`. The constructor checks the truth of `usedforsecurity` before reading the input. `update(data)` adds bytes and returns `None`. Text passed to a constructor or to `update` raises `TypeError`.
 
