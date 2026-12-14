@@ -214,9 +214,6 @@ def utterance_manifest(work):
 
 def sized_inputs(spec, job):
     """Use the same commands and input path for every size."""
-    for key in ("minimum", "large", "long"):
-        if key in spec and spec[key].keys() != job.outputs.keys():
-            raise ValueError(f"{job.name}: inconsistent outputs for {key}")
     (path,) = job.inputs
     block = path.read_bytes()
     # Galaxy's id_only mode needs a FASTA title even without any sequence.
@@ -267,6 +264,9 @@ def prepare(spec, work, cache):
         status=spec.get("exit_status", 0),
         stderr=spec.get("stderr", ""),
     )
+    for key in ("minimum", "large", "long"):
+        if key in spec and spec[key].keys() != job.outputs.keys():
+            raise ValueError(f"{job.name}: inconsistent outputs for {key}")
     if name == "godot-dotnet":
         for project in ("cs/src", "cs/other", "cs/.hidden"):
             root = work / project
@@ -346,6 +346,38 @@ def prepare(spec, work, cache):
             verkko_alignments(work, long_paths=label != name)
             yield Job(label, [[*files, "20"]], {"stdout": spec[key]}, inputs=paths)
         return
+    elif name == "bazel-lock":
+        generated = work / "generated"
+        checked = work / "checked"
+        job.inputs = (generated, checked)
+        # A null or absent field must leave the generated field alone.
+        generated.write_text(
+            '{"facts":{"π":[1,true,null]},"factsVersions":{"β":-3}}', encoding="utf-8"
+        )
+        checked.write_text('{"facts":null}', encoding="ascii")
+        yield replace(job, name=f"{name}-minimum", outputs=spec["minimum"])
+        pin = work / "MODULE.bazel.lock"
+        shutil.copyfile(pin, checked)
+        lockfile = json.loads(pin.read_bytes())
+        fresh = lockfile | {"facts": {"obsolete": "remove me"}}
+        del fresh["factsVersions"]
+        fresh["registryFileHashes"] = lockfile["registryFileHashes"].copy()
+        fresh["registryFileHashes"].popitem()
+        generated.write_text(json.dumps(fresh, indent=2), encoding="utf-8")
+        yield job
+        # Keep each extension's facts intact and give each copy its own ID.
+        lockfile["facts"] = {
+            f"{key}_{i}": value
+            for i in range(32)
+            for key, value in lockfile["facts"].items()
+        }
+        checked.write_text(json.dumps(lockfile, indent=2), encoding="utf-8")
+        yield replace(job, name=f"{name}-32x", outputs=spec["large"])
+        return
+    elif name == "esp-rom":
+        job.env = {"ESP_ROM_ELF_DIR": "/tools/roms/π"}
+        targets = json.loads((work / "roms.json").read_bytes())
+        job.calls = [[target] for target in targets] + [["unknown-target"]]
     elif name == "bazel-sha256":
         job.calls = [[Path(spec["input"][0]["source"]).name, "digest"]]
     elif name == "blender-tabs":
@@ -631,8 +663,6 @@ def prepare(spec, work, cache):
             * 2048
         )
     elif name == "pytorch-hsa":
-        if spec["large"].keys() != job.outputs.keys():
-            raise ValueError(f"{name} has inconsistent output checks between sizes")
         for gpu_name in ("gfx942", "gfx950"):
             folder = work / "hsa" / gpu_name / "fmha_v3_bwd"
             folder.mkdir(parents=True)
@@ -683,7 +713,9 @@ def prepare(spec, work, cache):
         # Keep the real cp. Require the copy to exist and capture Pandoc's arguments.
         job.env = {"PATH": str(work) + os.pathsep + os.defpath}
         stub = work / "pandoc"
-        stub.write_text('#!/bin/sh\ntest -f "$4" && printf "%s\\n" "$@" > release/README.md\n')
+        stub.write_text(
+            '#!/bin/sh\ntest -f "$4" && printf "%s\\n" "$@" > release/README.md\n'
+        )
         stub.chmod(0o755)
     elif name == "scipy-submodules":
         modules = work / ".gitmodules"

@@ -6,9 +6,11 @@ accepted = []
 # Reviewed programs that must also match the workload catalog's expected output.
 [workloads]
 "apache/arrow/cpp/src/parquet/chunker_internal_codegen.py" = "arrow-gearhash"
+"bazelbuild/bazel/scripts/merge_dist_lockfile.py" = "bazel-lock"
 "bazelbuild/bazel/tools/build_defs/hash/sha256.py" = "bazel-sha256"
 "blender/blender/tools/utils_ide/qtcreator/externaltools/qtc_expand_tabmix.py" = "blender-tabs"
 "espressif/esp-idf/components/esp_libc/test_apps/libgcc_iram/check_libgcc_placement.py" = "esp-libgcc"
+"espressif/esp-idf/components/esp_rom/gen_gdbinit.py" = "esp-rom"
 "facebook/zstd/build/meson/GetZstdLibraryVersion.py" = "zstd-version"
 "godotengine/godot/misc/scripts/check_ci_log.py" = "godot-ci"
 "godotengine/godot/misc/scripts/copyright_headers.py" = "godot-copyright"

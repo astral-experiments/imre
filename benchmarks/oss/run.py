@@ -229,15 +229,37 @@ def measure(args, spec, work, cache):
                 }
         if job.inputs and spec["name"] != "pytorch-hsa":
             if rustc is None:
-                reference = HERE / (spec["name"] + ".rs")
-                rust = work / "reference"
+                name = spec["name"]
+                if name == "bazel-lock":
+                    target = work / "target"
+                    rust = target / "release" / name
+                    build = [
+                        "cargo",
+                        "build",
+                        "--locked",
+                        "--release",
+                        "--quiet",
+                        "--manifest-path",
+                        HERE / "Cargo.toml",
+                        "--target-dir",
+                        target,
+                        "--bin",
+                        name,
+                    ]
+                    if args.offline:
+                        build.append("--offline")
+                else:
+                    rust = work / "reference"
+                    build = [
+                        "rustc",
+                        "--edition=2024",
+                        "-O",
+                        HERE / (name + ".rs"),
+                        "-o",
+                        rust,
+                    ]
                 start = time.perf_counter_ns()
-                subprocess.run(
-                    ["rustc", "--edition=2024", "-O", reference, "-o", rust],
-                    stdout=subprocess.PIPE,
-                    check=True,
-                    timeout=120,
-                )
+                subprocess.run(build, stdout=subprocess.PIPE, check=True, timeout=120)
                 rust_compile_ns = time.perf_counter_ns() - start
                 commands["rust"] = [rust]
                 rustc = subprocess.check_output(
@@ -247,6 +269,8 @@ def measure(args, spec, work, cache):
             metadata["rust_compile_ns"] = rust_compile_ns
             if job.name in ("galaxy-fastq-64x", "galaxy-fastq-150bp"):
                 metadata.update(speedup_goal=2, rust_time_goal=1.5)
+            elif job.name == "bazel-lock-32x":
+                metadata.update(speedup_goal=2, rust_time_goal=2)
             elif job.name == "duckdb-html-64x":
                 commands["rust_buffered"] = [rust, "--buffered"]
                 metadata.update(
@@ -597,7 +621,7 @@ def main():
         "harness_sha256": {
             f.name: sha256(f)
             for f in HERE.iterdir()
-            if f.suffix in (".toml", ".py", ".rs")
+            if f.suffix in (".toml", ".py", ".rs") or f.name == "Cargo.lock"
         },
     }
     result["harness_sha256"]["../catalog_process_usage.c"] = sha256(USAGE)
