@@ -207,6 +207,7 @@ impl Builtin {
                     | TextOperation::CaseMap { .. }
                     | TextOperation::Capitalize
                     | TextOperation::Split { .. }
+                    | TextOperation::Index
                     | TextOperation::Partition
                     | TextOperation::Translate
                     | TextOperation::UrlQuote
@@ -229,6 +230,7 @@ impl Builtin {
                 },
                 PreservesLists,
             ),
+            Self::RangeIndex => Contract::new(true, PreservesLists),
             Self::SetSplitDisjoint { .. } => Contract::new(false, PreservesOwners),
             Self::PosixPath(_) => Contract::new(true, PreservesLists),
             Self::DictContains
@@ -459,7 +461,7 @@ impl Builtin {
             Self::RegexCapture { known, .. } => Contract::new(!known, PreservesLists),
             Self::Document(_) => Contract::new(true, Unknown),
             Self::ByteArrayReverse => Contract::new(false, PreservesLists),
-            Self::ByteArrayNew => Contract::new(false, PreservesOwners),
+            Self::ByteArrayNew => Contract::new(!args.is_empty(), PreservesOwners),
             Self::ByteArrayAppend | Self::ByteArrayExtend => Contract::new(true, PreservesLists),
             Self::Bytes => Contract::new(
                 args.first().is_none_or(|arg| arg.ty != Type::Bytes),
@@ -490,6 +492,7 @@ impl Builtin {
             | Self::IntegerPower
             | Self::ModularPower
             | Self::NegativeIntegerPower
+            | Self::FloatIntegerPower
             | Self::Decode
             | Self::DecodeAscii
             | Self::DecodeLatin1
@@ -1487,6 +1490,7 @@ pub(crate) fn runtime_call_may_raise(name: &str) -> bool {
                 | "imre_int_pow"
                 | "imre_int_modpow"
                 | "imre_int_negative_pow"
+                | "imre_float_integer_pow"
                 | "imre_patch_parse"
                 | "imre_json_index"
                 | "imre_json_key"
@@ -1554,6 +1558,8 @@ pub(crate) fn runtime_call_may_raise(name: &str) -> bool {
                 | "imre_log_file_should_roll"
                 | "imre_log_file_roll"
                 | "imre_time_sleep"
+                | "imre_range_index"
+                | "imre_str_percent_float"
                 | "imre_str_percent_int"
                 | "imre_str_percent_text"
                 | "imre_str_percent_tuple"
@@ -1574,7 +1580,6 @@ pub(crate) fn runtime_call_may_raise(name: &str) -> bool {
                 | "imre_log_manager_new"
                 | "imre_log_manager"
                 | "imre_log_is_enabled"
-                | "imre_stderr_line"
                 | "imre_enum_lookup"
                 | "imre_enum_lookup_int"
                 | "imre_str_unquote"
@@ -1594,6 +1599,8 @@ pub(crate) fn runtime_call_may_raise(name: &str) -> bool {
                 | "imre_bytes_list"
                 | "imre_bytes_contains_int"
                 | "imre_hmac_compare_digest_str"
+                | "imre_bytearray_copy"
+                | "imre_bytearray_slice"
                 | "imre_bytearray_snapshot"
                 | "imre_byte_output_finish"
                 | "imre_bytes_get"

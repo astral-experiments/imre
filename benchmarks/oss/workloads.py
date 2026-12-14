@@ -38,6 +38,11 @@ class Job:
     in_place: dict[str, bytes] = field(default_factory=dict)
     rust_inputs: tuple[Path, ...] = ()
     env: dict[str, str] = field(default_factory=dict)
+    cwd: Path | None = None
+    stderr: str = ""
+    status: int = 0
+    absolute_path_output: str | None = None
+    creates_directory: Path | None = None
 
 
 def graph_inputs(work, name, cache):
@@ -216,7 +221,13 @@ def prepare(spec, work, cache):
         shutil.copyfile(path, work / Path(item["source"]).name)
     outputs = {"stdout": spec.get("stdout", sha256(b"").hexdigest())}
     outputs.update(spec.get("files", {}))
-    job = Job(name, [[]], outputs)
+    job = Job(
+        name,
+        [spec.get("args", [])],
+        outputs,
+        status=spec.get("exit_status", 0),
+        stderr=spec.get("stderr", ""),
+    )
     if name == "binaryen":
         job.calls = [["optimize-instructions-mvp.wast"]]
     elif name == "cpython-md5":
@@ -438,4 +449,125 @@ def prepare(spec, work, cache):
             for _ in range(31):
                 stream.write(records)
         job = Job(name + "-32x", [[]], {"stdout": spec["scaled_stdout"]}, large)
+    elif name == "autocycler-summary":
+        (work / "wiki").write_text(
+            "## Assembly\n* [[Step 1: Load reads]]\n* [[Résumé]]\n"
+        )
+    elif name == "blender-bytes":
+        numbers = ",".join(map(str, bytes(range(256)) * 128))
+        (work / "icon.c").write_text("const char icon[] = {" + numbers + ",0};\n")
+    elif name == "blender-comments":
+        job.stdin = work / "comments"
+        job.stdin.write_text("int n; // début\n  // alpha\n  // beta\n" * 2048)
+    elif name == "clang-scan":
+        (work / "scan.log").write_text(
+            (
+                "1 2 3 4 5 6 0.125 (50%) Analyzer total time\n"
+                "7 The # of steps executed\n2 warnings generated.\n"
+            )
+            * 4096
+        )
+    elif name == "duckdb-extensions":
+        job.creates_directory = work / "out"
+        for group in ("release-core", "a", "b"):
+            root = work / "artifacts" / f"{group}-extensions-test"
+            for path in ("v1/j/δ", "v1/j-long", "v2/json"):
+                dest = root / path
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(group.encode() + bytes(range(256)))
+            if group == "release-core":
+                (root / "v2/icu").write_bytes(b"core")
+    elif name == "duckdb-html":
+        src = work / "src/common/tree_renderer"
+        src.mkdir(parents=True)
+        (work / "html_template.html").rename(src / "html_template.html")
+        (work / "src/include/duckdb/common/tree_renderer").mkdir(parents=True)
+        job.absolute_path_output = "stdout"
+    elif name == "esp-softfloat":
+        (work / "symbols").write_text(
+            "".join(f"{i:08x} T foo_{i}\n" for i in range(8192))
+            + "\n00000020 T __subsf3\n00000030 T __muldf3\n"
+        )
+    elif name in {"galaxy-fasta", "galaxy-length"}:
+        (work / "in").write_text(
+            "".join(f">seq{i} test\nACGT\n{'A' * (i % 11)}\n" for i in range(8192))
+        )
+    elif name == "galaxy-fastq":
+        (work / "in").write_text(
+            "".join(f"read{i}\tGTCA\t!!!!\n" for i in range(8192)) + "bad\n"
+        )
+    elif name == "gcc-param":
+        (work / "help").write_text(
+            "  --param=inline-insns=  Limit inline instructions.\n"
+            "  --param=x86-foo=  Target specific.\n"
+            "  --param=branch-cost=  Cost of a branch.\n"
+        )
+        (work / "params.texi").write_text("@item inline-insns\n@itemx stale\n")
+    elif name == "grpc-includes":
+        (work / "src/core").mkdir(parents=True)
+        (work / "src/core/local.h").touch()
+        job.in_place["src/core/sample.cc"] = (
+            b'#include "local.h" // comment\n#include "external.h"\n'
+        )
+    elif name == "grpc-tracers":
+        (work / "src/core").mkdir(parents=True)
+        (work / "doc").mkdir()
+        (work / "src/core/trace.c").write_text(
+            'GRPC_TRACER_INITIALIZER(true, "channel")\nGRPC_TRACER_INITIALIZER(false, "ping")\n'
+        )
+        (work / "doc/environment_variables.md").write_text("channel\nping\n")
+    elif name == "libadwaita-palette":
+        (work / "src/stylesheet").mkdir(parents=True)
+        (work / "_palette.scss").rename(work / "src/stylesheet/_palette.scss")
+        job.cwd = work / "doc/tools"
+    elif name == "libvirt-merge":
+        (work / "base").write_text(
+            "[Unit]\nDescription=Daemon\n[Service]\nExecStart=/usr/sbin/libvirtd\n"
+            "[Install]\nWantedBy=multi-user.target\n"
+        )
+        (work / "extra").write_text(
+            "[Service]\nRestart=always\n[Unit]\nAfter=network.target\n"
+        )
+    elif name == "numpy-docs":
+        job.in_place["doc.tex"] = (
+            b"\\section{numpy.fft}\r\ntext\n\\paragraph{numpy.random}\n\\subsection{other}\n"
+            * 2048
+        )
+    elif name == "pytorch-hsa":
+        for gpu_name in ("gfx942", "gfx950"):
+            folder = work / "hsa" / gpu_name / "fmha_v3_bwd"
+            folder.mkdir(parents=True)
+            (folder / "z-1.co").write_bytes(bytes(range(256)) * 64)
+            (folder / "a.co").write_bytes(bytes(range(17)))
+    elif name == "pytorch-ref":
+        job.env = {"GITHUB_REF": "refs/heads/dev/π", "GITHUB_OUTPUT": "output"}
+        job.in_place["output"] = b"preexisting=yes\n"
+    elif name == "pytorch-wrap":
+        for path in (
+            "torch/a.h",
+            "torch/data/π.hpp",
+            "torch/csrc/stable/a.h",
+            "pybind11/q.h",
+        ):
+            (work / "include" / path).parent.mkdir(parents=True, exist_ok=True)
+            job.in_place["include/" + path] = b"#pragma once\n// keep\r\n"
+    elif name == "ucsc-bed12":
+        job.stdin = work / "input"
+        job.stdin.write_text(
+            (
+                "chr1\t215\t1032\tBAC-A\t500\t+\t2\t215,1000,\t40,32,\n"
+                "chr2\t0\t1\tBAC-B\t0\t-\t1\t0\t1\n"
+            )
+            * 4096
+        )
+    elif name == "wireshark-ignore":
+        job.stdin = work / "paths"
+        job.stdin.write_text(
+            "".join(
+                f"packaging/{i}.py\nepan/dissectors/packet-{i}.c\n" for i in range(2048)
+            )
+            + "cli_main.c\nepan/dissectors/packet-http.c\n"
+        )
+    elif name in {"zephyr-strerror", "zephyr-strsignal"}:
+        job.absolute_path_output = "build/out.h"
     yield job

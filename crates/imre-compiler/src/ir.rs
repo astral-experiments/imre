@@ -350,6 +350,10 @@ impl Type {
         .then_some(sequence)
     }
 
+    pub(crate) fn is_posix_path(self) -> bool {
+        matches!(self, Self::Path | Self::PurePath(PathFlavor::Posix))
+    }
+
     pub(crate) fn is_path(self) -> bool {
         matches!(self, Self::Path | Self::PurePath(_))
     }
@@ -1461,6 +1465,7 @@ pub(crate) enum Builtin {
     Repeat,
     WrapperAttributes(WrapperAttributes),
     CursorLengthHint,
+    RangeIndex,
     Progression {
         bounded: bool,
     },
@@ -1659,6 +1664,7 @@ pub(crate) enum Builtin {
     IntegerPower,
     ModularPower,
     NegativeIntegerPower,
+    FloatIntegerPower,
     Int(Option<Box<FixedOrigin>>),
     Float(Option<Box<FixedOrigin>>),
     /// Represents an exact integer by its sign for a proved zero-comparison parameter.
@@ -2595,6 +2601,7 @@ pub(crate) enum TextOperation {
     StartsWith,
     EndsWith,
     Find,
+    Index,
     Partition,
     Translate,
     Unquote,

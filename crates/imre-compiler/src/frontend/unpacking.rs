@@ -365,6 +365,55 @@ impl Checker<'_> {
             })
     }
 
+    /// Split the storage of a string converted in place by int(). Require a
+    /// fresh binding in this suite or a direct, unannotated parameter store.
+    pub(super) fn convert_fresh_text(
+        &mut self,
+        statement: &ast::Stmt,
+        first_store: usize,
+    ) -> Result<Option<Vec<Statement>>, String> {
+        let ast::Stmt::Assign(assign) = statement else {
+            return Ok(None);
+        };
+        let ([target @ ast::Expr::Name(dest)], ast::Expr::Call(call)) =
+            (assign.targets.as_slice(), assign.value.as_ref())
+        else {
+            return Ok(None);
+        };
+        if !matches!(call.arguments.args.as_ref(), [ast::Expr::Name(src)] if src.id == dest.id)
+            || !call.arguments.keywords.is_empty()
+            || !self.unshadowed_builtin(&call.func, "int")
+        {
+            return Ok(None);
+        }
+        let name = dest.id.as_str();
+        let Some(old) = self.stored_name(name) else {
+            return Ok(None);
+        };
+        if self.locals[old] != Type::Str
+            || self.declared_slots.contains_key(&old)
+            || !self.assigned.contains(&old)
+            || !self.local_functions.is_empty()
+            || !self.named_generators.is_empty()
+            || self.in_try_body
+            || !self.graph.modules[self.module].is_program_source()
+        {
+            return Ok(None);
+        }
+        if old < first_store
+            && (self.module_scope
+                || self.block_depth != 1
+                || !self.direct_unannotated_parameter_store(name, target, &assign.value))
+        {
+            return Ok(None);
+        }
+        let mut value = self.expr(&assign.value)?;
+        if self.graph.session.assigned_none(self.module, target) {
+            value = self.coerce(value, self.types.optional(Type::Int), target)?;
+        }
+        Ok(Some(self.replace_local(name, old, value.ty, value)))
+    }
+
     /// Keep this initial fresh-storage subset to two fixed, alias-safe shapes:
     /// a builtin string conversion comprehension and a literal string join.
     fn simple_parameter_conversion(&self, name: &str, slot: usize, rhs: &ast::Expr) -> bool {

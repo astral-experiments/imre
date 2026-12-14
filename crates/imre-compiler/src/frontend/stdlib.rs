@@ -889,7 +889,7 @@ impl Checker<'_> {
             Err(error(
                 self.source,
                 node,
-                "sorted keys require int, bool, str, bytes, or fixed tuples of ordered scalar fields. Float fields are supported only in flat tuples",
+                "sorted keys require int, bool, str, bytes, POSIX paths, or fixed tuples of ordered scalar fields. Float fields are supported only in flat tuples",
             ))
         }
     }
@@ -1255,8 +1255,8 @@ impl Checker<'_> {
         if !dataclass_values::repr_supported(ty, self.types) {
             return Ok(None);
         }
-        let list = self.types.element(ty).is_some();
-        if name == "repr" || (matches!(name, "str" | "print") && list) {
+        let container = self.types.element(ty).is_some() || matches!(ty, Type::Set(_));
+        if name == "repr" || (matches!(name, "str" | "print") && container) {
             let diagnostic = if name == "print" {
                 "generated repr cannot format resource, callable, or custom-repr fields"
             } else {

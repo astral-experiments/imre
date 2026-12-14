@@ -3930,11 +3930,12 @@ impl Emitter<'_, '_> {
                     "icmp {predicate} i64 {}, {}",
                     left.operand, right.operand
                 )),
-                Type::Str | Type::StrLiteral(_)
+                Type::Str | Type::StrLiteral(_) | Type::Path | Type::PurePath(_)
                     if !matches!(op, Compare::Equal | Compare::NotEqual) =>
                 {
+                    let domain = if left.ty.is_path() { "path" } else { "str" };
                     let order = self.instruction(format!(
-                        "call i32 @imre_str_compare(ptr {}, ptr {})",
+                        "call i32 @imre_{domain}_compare(ptr {}, ptr {})",
                         left.operand, right.operand
                     ));
                     self.instruction(format!("icmp {predicate} i32 {order}, 0"))
@@ -5577,6 +5578,7 @@ impl Emitter<'_, '_> {
                     }
                     Type::Str => "imre_str_percent_text",
                     Type::Int => "imre_str_percent_int",
+                    Type::Float => "imre_str_percent_float",
                     Type::Tuple(_) => "imre_str_percent_tuple",
                     _ => unreachable!("checked percent operand"),
                 };
@@ -6255,6 +6257,11 @@ impl Emitter<'_, '_> {
             Builtin::IntegerPower => {
                 self.call("imre_int_pow", Type::Int, &[&args[0].value, &args[1].value])
             }
+            Builtin::FloatIntegerPower => self.call(
+                "imre_float_integer_pow",
+                Type::Float,
+                &[&args[0].value, &args[1].value],
+            ),
             Builtin::NegativeIntegerPower => self.call(
                 "imre_int_negative_pow",
                 Type::Float,
@@ -6744,7 +6751,10 @@ impl Emitter<'_, '_> {
             Builtin::UrlsafeB64encode => {
                 self.call("imre_urlsafe_b64encode", Type::Bytes, &[&args[0].value])
             }
-            Builtin::ByteArrayNew => self.call("imre_bytearray_new", Type::ByteArray, &[]),
+            Builtin::ByteArrayNew => match args.first() {
+                None => self.call("imre_bytearray_new", Type::ByteArray, &[]),
+                Some(source) => self.call("imre_bytearray_copy", Type::ByteArray, &[&source.value]),
+            },
             Builtin::ByteArrayReverse => {
                 self.line(format!(
                     "call void @imre_bytearray_reverse(ptr {})",
@@ -8250,6 +8260,16 @@ impl Emitter<'_, '_> {
                     small_integer: false,
                 }
             }
+            Builtin::RangeIndex => self.call(
+                "imre_range_index",
+                Type::Int,
+                &[
+                    &args[0].value,
+                    &args[1].value,
+                    &args[2].value,
+                    &args[3].value,
+                ],
+            ),
             Builtin::Progression { bounded } => {
                 let (stop, step) = if *bounded {
                     (
@@ -8573,6 +8593,7 @@ impl Emitter<'_, '_> {
                         Type::JsonRoot | Type::JsonValue => "imre_json_slice",
                         Type::Str => "imre_str_slice",
                         Type::Bytes => "imre_bytes_slice",
+                        Type::ByteArray => "imre_bytearray_slice",
                         Type::ListInt => "imre_list_slice",
                         Type::List(_) => "imre_seq_slice",
                         _ => unreachable!("slice receiver was checked"),
@@ -9577,22 +9598,22 @@ impl Emitter<'_, '_> {
                 small_integer: false,
             },
             Builtin::StderrLine => {
-                self.void_call("imre_stderr_line", &[&args[0].value]);
+                self.print_scalars(&args, None, true);
                 none()
             }
             Builtin::Print
-                if args.len() > 1
+                if args.len() != 1
                     || matches!(
                         args[0].value.ty.word_kind(),
                         WordKind::Object | WordKind::Union
                     ) =>
             {
-                self.print_scalars(&args, None);
+                self.print_scalars(&args, None, false);
                 none()
             }
             Builtin::PrintEnd => {
                 let (end, values) = args.split_last().unwrap();
-                self.print_scalars(values, Some(&end.value.operand));
+                self.print_scalars(values, Some(&end.value.operand), false);
                 none()
             }
             Builtin::Print => {
@@ -9623,7 +9644,7 @@ impl Emitter<'_, '_> {
         result
     }
 
-    fn print_scalars(&mut self, args: &[Operand], end: Option<&str>) {
+    fn print_scalars(&mut self, args: &[Operand], end: Option<&str>, stderr: bool) {
         let kinds = self.byte_array(
             args.iter()
                 .map(|arg| {
@@ -9634,12 +9655,11 @@ impl Emitter<'_, '_> {
         );
         let words = self.argument_words(args);
         let size = args.len();
-        self.checked_line(match end {
-            Some(end) => format!(
-                "call void @imre_print_with_end(ptr @{kinds}, ptr {words}, i64 {size}, ptr {end})"
-            ),
-            None => format!("call void @imre_print_scalars(ptr @{kinds}, ptr {words}, i64 {size})"),
-        });
+        self.checked_line(format!(
+            "call void @imre_print_values(ptr @{kinds}, ptr {words}, i64 {size}, ptr {}, i32 {})",
+            end.unwrap_or("null"),
+            u8::from(stderr)
+        ));
     }
 
     /// Store evaluated operands in their native word representations for a borrowed ABI call.
@@ -10570,11 +10590,13 @@ impl Emitter<'_, '_> {
                 small_integer: true,
             },
             Type::Str => self.call("imre_str_get", Type::Str, &[table, index]),
-            Type::Bytes => {
+            Type::Bytes | Type::ByteArray => {
                 // Successful bytes are canonical tagged integers in 1..=511;
                 // zero uniquely signals failure, so no pending-state poll is needed.
-                let index = self.index_word(index, nonnegative);
-                let function = if nonnegative {
+                let index = self.index_word(index, nonnegative && table.ty == Type::Bytes);
+                let function = if table.ty == Type::ByteArray {
+                    "imre_bytearray_get"
+                } else if nonnegative {
                     "imre_bytes_get_index"
                 } else {
                     "imre_bytes_get"
@@ -11029,6 +11051,7 @@ declare void @imre_warning_write(ptr, ptr, i32)
 declare void @imre_time_sleep(double)
 declare void @imre_signal_pause()
 declare ptr @imre_str_percent_int(ptr,i64)
+declare ptr @imre_str_percent_float(ptr,double)
 declare ptr @imre_str_percent_pack(ptr,ptr)
 declare ptr @imre_str_percent_dict(ptr,ptr)
 declare ptr @imre_str_percent_text(ptr,ptr)
@@ -11242,6 +11265,7 @@ declare ptr @imre_path_join_object(ptr, ptr)
 declare ptr @imre_path_prefix(ptr, i32)
 declare ptr @imre_path_as_posix(ptr)
 declare i32 @imre_path_equal(ptr, ptr)
+declare i32 @imre_path_compare(ptr, ptr)
 declare ptr @imre_path_read_bytes(ptr)
 declare ptr @imre_path_read_text(ptr)
 declare i64 @imre_path_write_text(ptr, ptr)
@@ -11316,6 +11340,7 @@ declare double @imre_math_next_steps(double, double, i64)
 declare double @imre_math_pow(double, double)
 declare double @imre_math_remainder(double, double)
 declare double @llvm.floor.f64(double)
+declare double @llvm.roundeven.f64(double)
 declare double @llvm.ceil.f64(double)
 declare { double, i32 } @llvm.frexp.f64.i32(double)
 declare double @imre_float_asin(double)
@@ -11362,6 +11387,9 @@ declare i32 @imre_bytearray_extend(ptr, ptr)
 declare i32 @imre_bytearray_extend_bytes(ptr, ptr)
 declare void @imre_bytearray_reverse(ptr)
 declare i64 @imre_bytearray_len(ptr)
+declare ptr @imre_bytearray_copy(ptr)
+declare ptr @imre_bytearray_slice(ptr, i64, i64, i64)
+declare i64 @imre_bytearray_get(ptr, i64)
 declare ptr @imre_bytearray_snapshot(ptr)
 declare ptr @imre_byte_output_new()
 declare void @imre_byte_output_reserve_range(ptr, i64, i64, i64, i64)
@@ -11884,6 +11912,7 @@ declare i32 @imre_str_affix(ptr, ptr, i32)
 declare i32 @imre_str_affix_ascii(ptr, i64, i64, i32)
 declare i32 @imre_str_excludes_ascii_prefix3(ptr, i64)
 declare i64 @imre_str_find(ptr, ptr, i64)
+declare i64 @imre_str_index(ptr, ptr, i64)
 declare void @imre_str_partition(ptr, ptr, ptr)
 declare ptr @imre_str_translate(ptr, ptr)
 declare ptr @imre_str_unquote(ptr)
@@ -12044,8 +12073,7 @@ declare i64 @imre_length_result(i64)
 declare i64 @imre_int_binary(i64, i64, i32)
 declare i32 @imre_int_compare(i64, i64)
 declare void @imre_print_int(i64)
-declare void @imre_print_scalars(ptr, ptr, i64)
-declare void @imre_print_with_end(ptr, ptr, i64, ptr)
+declare void @imre_print_values(ptr, ptr, i64, ptr, i32)
 declare void @imre_print_bool(i32)
 declare void @imre_print_none()
 declare ptr @imre_str_static_literal(ptr, i64)
@@ -12231,6 +12259,7 @@ declare void @imre_cache_debug_validate(i32, i32)
 declare ptr @imre_str_slice(ptr, i64, i64, i64)
 declare ptr @imre_float_count(double, i32, i64)
 declare ptr @imre_progression(i64, i64, i64)
+declare i64 @imre_range_index(i64, i64, i64, i64)
 declare ptr @imre_tee(i32, i64, ptr)
 declare ptr @imre_islice(i32, i64, i64, i64, i64)
 declare i64 @imre_tuple_len(ptr)
@@ -12255,7 +12284,6 @@ declare void @imre_str_retain(ptr)
 declare void @imre_str_release(ptr)
 declare void @imre_print_str(ptr)
 declare i32 @imre_print_parts(ptr, i64)
-declare void @imre_stderr_line(ptr)
 declare i64 @imre_str_len(ptr)
 declare i32 @imre_str_truthy(ptr)
 declare i32 @imre_bytes_truthy(ptr)
@@ -12295,6 +12323,7 @@ declare i64 @imre_random_progression(i64, i64, i64, i32)
 declare i64 @imre_ord(i64, i32)
 declare i64 @imre_int_pow(i64, i64)
 declare double @imre_int_negative_pow(i64, i64)
+declare double @imre_float_integer_pow(double, i64)
 declare i64 @imre_int_modpow(i64, i64, i64)
 declare nonnull ptr @imre_list_new()
 declare ptr @imre_list_accumulate(ptr, i64)
