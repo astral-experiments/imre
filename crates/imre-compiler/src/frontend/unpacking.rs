@@ -1087,13 +1087,8 @@ impl Checker<'_> {
                 let mock_effect = self.native_mock_instance(receiver.ty)
                     && attribute.attr.as_str() == "side_effect";
                 let (receiver, field, mut ty) = self.writable_field_value(attribute, receiver)?;
-                if let Some(inference) = self.inference
-                    && let Type::Class(class) = receiver.ty
-                    && ty == Type::JsonObject
-                    && matches!(value.ty, documents::ANY | documents::MAP)
-                {
-                    inference.document_field(class, field);
-                    ty = documents::MAP;
+                if let Type::Class(class) = receiver.ty {
+                    ty = self.field_store_type(class, field, attribute, value.ty)?;
                 }
                 let value = self.coerce(value, ty, target).map_err(|error| {
                     if mock_effect {

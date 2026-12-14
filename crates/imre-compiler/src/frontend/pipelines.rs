@@ -3493,13 +3493,13 @@ impl<'s> Checker<'s> {
             });
         }
         let mut default = None;
-        let input = match (call.arguments.args.as_ref(), call.arguments.keywords.as_ref()) {
-            ([source @ ast::Expr::Generator(_)], []) => {
+        let input = match (
+            call.arguments.args.as_ref(),
+            call.arguments.keywords.as_ref(),
+        ) {
+            ([source], []) if !matches!(source, ast::Expr::Starred(_)) => {
                 Some(self.expansion_input(source, Some(Type::Int))?)
             }
-            ([source], []) => self.pipeline_input(source, None, None)?.filter(|input| {
-                matches!(input, Iteration::Prepared(cursor) if self.locals[cursor.value] == Type::Int)
-            }),
             ([source], [keyword])
                 if keyword.arg.as_deref() == Some("default")
                     && !matches!(source, ast::Expr::Starred(_) | ast::Expr::Generator(_))
@@ -3523,7 +3523,7 @@ impl<'s> Checker<'s> {
             return Err(error(
                 self.source,
                 call,
-                &format!("{name} requires at least two integers or one integer generator"),
+                &format!("{name} requires at least two integers or one iterable of integers"),
             ));
         };
         let element = default.as_ref().map_or(Type::Int, |value| value.ty);

@@ -917,7 +917,7 @@ fn namespace_class(
             .map(|field| Field {
                 module: definition.module,
                 name: field.name.clone(),
-                annotation: field.annotation.clone(),
+                ty: field.annotation.clone().into(),
                 weak_proxy: false,
                 default: None,
                 kw_only: false,

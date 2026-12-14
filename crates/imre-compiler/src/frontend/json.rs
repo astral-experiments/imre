@@ -1090,8 +1090,7 @@ pub(super) fn schemas(
             &mut encode_pending
         };
         for (field, &ty) in declaration.fields.iter().zip(&classes.fields[class]) {
-            check_type(ty, types, pending)
-                .map_err(|message| module.error(&field.annotation, message))?;
+            check_type(ty, types, pending).map_err(|message| module.error(&field.ty, message))?;
         }
         if !decoding {
             schemas.push(JsonRecordSchema {
