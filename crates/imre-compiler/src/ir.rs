@@ -1881,6 +1881,7 @@ pub(crate) enum Builtin {
         suffix: bool,
     },
     BytesHex,
+    /// Separator, bytes or bytearray, and optional start and stop bounds.
     JoinDecimalBytes,
     BytesInterpolate,
     FloatDivmod,

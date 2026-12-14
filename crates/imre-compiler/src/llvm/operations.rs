@@ -303,6 +303,17 @@ impl Emitter<'_, '_> {
     }
 
     fn emit_builtin(&mut self, op: &Builtin, args: &[Expr], returns: Type) -> Value {
+        // A single bare %s applied to exact text has no conversion effects.
+        // Escapes, flags, packs and dynamic templates use the normal formatter.
+        if let (Builtin::PercentFormat, [template, text]) = (op, args)
+            && let ExprKind::Str(template) = &template.kind
+            && let Some((prefix, suffix)) = template.split_once("%s")
+            && !prefix.contains('%')
+            && !suffix.contains('%')
+            && let Some(result) = self.surround_literal(prefix, text, suffix)
+        {
+            return result;
+        }
         if self.unobserved_identity
             && let (Builtin::Str, [arg]) = (op, args)
             && arg.ty == Type::Int

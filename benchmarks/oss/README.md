@@ -269,7 +269,7 @@ set its `workload` name in `survey.toml` and add the corresponding job
 in `workloads.toml` with reviewed inputs and output checks. The runner
 reuses the original source pin for the timed job.
 
-Both modes accept 18/30 survey scripts. The catalog runs 88 jobs from
+Both modes accept 18/30 survey scripts. The catalog runs 89 jobs from
 72 distinct scripts. Eighteen come from the survey, twenty from the
 independent sample, 27 from the challenge and seven appear only in the catalog.
 
@@ -339,3 +339,31 @@ catalog totals. Throughput divides input size by the full median wall time
 without subtracting startup. The warmup uses a [small Linux launcher](../catalog_process_usage.c)
 built with `cc` to measure peak resident memory via `wait4`. Timed runs
 launch the program directly.
+
+## Milestone 19 header generators
+
+Run `--workload duckdb-html` or `--workload pytorch-hsa` to reproduce
+these checks. Each generator writes an entire C++ header. CI verifies
+stdout and the complete header on every invocation.
+
+- For `duckdb-html-64x`, the goals are at most 2× the streaming Rust
+  median wall time and 40 MiB peak RSS. An additional control runs the
+  same Rust formatter with `--buffered`. It assembles the header in a
+  preallocated vector and writes it to disk in one call. The JSON records
+  this control as `rust_buffered`.
+- For `pytorch-hsa-64x`, we repeat the bytes of each of four synthetic
+  GPU code objects 64 times. PyTorch formats 2,099,328 bytes as hexadecimal
+  literals in an 11,154,038-byte header. We measure time and peak RSS
+  against CPython. This job needs no GPU.
+
+The CI summary and JSON (`goals_met`) report whether the large DuckDB
+and both large FASTQ jobs met their targets on that run. A performance
+miss is advisory. An output mismatch fails the run.
+
+DuckDB finishes formatting before it opens the destination file. Imre
+keeps that order. The local `lines` list is used only for appends and
+the final join, so Imre can write each decimal row directly into the
+joined string. It reads contiguous bytearray slices while formatting
+each row and reuses the finished string for the enclosing template
+when it has a single owner. An alias that reads individual list items
+keeps the ordinary native list.
