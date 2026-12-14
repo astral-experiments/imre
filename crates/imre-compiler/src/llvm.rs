@@ -3077,6 +3077,11 @@ impl Emitter<'_, '_> {
         self.owned(value)
     }
 
+    /// When all other parts are empty, Python returns this literal itself.
+    fn concat_needs_literal_handle(&self, value: &str) -> bool {
+        !self.unobserved_identity || value.len() > INLINE_CONCAT_LITERAL
+    }
+
     /// Transfers an overwritten string only after every suffix has evaluated.
     /// The local remains rooted on all RHS error paths. Expression-rebound
     /// locals use the ordinary path, since their first value may differ from
@@ -3105,7 +3110,7 @@ impl Emitter<'_, '_> {
         let left = self.borrow_slot(slot);
         let instruction = if let [_, suffix] = expressions.as_slice()
             && let ExprKind::Str(value) = &suffix.kind
-            && value.len() > INLINE_CONCAT_LITERAL
+            && self.concat_needs_literal_handle(value)
         {
             let id = self.intern_literal(value.as_bytes(), Type::Str);
             let root = self.output.literal_ref(id);
@@ -3356,7 +3361,7 @@ impl Emitter<'_, '_> {
                 continue;
             }
             let (data, length) = if let ExprKind::Str(value) = &expression.kind {
-                if value.len() <= INLINE_CONCAT_LITERAL {
+                if !self.concat_needs_literal_handle(value) {
                     let name = self.byte_array(value.as_bytes().to_vec());
                     (format!("@{name}"), value.len().to_string())
                 } else {
@@ -4575,7 +4580,8 @@ impl Emitter<'_, '_> {
     }
 
     fn builtin(&mut self, builtin: &Builtin, expressions: &[Expr], returns: Type) -> Value {
-        if !self.plain_native
+        // A singleton row with an empty decimal join may return the surrounding literal itself.
+        if self.unobserved_identity
             && let (Builtin::JoinBufferAppend, [collector, row]) = (builtin, expressions)
             && self.append_decimal_row(collector, row)
         {
