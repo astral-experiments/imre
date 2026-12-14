@@ -3,6 +3,7 @@
 
 use crate::StrOwner;
 use ::toml::de::{DeTable, DeValue};
+use imre_ast::document::DocumentOp as Op;
 use std::collections::{HashMap, HashSet};
 
 use super::{KeyMemo, Node, Nodes, View};
@@ -407,7 +408,7 @@ impl Value {
 /// # Safety
 /// The compiler pairs each opcode with three rooted words in its exact representations.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn imre_document(op: u32, a: usize, b: usize, c: usize) -> usize {
+pub unsafe extern "C" fn imre_document_v2(op: Op, a: usize, b: usize, c: usize) -> usize {
     // SAFETY: the opcode determines the concrete ABI types for raw inputs.
     let run = || unsafe {
         let object = |word: usize| object(word as *const Object);
@@ -415,66 +416,66 @@ pub unsafe extern "C" fn imre_document(op: u32, a: usize, b: usize, c: usize) ->
         let str_ = |word| &*(word as *const Str);
         let ptr = |v: crate::ObjectOwner| crate::ObjectOwner::into_raw(v) as usize;
         Ok(match op {
-            0 => Value::Null.word(),
-            1 => Value::table(std::iter::empty())?.word(),
-            2 => Value::array(std::iter::empty())?.word(),
-            3 => Value::String(crate::StrOwner::acquire_word(a)).word(),
-            4 => Value::Bool(a != 0).word(),
-            5 => Value::Integer((*Int::borrow(a)).clone()).word(),
-            6 => Value::Float(f64::from_bits(a as u64)).word(),
-            7 => object(a).0.with(|s| {
+            Op::Null => Value::Null.word(),
+            Op::EmptyMap => Value::table(std::iter::empty())?.word(),
+            Op::EmptyList => Value::array(std::iter::empty())?.word(),
+            Op::FromStr => Value::String(crate::StrOwner::acquire_word(a)).word(),
+            Op::FromBool => Value::Bool(a != 0).word(),
+            Op::FromInt => Value::Integer((*Int::borrow(a)).clone()).word(),
+            Op::FromFloat => Value::Float(f64::from_bits(a as u64)).word(),
+            Op::FromJson => object(a).0.with(|s| {
                 let Storage::Json(view) = s else {
                     unreachable!()
                 };
                 Value::from_json(view, view.index).map(Value::word)
             })?,
-            8 => Value::Array(crate::ObjectOwner::acquire_word(a)).word(),
-            9 => Value::Table(crate::ObjectOwner::acquire_word(a)).word(),
-            10 => ptr(doc(a).map()?),
-            11 => ptr(doc(a).list()?),
-            12 => {
+            Op::WrapList => Value::Array(crate::ObjectOwner::acquire_word(a)).word(),
+            Op::WrapMap => Value::Table(crate::ObjectOwner::acquire_word(a)).word(),
+            Op::MapView => ptr(doc(a).map()?),
+            Op::ListView => ptr(doc(a).list()?),
+            Op::AsStr => {
                 let Value::String(s) = doc(a) else {
                     return Err(Error::new(Kind::TypeError, "expected a document string"));
                 };
                 StrOwner::into_raw(s) as usize
             }
-            13 | 14 => {
-                if op == 13 {
+            Op::RequireMap | Op::RequireList => {
+                if op == Op::RequireMap {
                     doc(a).map()?;
                 } else {
                     doc(a).list()?;
                 }
                 ptr(crate::ObjectOwner::acquire_word(a))
             }
-            15 => usize::from(matches!(doc(a), Value::Null)),
-            16 => usize::from(matches!(doc(a), Value::Table(_))),
-            17 => usize::from(matches!(doc(a), Value::Array(_))),
-            18 => usize::from(matches!(doc(a), Value::String(_))),
-            19 => {
+            Op::IsNull => usize::from(matches!(doc(a), Value::Null)),
+            Op::IsMap => usize::from(matches!(doc(a), Value::Table(_))),
+            Op::IsList => usize::from(matches!(doc(a), Value::Array(_))),
+            Op::IsStr => usize::from(matches!(doc(a), Value::String(_))),
+            Op::Repr => {
                 let mut repr = String::new();
                 doc(a)
                     .view()?
                     .try_write_repr(&mut crate::objects::values::ReprWriter(&mut repr))?;
                 crate::checked_owned_str(Str::from(repr))? as usize
             }
-            20 => usize::from(doc(a).truth()),
-            21 => {
+            Op::Truth => usize::from(doc(a).truth()),
+            Op::ParseToml => {
                 let parsed = DeTable::parse(str_(a))
                     .map_err(|e| Error::new(Kind::TomlDecodeError, e.to_string()))?;
                 Value::from_toml(&DeValue::Table(parsed.into_inner()))?.word()
             }
-            22 | 27 => {
+            Op::DumpToml | Op::WriteToml => {
                 let view = doc(a).view()?;
                 let mut text = String::new();
                 let result = view.table(view.index, "", false, &mut text);
-                if op == 27 {
+                if op == Op::WriteToml {
                     object(b).0.with_mut(|s| {
                         let Storage::File(f) = s else { unreachable!() };
                         f.write_bytes(text.as_bytes())
                     })?;
                 }
                 result?;
-                if op == 22 {
+                if op == Op::DumpToml {
                     StrOwner::into_raw(
                         StrOwner::try_new(Str::from(text)).map_err(|_| Error::allocation())?,
                     ) as usize
@@ -482,7 +483,7 @@ pub unsafe extern "C" fn imre_document(op: u32, a: usize, b: usize, c: usize) ->
                     0
                 }
             }
-            23 => {
+            Op::UpdateMap => {
                 let target = doc(a).map()?;
                 let source = doc(b).map()?;
                 for (key, val) in Value::items(&source) {
@@ -494,7 +495,7 @@ pub unsafe extern "C" fn imre_document(op: u32, a: usize, b: usize, c: usize) ->
                 }
                 ptr(crate::ObjectOwner::acquire_word(a))
             }
-            24 => {
+            Op::PopDefault => {
                 let target = doc(a).map()?;
                 if imre_dict_contains(crate::ObjectOwner::as_ptr(&target), b) != 0 {
                     let old = imre_dict_get(crate::ObjectOwner::as_ptr(&target), b);
@@ -504,7 +505,7 @@ pub unsafe extern "C" fn imre_document(op: u32, a: usize, b: usize, c: usize) ->
                     ptr(crate::ObjectOwner::acquire_word(c))
                 }
             }
-            25 => {
+            Op::ReplaceItems => {
                 let target = doc(b).list()?;
                 let values = Value::elements(object(a));
                 for value in &values {
@@ -525,13 +526,13 @@ pub unsafe extern "C" fn imre_document(op: u32, a: usize, b: usize, c: usize) ->
                 }
                 0
             }
-            26 => {
+            Op::SetItem => {
                 let target = doc(b).map()?;
                 doc(a).check_acyclic(&target)?;
                 dict_set(crate::ObjectOwner::as_ptr(&target), c, a)?;
                 0
             }
-            28 => Value::table(
+            Op::BoxNullMap => Value::table(
                 object(a)
                     .0
                     .with(|s| s.dictionary().document_null_keys())
@@ -539,9 +540,8 @@ pub unsafe extern "C" fn imre_document(op: u32, a: usize, b: usize, c: usize) ->
                     .map(|s| Ok((s, Value::Null.object()))),
             )?
             .word(),
-            29 => doc(a).view()?.into_handle() as usize,
-            30 => View::try_handle(Storage::Json(tomllib_view(str_(a))?))? as usize,
-            _ => unreachable!("valid document opcode"),
+            Op::FreezeMap => doc(a).view()?.into_handle() as usize,
+            Op::ParseTomllib => View::try_handle(Storage::Json(tomllib_view(str_(a))?))? as usize,
         })
     };
     crate::finish(run(), 0)

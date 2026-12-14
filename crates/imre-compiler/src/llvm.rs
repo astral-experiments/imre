@@ -5722,7 +5722,7 @@ impl Emitter<'_, '_> {
                 }
                 let [a, b, c] = words;
                 let word = self.checked_instruction(format!(
-                    "call i64 @imre_document(i32 {}, i64 {a}, i64 {b}, i64 {c})",
+                    "call i64 @imre_document_v2(i32 {}, i64 {a}, i64 {b}, i64 {c})",
                     *operation as u32
                 ));
                 self.unpack_word(word, returns)
@@ -11194,7 +11194,7 @@ declare void @imre_callable_init_cache(ptr, ptr, i64, i32) nounwind
 declare ptr @imre_callable_cache_parameter(ptr, i32)
 declare void @imre_cache_clear(ptr, i32, i32)
 declare ptr @imre_module_cache(i64, i32, i32)
-declare i64 @imre_document(i32, i64, i64, i64)
+declare i64 @imre_document_v2(i32, i64, i64, i64)
 declare i64 @imre_string_hash(ptr)
 declare i64 @imre_bytes_hash(ptr)
 declare void @imre_prepare_record_key(ptr)

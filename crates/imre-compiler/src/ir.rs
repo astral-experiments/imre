@@ -2421,42 +2421,7 @@ pub(crate) enum DocumentShape {
     List,
 }
 
-/// The opcode also selects the exact representation for each native argument and result.
-#[derive(Clone, Copy)]
-#[repr(u32)]
-pub(crate) enum DocumentOp {
-    Null,
-    EmptyMap,
-    EmptyList,
-    FromStr,
-    FromBool,
-    FromInt,
-    FromFloat,
-    FromJson,
-    WrapList,
-    WrapMap,
-    MapView,
-    ListView,
-    AsStr,
-    RequireMap,
-    RequireList,
-    IsNull,
-    IsMap,
-    IsList,
-    IsStr,
-    Repr,
-    Truth,
-    ParseToml,
-    DumpToml,
-    UpdateMap,
-    PopDefault,
-    ReplaceItems,
-    SetItem,
-    WriteToml,
-    BoxNullMap,
-    FreezeMap,
-    ParseTomllib,
-}
+pub(crate) use imre_ast::document::DocumentOp;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum RegexCapture {
