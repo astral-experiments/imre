@@ -423,8 +423,34 @@ Defaults match Python's separators, escaping and nonfinite number spellings.
 Dynamic hooks, arbitrary mapping keys, and general `Any` remain outside this
 boundary.
 
-To edit a parsed object and serialize it again, keep the destination
-in a local assigned once from `json.load` or `json.loads`. For example,
+To edit a nested object, keep the parse and the edit in the same scope.
+In this example, updating `artifact` changes the `manifest` that
+`json.dumps` writes.
+
+```python
+import json
+
+
+def record_checksum(text: str, name: str, digest: str) -> str:
+    manifest = json.loads(text)
+    artifact = manifest["artifacts"][name]
+    artifact.setdefault("checksums", {})["sha256"] = digest
+    return json.dumps(manifest, indent=2)
+```
+
+Imre can trace a nested write through subscripts, single-assignment
+locals, `.get()` and values from a `for key, value in table.items()`
+loop back to a fresh `json.load` or `json.loads`. These references
+share a native dictionary. As in Python, `setdefault` evaluates its
+default on every call and inserts it only when the key is absent.
+
+Writable documents support up to 128 nested containers and must stay
+acyclic. If Imre can't trace the write, compilation fails. Passing a
+read-only table to a helper and mutating it there is unsupported.
+
+For a local that only receives top-level field assignments and then
+goes directly to `json.dump` or `json.dumps`, Imre can leave the
+nested values in read-only storage.
 
 ```python
 import json
@@ -441,11 +467,6 @@ def merge(base: str, patch: str, key: str) -> str:
 Here a missing key or a null patch value leaves the destination unchanged.
 Replacing a key keeps its position. A new key goes last. The destination
 must be an object when an update executes.
-
-Imre rejects aliases and reads of the edited destination beyond direct
-`json.dump` or `json.dumps` calls. Read fields from a separate input as
-in the example. Nested object updates are also rejected.
-
 
 `dataclasses.asdict(instance)` can snapshot an exact dataclass with string,
 integer, boolean, float or nullable scalar fields. Nested mutable fields and

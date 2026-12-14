@@ -2676,6 +2676,8 @@ pub(crate) struct SourceGraph {
     /// Import proofs belong to source resolution and survive representation changes.
     checked_builtin_imports: Vec<(ModuleId, TextRange)>,
     checked_diagnostics: std::cell::RefCell<Vec<Vec<CheckedDiagnostic>>>,
+    /// Mutation sites per lexical scope, computed only on encountering a JSON parse.
+    pub(crate) mutable_json: std::cell::RefCell<HashMap<(ModuleId, TextRange), HashSet<TextRange>>>,
     pub(crate) entry_profile: entry_profile::Profile,
     pub(crate) mutable_builtin_len: bool,
     reachable: Option<Arc<reachability::Reachable>>,
@@ -4188,6 +4190,7 @@ impl<'a> Loader<'a> {
             empty_keywords: empty_keywords::EmptyKeywords::default(),
             checked_builtin_imports: self.checked_builtin_imports,
             checked_diagnostics: std::cell::RefCell::new(vec![Vec::new(); self.modules.len()]),
+            mutable_json: Default::default(),
             entry_profile: profile
                 .map(|p| entry_profile::Profile::load(p, &self.modules, &mut self.fs))
                 .transpose()?

@@ -347,17 +347,17 @@ impl Problem {
     }
 }
 
-pub(super) fn loads<const PLAIN: bool>(
+pub(super) fn validated_nodes<const PLAIN: bool>(
     text: &str,
     owner: impl FnOnce() -> Option<StrOwner>,
     hint: ArenaHint,
-) -> Result<*const Object, Error> {
+) -> Result<Vec<Node>, Error> {
     let mut cursor = Cursor {
         source: text,
         pos: 0,
     };
     cursor.space();
-    let mut nodes = parse::<PLAIN>(
+    parse::<PLAIN>(
         &mut cursor,
         hint,
         &KeyMemo::default(),
@@ -371,7 +371,15 @@ pub(super) fn loads<const PLAIN: bool>(
             Err((cursor.pos, "Extra data").into())
         }
     })
-    .map_err(|problem| problem.finish(text, owner))?;
+    .map_err(|problem| problem.finish(text, owner))
+}
+
+pub(super) fn loads<const PLAIN: bool>(
+    text: &str,
+    owner: impl FnOnce() -> Option<StrOwner>,
+    hint: ArenaHint,
+) -> Result<*const Object, Error> {
+    let mut nodes = validated_nodes::<PLAIN>(text, owner, hint)?;
     let index = nodes.len() - 1;
     // A standard root list, unlike its nested views, may be mutated by its caller.
     if let Node::Array(children) = &mut nodes[index] {

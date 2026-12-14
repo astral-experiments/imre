@@ -7,9 +7,7 @@ use imre_ast::document::DocumentOp as Op;
 use std::collections::{HashMap, HashSet};
 
 use super::{KeyMemo, Node, Nodes, View};
-use crate::objects::mappings::{
-    dict_set, imre_dict_contains, imre_dict_delete, imre_dict_get, imre_dict_new,
-};
+use crate::objects::mappings::{dict_set, imre_dict_delete, imre_dict_new, try_lookup};
 use crate::objects::{Error, Int, Kind, Object, Storage, StorageCell, Str, Words, object};
 
 #[derive(Clone)]
@@ -18,6 +16,8 @@ pub(in crate::objects) enum Value {
     Bool(bool),
     Integer(Int),
     Float(f64),
+    // Preserve NaN identity from the source view for container equality.
+    Nan(Option<crate::shared::Shared<f64>>),
     String(StrOwner),
     Datetime(Str),
     Array(crate::ObjectOwner),
@@ -133,6 +133,7 @@ impl Value {
                 crate::shared::Shared::try_new(*x).map_err(|_| Error::allocation())?,
             )),
             Self::Float(x) => Node::Float(*x),
+            Self::Nan(v) => Node::Nan(v.clone()),
             Self::String(x) => Node::string(x.clone()),
             Self::Datetime(x) => Node::Datetime(super::copy_text(x)?),
             Self::Array(_) | Self::Table(_) => unreachable!("container requires child nodes"),
@@ -214,44 +215,48 @@ impl Value {
         let index = self.snapshot(&mut nodes, &mut HashMap::new(), 0)?;
         snapshot_view(nodes, index)
     }
-    fn from_json(view: &View, index: usize) -> Result<Self, Error> {
-        Self::from_json_at(view, index, 0)
+    /// A writable result needs all descendants. Scan once, then publish native
+    /// containers directly from the validated arena, with no read-only handles.
+    fn parse_json(text: &str, owner: impl FnOnce() -> Option<StrOwner>) -> Result<Self, Error> {
+        let nodes = super::deep::validated_nodes::<false>(text, owner, Default::default())?;
+        Self::from_nodes(&nodes, nodes.len() - 1, 0)
     }
 
-    fn from_json_at(view: &View, index: usize, depth: usize) -> Result<Self, Error> {
-        if index == view.index
-            && let Some(root) = view.snapshot_root()?
-        {
-            return Self::from_json_at(&root, root.index, depth);
-        }
+    fn from_json(view: &View, depth: usize) -> Result<Self, Error> {
+        let snapshot = view.snapshot_root()?;
+        let source = snapshot.as_ref().unwrap_or(view);
+        Self::from_nodes(&source.nodes, source.index, depth)
+    }
+
+    fn from_nodes(nodes: &[Node], index: usize, depth: usize) -> Result<Self, Error> {
         if depth >= super::super::MAX_DEPTH
-            && matches!(&view.nodes[index], Node::Array(_) | Node::Object(_))
+            && matches!(&nodes[index], Node::Array(_) | Node::Object(_))
         {
             return Err(Error::new(
                 Kind::ValueError,
                 "document nesting exceeds 128 containers",
             ));
         }
-        Ok(match &view.nodes[index] {
+        Ok(match &nodes[index] {
             Node::Deferred(array) => {
                 let child = array.try_view()?;
-                Self::from_json_at(child, child.index, depth)?
+                Self::from_json(child, depth)?
             }
             Node::Null => Self::Null,
             Node::Bool(x) => Self::Bool(*x),
             Node::Integer(x) => Self::Integer(x.clone()),
             Node::Float(x) => Self::Float(*x),
-            Node::Nan(v) => Self::Float(v.as_deref().copied().unwrap_or(f64::NAN)),
+            Node::Nan(v) => Self::Nan(v.clone()),
             Node::String(x) => Self::String(StrOwner::clone(x)),
             Node::Datetime(x) => Self::Datetime(x.clone()),
             Node::Array(a) => Self::array(
                 a.iter()
-                    .map(|&index| Self::from_json_at(view, index, depth + 1).map(Self::object)),
+                    .map(|&index| Self::from_nodes(nodes, index, depth + 1).map(Self::object)),
             )?,
             Node::Object(t) => Self::table(t.iter().map(|(key, index)| {
                 Ok((
                     t.owner(key)?,
-                    Self::from_json_at(view, *index, depth + 1)?.object(),
+                    Self::from_nodes(nodes, *index, depth + 1)?.object(),
                 ))
             }))?,
         })
@@ -339,6 +344,31 @@ impl Value {
             ))
         }
     }
+    fn item_target(self, assignment: bool) -> Result<crate::ObjectOwner, Error> {
+        let message = match self {
+            Self::Table(t) => return Ok(t),
+            Self::Array(_) => "list indices must be integers or slices, not str".to_owned(),
+            Self::String(_) if !assignment => {
+                "string indices must be integers, not 'str'".to_owned()
+            }
+            scalar => {
+                let kind = scalar.scalar_node()?.kind();
+                if assignment {
+                    format!("'{kind}' object does not support item assignment")
+                } else {
+                    format!("'{kind}' object is not subscriptable")
+                }
+            }
+        };
+        Err(Error::new(Kind::TypeError, message))
+    }
+    pub(in crate::objects) fn display_text(&self) -> Option<&str> {
+        match self {
+            Self::String(s) => Some(s.as_str()),
+            Self::Datetime(d) => Some(d.as_str()),
+            _ => None,
+        }
+    }
     pub(in crate::objects) fn truth(&self) -> bool {
         match self {
             Self::Null => false,
@@ -346,7 +376,7 @@ impl Value {
             Self::Integer(i) => i.as_small() != Some(0),
             Self::Float(f) => *f != 0.0,
             Self::String(s) => !s.is_empty(),
-            Self::Datetime(_) => true,
+            Self::Datetime(_) | Self::Nan(_) => true,
             // SAFETY: these owners keep the list or table alive for the length read.
             Self::Array(a) => unsafe { a.0.with(|s| !s.sequence_storage().values.is_empty()) },
             // SAFETY: this owner pins a native dictionary with its original storage.
@@ -423,11 +453,24 @@ pub unsafe extern "C" fn imre_document_v2(op: Op, a: usize, b: usize, c: usize) 
             Op::FromBool => Value::Bool(a != 0).word(),
             Op::FromInt => Value::Integer((*Int::borrow(a)).clone()).word(),
             Op::FromFloat => Value::Float(f64::from_bits(a as u64)).word(),
+            Op::ParseJson => {
+                let owner = || StrOwner::acquire_word(a);
+                super::reject_text_bom(str_(a), owner)?;
+                Value::parse_json(str_(a), || Some(owner()))?.word()
+            }
+            Op::ParseJsonBytes => {
+                let bytes = crate::acquire_bytes(a);
+                let text = super::super::binary::decode(&bytes)?;
+                Value::parse_json(&text, || {
+                    Str::try_new(text.as_ref()).ok().map(StrOwner::new)
+                })?
+                .word()
+            }
             Op::FromJson => object(a).0.with(|s| {
                 let Storage::Json(view) = s else {
                     unreachable!()
                 };
-                Value::from_json(view, view.index).map(Value::word)
+                Value::from_json(view, 0).map(Value::word)
             })?,
             Op::WrapList => Value::Array(crate::ObjectOwner::acquire_word(a)).word(),
             Op::WrapMap => Value::Table(crate::ObjectOwner::acquire_word(a)).word(),
@@ -495,13 +538,28 @@ pub unsafe extern "C" fn imre_document_v2(op: Op, a: usize, b: usize, c: usize) 
                 }
                 ptr(crate::ObjectOwner::acquire_word(a))
             }
-            Op::PopDefault => {
-                let target = doc(a).map()?;
-                if imre_dict_contains(crate::ObjectOwner::as_ptr(&target), b) != 0 {
-                    let old = imre_dict_get(crate::ObjectOwner::as_ptr(&target), b);
-                    imre_dict_delete(crate::ObjectOwner::as_ptr(&target), b);
-                    old
+            // pop(key, default) and setdefault(key, default) both probe
+            // after evaluating the default, which may have changed this map.
+            Op::PopDefault | Op::SetDefault => {
+                let value = doc(a);
+                if op == Op::PopDefault && matches!(value, Value::Array(_)) {
+                    return Err(Error::new(
+                        Kind::TypeError,
+                        "pop expected at most 1 argument, got 2",
+                    ));
+                }
+                let target = value.map()?;
+                let map = crate::ObjectOwner::as_ptr(&target);
+                if let Some(old) = try_lookup(map, b)? {
+                    if op == Op::PopDefault {
+                        imre_dict_delete(map, b);
+                    }
+                    old.into_word()
                 } else {
+                    if op == Op::SetDefault {
+                        doc(c).check_acyclic(&target)?;
+                        dict_set(map, b, c)?;
+                    }
                     ptr(crate::ObjectOwner::acquire_word(c))
                 }
             }
@@ -527,7 +585,7 @@ pub unsafe extern "C" fn imre_document_v2(op: Op, a: usize, b: usize, c: usize) 
                 0
             }
             Op::SetItem => {
-                let target = doc(b).map()?;
+                let target = doc(b).item_target(true)?;
                 doc(a).check_acyclic(&target)?;
                 dict_set(crate::ObjectOwner::as_ptr(&target), c, a)?;
                 0
@@ -542,6 +600,56 @@ pub unsafe extern "C" fn imre_document_v2(op: Op, a: usize, b: usize, c: usize) 
             .word(),
             Op::FreezeMap => doc(a).view()?.into_handle() as usize,
             Op::ParseTomllib => View::try_handle(Storage::Json(tomllib_view(str_(a))?))? as usize,
+            // Resolve the method before the caller evaluates its arguments.
+            Op::GetReceiver | Op::SetDefaultReceiver | Op::ItemsReceiver | Op::PopReceiver => {
+                let value = doc(a);
+                if !(matches!(value, Value::Table(_))
+                    || op == Op::PopReceiver && matches!(value, Value::Array(_)))
+                {
+                    let kind = match value {
+                        Value::Array(_) => "list",
+                        scalar => scalar.scalar_node()?.kind(),
+                    };
+                    let method = match op {
+                        Op::GetReceiver => "get",
+                        Op::SetDefaultReceiver => "setdefault",
+                        Op::ItemsReceiver => "items",
+                        _ => "pop",
+                    };
+                    return Err(Error::new(
+                        Kind::AttributeError,
+                        format!("'{kind}' object has no attribute '{method}'"),
+                    ));
+                }
+                ptr(crate::ObjectOwner::acquire_word(a))
+            }
+            Op::EqualsStr => usize::from(matches!(doc(a), Value::String(text) if *text == str_(b))),
+            Op::GetItem => {
+                let target = doc(a).item_target(false)?;
+                crate::objects::mappings::imre_dict_get(crate::ObjectOwner::as_ptr(&target), b)
+            }
+            Op::ContainsStr => usize::from(match doc(b) {
+                Value::Table(t) => {
+                    crate::objects::mappings::imre_dict_contains(crate::ObjectOwner::as_ptr(&t), a)
+                        != 0
+                }
+                Value::String(s) => s.contains(str_(a).as_str()),
+                Value::Array(t) => t.0.with(|s| {
+                    s.sequence_storage()
+                        .values
+                        .iter()
+                        .any(|&item| matches!(doc(item), Value::String(text) if *text == str_(a)))
+                }),
+                scalar => {
+                    return Err(Error::new(
+                        Kind::TypeError,
+                        format!(
+                            "argument of type '{}' is not a container or iterable",
+                            scalar.scalar_node()?.kind()
+                        ),
+                    ));
+                }
+            }),
         })
     };
     crate::finish(run(), 0)

@@ -1,4 +1,4 @@
-//! Typed operations over a TOML tree. Only document boundaries use a tagged
+//! Typed operations over a document tree. Only document boundaries use a tagged
 //! value; its ordered dicts and lists retain their ordinary native storage.
 
 use super::*;
@@ -146,7 +146,57 @@ pub(super) fn op(op: Op, ty: Type, args: Vec<Expr>) -> Expr {
     }
 }
 
+/// Python resolves the method before evaluating its arguments.
+pub(super) fn map_receiver(method: Op, value: Expr) -> Expr {
+    if value.ty == MAP {
+        value
+    } else {
+        op(method, MAP, vec![value])
+    }
+}
+
 impl Checker<'_> {
+    /// A bare inner dict specifies no key or value layout. Retain the
+    /// document and check its nested shapes at their points of use.
+    pub(super) fn document_table_hint(&self, annotation: &ast::Expr) -> bool {
+        if let ast::Expr::Subscript(sub) = annotation
+            && let ast::Expr::Tuple(args) = &*sub.slice
+            && let [key, value] = args.elts.as_slice()
+        {
+            self.unshadowed_builtin(&sub.value, "dict")
+                && self.unshadowed_builtin(key, "str")
+                && self.unshadowed_builtin(value, "dict")
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn document_string_equality(
+        &mut self,
+        values: &mut Vec<Expr>,
+        ops: &[ast::CmpOp],
+    ) -> Option<Expr> {
+        let ([left, right], [op @ (ast::CmpOp::Eq | ast::CmpOp::NotEq)]) = (values.as_slice(), ops)
+        else {
+            return None;
+        };
+        let reverse = match (left.ty, right.ty) {
+            (Type::Document(_), Type::Str | Type::StrLiteral(_)) => false,
+            (Type::Str | Type::StrLiteral(_), Type::Document(_)) => true,
+            _ => return None,
+        };
+        let mut args = ir::CallArgs::positional(std::mem::take(values));
+        if reverse {
+            args.order.swap(0, 1);
+        }
+        let eq = self.ordered_builtin(Builtin::Document(Op::EqualsStr), Type::Bool, args);
+        Some(if *op == ast::CmpOp::Eq {
+            eq
+        } else {
+            Expr::not(eq)
+        })
+    }
+
     /// Carry an existing document owner across an annotation. Other values keep
     /// the ordinary annotation context, including JSON projections and fresh displays.
     pub(super) fn document_annotation_value(
@@ -269,6 +319,13 @@ impl Checker<'_> {
                         (Op::FromJson, ANY)
                     }
                     t if self.types.mapping(t) == Some((Type::Str, Type::None)) => {
+                        if !matches!(value.kind, ExprKind::Dict(_)) {
+                            return Err(error(
+                                self.source,
+                                site,
+                                "cannot preserve aliases when storing a typed dictionary in a mutable document. Use a fresh dictionary literal",
+                            ));
+                        }
                         (Op::BoxNullMap, MAP)
                     }
                     t if self.types.element(t) == Some(ANY) => (Op::WrapList, LIST),
@@ -369,11 +426,11 @@ impl Checker<'_> {
     ) -> Result<Expr, String> {
         self.reject_builtin_keywords(call)?;
         match (attribute.attr.as_str(), call.arguments.args.as_ref()) {
-            ("get" | "pop", [key] | [key, _]) => {
+            (method @ ("get" | "setdefault" | "pop"), [key] | [key, _]) => {
                 let key = self.expr_expected(key, Type::Str)?;
                 let default = match call.arguments.args.get(1) {
                     Some(value) => self.expr_expected(value, ANY)?,
-                    None if attribute.attr.as_str() == "get" => op(Op::Null, ANY, vec![]),
+                    None if method != "pop" => op(Op::Null, ANY, vec![]),
                     None => {
                         return Err(error(
                             self.source,
@@ -382,9 +439,19 @@ impl Checker<'_> {
                         ));
                     }
                 };
-                if attribute.attr.as_str() == "pop" {
+                if method == "pop" {
+                    let receiver = if receiver.ty == MAP {
+                        receiver
+                    } else {
+                        op(Op::PopReceiver, ANY, vec![receiver])
+                    };
                     return Ok(op(Op::PopDefault, ANY, vec![receiver, key, default]));
                 }
+                if method == "setdefault" {
+                    let receiver = map_receiver(Op::SetDefaultReceiver, receiver);
+                    return Ok(op(Op::SetDefault, ANY, vec![receiver, key, default]));
+                }
+                let receiver = map_receiver(Op::GetReceiver, receiver);
                 Ok(Expr {
                     ty: ANY,
                     kind: ExprKind::Builtin(

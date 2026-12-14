@@ -164,6 +164,7 @@ fn display(value: Value) -> String {
             Part::Value(Value::Bool(b)) => out.push_str(if b { "True" } else { "False" }),
             Part::Value(Value::Integer(i)) => out.push_str(&i.big().to_string()),
             Part::Value(Value::Float(f)) => out.push_str(&crate::floats::render(f)),
+            Part::Value(Value::Nan(_)) => out.push_str("nan"),
             Part::Value(Value::Datetime(s)) => out.push_str(&s),
             Part::Value(Value::Array(a)) => {
                 out.push('[');

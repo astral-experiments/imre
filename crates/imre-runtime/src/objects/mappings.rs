@@ -3255,7 +3255,10 @@ pub(super) unsafe fn contains_key(value: *const Object, key: usize) -> Result<bo
         })
     }
 }
-unsafe fn try_lookup(value: *const Object, key: usize) -> Result<Option<OwnedWord>, Error> {
+pub(super) unsafe fn try_lookup(
+    value: *const Object,
+    key: usize,
+) -> Result<Option<OwnedWord>, Error> {
     // SAFETY: only an independently acquired value leaves storage.
     unsafe {
         object(value).0.with(|s| {

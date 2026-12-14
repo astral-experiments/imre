@@ -862,16 +862,19 @@ pub(crate) fn json_bom_error(doc: StrOwner) -> Error {
 pub unsafe extern "C" fn imre_json_loads(text: *const Str) -> *const Object {
     // SAFETY: text is a live immutable string for the entire parse.
     let source = unsafe { &*text };
-    // The str entry rejects its BOM before scanning. The binary entry already
-    // consumed its encoding marker; a second one is ordinary invalid JSON.
     // SAFETY: the caller roots this immutable string while the error takes its own reference.
     let owner = || unsafe { StrOwner::acquire_word(text as usize) };
-    let result = if source.starts_with('\u{feff}') {
-        Err(json_bom_error(owner()))
-    } else {
-        loads(source, || Some(owner()))
-    };
+    let result = reject_text_bom(source, owner).and_then(|()| loads(source, || Some(owner())));
     finish(result, std::ptr::null())
+}
+
+/// Apply only to str. Binary decoding has already consumed its encoding marker.
+fn reject_text_bom(source: &str, retain: impl FnOnce() -> StrOwner) -> Result<(), Error> {
+    if source.starts_with('\u{feff}') {
+        Err(json_bom_error(retain()))
+    } else {
+        Ok(())
+    }
 }
 
 thread_local! {
