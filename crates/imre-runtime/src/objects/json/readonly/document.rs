@@ -60,10 +60,11 @@ fn tomllib_view(text: &str) -> Result<View, Error> {
         };
         super::append_copy(nodes, node)
     }
-    let root = super::super::toml::parse_tomllib(text)?;
-    let mut nodes = Vec::new();
-    let index = append(&mut nodes, &root)?;
-    snapshot_view(nodes, index)
+    super::super::toml::with_tomllib(text, |root| {
+        let mut nodes = Vec::new();
+        let index = append(&mut nodes, &root)?;
+        snapshot_view(nodes, index)
+    })
 }
 
 impl Value {

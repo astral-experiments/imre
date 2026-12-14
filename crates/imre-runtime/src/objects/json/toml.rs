@@ -1,8 +1,5 @@
-//! TOML parsing retains scalar categories before applying concrete record schemas.
-//!
-//! The maintained parser validates the entire document, including ignored fields.
-//! Only its temporary syntax tree is dynamic; published values use the same exact
-//! native storage and cleanup rules as typed JSON.
+//! Shared TOML validation for typed records, key iteration and read-only views.
+//! Even a single field lookup must reject an invalid document.
 
 use crate::StrOwner;
 use ::toml::de::{DeTable, DeValue};
@@ -11,29 +8,83 @@ use super::*;
 
 const MAX_TOML_DEPTH: usize = 64;
 
+/// An explicit header can replace an implicit parent's key and its span.
+/// Child tables are already in source order, so their first key suffices.
+fn first_appearance(mut start: usize, mut value: &DeValue<'_>) -> usize {
+    while let DeValue::Table(table) = value
+        && let Some((key, child)) = table.iter().next()
+    {
+        start = start.min(key.span().start);
+        value = child.get_ref();
+    }
+    start
+}
+
+/// A header can extend the last row of an array of tables. A dotted
+/// assignment cannot reach into that row from a parent table.
+fn check_row_keys(row: &DeTable<'_>, depth: usize, text: &str) -> Result<(), String> {
+    for (key, value) in row {
+        if key.span() == value.span()
+            && let DeValue::Table(child) = value.get_ref()
+        {
+            // An implicit table adds one possible dotted key component.
+            check_row_keys(child, depth + 1, text)?;
+        } else if key.span().end < value.span().start {
+            // Only assignments have a value after the key. Lex the prefix
+            // to distinguish separators from dots within quoted keys.
+            let prefix = text[..key.span().start].rsplit('\n').next().unwrap();
+            let dots = toml_parser::Source::new(prefix)
+                .lex()
+                .filter(|token| token.kind() == toml_parser::lexer::TokenKind::Dot)
+                .count();
+            if dots > depth {
+                return Err("dotted key redefines a TOML array of tables".to_owned());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Validate the entire document, including fields that the schema will ignore.
-fn validate(value: &DeValue<'_>, depth: usize, text: &str) -> Result<(), String> {
+fn validate(value: &mut DeValue<'_>, depth: usize, text: &str) -> Result<(), String> {
     match value {
         DeValue::Array(values) => {
             if depth > MAX_TOML_DEPTH {
                 return Err("TOML nesting exceeds 64 containers".to_owned());
             }
-            for value in values {
-                validate(value.get_ref(), depth + 1, text)?;
+            for value in values.iter_mut() {
+                validate(value.get_mut(), depth + 1, text)?;
+                // Headers are absolute and the root table cannot be reopened.
+                if depth > 2
+                    && let DeValue::Table(row) = value.get_ref()
+                    && text[value.span()].starts_with("[[")
+                {
+                    check_row_keys(row, 0, text)?;
+                }
             }
         }
         DeValue::Table(values) => {
             if depth > MAX_TOML_DEPTH {
                 return Err("TOML nesting exceeds 64 containers".to_owned());
             }
-            for (key, value) in values {
+            let mut previous = 0;
+            let mut ordered = true;
+            for (key, value) in values.iter_mut() {
                 // Only assigned values start after the key. Table headers and
                 // implicit dotted tables have spans that overlap the key.
                 let gap = key.span().end..value.span().start;
                 if text.get(gap).is_some_and(|gap| gap.contains('\n')) {
                     return Err("TOML key and value must start on the same line".to_owned());
                 }
-                validate(value.get_ref(), depth + 1, text)?;
+                validate(value.get_mut(), depth + 1, text)?;
+                let start = first_appearance(key.span().start, value.get_ref());
+                ordered &= previous <= start;
+                previous = start;
+            }
+            if !ordered {
+                let mut entries: Vec<_> = std::mem::take(values).into_iter().collect();
+                entries.sort_by_cached_key(|(k, v)| first_appearance(k.span().start, v.get_ref()));
+                *values = entries.into_iter().collect();
             }
         }
         DeValue::Integer(value) => {
@@ -197,8 +248,8 @@ fn decode_toml(
     allocation: &mut Option<Error>,
 ) -> Result<OwnedWord, String> {
     let table = DeTable::parse(text).map_err(|error| tomllib_parse_error(text, error))?;
-    let value = DeValue::Table(table.into_inner());
-    validate(&value, 1, text)?;
+    let mut value = DeValue::Table(table.into_inner());
+    validate(&mut value, 1, text)?;
     convert(&value, schema, allocation)
 }
 
@@ -300,20 +351,49 @@ fn tomllib_parse_error(text: &str, error: ::toml::de::Error) -> String {
 
 /// Enforce CPython 3.14 syntax on the whole document even when only
 /// a subset of values will be materialized.
-pub(super) fn parse_tomllib(text: &str) -> Result<DeValue<'_>, Error> {
+fn parse_tomllib(text: &str) -> Result<DeValue<'_>, Error> {
     let parse = || -> Result<_, String> {
         let table = DeTable::parse(text).map_err(|err| tomllib_parse_error(text, err))?;
         tomllib_syntax(text)?;
-        let root = DeValue::Table(table.into_inner());
-        validate(&root, 1, text)?;
+        let mut root = DeValue::Table(table.into_inner());
+        validate(&mut root, 1, text)?;
         Ok(root)
     };
     parse().map_err(|error| Error::new(Kind::TomlDecodeError, error))
 }
 
-fn select(text: &str, mut path: &[u8], schema: &Schema) -> Result<usize, Error> {
-    let root = parse_tomllib(text)?;
-    let mut value = &root;
+/// CPython normalizes source line endings before decoding string escapes.
+/// Keep borrowed syntax nodes alive until the caller has projected its result.
+pub(super) fn with_tomllib<T>(
+    text: &str,
+    project: impl FnOnce(DeValue<'_>) -> Result<T, Error>,
+) -> Result<T, Error> {
+    let mut normalized = String::new();
+    let text = if text.contains('\r') {
+        normalized
+            .try_reserve_exact(text.len())
+            .map_err(|_| Error::allocation())?;
+        let mut start = 0;
+        for i in memchr::memchr_iter(b'\r', text.as_bytes()) {
+            if text.as_bytes().get(i + 1) != Some(&b'\n') {
+                return Err(Error::new(Kind::TomlDecodeError, "bare carriage return"));
+            }
+            normalized.push_str(&text[start..i]);
+            start = i + 1;
+        }
+        normalized.push_str(&text[start..]);
+        normalized.as_str()
+    } else {
+        text
+    };
+    project(parse_tomllib(text)?)
+}
+
+fn select(text: &str, path: &[u8], schema: &Schema) -> Result<usize, Error> {
+    with_tomllib(text, |root| select_field(&root, path, schema))
+}
+
+fn select_field(mut value: &DeValue<'_>, mut path: &[u8], schema: &Schema) -> Result<usize, Error> {
     while !path.is_empty() {
         let (size, tail) = path.split_at(4);
         let (key, tail) = tail.split_at(u32::from_le_bytes(size.try_into().unwrap()) as usize);
@@ -363,7 +443,7 @@ pub unsafe extern "C" fn imre_tomllib_select(
 pub unsafe extern "C" fn imre_toml_keys(text: *const Str) -> *const Object {
     // SAFETY: the compiler checked and rooted the input.
     let text = unsafe { &*text };
-    let result = parse_tomllib(text).and_then(|root| {
+    let result = with_tomllib(text, |root| {
         let DeValue::Table(table) = root else {
             unreachable!()
         };
