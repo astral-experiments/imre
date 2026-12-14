@@ -1629,6 +1629,9 @@ impl Checker<'_> {
                 | Type::ObjectValue
                 | Type::ImportException
                 | Type::TimeoutExpired
+                | Type::JsonRoot
+                | Type::JsonObject
+                | Type::JsonValue
         ) {
             return Err(error(
                 self.source,

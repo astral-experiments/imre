@@ -1290,6 +1290,11 @@ fn lower_graph(
             })
             .collect::<HashSet<_>>();
         for (slot, function) in functions.iter().chain([&entry]).enumerate() {
+            json::check_updates(
+                function,
+                graph,
+                owners.get(slot).copied().unwrap_or(graph.entry),
+            )?;
             let checked =
                 callables::validate_storage(function, &types, &mut dictionaries, |value| {
                     match &value.kind {
@@ -12996,16 +13001,25 @@ impl<'a> Checker<'a> {
             if attribute.attr.as_str() == "from_bytes"
                 && self.unshadowed_builtin(&attribute.value, "int")
                 && call.arguments.keywords.is_empty()
-                && let [input] = call.arguments.args.as_slice()
-                && self.graph.session.scalar_type(self.module, input) == Some(Type::Bytes)
+                && let [input, order @ ..] = call.arguments.args.as_slice()
             {
-                let value = self.expr(input)?;
-                if value.ty == Type::Bytes {
-                    return Ok(Expr {
-                        ty: Type::Int,
-                        kind: ExprKind::Builtin(Builtin::IntFromBytes, vec![value]),
-                    });
-                }
+                let little = match order {
+                    [] => false,
+                    [ast::Expr::StringLiteral(s)] if s.value.to_str() == "big" => false,
+                    [ast::Expr::StringLiteral(s)] if s.value.to_str() == "little" => true,
+                    _ => {
+                        return Err(error(
+                            self.source,
+                            call,
+                            "int.from_bytes byte order must be literal 'big' or 'little'",
+                        ));
+                    }
+                };
+                let value = self.expr_expected(input, Type::Bytes)?;
+                return Ok(Expr {
+                    ty: Type::Int,
+                    kind: ExprKind::Builtin(Builtin::IntFromBytes { little }, vec![value]),
+                });
             }
             if attribute.attr.as_str() == "__hash__"
                 && self.unshadowed_builtin(&attribute.value, "int")
@@ -13035,11 +13049,17 @@ impl<'a> Checker<'a> {
             if receiver.is_none()
                 && binding.is_none()
                 && let ast::Expr::Name(module) = attribute.value.as_ref()
-                && matches!(
-                    self.resolve(&attribute.value),
-                    Some(Binding::IntrinsicModule(_))
-                )
+                && let Some(Binding::IntrinsicModule(standard)) = self.resolve(&attribute.value)
             {
+                if standard == crate::modules::IntrinsicModule::Os
+                    && attribute.attr.as_str() == "listdir"
+                {
+                    return Err(self.classified_error(
+                        Kind::UnsupportedRepresentation,
+                        attribute,
+                        "os.listdir has no native implementation. For a text path, iterate over pathlib.Path(path).iterdir() and use each entry's name",
+                    ));
+                }
                 return Err(self
                     .unsupported_builtin(&format!("{}.{}", module.id, attribute.attr), attribute));
             }
@@ -14245,6 +14265,15 @@ impl<'a> Checker<'a> {
         if name == "bytes" {
             keywords?;
             let value = match call.arguments.args.as_ref() {
+                [text, ast::Expr::StringLiteral(encoding)]
+                    if is_utf8_codec(encoding.value.to_str()) =>
+                {
+                    let text = self.expr_expected(text, Type::Str)?;
+                    return Ok(Expr {
+                        ty: Type::Bytes,
+                        kind: ExprKind::Builtin(Builtin::Encode, vec![text]),
+                    });
+                }
                 [] => {
                     return Ok(Expr {
                         ty: Type::Bytes,
@@ -14259,7 +14288,7 @@ impl<'a> Checker<'a> {
                     return Err(error(
                         self.source,
                         call,
-                        "bytes accepts zero arguments or one int, bytes, bytearray, integer list, or integer tuple argument",
+                        "bytes expects no arguments, a size, a byte sequence, or str with a literal UTF-8 encoding",
                     ));
                 }
             };
@@ -14335,7 +14364,15 @@ impl<'a> Checker<'a> {
             }
             args.push(value);
         }
-        keywords?;
+        if self.unshadowed_builtin(&call.func, "int")
+            && args.len() == 1
+            && let [base] = call.arguments.keywords.as_ref()
+            && base.arg.as_deref() == Some("base")
+        {
+            args.push(self.expr(&base.value)?);
+        } else {
+            keywords?;
+        }
         if name == "str" && args.len() == 1 {
             return self.checked_string(args.into_iter().next().unwrap(), call);
         }
@@ -14935,7 +14972,7 @@ impl<'a> Checker<'a> {
             }
             "int"
                 if let [text, base] = args.as_slice()
-                    && text.ty == Type::Str
+                    && matches!(text.ty, Type::Str | Type::JsonRoot | Type::JsonValue)
                     && matches!(&base.kind, ExprKind::Int(n) if n == "16") =>
             {
                 (

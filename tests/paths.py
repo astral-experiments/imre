@@ -63,6 +63,7 @@ REJECTED = {
     "predicate_unknown_keyword": "print(Path('.').is_dir(follow_links=False))",
     "read_argument": "Path('a').read_text(1, encoding='utf-8')",
     "unsupported_method": "Path('.').expanduser()",
+    "realpath_bytes": "import os\nos.path.realpath(b'.')",
     "resolve_integer_strict": "Path('.').resolve(strict=1)",
     "resolve_optional_strict": "strict: bool | None = None\nPath('.').resolve(strict=strict)",
     "resolve_extra_argument": "Path('.').resolve(True, False)",

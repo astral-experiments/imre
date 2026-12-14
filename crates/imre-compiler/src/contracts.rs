@@ -668,7 +668,7 @@ impl Builtin {
             | Self::IntBitCount
             | Self::IntBitLength
             | Self::IntHash
-            | Self::IntFromBytes
+            | Self::IntFromBytes { .. }
             | Self::FloatIsInteger
             | Self::FrexpMantissa
             | Self::FrexpExponent
@@ -742,6 +742,7 @@ impl Builtin {
             | Self::FinishListAppends(_)
             | Self::GetInAppendWindow(..)
             | Self::GetBoundedInAppendWindow { .. }
+            | Self::JsonSetField(_)
             | Self::JoinBufferAppend
             | Self::SortByKeys(_) => Contract::new(true, PreservesOwners),
             Self::ListSpread
@@ -995,6 +996,9 @@ impl Builtin {
             Self::TupleGet => {
                 matches!(args, [tuple, index] if index.ty == Type::Int && types.homogeneous_tuple_element(tuple.ty) == Some(result))
             }
+            Self::JsonSetField(_) => {
+                signature(&[Type::JsonValue, Type::JsonRoot, Type::Str], Type::None)
+            }
             Self::JoinBufferNew => {
                 types.element(result) == Some(Type::Str)
                     && matches!(args, [separator] if separator.ty == Type::Str)
@@ -1106,7 +1110,7 @@ impl Builtin {
             Self::IntExtremum { .. } => {
                 result == Type::Int && args.len() >= 2 && args.iter().all(|arg| arg.ty == Type::Int)
             }
-            Self::IntFromBytes => signature(&[Type::Bytes], Type::Int),
+            Self::IntFromBytes { .. } => signature(&[Type::Bytes], Type::Int),
             Self::MathComb | Self::MathPerm => signature(&[Type::Int, Type::Int], Type::Int),
             Self::MathFactorial | Self::IntBitCount | Self::IntBitLength | Self::IntHash => {
                 signature(&[Type::Int], Type::Int)
@@ -1505,6 +1509,7 @@ pub(crate) fn runtime_call_may_raise(name: &str) -> bool {
                 | "imre_json_index"
                 | "imre_json_key"
                 | "imre_json_subscript"
+                | "imre_json_int_parse_hex"
                 | "imre_json_text"
                 | "imre_json_slice"
                 | "imre_json_decoder_decode"
