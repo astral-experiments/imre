@@ -424,12 +424,24 @@ impl Value {
     }
 }
 
-/// # Safety
-/// The compiler pairs each opcode with three rooted words in its exact representations.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn imre_document_v2(op: Op, a: usize, b: usize, c: usize) -> usize {
-    // SAFETY: the opcode determines the concrete ABI types for raw inputs.
-    let run = || unsafe {
+macro_rules! export_operations {
+    ($($op:ident => $symbol:expr,)*) => {
+        $(const _: () = {
+            #[unsafe(export_name = $symbol)]
+            unsafe extern "C" fn call(a: usize, b: usize, c: usize) -> usize {
+                // SAFETY: lowering supplies the rooted words for this operation.
+                crate::finish(unsafe { execute(Op::$op, a, b, c) }, 0)
+            }
+        };)*
+    };
+}
+imre_ast::document_operations!(export_operations);
+
+// Inline into each export so that branches for other operations disappear.
+#[inline(always)]
+unsafe fn execute(op: Op, a: usize, b: usize, c: usize) -> Result<usize, Error> {
+    // SAFETY: the operation determines the concrete ABI types for raw inputs.
+    unsafe {
         let object = |word: usize| object(word as *const Object);
         let doc = |word| Value::read(object(word));
         let str_ = |word| &*(word as *const Str);
@@ -640,8 +652,7 @@ pub unsafe extern "C" fn imre_document_v2(op: Op, a: usize, b: usize, c: usize) 
                 }
             }),
         })
-    };
-    crate::finish(run(), 0)
+    }
 }
 
 #[cfg(test)]

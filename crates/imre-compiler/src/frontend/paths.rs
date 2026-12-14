@@ -1021,7 +1021,13 @@ impl Checker<'_> {
         let values: Vec<_> = arguments
             .values
             .into_iter()
-            .map(|v| scope.hold(self, v))
+            .map(|v| {
+                if ir::omitted(&v) || matches!(v.kind, ExprKind::Bool(_)) {
+                    v
+                } else {
+                    scope.hold(self, v)
+                }
+            })
             .collect();
         let args = arguments
             .order
@@ -1122,4 +1128,21 @@ impl Checker<'_> {
 }
 
 #[cfg(test)]
-mod tests {}
+mod tests {
+    #[test]
+    fn only_default_glob_options_skip_regex_construction() {
+        let source = r#"
+from pathlib import Path
+def scan(pattern: str, follow: bool):
+    root = Path(".")
+    print(len(list(root.glob(pattern))))
+    print(len(list(root.rglob(pattern, case_sensitive=None, recurse_symlinks=False))))
+    print(len(list(root.glob(pattern, case_sensitive=False))))
+    print(len(list(root.rglob(pattern, recurse_symlinks=follow))))
+scan("*", input() == "yes")
+"#;
+        let llvm = crate::compile(source, &crate::CompileOptions::default()).unwrap();
+        assert_eq!(llvm.matches("call ptr @imre_path_glob_default(").count(), 2);
+        assert_eq!(llvm.matches("call ptr @imre_path_glob(").count(), 2);
+    }
+}

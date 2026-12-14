@@ -5765,8 +5765,8 @@ impl Emitter<'_, '_> {
                 }
                 let [a, b, c] = words;
                 let word = self.checked_instruction(format!(
-                    "call i64 @imre_document_v2(i32 {}, i64 {a}, i64 {b}, i64 {c})",
-                    *operation as u32
+                    "call i64 @{}(i64 {a}, i64 {b}, i64 {c})",
+                    operation.symbol()
                 ));
                 self.unpack_word(word, returns)
             }
@@ -11157,6 +11157,9 @@ fn none() -> Value {
 // Declare every runtime entry here, including those used by optional templates,
 // so tests/runtime_abi.py can check the full interface from one emitted module.
 fn write_declarations(output: &mut String) {
+    for op in crate::ir::DocumentOp::ALL {
+        writeln!(output, "declare i64 @{}(i64, i64, i64)", op.symbol()).unwrap();
+    }
     output.push_str(
         r#"
 declare void @imre_on_call_stack(ptr, ptr)
@@ -11237,7 +11240,6 @@ declare void @imre_callable_init_cache(ptr, ptr, i64, i32) nounwind
 declare ptr @imre_callable_cache_parameter(ptr, i32)
 declare void @imre_cache_clear(ptr, i32, i32)
 declare ptr @imre_module_cache(i64, i32, i32)
-declare i64 @imre_document_v2(i32, i64, i64, i64)
 declare i64 @imre_string_hash(ptr)
 declare i64 @imre_bytes_hash(ptr)
 declare void @imre_prepare_record_key(ptr)
@@ -11450,6 +11452,7 @@ declare ptr @imre_tempdir_new(ptr, ptr, ptr)
 declare void @imre_tempdir_cleanup(ptr)
 declare ptr @imre_path_iterdir(ptr)
 declare ptr @imre_path_glob(ptr, ptr, i64, i32, i32)
+declare ptr @imre_path_glob_default(ptr, ptr, i32)
 declare ptr @imre_os_walk(ptr, i32, i32, ptr)
 declare ptr @imre_path_walk(ptr, i32, i32, ptr)
 declare ptr @imre_path_next(ptr)
