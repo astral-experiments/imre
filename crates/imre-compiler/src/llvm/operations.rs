@@ -545,6 +545,18 @@ impl Emitter<'_, '_> {
             self.assign_forward_cursor(slot, expression, cursor);
             return None;
         }
+        if let ExprKind::Builtin(Builtin::SplitRowSource { byte, trim }, args) = &expression.kind {
+            let (data, len) = if self.line_slots[slot] {
+                self.assign_line(slot, expression);
+                self.line_data(slot)
+            } else {
+                let value = self.expr(&args[0]);
+                self.store(slot, &value);
+                (value.operand, "-1".to_owned())
+            };
+            self.line(format!("call void @imre_row_prepare(ptr {data}, i64 {len}, ptr %text_fields{slot}, i32 {byte}, i1 {trim})"));
+            return None;
+        }
         if self.line_slots[slot] {
             self.assign_line(slot, expression);
             return None;

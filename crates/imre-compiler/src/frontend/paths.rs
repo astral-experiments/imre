@@ -79,20 +79,25 @@ pub(super) fn file_open_mode(mode: &str) -> Option<(Type, Builtin)> {
 }
 
 impl Checker<'_> {
-    pub(super) fn os_makedirs(&mut self, call: &ast::ExprCall) -> Result<Expr, String> {
+    pub(super) fn make_directory(
+        &mut self,
+        call: &ast::ExprCall,
+        parents: bool,
+    ) -> Result<Expr, String> {
         let params = [
-            parameter("name", Type::Str, None),
+            parameter(if parents { "name" } else { "path" }, Type::Str, None),
             parameter("mode", Type::Int, Some(Expr::integer(0o777))),
             parameter("exist_ok", Type::Bool, Some(Expr::boolean(false))),
         ];
-        let args = self.arguments_with(call, &params, None, |checker, index, node| {
+        let params = &params[..if parents { 3 } else { 2 }];
+        let args = self.arguments_with(call, params, None, |checker, index, node| {
             if index == 0 {
                 checker.fspath_argument(node)
             } else {
                 checker.expr_expected(node, params[index].ty)
             }
         })?;
-        Ok(self.ordered_path_operation(PathOperation::Makedirs, Type::None, args))
+        Ok(self.ordered_path_operation(PathOperation::MakeDirectory { parents }, Type::None, args))
     }
 
     /// Path-like values are exactly strings or native paths; no user protocol runs.

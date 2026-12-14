@@ -934,6 +934,20 @@ impl Checker<'_> {
                 iterable,
                 items: false,
             }
+        } else if !self.graph.plain_native
+            && style == JoinStyle::Plain
+            && let ast::Expr::Generator(generator) = source
+        {
+            let mut bytes = None;
+            let input = self.generator_input(generator, Some(Type::Str), None, Some(&mut bytes))?;
+            if let Some(bytes) = bytes {
+                return Ok(Expr {
+                    ty: Type::Str,
+                    kind: ExprKind::Builtin(Builtin::JoinDecimalBytes, vec![receiver, bytes]),
+                });
+            }
+            self.hint_empty_iteration(&input, Some(Type::Str));
+            Iteration::Prepared(input)
         } else {
             self.expansion_input(source, (style == JoinStyle::Plain).then_some(Type::Str))?
         };
@@ -1722,6 +1736,32 @@ fn numeric_format(specification: &str) -> Option<(u32, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decimal_join_requires_an_unfiltered_direct_byte_conversion() {
+        for (items, plain_native, fused) in [
+            ("str(b) for b in data", false, true),
+            ("str(b) for b in data", true, false),
+            ("str(b) for b in data[::-1]", false, true),
+            ("str(b + 1) for b in data", false, false),
+            ("str(b) for b in data if b", false, false),
+            ("str(i) for b in data", false, false),
+            ("str(b) for b in data for j in data", false, false),
+        ] {
+            let src =
+                format!("def render(data: bytes, i: int) -> str:\n    return ', '.join({items})\n");
+            let opts = crate::CompileOptions {
+                plain_native,
+                ..Default::default()
+            };
+            let llvm = crate::compile(&src, &opts).unwrap();
+            assert_eq!(
+                llvm.contains("call ptr @imre_join_decimal_bytes("),
+                fused,
+                "{items}"
+            );
+        }
+    }
 
     #[test]
     fn repeat_join_only_for_an_invariant_string_and_bounded_count() {

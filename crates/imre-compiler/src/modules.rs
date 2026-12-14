@@ -2226,6 +2226,9 @@ impl IntrinsicModule {
             (Self::GenericPath | Self::PosixPath, "isfile") => {
                 Intrinsic::PosixPath(PosixPathOperation::IsFile)
             }
+            (Self::GenericPath | Self::PosixPath, "isdir") => {
+                Intrinsic::PosixPath(PosixPathOperation::IsDir)
+            }
             (Self::PosixPath, "commonpath") => Intrinsic::PosixPath(PosixPathOperation::Commonpath),
             (Self::PosixPath, "join") => Intrinsic::PosixPath(PosixPathOperation::Join),
             (Self::PosixPath, "basename") => Intrinsic::PosixPath(PosixPathOperation::Basename),

@@ -168,7 +168,7 @@ The reference expects GAF records with oriented nodes, no spaces in the
 paths, and mapping quality in 0–255. Both inputs exercise the quality threshold and exclude reads used to patch gaps.
 The expected outputs contain 16,622 and 45,781 alignments respectively.
 
-The runner compiles three Rust references with `rustc -O`.
+For these graphs, the runner compiles three Rust references with `rustc -O`.
 [GraphAligner](graphaligner.rs) emits the map in first-seen order.
 [ODGI](odgi.rs) sorts and deduplicates flat arrays of 64-bit node IDs and
 edges. [Verkko](verkko.rs) removes excluded reads from the eligible set and
@@ -195,11 +195,26 @@ Its projects, paths, revisions and checksums are unchanged.
 | [Milestone 15](https://github.com/astral-experiments/imre/commit/4b90bc882f4a2983e306d8206725b7a589347723) | 3/100 | 3/100 | 1/100 |
 | Milestone 16 | 19/100 | 19/100 | 14/100 |
 | Milestone 17 | 19/100 | 19/100 | 14/100 |
+| Milestone 18 | 23/100 | 23/100 | 20/100 |
 
-Five passes have no runtime checks in CI. They include two gRPC
-repository checks, NumPy's release script, a SciPy tool that lists
-submodule paths and a U-Boot installation stub. Even an output match
-establishes behavior only for the inputs exercised.
+Milestone 18 adds six runtime checks from the frozen sample. The original
+projects, revisions, paths and script checksums are unchanged. The three
+accepted scripts still without a runtime check are NumPy's release script,
+SciPy's submodule path listing and a U-Boot installation stub.
+
+| Tool | Inputs and checks |
+|---|---|
+| Zstd version extractor | Read `lib/zstd.h` pinned at the same revision and print `1.6.0`. |
+| Godot .NET formatter | Find the matching nested project, skip a hidden one and generate the props file. A temporary `dotnet` stub prints its environment flag and each argument, including a filename with a space. |
+| gRPC banned functions | Walk over 18,000 hard-linked synthetic C++ files and a header containing an allowed use of a logging function. Verify the reported file count. |
+| gRPC deprecated headers | Run the system `diff` on headers generated from the script's own template. Check removal of the temporary files and require exit status 1 with a diagnostic for one invalid include among the synthetic sources. |
+| Meson file copier | Copy a text file and a subdirectory containing a binary file with a Unicode name. Check both digests in a new output tree. |
+| OpenSSL fuzz helper | A temporary stub checks the corpus, crash and seed directories and writes its first argument to a file. Verify the printed command, replacing exactly five instances of the absolute temporary directory prefix before hashing. |
+
+The Godot and OpenSSL checks exercise the wrappers without installing the
+.NET SDK or running a fuzzer. Timings include the child processes.
+
+An output match establishes behavior only for the inputs exercised.
 
 We chose 20 projects new to the benchmark, covering build
 tools, databases, embedded systems, graphics, networking and scientific
@@ -254,8 +269,8 @@ set its `workload` name in `survey.toml` and add the corresponding job
 in `workloads.toml` with reviewed inputs and output checks. The runner
 reuses the original source pin for the timed job.
 
-Both modes accept 18/30 survey scripts. The catalog runs 77 jobs from
-66 distinct scripts. Eighteen come from the survey, fourteen from the
+Both modes accept 18/30 survey scripts. The catalog runs 88 jobs from
+72 distinct scripts. Eighteen come from the survey, twenty from the
 independent sample, 27 from the challenge and seven appear only in the catalog.
 
 ## Milestone 17 challenge
@@ -284,7 +299,7 @@ links the script to its timing and output checks.
 
 The ESP-IDF, GCC parameter and gRPC include jobs must exit with status 1.
 ESP-IDF must identify both forbidden helpers on stderr. gRPC must rewrite
-the include despite its failure status. All other jobs require empty stderr. Two upstream regex literals trigger a CPython syntax warning
+the include despite its failure status. All other challenge jobs require empty stderr. Two upstream regex literals trigger a CPython syntax warning
 which the runner suppresses for those scripts. DuckDB and both Zephyr
 generators include an absolute path in the output. We verify the temporary
 directory prefix occurs exactly once and replace it with `./` before hashing.
@@ -295,3 +310,32 @@ Five tools still fail compilation. The first blockers are gRPC's custom
 `defaultdict` factory, a possible empty match in libvirt's export generator,
 an untyped LLDB lambda, an integer passed to a float parameter in Zephyr's
 thermistor tool and the UART generator's `w+b` mode.
+
+## Milestone 18 throughput on larger inputs
+
+Four Milestone 17 tools also have Rust references. Use `--workload` followed
+by a script name to run all its input sizes. The `-64x` jobs repeat the
+original input 64 times. All implementations read the same bytes and must
+produce identical outputs, including on the minimum-input startup controls.
+
+| Script | Large input | Rust reference |
+|---|---|---|
+| `galaxy-fastq` | 524,288 four-base reads and 64 malformed rows. The separate `-150bp` job uses 262,144 distinct read names, 150-base reads and one malformed row. | Select the requested columns as borrowed fields. Skip incomplete rows. |
+| `galaxy-length` | 524,288 multiline FASTA records. | Count sequence characters and write the first word of each title with its length. |
+| `ucsc-bed12` | 524,288 one- and two-block records. | Parse coordinates as signed 64-bit integers and compute relative block starts. |
+| `duckdb-html` | 4,553,984 bytes of repeated template data. | Read the binary input, append a NUL, then stream a header using a table of decimal spellings for all 256 bytes. |
+
+The sequence and BED data are synthetic. The Rust programs use buffered
+output and target the input domains and options exercised here. The two
+large FASTQ jobs each target at least 2× CPython's speed and at most
+1.5× Rust's wall time. All large jobs should beat CPython. Timing goals
+are advisory on shared CI runners.
+
+The report separates uncached Imre and `rustc -O` build times from execution.
+Minimum-input latency includes startup, basic I/O and shutdown. It uses an
+empty input except for FASTA, where a title is required. The JSON stores this
+control under `startup` on each original job. Controls do not count toward
+catalog totals. Throughput divides input size by the full median wall time
+without subtracting startup. The warmup uses a [small Linux launcher](../catalog_process_usage.c)
+built with `cc` to measure peak resident memory via `wait4`. Timed runs
+launch the program directly.

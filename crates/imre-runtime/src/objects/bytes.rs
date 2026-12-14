@@ -582,6 +582,44 @@ pub unsafe extern "C" fn imre_bytes_release(value: *const Bytes) {
     }
 }
 
+fn join_decimal(separator: &str, data: &[u8]) -> *const Str {
+    static DIGITS: std::sync::LazyLock<[Str; 256]> = std::sync::LazyLock::new(|| {
+        std::array::from_fn(|n| Str::new(itoa::Buffer::new().format(n)))
+    });
+    let digits = &*DIGITS;
+    let parts = data.iter().map(|&b| digits[usize::from(b)].as_str());
+    let joined = super::stdlib::join_native_parts(separator, data.len(), parts)
+        .ok_or_else(Error::memory_error)
+        .and_then(super::stdlib::own_joined);
+    finish(joined.map(StrOwner::into_raw), std::ptr::null())
+}
+
+/// # Safety
+/// Both the immutable separator and bytes are rooted through the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn imre_join_decimal_bytes(
+    separator: *const Str,
+    data: *const Bytes,
+) -> *const Str {
+    // SAFETY: both inputs are immutable; no borrowed strings escape.
+    unsafe { join_decimal(&*separator, &*data) }
+}
+
+/// # Safety
+/// Both the separator and exact bytearray are rooted through the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn imre_join_decimal_bytearray(
+    separator: *const Str,
+    data: *const Object,
+) -> *const Str {
+    // SAFETY: formatting byte integers cannot invoke a callback or mutate data.
+    unsafe {
+        super::object(data)
+            .0
+            .with(|storage| join_decimal(&*separator, storage.bytearray()))
+    }
+}
+
 /// Encodes exact bytes as lowercase hexadecimal digits.
 ///
 /// # Safety

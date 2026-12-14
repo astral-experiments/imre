@@ -1,5 +1,6 @@
 """Stage real inputs and declare the complete outputs of each timed job."""
 
+import ast
 import csv
 import errno
 import gzip
@@ -7,7 +8,7 @@ import json
 import re
 import shutil
 import subprocess
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from pathlib import Path
 
@@ -42,6 +43,7 @@ class Job:
     stderr: str = ""
     status: int = 0
     absolute_path_output: str | None = None
+    absolute_path_count: int = 1
     creates_directory: Path | None = None
 
 
@@ -184,6 +186,19 @@ def verkko_alignments(work, long_paths=False):
         out.writelines(gaf(i, walks[i % len(walks)], 19 + i % 5) for i in reads)
 
 
+def grpc_sources(work):
+    # banned_functions.py requires a tree with over 18,000 files. Hard
+    # links save disk space while exercising every read and check.
+    src = work / "src"
+    src.mkdir()
+    sample = src / "sample.cc"
+    sample.write_text(
+        "#include <grpcpp/grpcpp.h>\nvoid example() { absl::LogInfo(); }\n"
+    )
+    for i in range(18_000):
+        (src / f"example{i}.cc").hardlink_to(sample)
+
+
 def utterance_manifest(work):
     # Repeated durations exercise both sort-key and heap tie breaking.
     with (
@@ -194,6 +209,29 @@ def utterance_manifest(work):
             key = f"spk{i % 97:02d}-utt{i:05d}"
             print(key, f"音声/{key}.wav", file=manifest)
             print(key, (i * 433 % 2017) / 8, file=lengths)
+
+
+def sized_inputs(spec, job):
+    """Use the same commands and input path for every size."""
+    for key in ("minimum", "large", "long"):
+        if key in spec and spec[key].keys() != job.outputs.keys():
+            raise ValueError(f"{job.name}: inconsistent outputs for {key}")
+    (path,) = job.rust_inputs
+    block = path.read_bytes()
+    # Galaxy's id_only mode needs a FASTA title even without any sequence.
+    path.write_bytes(b">r\n" if job.name == "galaxy-length" else b"")
+    yield replace(job, name=f"{job.name}-minimum", outputs=spec["minimum"])
+    path.write_bytes(block)
+    yield job
+    path.write_bytes(block * 64)
+    yield replace(job, name=f"{job.name}-64x", outputs=spec["large"])
+    if job.name == "galaxy-fastq":
+        with path.open("w", encoding="ascii") as out:
+            seq = "ACGT" * 37 + "AG"
+            for i in range(262_144):
+                out.write(f"read{i}\t{seq}\t{'!' * 150}\n")
+            out.write("bad\n")
+        yield replace(job, name="galaxy-fastq-150bp", outputs=spec["long"])
 
 
 def prepare(spec, work, cache):
@@ -228,7 +266,62 @@ def prepare(spec, work, cache):
         status=spec.get("exit_status", 0),
         stderr=spec.get("stderr", ""),
     )
-    if name == "binaryen":
+    if name == "godot-dotnet":
+        for project in ("cs/src", "cs/other", "cs/.hidden"):
+            root = work / project
+            root.mkdir(parents=True)
+            (root / "demo.csproj").touch()
+        # Print each argument separately so incorrectly splitting a path fails.
+        job.creates_directory = work / "modules"
+        job.env = {"PATH": str(work)}
+        stub = work / "dotnet"
+        stub.write_text('#!/bin/sh\nprintf "%s\\n" "$GodotSkipGenerated" "$@"\n')
+        stub.chmod(0o755)
+    elif name == "grpc-banned":
+        grpc_sources(work)
+        header = work / "include/grpc/support/log.h"
+        header.parent.mkdir(parents=True)
+        header.write_text("void grpc_absl_log(void);\n")
+    elif name == "grpc-deprecated":
+        source = work / spec["source"].split("/", 3)[3]
+        constants = {
+            item.targets[0].id: ast.literal_eval(item.value)
+            for item in ast.parse(source.read_text()).body
+            if isinstance(item, ast.Assign)
+            and item.targets[0].id in {"file_template", "expected_files"}
+        }
+        for path in constants["expected_files"]:
+            header = work / path
+            header.parent.mkdir(parents=True, exist_ok=True)
+            rel = path.removeprefix("include/grpc++/")
+            guard = re.sub(r"[./]", "_", rel.upper()).replace("+", "X")
+            header.write_text(
+                constants["file_template"]
+                .replace("FILE_PATH_NAME_LOWER", rel.replace("+", "p"))
+                .replace("FILE_PATH_NAME_UPPER", guard)
+            )
+            job.outputs[path + ".expected"] = None
+        grpc_sources(work)
+        (work / "src/demo.cc").write_text("#include <grpc++/grpc++.h>\n")
+    elif name == "meson-copy":
+        (work / "inputs/sub").mkdir(parents=True)
+        (work / "inputs/name.txt").write_text("name = café\n")
+        (work / "inputs/sub/π.bin").write_bytes(bytes(range(256)) * 256)
+        job.creates_directory = work / "out"
+    elif name == "openssl-helper":
+        (work / "corpora/probe-seed").mkdir(parents=True)
+        job.creates_directory = work / "corpora/probe"
+        stub = work / "probe"
+        stub.write_text(
+            "#!/bin/sh\n"
+            'test "$#" = 5 && test "$2" = "-artifact_prefix=$4/" &&\n'
+            'test -d "$3" && test -d "$4" && test -d "$5" &&\n'
+            'printf "%s\\n" "$1" > corpora/probe/called\n'
+        )
+        stub.chmod(0o755)
+        job.absolute_path_output = "stdout"
+        job.absolute_path_count = 5
+    elif name == "binaryen":
         job.calls = [["optimize-instructions-mvp.wast"]]
     elif name == "cpython-md5":
         job.calls = [[Path(spec["input"][0]["source"]).name]]
@@ -480,7 +573,9 @@ def prepare(spec, work, cache):
     elif name == "duckdb-html":
         src = work / "src/common/tree_renderer"
         src.mkdir(parents=True)
-        (work / "html_template.html").rename(src / "html_template.html")
+        job.rust_inputs = (
+            (work / "html_template.html").rename(src / "html_template.html"),
+        )
         (work / "src/include/duckdb/common/tree_renderer").mkdir(parents=True)
         job.absolute_path_output = "stdout"
     elif name == "esp-softfloat":
@@ -492,7 +587,10 @@ def prepare(spec, work, cache):
         (work / "in").write_text(
             "".join(f">seq{i} test\nACGT\n{'A' * (i % 11)}\n" for i in range(8192))
         )
+        if name == "galaxy-length":
+            job.rust_inputs = (work / "in",)
     elif name == "galaxy-fastq":
+        job.rust_inputs = (work / "in",)
         (work / "in").write_text(
             "".join(f"read{i}\tGTCA\t!!!!\n" for i in range(8192)) + "bad\n"
         )
@@ -553,6 +651,7 @@ def prepare(spec, work, cache):
             job.in_place["include/" + path] = b"#pragma once\n// keep\r\n"
     elif name == "ucsc-bed12":
         job.stdin = work / "input"
+        job.rust_inputs = (job.stdin,)
         job.stdin.write_text(
             (
                 "chr1\t215\t1032\tBAC-A\t500\t+\t2\t215,1000,\t40,32,\n"
@@ -570,4 +669,7 @@ def prepare(spec, work, cache):
         )
     elif name in {"zephyr-strerror", "zephyr-strsignal"}:
         job.absolute_path_output = "build/out.h"
-    yield job
+    if "minimum" in spec:
+        yield from sized_inputs(spec, job)
+    else:
+        yield job

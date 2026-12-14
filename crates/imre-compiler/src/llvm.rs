@@ -1180,6 +1180,7 @@ impl Emitter<'_, '_> {
             | Builtin::ListGetBounded { origin, .. }
             | Builtin::GetInAppendWindow(_, origin)
             | Builtin::FormatField(ir::FieldFormat { origin, .. })
+            | Builtin::SplitRowPart(origin)
             | Builtin::SplitTextField(_, origin)
             | Builtin::SplitIntList { origin, .. }
             | Builtin::GetBoundedInAppendWindow { origin, .. } => {
@@ -2395,8 +2396,11 @@ impl Emitter<'_, '_> {
             },
             ir::Node::Statement(Statement::Assign(slot, value)) => match value.kind {
                 ExprKind::Builtin(Builtin::SplitIntSource(mask), _) => field_masks[*slot] |= mask,
+                ExprKind::Builtin(Builtin::SplitRowSource { .. }, _) => {
+                    text_fields[*slot] = text_fields[*slot].max(12);
+                }
                 ExprKind::Builtin(Builtin::SplitTextSource { fields: count, .. }, _) => {
-                    text_fields[*slot] = text_fields[*slot].max(count)
+                    text_fields[*slot] = text_fields[*slot].max(1 + count * 2)
                 }
                 _ => {}
             },
@@ -2469,12 +2473,9 @@ impl Emitter<'_, '_> {
                 ));
             }
         }
-        for (slot, fields) in text_fields.into_iter().enumerate() {
-            if fields != 0 {
-                self.line(format!(
-                    "%text_fields{slot} = alloca [{} x i64]",
-                    1 + fields * 2
-                ));
+        for (slot, words) in text_fields.into_iter().enumerate() {
+            if words != 0 {
+                self.line(format!("%text_fields{slot} = alloca [{words} x i64]"));
             }
         }
         if function.returns != Type::None {
@@ -3235,6 +3236,20 @@ impl Emitter<'_, '_> {
                 continue;
             }
             let expression = group[0];
+            if let ExprKind::Builtin(op @ Builtin::SplitRowPart(_), args) = &expression.kind {
+                let ExprKind::Local(slot) = args[0].kind else {
+                    unreachable!()
+                };
+                let index = self.operand(&args[1]);
+                let status = self.instruction(format!(
+                    "call i32 @imre_row_part(ptr %text_fields{slot}, i64 {}, ptr {part})",
+                    index.value.operand
+                ));
+                let failed = self.instruction(format!("icmp eq i32 {status}, 0"));
+                self.at_builtin_origin(op, |e| e.check_failed(&failed));
+                self.release_operand(&index);
+                continue;
+            }
             if let ExprKind::Builtin(Builtin::SplitTextGap(left, right), args) = &expression.kind {
                 let ExprKind::Local(slot) = args[0].kind else {
                     unreachable!()
@@ -4763,7 +4778,10 @@ impl Emitter<'_, '_> {
             | Builtin::StringGet
             | Builtin::BytesGet
             | Builtin::DictGet => unreachable!("the checked body emits subscript reads"),
-            Builtin::SplitTextGap(..) | Builtin::FormatJoin => {
+            Builtin::SplitRowPart(_)
+            | Builtin::SplitRowSource { .. }
+            | Builtin::SplitTextGap(..)
+            | Builtin::FormatJoin => {
                 unreachable!("the checked body emits string joins")
             }
             Builtin::PairTable(ir::PairTableOp::ViewLen(slot)) => {
@@ -6828,6 +6846,15 @@ impl Emitter<'_, '_> {
                 )),
                 small_integer: false,
             },
+            Builtin::JoinDecimalBytes => self.call(
+                if args[1].value.ty == Type::ByteArray {
+                    "imre_join_decimal_bytearray"
+                } else {
+                    "imre_join_decimal_bytes"
+                },
+                Type::Str,
+                &[&args[0].value, &args[1].value],
+            ),
             Builtin::BytesHex => self.call("imre_bytes_hex", Type::Str, &[&args[0].value]),
             Builtin::Decode => self.call("imre_bytes_decode", Type::Str, &[&args[0].value]),
             Builtin::CsvWriter { delimiter, quote } => Value {
@@ -11226,7 +11253,7 @@ declare ptr @imre_posix_join(ptr, i64, i32)
 declare ptr @imre_posix_join_error(i32)
 declare ptr @imre_posix_component(ptr, i32, i32)
 declare void @imre_posix_split(ptr, i32, i32, ptr)
-declare i32 @imre_posix_isfile(ptr, i32)
+declare i32 @imre_posix_is_kind(ptr, i32, i32)
 declare ptr @imre_posix_relpath(ptr, i32, ptr, i32)
 declare ptr @imre_posix_normalize(ptr, i32, i32)
 declare i64 @imre_posix_commonpath(ptr, i32)
@@ -11243,7 +11270,8 @@ declare ptr @imre_union_path_text(i64)
 declare ptr @imre_sysconfig_scripts()
 declare i32 @imre_path_text_exists(ptr)
 declare ptr @imre_path_info(ptr)
-declare void @imre_os_makedirs(ptr, i32, i64, i32)
+declare void @imre_os_mkdir(ptr, i32, i64, i32, i32)
+declare ptr @imre_glob_names(ptr, ptr, i32, i32)
 declare void @imre_disk_usage(ptr, i32, ptr)
 declare ptr @imre_path_stat(ptr, i32, i32, ptr)
 declare void @imre_path_check_stat(ptr)
@@ -11401,6 +11429,8 @@ declare ptr @imre_str_encode(ptr)
 declare ptr @imre_str_encode_options(ptr, ptr, ptr)
 declare ptr @imre_bytes_decode_splitlines(ptr)
 declare ptr @imre_bytes_hex(ptr)
+declare ptr @imre_join_decimal_bytes(ptr, ptr)
+declare ptr @imre_join_decimal_bytearray(ptr, ptr)
 declare ptr @imre_bytes_decode(ptr)
 declare ptr @imre_bytes_decode_ascii(ptr)
 declare ptr @imre_bytes_decode_latin1(ptr)
@@ -11876,6 +11906,8 @@ declare i32 @imre_str_get_part(ptr, i64, ptr, ptr)
 declare ptr @imre_int_str_part_into(i64, ptr, ptr)
 declare ptr @imre_int_hex_part_into(i64, i32, i32, ptr, ptr)
 declare ptr @imre_str_split_whitespace(ptr)
+declare void @imre_row_prepare(ptr, i64, ptr, i32, i1)
+declare i32 @imre_row_part(ptr, i64, ptr)
 declare void @imre_str_field_spans(ptr, ptr, i32, i32, i1)
 declare ptr @imre_str_field_at(ptr, ptr, i32)
 declare i32 @imre_str_field_eq(ptr, ptr, i32, ptr)

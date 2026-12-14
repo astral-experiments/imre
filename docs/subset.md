@@ -695,8 +695,9 @@ Offsets count Unicode code points. An unmatched group's offsets are `-1`,
 and an unknown group raises `IndexError`. Bytes patterns return bytes captures
 and byte offsets. Each match retains its original subject.
 
-A local bound to a single text literal can supply a fixed pattern to a match,
-search or iteration. A direct loop over `finditer` preserves the pattern's
+A local bound to a single text literal can supply the pattern for
+`re.compile` with fixed flags, or a fixed pattern for a match, search or
+iteration. A direct loop over `finditer` preserves the pattern's
 capture types when the body leaves its loop target unchanged. After checking
 that a match is present, a literal subscript such as `match[1]` or
 `match["key"]` behaves like `group()` with the same argument.
@@ -729,6 +730,11 @@ a shorter first match leaves another branch to try. If this matcher exceeds
 the native engine’s size limit, the call raises `NotImplementedError`.
 
 ## Bounded unions and codec primitives
+
+An alias such as `TextPath = typing.Union[Path, str]` can name a supported
+union of concrete builtins, `pathlib.Path` and `None` in annotations.
+Reassigning a text-or-path parameter with `folder = Path(folder)` narrows
+it to a path for subsequent operations.
 
 `str | bytes` and `typing.Union[str, bytes]` denote the same sealed two-member type; either can additionally include `None`. Function, return, local, field, tuple, and container storage enforce those exact members. Concrete strings and bytes promote into union storage without copying or allocating a wrapper. This does not allow arbitrary unions or heterogeneous untyped containers.
 
@@ -994,6 +1000,14 @@ positional operands. Tuple items may be `None`, `bool`, `int`, `float`, `str`,
 or `bytes`. The entire tuple is evaluated before formatting begins. Width and
 precision arguments (`*`) consume tuple items in order.
 
+When the caller discards the result of `out.write("%s:%s" % (row[i], row[j]))`,
+the compiler can write the fields directly from the input string. This applies
+to a private list from `line.split(sep)` with a fixed one-byte ASCII separator.
+The list can also supply its length. Imre caches the first eight field endings
+and scans the remaining text for later columns. Negative indices count from
+the end. Each index is checked when it is used, before the file is written.
+Lists that escape or change keep their ordinary native representation.
+
 ## F-strings and repr
 
 The string `%` operator accepts an exact integer or string operand. A text
@@ -1095,7 +1109,9 @@ An assignment shares the hash state. `copy()` creates an independent state, and 
 Construct a mutable byte sequence with `bytearray()` or `bytearray(data)` for
 bytes input. Integer indexing and iteration read the current contents, including
 bytes appended during a loop. Slicing copies into an independent bytearray.
-`bytes(buffer)` takes an immutable copy.
+`bytes(buffer)` takes an immutable copy. A direct generator such as
+`", ".join(str(b) for b in buffer)` can use precomputed decimal spellings
+for bytes and bytearrays when the builtin conversion is unshadowed.
 
 `bytes()` returns empty bytes; `bytes(count)` creates that many zero bytes; `bytes(list_of_ints)` checks each integer is in 0 through 255; and `bytes(existing_bytes)` preserves its value. Counts must fit a native signed index before the nonnegative check: negative representable counts raise `ValueError`, unrepresentable counts raise `OverflowError`, and out-of-range list values raise `ValueError`. Booleans do not satisfy these exact integer inputs. Other iterable constructors and the string-plus-encoding constructor are outside this milestone.
 
@@ -1114,6 +1130,21 @@ Indexing uses exact integer indexes, including negative indexes, and returns an 
 On Linux and macOS, `stat` exposes the POSIX mode constants, `S_IFMT`, `S_IMODE`, the file-type predicates, and `filemode`. These accept positional integer modes, including arbitrary-precision inputs: the accelerated CPython rules raise `OverflowError` when a value does not fit the platform's unsigned mode type. Direct calls also accept booleans. Darwin's whiteout type and file flags use Darwin values.
 
 On POSIX, `os.devnull` is `"/dev/null"`. `os.path.commonpath(paths)` compares path components for lists of `str`, `bytes`, or native `Path` objects and literal list or tuple displays. It removes redundant separators and `.` components, preserves `..`, and rejects an empty sequence, mixed string and byte paths, or mixed absolute and relative paths.
+
+`os.path.isdir(s)` follows links and returns false if the path cannot be
+inspected or is not a directory. `os.mkdir(path, mode=0o777)` creates
+one directory and requires an existing parent. Both take strings, bytes
+or native paths. Directory descriptors are unsupported.
+
+`glob.glob("src/**/*.py", recursive=True)` returns a fresh list of
+string paths. A literal filename or shell pattern can follow a fixed
+directory prefix and one optional `**/`. Recursive descent requires
+`recursive=True` and follows links to directories. Hidden names are
+skipped unless the filename pattern starts with a dot or
+`include_hidden=True`. Only the latter also visits hidden subdirectories.
+Both flags must be fixed booleans. Dynamic patterns, other wildcards
+in directories, terminal `**`, trailing or repeated slashes, `root_dir`, `dir_fd`
+and `iglob` are unsupported.
 
 On POSIX, `os.path.join(a, *parts)`, `basename(p)`, `dirname(p)`, `split(p)`, `splitext(p)`, and `isfile(path)` take strings, bytes, or native `pathlib.Path` values. Calls can also use `posixpath`, aliased modules, and imported function names. String and byte spellings preserve redundant slashes, dots, and trailing separators according to each function. A native `Path` supplies its normalized string spelling. A join accepts fixed positional components and raises `TypeError` when string and byte paths are mixed. Both split functions return pairs of strings or bytes. `isfile` follows symlinks and returns `False` if the path cannot be inspected or does not point to a regular file.
 
@@ -1253,7 +1284,7 @@ rejects compression options and gzip file writes.
 
 Read-only archives also accept a seekable binary file or `io.BytesIO([initial_bytes])`. `infolist()` and `getinfo(name)` expose ordered `ZipInfo` metadata; opening a duplicate by `ZipInfo` selects that entry, while a filename selects the last occurrence. `read(name_or_info)` returns bytes. `open(name_or_info[, "r"])` exposes a binary member reader that streams stored and DEFLATE data and checks CRCs as it reads. Independent readers can outlive the archive. `testzip()` returns the first corrupt member name or `None`. Caller-owned binary files remain open after closing their archive; the binary reader supports `seek(offset[, whence])` and `tell()` on seekable inputs.
 
-Final reference release closes a file best-effort without callbacks or a new pending exception. Use explicit `close` or `with` to observe close errors. Text append modes, update modes, text seeking, sized text reads, gzip writing, arbitrary codecs, newline options, generic context-manager protocols, and user finalizers are outside this contract.
+Final reference release closes a file best-effort without callbacks or a new pending exception. Use explicit `close` or `with` to observe close errors. Update modes, text seeking, sized text reads, gzip writing, arbitrary codecs, newline options, generic context-manager protocols, and user finalizers are outside this contract.
 
 Invalid UTF-8 raises `UnicodeDecodeError`, matching `UnicodeError` and `ValueError`. Embedded NULs in paths raise `ValueError`. Missing files, permission failures, directories opened as files, and non-directory path components use `FileNotFoundError`, `PermissionError`, `IsADirectoryError`, and `NotADirectoryError`; exclusive-create collisions use `FileExistsError`, also an `OSError`; other operating-system errors use `OSError`. Runtime-generated message text is not a CPython compatibility promise.
 
@@ -1287,6 +1318,10 @@ if args.output:
 Positional and named arguments accept `nargs="?"`, `"*"`, `"+"`, or a positive integer. A fixed count (including `1`), `"*"`, or `"+"` produces a list. An earlier positional reserves enough values for the following positionals. A named option with `nargs="?"` uses its `const` when present without a value and its default when omitted. Named options accept one or more ASCII spellings, such as `-v` and `--verbose`, with `required` or `action="store_true"`. A list, tuple or `[member.value for member in Mode]` over a sealed enum supplies constant string choices. Omitted options with a nominal enum member as the default keep that member. Explicit values are strings. Constructor options include a literal `prog`, a literal description or `__doc__`, and `RawDescriptionHelpFormatter`. In the default configuration the displayed program name is the entry script's basename. The parser reads the current `sys.argv[1:]` and handles repeated options, unique long-option abbreviations, and `--`. Help layout and coloring follow CPython 3.14. Help and usage errors follow the native exception cleanup path and raise catch-only `SystemExit` with status 0 or 2. The `BooleanOptionalAction` class adds a `--no-` spelling for each long option, accepts short aliases, and stores the value of the last occurrence.
 
 An unconditional `import argparse` in a function, including an `as` alias, can introduce a parser. The import must precede the use and remain its sole binding.
+
+A positional argument may set a literal string `metavar` to change the
+name shown in usage, help and errors. The namespace field keeps the
+original argument name.
 
 A named string option taking multiple values can use a list of literal
 strings as its default. Imre requires one direct `parse_args()` call

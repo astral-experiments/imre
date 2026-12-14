@@ -110,6 +110,7 @@ impl Checker<'_> {
             PosixPathOperation::Normpath
             | PosixPathOperation::Abspath
             | PosixPathOperation::IsFile => "path",
+            PosixPathOperation::IsDir => "s",
             _ => "p",
         };
         let written = match (
@@ -190,7 +191,7 @@ impl Checker<'_> {
             PosixPathOperation::Split | PosixPathOperation::Splitext => {
                 self.types.tuple(vec![ty, ty])
             }
-            PosixPathOperation::IsFile => Type::Bool,
+            PosixPathOperation::IsFile | PosixPathOperation::IsDir => Type::Bool,
             _ => ty,
         };
         Ok(Expr {

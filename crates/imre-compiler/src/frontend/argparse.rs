@@ -399,7 +399,13 @@ fn option(
     let zero = action != "store";
     let metavar = match kw.get("metavar") {
         None => None,
-        Some(value) if positional || !matches!(action, "store" | "store_const") => {
+        Some(value) if positional && !value.is_string_literal_expr() => {
+            return Err(module.error(
+                value,
+                "positional argparse metavar requires a string literal",
+            ));
+        }
+        Some(value) if !matches!(action, "store" | "store_const") => {
             return Err(module.error(
                 value,
                 "static argparse supports metavar on store and store_const options",

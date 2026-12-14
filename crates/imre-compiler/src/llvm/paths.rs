@@ -18,14 +18,33 @@ impl Emitter<'_, '_> {
                 ));
                 none()
             }
-            PathOperation::Makedirs => {
+            PathOperation::GlobNames { recursive, hidden } => {
+                let operand = self.checked_pointer(format!(
+                    "call ptr @imre_glob_names(ptr {}, ptr {}, i32 {}, i32 {})",
+                    args[0].value.operand,
+                    args[1].value.operand,
+                    u32::from(recursive),
+                    u32::from(hidden)
+                ));
+                self.owned(Value {
+                    ty: returns,
+                    operand,
+                    small_integer: false,
+                })
+            }
+            PathOperation::MakeDirectory { parents } => {
                 let path = &args[0].value;
                 let bytes = u8::from(path.ty == Type::Bytes);
-                let exist_ok =
-                    self.instruction(format!("zext i1 {} to i32", args[2].value.operand));
+                let exist_ok = if parents {
+                    self.instruction(format!("zext i1 {} to i32", args[2].value.operand))
+                } else {
+                    "0".into()
+                };
                 self.checked_line(format!(
-                    "call void @imre_os_makedirs(ptr {}, i32 {bytes}, i64 {}, i32 {exist_ok})",
-                    path.operand, args[1].value.operand
+                    "call void @imre_os_mkdir(ptr {}, i32 {bytes}, i64 {}, i32 {}, i32 {exist_ok})",
+                    path.operand,
+                    args[1].value.operand,
+                    u32::from(parents)
                 ));
                 none()
             }
