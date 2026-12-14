@@ -13040,11 +13040,17 @@ impl<'a> Checker<'a> {
             if receiver.is_none()
                 && binding.is_none()
                 && let ast::Expr::Name(module) = attribute.value.as_ref()
-                && matches!(
-                    self.resolve(&attribute.value),
-                    Some(Binding::IntrinsicModule(_))
-                )
+                && let Some(Binding::IntrinsicModule(standard)) = self.resolve(&attribute.value)
             {
+                if standard == crate::modules::IntrinsicModule::Os
+                    && attribute.attr.as_str() == "listdir"
+                {
+                    return Err(self.classified_error(
+                        Kind::UnsupportedRepresentation,
+                        attribute,
+                        "os.listdir has no native implementation. For a text path, iterate over pathlib.Path(path).iterdir() and use each entry's name",
+                    ));
+                }
                 return Err(self
                     .unsupported_builtin(&format!("{}.{}", module.id, attribute.attr), attribute));
             }
