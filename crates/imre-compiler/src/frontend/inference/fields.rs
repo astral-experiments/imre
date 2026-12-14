@@ -48,18 +48,32 @@ impl Inference {
         graph: &SourceGraph,
     ) -> StdResult<(), Diagnostic> {
         let updates = self.field_updates.take();
-        if updates.is_empty() {
+        // A wider signature invalidates provisional fields along with returns.
+        // For example a call supplying a None default's payload also changes
+        // derived fields such as a list containing that optional value.
+        let revisit = self.widened.get();
+        if updates.is_empty() && !revisit {
             return Ok(());
         }
-        for class in 0..classes.fields.len() {
-            for field in 0..classes.fields[class].len() {
-                if let Some(&ty) = updates.get(&(classes.field_owner(class, field), field)) {
-                    classes.fields[class][field] = ty;
-                }
+        let mut changed = false;
+        for (class, declaration) in classes.declarations.definitions.iter().enumerate() {
+            for (field, source) in declaration.fields.iter().enumerate() {
+                let ty = if revisit && matches!(source.ty, FieldType::InitialStore(_)) {
+                    Type::Unrepresented
+                } else if let Some(&ty) = updates.get(&(classes.field_owner(class, field), field)) {
+                    ty
+                } else {
+                    continue;
+                };
+                let slot = &mut classes.fields[class][field];
+                changed |= *slot != ty;
+                *slot = ty;
             }
         }
-        classes.validate_fields(graph)?;
-        self.layout_changed();
+        if changed {
+            classes.validate_fields(graph)?;
+            self.layout_changed();
+        }
         Ok(())
     }
 }
@@ -72,6 +86,13 @@ impl Checker<'_> {
     ) -> Result<Type, String> {
         match self.classes.fields[class][field] {
             Type::Unrepresented => {
+                // Earlier stores in this body can feed later stores in one pass.
+                let slot = (self.classes.field_owner(class, field), field);
+                if let Some(inference) = self.inference
+                    && let Some(&ty) = inference.field_updates.borrow().get(&slot)
+                {
+                    return Ok(ty);
+                }
                 let field = &self.classes.declarations.definitions[class].fields[field];
                 Err(Failure::Pending {
                     dependency: Dependency::Field,
@@ -83,7 +104,7 @@ impl Checker<'_> {
         }
     }
 
-    pub(in crate::frontend) fn field_defining_store(
+    fn field_defining_store(
         &self,
         class: usize,
         field: usize,
@@ -110,21 +131,13 @@ impl Checker<'_> {
             inference.document_field(self.classes, class, field);
             return Ok(documents::MAP);
         }
-        if self.field_defining_store(class, field, target) {
+        if current == Type::Unrepresented && self.field_defining_store(class, field, target) {
             let ty = if matches!(value, Type::StrLiteral(_)) {
                 Type::Str
             } else {
                 value
             };
-            // A None default can gain a payload when a caller supplies evidence.
-            // No other store can change this layout.
-            if (current == Type::Unrepresented
-                || self
-                    .types
-                    .payload(ty)
-                    .is_some_and(|inner| current == Type::None || current == inner))
-                && native_field(self.types, ty)
-            {
+            if native_field(self.types, ty) {
                 inference
                     .field_updates
                     .borrow_mut()

@@ -2095,7 +2095,11 @@ impl<'a> Visitor<'a> for SelfUse<'a, '_> {
             return;
         }
         // Zero-argument super can pass the receiver to a base method implicitly.
-        if matches!(expression, ast::Expr::Name(name) if name.id == self.0 || name.id == "super") {
+        if matches!(expression, ast::Expr::Name(name) if name.id == self.0)
+            || matches!(expression, ast::Expr::Call(call)
+                if call.arguments.args.is_empty() && call.arguments.keywords.is_empty()
+                    && call.func.as_name_expr().is_some_and(|name| name.id == "super"))
+        {
             self.1 = Some(expression);
         } else {
             walk_expr(self, expression);

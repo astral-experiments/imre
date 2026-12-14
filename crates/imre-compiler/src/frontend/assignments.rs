@@ -568,14 +568,11 @@ impl Checker<'_> {
                 {
                     return None; // its descriptor applies bool() to the original RHS.
                 }
-                let (receiver, field, ty) = probe.writable_field_value(attribute, receiver).ok()?;
-                if ty == Type::Unrepresented
-                    || self.inference.is_some()
-                        && matches!(receiver.ty, Type::Class(class) if self.field_defining_store(class, field, attribute))
-                {
-                    return None;
-                }
-                Some((ty, None))
+                probe
+                    .writable_field_value(attribute, receiver)
+                    .ok()
+                    .filter(|(_, _, ty)| *ty != Type::Unrepresented)
+                    .map(|(_, _, ty)| (ty, None))
             }
             ast::Expr::Subscript(subscript) => {
                 let receiver = probe.expr(&subscript.value).ok()?;

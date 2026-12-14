@@ -28,9 +28,14 @@ class Holder:
 class Label:
     def __init__(self, text=None):
         self.text = text
+        self.history = [self.text]
 
     def current(self):
-        return self.text
+        return self.history[0]
+
+
+class NamedLabel(Label):
+    pass
 
 
 Alias = Record
@@ -41,7 +46,7 @@ def make(label):
 
 
 def named(text):
-    return Label(text=text)
+    return NamedLabel(text=text)
 
 
 print(Label().current() is None)
@@ -60,3 +65,16 @@ try:
     Alias("error", -1)
 except ValueError as exc:
     print(str(exc))
+
+
+class Other:
+    def format(self) -> int:
+        return 7
+
+
+class Formatted:
+    def __init__(self, super: Other):
+        self.path = super.format()
+
+
+print(Formatted(Other()).path + 1)

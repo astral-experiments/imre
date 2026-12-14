@@ -1011,7 +1011,7 @@ pub(super) struct Inference {
     /// An observed append that required wider storage for an incoming list.
     list_writes: RefCell<HashMap<(usize, usize), (Type, Type)>>,
     sequence_parameters: RefCell<HashMap<(usize, usize), SequenceParameter>>,
-    argument_conflicts: RefCell<HashMap<(usize, usize), Diagnostic>>,
+    argument_conflicts: RefCell<HashMap<(usize, usize), (ModuleId, Failure)>>,
     field_updates: RefCell<HashMap<(usize, usize), Type>>,
     revision: Cell<usize>,
     widened: Cell<bool>,
@@ -1603,25 +1603,27 @@ impl Inference {
         Ok(self.updated_signature(signature))
     }
 
-    fn argument_conflict(&self, signature: &Signature) -> Option<Diagnostic> {
+    fn argument_conflict(
+        &self,
+        signature: &Signature,
+        name: &str,
+        graph: &SourceGraph,
+    ) -> Option<Diagnostic> {
         let mut conflicts = self.argument_conflicts.borrow_mut();
-        signature
-            .params
-            .iter()
-            .enumerate()
+        signature.params.iter().enumerate()
             .filter(|(_, param)| param.ty == Type::Unrepresented)
-            .find_map(|(i, _)| conflicts.remove(&(signature.id, i)))
+            .find_map(|(i, param)| {
+                let (module, failure) = conflicts.remove(&(signature.id, i))?;
+                Some(failure.map_message(|detail| format!(
+                    "parameter '{}' of '{name}' needs one native type across calls ({detail})", param.name
+                )).terminal_in(graph, module).classified(Kind::UnsupportedRepresentation))
+            })
     }
 
-    /// Inherited copies of one method have distinct receivers but identical
-    /// source parameters. At a fixed point, a copy with no direct calls can use
-    /// a parameter type on which the called copies agree. Each body still has
-    /// to type-check for its own receiver, including overridden method calls.
-    fn infer_inherited_parameters(
-        &self,
+    fn inherited_methods(
         definitions: &[FunctionDefinition<'_>],
         classes: &ClassInfo,
-    ) -> bool {
+    ) -> Vec<Vec<usize>> {
         let mut copies = HashMap::new();
         for (_, function, signature) in definitions {
             if let Some(method) = signature.method
@@ -1639,17 +1641,30 @@ impl Inference {
                     .push(signature.id);
             }
         }
+        copies.into_values().filter(|ids| ids.len() > 1).collect()
+    }
+
+    /// At a fixed point, fill only missing inputs with evidence shared by
+    /// all called copies. Distinct receiver specializations stay independent.
+    fn infer_inherited_parameters(&self, copies: &[Vec<usize>], defaults: bool) -> bool {
         let mut pending = self.pending.borrow_mut();
+        let missing = defaults.then_some(Type::None);
         let mut changed = false;
-        for ids in copies.values().filter(|ids| ids.len() > 1) {
+        for ids in copies {
             for index in 1..pending[ids[0]].params.len() {
-                let mut known = ids.iter().filter_map(|&id| pending[id].params[index]);
+                if defaults && !pending[ids[0]].none_defaults.contains(&index) {
+                    continue;
+                }
+                let mut known = ids
+                    .iter()
+                    .filter_map(|&id| pending[id].params[index])
+                    .filter(|&ty| Some(ty) != missing);
                 let Some(first) = known.next() else { continue };
-                if known.any(|ty| ty != first) {
+                if defaults && !matches!(first, Type::Optional(_)) || known.any(|ty| ty != first) {
                     continue;
                 }
                 for &id in ids {
-                    if pending[id].params[index].is_none() {
+                    if pending[id].params[index] == missing {
                         pending[id].params[index] = Some(first);
                         changed = true;
                     }
@@ -1682,6 +1697,24 @@ impl Inference {
         {
             self.widened.set(true);
         }
+        // A subclass can supply the only payload for a defining initializer's
+        // None default. Wait for direct calls to settle before sharing it.
+        let inherited_defaults = if self.widened.get() && classes.pending_field().is_some() {
+            Self::inherited_methods(definitions, classes)
+                .into_iter()
+                .filter(|ids| {
+                    let method = definitions[ids[0]].2.method.unwrap();
+                    let class = &classes.declarations.definitions[method.class];
+                    class.initializer == Some(method.index)
+                        && !self.pending.borrow()[ids[0]].none_defaults.is_empty()
+                        && class.fields.iter().any(|field| {
+                            matches!(field.ty, crate::classes::FieldType::InitialStore(_))
+                        })
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         let sources = (|| {
             let pending = self.pending.borrow();
             let mut inputs = HashSet::new();
@@ -1775,7 +1808,11 @@ impl Inference {
                 // A settled __init__ return does not imply settled stores.
                 first_open_return = None;
             }
-            if !widened && signatures_settled && pending_field.is_none() {
+            if !widened
+                && signatures_settled
+                && pending_field.is_none()
+                && inherited_defaults.is_empty()
+            {
                 break;
             }
             if widened {
@@ -2066,6 +2103,12 @@ impl Inference {
                     Ok(_) => None,
                 }
             };
+            if self.revision.get() == before
+                && self.field_updates.borrow().is_empty()
+                && self.infer_inherited_parameters(&inherited_defaults, true)
+            {
+                self.layout_changed();
+            }
             self.apply_field_updates(classes, graph)?;
             if self.revision.get() == before {
                 // Reproduce the canonical diagnostic pass if discovery stalls.
@@ -2102,7 +2145,8 @@ impl Inference {
                     let primary = reports.remove(index);
                     return Err(primary.with_following(reports.into_iter()));
                 }
-                if self.infer_inherited_parameters(definitions, classes) {
+                let inherited = Self::inherited_methods(definitions, classes);
+                if self.infer_inherited_parameters(&inherited, false) {
                     continue;
                 }
                 let mut reports = reports.into_iter();
@@ -2112,7 +2156,11 @@ impl Inference {
                 if let Some(slot) = pending_field {
                     // A conflict explains why the defining store has no type.
                     if let Some(init) = classes.methods[slot.0].get("__init__")
-                        && let Some(conflict) = self.argument_conflict(init)
+                        && let Some(conflict) = self.argument_conflict(
+                            init,
+                            &classes.declarations.definitions[slot.0].name,
+                            graph,
+                        )
                     {
                         return Err(conflict);
                     }
@@ -2147,7 +2195,7 @@ impl Inference {
         }
         // The analysis marker has no native representation and must never escape to IR.
         for (module, function, signature) in definitions.iter() {
-            if let Some(conflict) = self.argument_conflict(signature) {
+            if let Some(conflict) = self.argument_conflict(signature, &function.name, graph) {
                 return Err(conflict);
             }
             for parameter in &signature.params {
@@ -2463,12 +2511,8 @@ impl Checker<'_> {
                                         && expected.builtin_scalar_name().is_some()
                                         && inference.parameter(signature.id, index) == Some(expected)
                                     {
-                                        let conflict = failure.map_message(|detail| format!(
-                                            "parameter '{}' needs one native type across calls ({detail})", parameter.name
-                                        )).terminal_in(checker.graph, checker.module);
                                         inference.argument_conflicts.borrow_mut().insert(
-                                            (signature.id, index),
-                                            conflict.classified(Kind::UnsupportedRepresentation),
+                                            (signature.id, index), (checker.module, failure)
                                         );
                                         inference.widen_parameter(signature.id, index, Type::Unrepresented);
                                     }
@@ -2752,7 +2796,10 @@ mod tests {
         assert_eq!(module.class_fields[id("Special")], layout);
         assert_eq!(module.class_fields[id("Holder")], [Type::Class(record)]);
         let nullable = module.types.optional(Type::Str);
-        assert_eq!(module.class_fields[id("Label")], [nullable]);
+        assert_eq!(
+            module.class_fields[id("Label")],
+            [nullable, module.types.list(nullable)]
+        );
     }
 
     #[test]
@@ -2761,6 +2808,20 @@ mod tests {
             "class Base:\n    def __init__(self, count): self.count = count\nclass Child(Base): pass\nprint(Child(count=4).count + 1)\n",
         )
         .unwrap();
+    }
+
+    #[test]
+    fn inferred_fields_share_inherited_none_default_evidence() {
+        let base =
+            "class Base:\n    def __init__(self, x=None): self.x = x\nclass Child(Base): pass\n";
+        for usage in ["Base()\nChild('x')", "Base('x')\nChild()", "Child(x='x')"] {
+            crate::check(&format!("{base}{usage}\n")).unwrap();
+        }
+        let independent = base.replace("self.x = x", "self.x = 1");
+        crate::check(&format!("{independent}Base(1)\nChild('x')\n")).unwrap();
+        for usage in ["Base(1)\nChild('x')", "Child('x')\nBase(1)"] {
+            assert!(crate::check(&format!("{base}{usage}\n")).is_err());
+        }
     }
 
     #[test]

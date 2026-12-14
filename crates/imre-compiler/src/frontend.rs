@@ -3599,7 +3599,7 @@ impl<'a> Checker<'a> {
                 )
             })?;
         if ty == Type::Unrepresented && attribute.ctx == ast::ExprContext::Load {
-            self.read_field_type(class, field)?;
+            return Ok((receiver, field, self.read_field_type(class, field)?));
         }
         Ok((receiver, field, ty))
     }
