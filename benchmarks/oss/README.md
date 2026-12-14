@@ -44,6 +44,8 @@ revision and toolchain, and check the input pins and CPU.
 |---|---|
 | llama.cpp OpenCL embedding | 297 kernels in CMake order, including Adreno. Compare each generated header with an independent C++ raw string encoding. OpenCL is optional. |
 | HarfBuzz shader embedding | 16 inputs in Meson order. Compare the headers and copies with those committed upstream. |
+| uv trampoline versions | Run the [version check](https://github.com/astral-sh/uv/blob/0c1b869685cb586f0eca1fcaeb91721732fe9c4f/.github/workflows/test-windows-trampolines.yml#L37) on both workspaces’ lockfiles. Both pin `windows` 0.61.3. Substituting the trampoline lockfile from uv 0.6.0 (0.59.0) must report the mismatch on stderr and exit 1. |
+| uv lockfile changes | Run the [fork PR check](https://github.com/astral-sh/uv/blob/0c1b869685cb586f0eca1fcaeb91721732fe9c4f/.github/workflows/ci.yml#L170) on a local Git history of three upstream `Cargo.lock` snapshots. Accept [#23527](https://github.com/astral-sh/uv/pull/23527), which reuses `indexmap`, and an empty diff. Reject the `reflink-copy` upgrade in [#23754](https://github.com/astral-sh/uv/pull/23754) with the package diagnostic on stdout and exit 1. |
 | BEDTools genome coverage test | The upstream generator writes a million SAM records to a file. |
 | ESPnet transcript cleanup | Prepare a proxy for TED-LIUM from 2,542 public TED transcripts. Split suffixes and sentence boundaries into 265,628 lines without timing metadata. |
 | vg FASTQ generation | Extract the 20,000 sequence lines from vg's simulated FASTQ fixture and format them with names and quality scores. |
@@ -126,6 +128,22 @@ Use `--workload glib-data` to run all three GLib inputs and
 `--workload systemd-gperf` for both gperf inputs. Use `glib-gconstructor`
 to estimate savings in a normal build and `glib-gunibreak` to measure
 per-character formatting at scale. Meson does not embed the larger header.
+
+Use `--workload uv-trampoline` or `--workload uv-lock-changes` for the uv checks.
+The second job needs Git. Setup creates a temporary repository with no
+remote, hooks or inherited Git configuration. Both changed diffs replay
+the fork policy on merged changes. The lockfile after #23754 is identical
+to the one immediately before #23527. Each changed diff launches three Git subprocesses
+and parses two 740-package lockfiles. The unchanged case launches only
+`git diff` and skips TOML parsing. Timings include the subprocesses.
+The [Rust reference](uv-locks.rs) uses the same Git commands, parses
+complete TOML documents into typed package records and compares hash sets.
+Each of the five cases checks stdout, stderr and exit status for all three
+implementations. Each job's JSON `input_pins` identifies the revision,
+path and SHA-256 of both lockfiles by role. Compare elapsed time in the
+“Standalone wall time against Rust” table. For offline runs,
+first cache the Rust dependencies with `cargo fetch --locked --manifest-path
+benchmarks/oss/Cargo.toml`.
 
 ### Native CLI latency
 
@@ -300,10 +318,10 @@ set its `workload` name in `survey.toml` and add the corresponding job
 in `workloads.toml` with reviewed inputs and output checks. The runner
 reuses the original source pin for the timed job.
 
-Both modes accept 18/30 survey scripts. The catalog runs 100 timed jobs
-covering 79 standalone scripts and two modules imported by local drivers.
+Both modes accept 18/30 survey scripts. The catalog runs 105 timed jobs
+covering 81 standalone scripts and two modules imported by local drivers.
 Of the standalone scripts, 18 come from the survey, 25 from the independent
-sample, 27 from the challenge and nine appear only in the catalog.
+sample, 27 from the challenge and 11 appear only in the catalog.
 
 ## Milestone 17 challenge
 

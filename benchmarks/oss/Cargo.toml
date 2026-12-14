@@ -7,9 +7,22 @@ license = "MIT OR Apache-2.0"
 
 [workspace]
 
+[features]
+default = ["bazel-lock", "uv-locks"]
+bazel-lock = ["dep:serde_json"]
+uv-locks = ["dep:serde", "dep:toml"]
+
 [dependencies]
-serde_json = { version = "=1.0.151", features = ["preserve_order"] }
+serde_json = { version = "=1.0.151", features = ["preserve_order"], optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+toml = { version = "=1.1.8", default-features = false, features = ["std", "parse", "serde"], optional = true }
 
 [[bin]]
 name = "bazel-lock"
 path = "bazel-lock.rs"
+required-features = ["bazel-lock"]
+
+[[bin]]
+name = "uv-locks"
+path = "uv-locks.rs"
+required-features = ["uv-locks"]

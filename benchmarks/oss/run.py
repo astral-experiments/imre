@@ -233,6 +233,8 @@ def measure(args, spec, work, cache):
         metadata = {}
         if driver:
             metadata.update(driver=driver, driver_sha256=sha256(source))
+        if job.input_pins:
+            metadata["input_pins"] = job.input_pins
         if job.inputs:
             metadata["input_bytes"] = sum(p.stat().st_size for p in job.inputs)
             if len(job.inputs) == 1:
@@ -241,10 +243,10 @@ def measure(args, spec, work, cache):
                 metadata["input_sha256_by_file"] = {
                     str(p.relative_to(work)): sha256(p) for p in job.inputs
                 }
-        if job.inputs and spec["name"] != "pytorch-hsa":
+        if "cargo_bin" in spec or (job.inputs and spec["name"] != "pytorch-hsa"):
             if rustc is None:
-                name = spec["name"]
-                if name == "bazel-lock":
+                if "cargo_bin" in spec:
+                    name = spec["cargo_bin"]
                     target = work / "target"
                     rust = target / "release" / name
                     build = [
@@ -253,6 +255,9 @@ def measure(args, spec, work, cache):
                         "--locked",
                         "--release",
                         "--quiet",
+                        "--no-default-features",
+                        "--features",
+                        name,
                         "--manifest-path",
                         HERE / "Cargo.toml",
                         "--target-dir",
@@ -268,7 +273,7 @@ def measure(args, spec, work, cache):
                         "rustc",
                         "--edition=2024",
                         "-O",
-                        HERE / (name + ".rs"),
+                        HERE / (spec["name"] + ".rs"),
                         "-o",
                         rust,
                     ]
@@ -292,7 +297,7 @@ def measure(args, spec, work, cache):
                 )
             elif "minimum" in spec or job.name in ("graphaligner", "odgi"):
                 metadata["speedup_goal"] = 1
-            else:
+            elif job.inputs:
                 metadata["speedup_goal"] = 3
                 if spec["name"] in ("verkko", "odgi"):
                     metadata["rust_time_goal"] = 1.5
@@ -421,6 +426,19 @@ def report(result):
     elif any(job["name"] in LATENCY for job in result["jobs"]):
         print("\nCLI latency skipped because the Clang override disables caching.")
     references = [job for job in result["jobs"] if "rust" in job["wall_ns"]]
+    timed = [job for job in references if "input_bytes" not in job]
+    if timed:
+        print("\n### Standalone wall time against Rust\n")
+        print("| Job | CPython ms | Imre ms | Rust ms | Imre / Rust |")
+        print("|---|---:|---:|---:|---:|")
+        for job in timed:
+            cp, native, rust = (
+                median(job["wall_ns"][k]) / 1e6 for k in ("cpython", "imre", "rust")
+            )
+            print(
+                f"| {job['name']} | {cp:.2f} | {native:.2f} | {rust:.2f} | {native / rust:.2f}× |"
+            )
+    references = [job for job in references if "input_bytes" in job]
     if references:
         print("\n### Throughput against Rust\n")
         print(
