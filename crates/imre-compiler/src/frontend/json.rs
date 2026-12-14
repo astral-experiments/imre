@@ -319,6 +319,15 @@ impl Checker<'_> {
         } else {
             value
         };
+        // The validated output table is only serialized. Read-only views
+        // cannot change between insertion and encoding. A mutable JSON root can.
+        if matches!(field.ty, Type::JsonObject | Type::JsonValue) {
+            return Ok(documents::op(
+                ir::DocumentOp::FromJson,
+                documents::ANY,
+                vec![field],
+            ));
+        }
         self.document_coerce(field, documents::ANY, at)
     }
 }

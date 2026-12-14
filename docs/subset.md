@@ -519,10 +519,16 @@ def locked_windows_version(path: str) -> str | None:
 When the table layout is unknown at compile time, `lock` is a native
 read-only view. You can index it, use `.get()`, and iterate over tables and
 arrays after the file closes. Unrelated fields can have different types.
+Storing a view in a mutable document is rejected if the assignment
+would lose Python’s sharing of nested containers.
+
 In this example, a missing version returns `None`. An integer version raises
 `TypeError` because Imre checks the annotated return type. Date and time
-values keep their type. You can test them for equality or call `str()`
-on them. Passing them directly to `json.dumps` raises `TypeError`.
+values keep their type. You can call `str()` on a parsed date or time.
+Passing one directly to `json.dumps` raises `TypeError`. You can compare two
+parsed values for equality. To compare a parsed value with a string
+variable, first read the field into a variable annotated as `str`. String
+literals such as `"windows"` need no annotation.
 
 To obtain mutable containers, annotate the receiving variable or return
 type. Imre can also infer concrete types from literals.
