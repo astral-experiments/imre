@@ -725,6 +725,13 @@ impl Checker<'_> {
                         vec![value, receiver, key],
                     ));
                 }
+                if matches!(receiver.ty, Type::JsonObject | Type::JsonValue) {
+                    return Err(error(
+                        self.source,
+                        subscript,
+                        "cannot assign a field or item of a read-only JSON view. Update the parsed root or construct a typed dict or list",
+                    ));
+                }
                 let json_index =
                     if receiver.ty == Type::JsonRoot && !subscript.slice.is_slice_expr() {
                         let index = self.expr(&subscript.slice)?;
@@ -1692,6 +1699,16 @@ impl Checker<'_> {
 #[cfg(test)]
 mod tests {
     use crate::CompileOptions;
+
+    #[test]
+    fn nested_json_assignment_names_the_read_only_view_and_the_store() {
+        let source = "import json\ndoc = json.loads('{}')\ndoc['child']['key'] = doc['value']\n";
+        let error = crate::check(source).unwrap_err();
+        assert!(
+            error.contains("cannot assign a field or item of a read-only JSON view"),
+            "{error}"
+        );
+    }
 
     #[test]
     fn annotated_list_parameter_keeps_its_element_contract() {
