@@ -213,13 +213,21 @@ def measure(args, spec, work, cache):
         # Upstream uses non-raw strings with regex escapes.
         commands["cpython"].insert(2, "-Wignore::SyntaxWarning")
     launcher = None
-    if "minimum" in spec:
+    if "minimum" in spec or spec["name"] == "pytorch-hsa":
         launcher = work / "usage"
         subprocess.run(["cc", "-O2", USAGE, "-o", launcher], check=True, timeout=120)
     rustc = None
     for job in workloads.prepare(spec, work, cache):
         metadata = {}
-        if job.rust_inputs:
+        if job.inputs:
+            metadata["input_bytes"] = sum(p.stat().st_size for p in job.inputs)
+            if len(job.inputs) == 1:
+                metadata["input_sha256"] = sha256(job.inputs[0])
+            else:
+                metadata["input_sha256_by_file"] = {
+                    str(p.relative_to(work)): sha256(p) for p in job.inputs
+                }
+        if job.inputs and spec["name"] != "pytorch-hsa":
             if rustc is None:
                 reference = HERE / (spec["name"] + ".rs")
                 rust = work / "reference"
@@ -237,15 +245,13 @@ def measure(args, spec, work, cache):
                 ).strip()
             metadata["rustc"] = rustc
             metadata["rust_compile_ns"] = rust_compile_ns
-            metadata["input_bytes"] = sum(p.stat().st_size for p in job.rust_inputs)
-            if len(job.rust_inputs) == 1:
-                metadata["input_sha256"] = sha256(job.rust_inputs[0])
-            else:
-                metadata["input_sha256_by_file"] = {
-                    p.name: sha256(p) for p in job.rust_inputs
-                }
             if job.name in ("galaxy-fastq-64x", "galaxy-fastq-150bp"):
                 metadata.update(speedup_goal=2, rust_time_goal=1.5)
+            elif job.name == "duckdb-html-64x":
+                commands["rust_buffered"] = [rust, "--buffered"]
+                metadata.update(
+                    speedup_goal=1, rust_time_goal=2, rss_goal_kib=40 * 1024
+                )
             elif "minimum" in spec or job.name in ("graphaligner", "odgi"):
                 metadata["speedup_goal"] = 1
             else:
@@ -264,8 +270,8 @@ def measure(args, spec, work, cache):
         wall = {key: [] for key in commands}
         order = list(commands)
         for sample in range(-1, args.samples):
-            # Rotate each reversed/forward pair to cover all six orders.
-            if len(order) == 3 and sample > 0 and sample % 2 == 0:
+            # Balance pairwise order and rotate which engines run first.
+            if len(order) >= 3 and sample > 0 and sample % 2 == 0:
                 order = order[1:] + order[:1]
             for key in order if sample % 2 else reversed(order):
                 if launcher and sample < 0:
@@ -280,6 +286,16 @@ def measure(args, spec, work, cache):
                 ns = invoke(job, commands[key], work)
                 if sample >= 0:
                     wall[key].append(ns)
+        if launcher and "rust_time_goal" in metadata:
+            native = median(wall["imre"])
+            metadata["goals_met"] = (
+                median(wall["cpython"]) / native >= metadata["speedup_goal"]
+                and native / median(wall["rust"]) <= metadata["rust_time_goal"]
+                and (
+                    "rss_goal_kib" not in metadata
+                    or metadata["peak_rss_kib"]["imre"] <= metadata["rss_goal_kib"]
+                )
+            )
         if "minimum" in spec:
             if job.name == spec["name"] + "-minimum":
                 startup = dict(wall_ns=wall, outputs=job.outputs, **metadata)
@@ -387,8 +403,8 @@ def report(result):
                 f"| {job['name']} | {size / cp:.1f} | {size / native:.1f} | "
                 f"{size / rust:.1f} | {rust / 1e6:.2f} | {ratio} |"
             )
-    profiled = [job for job in references if "peak_rss_kib" in job]
-    if profiled:
+    profiled = [job for job in result["jobs"] if "peak_rss_kib" in job]
+    if any("startup" in job for job in profiled):
         print("\n### Startup and build time\n")
         print("Startup uses the same program on minimum input. Times are in ms.\n")
         print("| Script | CPython | Imre | Rust | Imre build | Rust build |")
@@ -403,17 +419,35 @@ def report(result):
                     f"| {job['name']} | {cp:.2f} | {native:.2f} | {rust:.2f} | "
                     f"{job['compile_ns'] / 1e6:.0f} | {job['rust_compile_ns'] / 1e6:.0f} |"
                 )
+    if profiled:
         print("\n### Peak memory\n")
         print("Peak RSS in MiB on a separate warmup process.\n")
         print("| Job | Input MiB | CPython | Imre | Rust |")
         print("|---|---:|---:|---:|---:|")
         for job in profiled:
-            cp, native, rust = (
-                job["peak_rss_kib"][k] / 1024 for k in ("cpython", "imre", "rust")
+            peaks = job["peak_rss_kib"]
+            values = " | ".join(
+                f"{peaks[k] / 1024:.2f}" if k in peaks else "—"
+                for k in ("cpython", "imre", "rust")
             )
-            print(
-                f"| {job['name']} | {job['input_bytes'] / 2**20:.2f} | {cp:.2f} | {native:.2f} | {rust:.2f} |"
-            )
+            print(f"| {job['name']} | {job['input_bytes'] / 2**20:.2f} | {values} |")
+        for job in profiled:
+            if "rust_buffered" in job["wall_ns"]:
+                peak = job["peak_rss_kib"]["rust_buffered"] / 1024
+                ms = median(job["wall_ns"]["rust_buffered"]) / 1e6
+                print(
+                    f"\nThe {job['name']} Rust control builds the whole header in memory "
+                    f"({ms:.2f} ms, {peak:.2f} MiB peak). The goal uses streaming Rust."
+                )
+            if "goals_met" in job:
+                rss = ""
+                if "rss_goal_kib" in job:
+                    rss = f", ≤{job['rss_goal_kib'] // 1024} MiB peak"
+                verdict = "met" if job["goals_met"] else "**missed**"
+                print(
+                    f"\n{job['name']} {verdict} the goals for this run "
+                    f"(≥{job['speedup_goal']}× CPython speed, ≤{job['rust_time_goal']}× Rust time{rss})."
+                )
     rows = result["survey"]
     if not rows:
         return

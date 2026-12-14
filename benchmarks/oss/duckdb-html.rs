@@ -16,12 +16,7 @@ namespace duckdb {
 static const unsigned char HTML_TEMPLATE[] = {
 "#;
 
-fn main() -> io::Result<()> {
-    let mut data = fs::read("src/common/tree_renderer/html_template.html")?;
-    data.push(0);
-    let path =
-        std::env::current_dir()?.join("src/include/duckdb/common/tree_renderer/html_template.hpp");
-    let mut output = BufWriter::new(File::create(&path)?);
+fn write_header(mut output: impl Write, data: &[u8]) -> io::Result<()> {
     let numbers: [_; 256] = std::array::from_fn(|i| format!(" {i},"));
     output.write_all(HEADER.as_bytes())?;
     for chunk in data.chunks(20) {
@@ -32,7 +27,21 @@ fn main() -> io::Result<()> {
         output.write_all(b"\n")?;
     }
     output.write_all(b"};\n\n} // namespace duckdb\n")?;
-    output.flush()?;
+    output.flush()
+}
+
+fn main() -> io::Result<()> {
+    let mut data = fs::read("src/common/tree_renderer/html_template.html")?;
+    data.push(0);
+    let path =
+        std::env::current_dir()?.join("src/include/duckdb/common/tree_renderer/html_template.hpp");
+    if std::env::args().nth(1).as_deref() == Some("--buffered") {
+        let mut header = Vec::with_capacity(HEADER.len() + data.len() * 6 + 64);
+        write_header(&mut header, &data)?;
+        fs::write(&path, header)?;
+    } else {
+        write_header(BufWriter::new(File::create(&path)?), &data)?;
+    }
     println!(
         "generate_html_template.py: wrote {} ({} bytes embedded)",
         path.display(),
