@@ -32,10 +32,15 @@ skip unused definitions. See the [migration guide](https://github.com/astral-exp
   35.8 ms with Imre, 121 ms with CPython and 55 ms with the Rust reference.
   Results depend on the input and its encoding.
   ([#9241](https://github.com/astral-experiments/imre/pull/9241))
+- Class-level field annotations are optional when Imre can infer a consistent
+  type for each field from assignments in `__init__`. Two upstream programs
+  for table merging and substring comparison now compile unchanged.
+  ([#9240](https://github.com/astral-experiments/imre/pull/9240))
 
 The [upstream test catalog](https://github.com/astral-experiments/imre/blob/0.2.0/benchmarks/oss/README.md)
-verified 95 jobs from 77 unchanged scripts. These include 25 of 100
-independently sampled scripts. The other 75 failed compilation.
+verified the outputs of 100 jobs across 79 standalone scripts and two
+modules imported by local drivers. In the independent sample of 100
+scripts, 25 compiled and passed output checks. The other 75 failed compilation.
 
 Linux archives for x86-64 and ARM64 require glibc 2.39 or newer and include
 Clang and LLD 18. On Apple Silicon macOS, install the Xcode Command Line
