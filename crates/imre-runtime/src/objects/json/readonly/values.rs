@@ -32,7 +32,7 @@ pub(in crate::objects) unsafe fn key_order(
         // SAFETY: the list roots this parsed value until its scalar owner is acquired.
         let key = unsafe {
             super::with_view(word as *const _, |view| match &view.nodes[view.index] {
-                Node::String(s) => Ok(Key::Text(s.clone())),
+                Node::String(s) => Ok(Key::Text(crate::StrOwner::clone(s))),
                 Node::Integer(i) => Ok(Key::Integer(i.clone())),
                 Node::Bool(b) => Ok(Key::Integer(crate::Int::from(i64::from(*b)))),
                 Node::Float(f) if !f.is_nan() => Ok(Key::Float(*f)),
@@ -127,7 +127,7 @@ impl View {
         Ok(match (left, right) {
             (Node::Null, Node::Null) | (Node::ConstantNan, Node::ConstantNan) => true,
             (Node::Datetime(a), Node::Datetime(b)) => super::super::toml::datetimes_equal(a, b),
-            (Node::String(a), Node::String(b)) => a == b,
+            (Node::String(a), Node::String(b)) => a.as_str() == b.as_str(),
             (Node::Float(a), Node::Float(b)) => a == b,
             (Node::Integer(a), Node::Integer(b)) => a.0 == b.0 || a.big() == b.big(),
             (Node::Bool(a), Node::Bool(b)) => a == b,

@@ -5939,11 +5939,20 @@ impl Emitter<'_, '_> {
                 self.call(function, returns, &[&args[0].value])
             }
             Builtin::JsonLen => self.call("imre_json_len", returns, &[&args[0].value]),
-            Builtin::JsonGet { key, empty_list } => self.json_get(key, *empty_list, returns, &args),
+            Builtin::JsonGet { key, empty_list } => {
+                self.json_get(key.as_deref(), *empty_list, returns, &args)
+            }
             Builtin::JsonAdd => {
                 self.call("imre_json_add", returns, &[&args[0].value, &args[1].value])
             }
             Builtin::JsonAddFields(a, b) => self.json_add_fields(a, b, &args),
+            Builtin::JsonSetField(_) => {
+                self.checked_status(format!(
+                    "call i32 @imre_json_set_field(ptr {}, ptr {}, ptr {})",
+                    args[1].value.operand, args[2].value.operand, args[0].value.operand
+                ));
+                none()
+            }
             Builtin::JsonGetReceiver => {
                 self.call("imre_json_get_receiver", returns, &[&args[0].value])
             }
@@ -7441,7 +7450,15 @@ impl Emitter<'_, '_> {
                 self.void_call("imre_zip_close", &[&args[0].value]);
                 none()
             }
-            Builtin::IntFromBytes => self.call("imre_int_from_bytes", Type::Int, &[&args[0].value]),
+            Builtin::IntFromBytes { little } => Value {
+                ty: Type::Int,
+                operand: self.instruction(format!(
+                    "call i64 @imre_int_from_bytes_order(ptr {}, i32 {})",
+                    args[0].value.operand,
+                    u32::from(*little)
+                )),
+                small_integer: false,
+            },
             Builtin::IntToBytes => self.call(
                 "imre_int_to_bytes",
                 Type::Bytes,
@@ -7826,6 +7843,9 @@ impl Emitter<'_, '_> {
                         operand: self.instruction(format!("or i64 {tagged}, 1")),
                         small_integer: true,
                     }
+                }
+                Type::JsonRoot | Type::JsonValue if args.len() == 2 => {
+                    self.call("imre_json_int_parse_hex", Type::Int, &[&args[0].value])
                 }
                 Type::Str => {
                     let parser = if args.len() == 2 {
@@ -11316,6 +11336,7 @@ declare ptr @imre_posix_component(ptr, i32, i32)
 declare void @imre_posix_split(ptr, i32, i32, ptr)
 declare i32 @imre_posix_is_kind(ptr, i32, i32)
 declare ptr @imre_posix_relpath(ptr, i32, ptr, i32)
+declare ptr @imre_posix_realpath(ptr)
 declare ptr @imre_posix_normalize(ptr, i32, i32)
 declare i64 @imre_posix_commonpath(ptr, i32)
 declare i32 @imre_path_is_absolute(ptr)
@@ -11648,7 +11669,7 @@ declare ptr @imre_zip_open(ptr)
 declare ptr @imre_zip_import_index(ptr)
 declare ptr @imre_zip_namelist(ptr)
 declare void @imre_zip_close(ptr)
-declare i64 @imre_int_from_bytes(ptr)
+declare i64 @imre_int_from_bytes_order(ptr, i32)
 declare ptr @imre_int_to_bytes(i64, i64, ptr, i1)
 declare ptr @imre_bytes_validate_utf8(ptr)
 declare ptr @imre_binary_open(ptr, i32)
@@ -11770,6 +11791,7 @@ declare ptr @imre_json_index(ptr, i64)
 declare ptr @imre_json_key(ptr, ptr)
 declare ptr @imre_json_subscript(ptr, ptr)
 declare i32 @imre_json_contains(ptr, ptr)
+declare i64 @imre_json_int_parse_hex(ptr)
 declare ptr @imre_json_text(ptr)
 declare ptr @imre_json_slice(ptr, i64, i64, i64)
 declare ptr @imre_json_iter(ptr)
@@ -11779,6 +11801,7 @@ declare i64 @imre_json_len(ptr)
 declare i64 @imre_json_get(ptr, ptr, i64, i32, i32, i64)
 declare ptr @imre_json_add(ptr, ptr)
 declare i32 @imre_json_equal(ptr, ptr)
+declare i32 @imre_json_set_field(ptr, ptr, ptr)
 declare ptr @imre_json_get_receiver(ptr)
 declare ptr @imre_json_add_fields(ptr, ptr, i64, i64, ptr, i64, i64)
 declare i32 @imre_json_is_int(ptr)
@@ -14228,7 +14251,7 @@ def transform(values: list[int], count: int) -> int:
             "def decode(value: bytes) -> int:\n    return int.from_bytes(value)\n",
         );
         let llvm = compile(source, &CompileOptions::default()).unwrap();
-        assert!(llvm.contains("call i64 @imre_int_from_bytes("));
+        assert!(llvm.contains("call i64 @imre_int_from_bytes_order("));
         assert!(llvm.contains("call ptr @imre_int_to_bytes("));
         assert!(llvm.contains("call ptr @imre_bytes_hex("));
     }

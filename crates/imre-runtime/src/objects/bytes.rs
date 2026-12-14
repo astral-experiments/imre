@@ -385,9 +385,9 @@ pub(crate) fn integer_from_bytes(bytes: &[u8], little: bool, signed: bool) -> In
 /// # Safety
 /// The caller roots the exact immutable byte string through the conversion.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn imre_int_from_bytes(bytes: *const Bytes) -> usize {
+pub unsafe extern "C" fn imre_int_from_bytes_order(bytes: *const Bytes, little: u32) -> usize {
     // SAFETY: the immutable, rooted bytes are borrowed only during conversion.
-    integer_from_bytes(unsafe { &*bytes }, false, false).into_raw()
+    integer_from_bytes(unsafe { &*bytes }, little != 0, false).into_raw()
 }
 
 /// Encode an integer at a fixed width after Python argument conversion.

@@ -103,6 +103,10 @@ impl Emitter<'_, '_> {
                     first.operand
                 ))
             }
+            PosixPathOperation::Realpath => self.checked_instruction(format!(
+                "call ptr @imre_posix_realpath(ptr {})",
+                first.operand
+            )),
             PosixPathOperation::Normpath | PosixPathOperation::Abspath => {
                 let absolute = u8::from(operation == PosixPathOperation::Abspath);
                 self.checked_instruction(format!(

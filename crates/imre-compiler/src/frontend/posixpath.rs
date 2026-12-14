@@ -107,6 +107,7 @@ impl Checker<'_> {
         let param = match operation {
             PosixPathOperation::Commonpath => "paths",
             PosixPathOperation::Join => "a",
+            PosixPathOperation::Realpath => "filename",
             PosixPathOperation::Normpath
             | PosixPathOperation::Abspath
             | PosixPathOperation::IsFile => "path",
@@ -182,6 +183,9 @@ impl Checker<'_> {
             return Ok(args.pop().unwrap());
         }
         let ty = args[0].ty;
+        if operation == PosixPathOperation::Realpath && ty != Type::Str {
+            return Err(error(self.source, call, "realpath requires a text path"));
+        }
         let operation = if mixed {
             PosixPathOperation::MixedJoin { path_in_tail }
         } else {

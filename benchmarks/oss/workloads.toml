@@ -225,6 +225,21 @@ name = "redis-fmtargs"
 stdout = "27236ef3898fa153d06c92ae8c4ba07e5f8f5ac6a92d5f14a1e8364d6a3bb6d5"
 
 [[script]]
+name = "bazel-lock"
+args = ["generated", "checked", "out"]
+[script.files]
+"out" = "359344c47852a888b141eae4eb1654548b4f245aa31fd8af65783d68a8c6fa9d"
+[[script.input]]
+source = "bazelbuild/bazel/241f456ccc8c3114e1459b4e915d8a2573e27221/MODULE.bazel.lock"
+sha256 = "73bc3a3cb4a9bd5cc3fbc621954b82ce48aec3796edc60390ae812c719dfa4f8"
+[script.minimum]
+stdout = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+"out" = "900195256f5b59472ca73974c6b031c571740d60c9e6f20dafbde36c013abb58"
+[script.large]
+stdout = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+"out" = "63d97709b24b86cb64cfb62c5cf0135b6e6a83089d133efd8a08a19e15370ac0"
+
+[[script]]
 name = "bazel-sha256"
 [script.files]
 "digest" = "25f332ccb115c500b5051880de589140fd537c1a174007de37561af8ae0426ac"
@@ -250,6 +265,13 @@ sha256 = "53e89d35be783d0d47de319dcfeed5b2ea16b0b39929a302f2b7e681efaf18ec"
 [[script]]
 name = "blender-tabs"
 stdout = "2319ac8ad33cf654216d45a8931e437433ae88cfdc7853a8e5dab33226793322"
+
+[[script]]
+name = "esp-rom"
+stdout = "3a2d78d7830a6e57191d57a82fe89dd422540fa329b497502bffeaf9e0ebc216"
+[[script.input]]
+source = "espressif/esp-idf/2ef4b3a9efb42740056f535aa2ff3312f8434c38/components/esp_rom/roms.json"
+sha256 = "967c12f8217fbb27a7c7a48b1b2be5c579bbba102e57925cb3d40cdb425a3008"
 
 [[script]]
 name = "esp-libgcc"
@@ -547,3 +569,30 @@ stdout = "cb1d9a30bc4ab8a397f39b7d786bb82aca0b816077eefc35d7c822017d75f6a5"
 [[script.input]]
 source = "facebook/zstd/2a704a1c0f13a427081651d3e0e1380adbab3999/lib/zstd.h"
 sha256 = "8cac87a578a1e28275f25b2ec1f41d228b9f48bbb434ed92dc085571fcd85ef8"
+
+[[script]]
+name = "numpy-release"
+args = ["2.3.2"]
+[script.files]
+"release/README.rst" = "e3f10e930057ec46b58e2ab9de9f41e7ae8ef2f88db3476c673addc91e762e0a"
+"release/README.md" = "97f6e7cc3dd9fdd99da9d4dbfc985af62da2a6053a47a8c8dedeec693c5de776"
+
+[[script]]
+name = "scipy-submodules"
+in_tree = true
+stdout = "22a7293da19482f9088ee78695f2fb0a7ffb31ad39b13c8366adaa3391fec848"
+
+[[script]]
+name = "uboot-patman-stub"
+exit_status = 1
+stderr = """
+patman is no longer part of U-Boot. It is now maintained as a
+separate package called 'patch-manager'.
+
+Install it with:
+
+    pip install patch-manager
+
+Documentation: https://deinde.dev/patman
+
+"""

@@ -106,7 +106,7 @@ impl Value {
             Self::Bool(x) => Node::Bool(*x),
             Self::Integer(x) => Node::Integer(x.clone()),
             Self::Float(x) => Node::Float(*x),
-            Self::String(x) => Node::String(x.clone()),
+            Self::String(x) => Node::string(x.clone()),
             Self::Datetime(x) => {
                 Node::Datetime(Str::try_new(x.as_str()).map_err(|_| Error::allocation())?)
             }
@@ -197,7 +197,7 @@ impl Value {
             Node::Integer(x) => Self::Integer(x.clone()),
             Node::Float(x) => Self::Float(*x),
             Node::ConstantNan => Self::Float(f64::NAN),
-            Node::String(x) => Self::String(x.clone()),
+            Node::String(x) => Self::String(StrOwner::clone(x)),
             Node::Datetime(x) => Self::Datetime(x.clone()),
             Node::Array(a) => Self::array(
                 a.iter()

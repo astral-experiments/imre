@@ -5,6 +5,72 @@ use crate::ir::{JsonDefault, JsonField, JsonRecordSchema};
 use ruff_python_ast::UnaryOp;
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 
+pub(super) const UPDATE_TARGET: &str =
+    "JSON field updates require a local assigned once directly from json.load or json.loads";
+
+/// Updating a parsed document can replace its read-only representation. Every
+/// use of the destination must therefore be a store or an encoder input, even
+/// in branches and exception handlers that never see the store.
+pub(super) fn check_updates(
+    function: &ir::Function,
+    graph: &SourceGraph,
+    module: ModuleId,
+) -> StdResult<(), Diagnostic> {
+    if !function.locals.contains(&Type::JsonRoot) {
+        return Ok(());
+    }
+    let (reads, writes) = function.local_uses();
+    let mut allowed = vec![0; reads.len()];
+    let mut fresh = vec![false; reads.len()];
+    let mut updates = Vec::new();
+    ir::walk_nodes(&function.body, &mut |node, _| match node {
+        ir::Node::Statement(Statement::Assign(slot, rhs)) => {
+            fresh[*slot] = matches!(rhs.kind, ExprKind::Builtin(Builtin::JsonLoads, _));
+        }
+        ir::Node::Expression(expr) => match &expr.kind {
+            ExprKind::Builtin(Builtin::JsonSetField(site), args) => {
+                let ExprKind::Local(slot) = args[1].kind else {
+                    unreachable!("JSON field stores require a local destination");
+                };
+                updates.push((slot, *site));
+                allowed[slot] += 1;
+            }
+            // dump[s] captures its first operand before evaluating options.
+            // Its private temporary must only be assigned, encoded and cleared.
+            ExprKind::Scope { body, value, clear }
+                if let ExprKind::Builtin(
+                    Builtin::JsonDump(Type::JsonRoot) | Builtin::JsonDumps(Type::JsonRoot),
+                    args,
+                ) = &value.kind
+                    && let Some(Statement::Assign(tmp, source)) = body.first()
+                    && let ExprKind::Local(slot) = source.kind
+                    && matches!(args[0].kind, ExprKind::Local(id) if id == *tmp)
+                    && clear.contains(tmp)
+                    && reads[*tmp] == 1
+                    && writes[*tmp] == 2 =>
+            {
+                allowed[slot] += 1;
+            }
+            _ => {}
+        },
+        _ => {}
+    });
+    for (slot, site) in updates {
+        let message = if writes[slot] != 1 || !fresh[slot] {
+            UPDATE_TARGET
+        } else if reads[slot] != allowed[slot] {
+            "An updated JSON document may only receive field assignments and go directly to json.dump or json.dumps. Keep read-only inputs in separate variables"
+        } else {
+            continue;
+        };
+        return Err(
+            Diagnostic::at(&graph.modules[module].source, &site, message.to_owned())
+                .in_module(graph, module),
+        );
+    }
+    Ok(())
+}
+
 impl Checker<'_> {
     /// A JSON encoder observes a StrEnum's string, but a Python reader can
     /// observe its nominal identity. Only project fields of an unaliased
@@ -287,7 +353,7 @@ pub(super) fn add(left: Expr, right: Expr) -> Expr {
     fn field(expr: &Expr) -> Option<(&String, &Expr, &Expr, usize)> {
         let ExprKind::Builtin(
             Builtin::JsonGet {
-                key,
+                key: Some(key),
                 empty_list: false,
             },
             args,
@@ -481,19 +547,31 @@ impl Checker<'_> {
         call: &ast::ExprCall,
     ) -> Result<Expr, String> {
         self.reject_builtin_keywords(call)?;
-        let args = call.arguments.args.as_ref();
-        let [ast::Expr::StringLiteral(key), rest @ ..] = args else {
-            return Err(error(
-                self.source,
-                call,
-                "readonly JSON get requires a literal string key",
-            ));
+        let (key, default) = match call.arguments.args.as_ref() {
+            [key] => (key, None),
+            [key, default] => (key, Some(default)),
+            _ => {
+                return Err(error(
+                    self.source,
+                    call,
+                    "JSON get takes a key and optional default",
+                ));
+            }
         };
-        check_string(key, self.source)?;
-        let (empty_list, values) = match rest {
-            [] => (false, vec![receiver, Expr::none()]),
-            [ast::Expr::List(list)] if list.elts.is_empty() => (true, vec![receiver]),
-            [default] => {
+        let (key, operand) = if let ast::Expr::StringLiteral(key) = key {
+            check_string(key, self.source)?;
+            (Some(key.value.to_string()), None)
+        } else {
+            let value = self.expr(key)?;
+            if !matches!(value.ty, Type::Str | Type::StrLiteral(_)) {
+                return Err(error(self.source, key, "JSON get requires a string key"));
+            }
+            (None, Some(value))
+        };
+        let default = match default {
+            None => Some(Expr::none()),
+            Some(ast::Expr::List(list)) if list.elts.is_empty() => None,
+            Some(default) => {
                 let default = self.expr(default)?;
                 if !matches!(
                     default.ty,
@@ -507,38 +585,34 @@ impl Checker<'_> {
                     return Err(error(
                         self.source,
                         call,
-                        "readonly JSON get requires a scalar or empty list default",
+                        "JSON get requires a scalar or empty list default",
                     ));
                 }
-                // Bind the receiver before an effectful default. Literal and local
-                // integer defaults retain the fast path for adding two fields.
-                let receiver = if matches!(default.kind, ExprKind::Int(_) | ExprKind::Local(_)) {
-                    receiver
-                } else {
-                    Expr {
-                        ty: receiver.ty,
-                        kind: ExprKind::Builtin(Builtin::JsonGetReceiver, vec![receiver]),
-                    }
-                };
-                (false, vec![receiver, default])
-            }
-            _ => {
-                return Err(error(
-                    self.source,
-                    call,
-                    "readonly JSON get takes a key and optional default",
-                ));
+                Some(default)
             }
         };
+        // Attribute resolution precedes both arguments. Inert reads leave
+        // literal-key lookups available to the field-index and addition passes.
+        let receiver = if operand.iter().chain(&default).any(|arg| {
+            !matches!(
+                arg.kind,
+                ExprKind::None | ExprKind::Int(_) | ExprKind::Local(_)
+            )
+        }) {
+            Expr {
+                ty: receiver.ty,
+                kind: ExprKind::Builtin(Builtin::JsonGetReceiver, vec![receiver]),
+            }
+        } else {
+            receiver
+        };
+        let empty_list = default.is_none();
+        let mut values = vec![receiver];
+        values.extend(operand);
+        values.extend(default);
         Ok(Expr {
             ty: Type::JsonValue,
-            kind: ExprKind::Builtin(
-                Builtin::JsonGet {
-                    key: key.value.to_string(),
-                    empty_list,
-                },
-                values,
-            ),
+            kind: ExprKind::Builtin(Builtin::JsonGet { key, empty_list }, values),
         })
     }
 

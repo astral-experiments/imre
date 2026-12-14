@@ -9,6 +9,8 @@ mod deep;
 mod deep_values;
 pub(in crate::objects) mod document;
 mod keys;
+mod strings;
+mod update;
 mod values;
 mod writer;
 
@@ -37,7 +39,7 @@ pub(super) enum Node {
     Float(f64),
     /// The default decoder reuses a single NaN object, observable in container equality.
     ConstantNan,
-    String(StrOwner),
+    String(strings::JsonString),
     Datetime(Str),
     Array(Vec<usize>),
     Deferred(Rc<arrays::Deferred>),
@@ -70,6 +72,10 @@ fn append_copy(nodes: &mut Vec<Node>, node: Node) -> Result<usize, Error> {
 }
 
 impl Node {
+    fn string(owner: StrOwner) -> Self {
+        Self::String(strings::JsonString::Plain(owner))
+    }
+
     fn truth(&self) -> bool {
         match self {
             Self::Null => false,
@@ -333,7 +339,7 @@ impl View {
         } else if let (Node::String(a), Node::String(b)) = (left, right) {
             let mut s = a.as_ref().clone();
             s.push_str(b);
-            Node::String(StrOwner::new(s))
+            Node::string(StrOwner::new(s))
         } else if let (Node::Array(a), Node::Array(b)) = (left, right) {
             let mut nodes = Vec::new();
             let len = a.len().checked_add(b.len()).ok_or_else(Error::allocation)?;
@@ -417,7 +423,7 @@ impl View {
     #[inline]
     fn project(&self, index: usize, mode: u32, literal: Option<&Str>) -> Result<usize, Error> {
         if let (2 | 258, Node::String(text)) = (mode, &self.nodes[index]) {
-            return Ok(StrOwner::into_raw(text.clone()) as usize);
+            return Ok(StrOwner::into_raw(StrOwner::clone(text)) as usize);
         }
         self.project_other(index, mode, literal)
     }
@@ -599,7 +605,7 @@ fn push_node(
             Some(array) => Node::Deferred(array),
             None => push_array(nodes, raw, source)?,
         },
-        b'"' => Node::String(
+        b'"' => Node::string(
             StrOwner::try_new(string(token, source)?)
                 .map_err(|_| allocation_error::<serde_json::Error>(source.refused))?,
         ),
@@ -1141,7 +1147,7 @@ pub unsafe extern "C" fn imre_json_is_int(value: *const Object) -> u32 {
 }
 
 /// # Safety
-/// The compiler roots the checked receiver, static UTF-8 key, and tagged fallback.
+/// The compiler roots the receiver, UTF-8 key bytes, and tagged fallback.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn imre_json_get(
     value: *const Object,
@@ -1165,7 +1171,7 @@ pub unsafe extern "C" fn imre_json_get(
                 3 => {
                     let text = word as *const Str;
                     StrOwner::increment_strong_count(text);
-                    Node::String(StrOwner::from_raw(text))
+                    Node::string(StrOwner::from_raw(text))
                 }
                 4 => Node::Bool(word != 0),
                 5 => Node::Float(f64::from_bits(word as u64)),
@@ -1247,7 +1253,7 @@ fn collect_keys<const STRINGS: bool>(fields: &ObjectFields) -> Result<*const Obj
         items.values.push(if STRINGS {
             crate::StrOwner::into_raw(owner) as usize
         } else {
-            View::single(Node::String(owner)).into_handle() as usize
+            View::single(Node::string(owner)).into_handle() as usize
         });
     }
     Ok(crate::ObjectOwner::into_raw(items.into_object()))
@@ -1284,7 +1290,7 @@ pub unsafe extern "C" fn imre_json_iter(value: *const Object) -> *const Object {
                 Node::Array(children) => return view.array(children),
                 Node::Object(fields) => return collect_keys::<false>(fields),
                 Node::String(text) => items.values.extend(text.chars().map(|ch| {
-                    View::single(Node::String(StrOwner::new(Str::new(
+                    View::single(Node::string(StrOwner::new(Str::new(
                         ch.encode_utf8(&mut [0; 4]),
                     ))))
                     .into_handle() as usize
@@ -1402,7 +1408,7 @@ pub unsafe extern "C" fn imre_json_slice(
                     if ptr.is_null() {
                         return Ok(std::ptr::null()); // The slice already raised.
                     }
-                    View::single(Node::String(StrOwner::from_raw(ptr)))
+                    View::single(Node::string(StrOwner::from_raw(ptr)))
                 }
                 Node::Array(children) => {
                     // A projected root list may have changed since parsing.
@@ -1480,7 +1486,7 @@ fn integer_index(view: &View, key: &Int) -> Result<*const Object, Error> {
             Node::String(text) => {
                 let index = crate::index(at()?, text.chars().count())
                     .map_err(|_| Error::new(Kind::IndexError, "string index out of range"))?;
-                Ok(View::single(Node::String(StrOwner::new(Str::new(
+                Ok(View::single(Node::string(StrOwner::new(Str::new(
                     text.chars().nth(index).unwrap().encode_utf8(&mut [0; 4]),
                 ))))
                 .into_handle())
@@ -1591,6 +1597,25 @@ pub unsafe extern "C" fn imre_json_contains(key: *const Str, value: *const Objec
         })
     };
     u32::from(finish(result, false))
+}
+
+/// # Safety
+/// The caller roots a JSON view through the integer conversion.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn imre_json_int_parse_hex(value: *const Object) -> usize {
+    // SAFETY: only the parsed integer or conversion error escapes the borrow.
+    let result = unsafe {
+        with_view(value, |view| {
+            let text = view.as_string().ok_or_else(|| {
+                Error::new(
+                    Kind::TypeError,
+                    "int() can't convert non-string with explicit base",
+                )
+            })?;
+            crate::integer_text::parse_radix(text, 16)
+        })
+    };
+    finish(result.map(Int::into_raw), 1)
 }
 
 /// # Safety
