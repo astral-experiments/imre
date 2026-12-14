@@ -46,3 +46,7 @@ try:
     b"ok\0bad\xff".split(b"\0")[1].decode()
 except UnicodeDecodeError as exc:
     print(str(exc))
+
+for data in [b"x-x", b"-", b"xx-xx"]:
+    left, right = data.split(b"-")
+    print(left is right)

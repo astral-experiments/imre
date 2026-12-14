@@ -527,26 +527,25 @@ pub(super) fn write_quoted_repr(
     output.write_char(quote)
 }
 
-/// CPython gives the empty bytes literal and every possible one-byte slice a
-/// fixed identity. Build the complete alphabet together so all copies can use it.
-pub(super) fn copied_bytes(data: &[u8]) -> crate::BytesOwner {
-    static ALPHABET: std::sync::LazyLock<[crate::BytesOwner; 257]> =
-        std::sync::LazyLock::new(|| {
-            std::array::from_fn(|i| {
-                crate::BytesOwner::new(if i == 256 { Vec::new() } else { vec![i as u8] })
-            })
-        });
-    let index = match data {
-        [] => 256,
-        [byte] => usize::from(*byte),
-        _ => {
-            let mut value = allocate(data.len())
-                .unwrap_or_else(|_| fail("MemoryError", "bytes allocation failed"));
-            value.extend_from_slice(data);
-            return crate::BytesOwner::new(value);
-        }
+/// CPython shares the empty byte string and each possible one-byte field.
+/// Publish each entry only after both its buffer and owner are allocated.
+fn try_copied_bytes(data: &[u8]) -> Result<crate::BytesOwner> {
+    use std::sync::OnceLock;
+    static ALPHABET: [OnceLock<crate::BytesOwner>; 257] = [const { OnceLock::new() }; 257];
+    let slot = match data {
+        [] => &ALPHABET[256],
+        [byte] => &ALPHABET[usize::from(*byte)],
+        _ => return owned_input(data),
     };
-    crate::BytesOwner::clone(&ALPHABET[index])
+    if let Some(owner) = slot.get() {
+        return Ok(owner.clone());
+    }
+    let fresh = owned_input(data)?;
+    Ok(slot.get_or_init(|| fresh).clone())
+}
+
+pub(super) fn copied_bytes(data: &[u8]) -> crate::BytesOwner {
+    try_copied_bytes(data).unwrap_or_else(|_| fail("MemoryError", "bytes allocation failed"))
 }
 
 /// # Safety
@@ -1007,7 +1006,7 @@ fn split_bytes(source: &crate::BytesOwner, sep: Option<&[u8]>, limit: usize) -> 
         let part = if field.len() == source.len() {
             source.clone()
         } else {
-            owned_input(field)?
+            try_copied_bytes(field)?
         };
         parts
             .values
