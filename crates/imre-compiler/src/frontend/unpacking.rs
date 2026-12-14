@@ -1697,7 +1697,7 @@ mod tests {
 
     #[test]
     fn nested_json_assignment_names_the_read_only_view_and_the_store() {
-        let source = "import json\ndoc = json.loads('{}')\ndoc['child']['key'] = doc['value']\n";
+        let source = "import json\ndef write(doc):\n    doc['child']['key'] = doc['value']\nwrite(json.loads('{}'))\n";
         let error = crate::check(source).unwrap_err();
         assert!(
             error.contains("cannot assign a field or item of a read-only document view"),

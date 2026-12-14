@@ -7,12 +7,12 @@ use super::super::{encode, quoted};
 use crate::{Error, Shared, Str, StrOwner};
 
 #[derive(Clone)]
-pub(in crate::objects::json) enum JsonString {
+pub(in crate::objects) enum JsonString {
     Plain(StrOwner),
     Quoted(Shared<Quoted>),
 }
 
-pub(in crate::objects::json) struct Quoted {
+pub(in crate::objects) struct Quoted {
     token: RefCell<Option<StrOwner>>,
     value: OnceCell<StrOwner>,
 }
@@ -54,6 +54,21 @@ impl JsonString {
     }
 }
 
+impl From<StrOwner> for JsonString {
+    fn from(owner: StrOwner) -> Self {
+        Self::Plain(owner)
+    }
+}
+
+impl From<JsonString> for StrOwner {
+    fn from(s: JsonString) -> Self {
+        match s {
+            JsonString::Plain(owner) => owner,
+            quoted => Self::clone(&quoted),
+        }
+    }
+}
+
 impl Deref for JsonString {
     type Target = StrOwner;
 
@@ -65,16 +80,20 @@ impl Deref for JsonString {
                 // and each escape prefix without allocating a second string.
                 let mut token = shared.token.take().expect("undecoded JSON token");
                 let text = StrOwner::get_mut(&mut token).expect("private JSON token");
-                let mut escaped = false;
-                text.retain(|c| {
-                    if escaped {
-                        escaped = false;
-                        true
-                    } else {
-                        escaped = c == '\\';
-                        !escaped && c != '"'
-                    }
-                });
+                // SAFETY: canonical_ascii_end validated every source byte as
+                // ASCII. Copies and decoded short escapes also write only ASCII.
+                let bytes = unsafe { text.as_mut_str().as_bytes_mut() };
+                let end = bytes.len() - 1;
+                let (mut start, mut out) = (1, 0);
+                while let Some(n) = memchr::memchr(b'\\', &bytes[start..end]) {
+                    let slash = start + n;
+                    bytes.copy_within(start..slash, out);
+                    bytes[out + n] = quoted::short_escape(bytes[slash + 1]).unwrap();
+                    out += n + 1;
+                    start = slash + 2;
+                }
+                bytes.copy_within(start..end, out);
+                text.truncate(out + (end - start));
                 token
             }),
         }
@@ -83,7 +102,7 @@ impl Deref for JsonString {
 
 #[test]
 fn round_trip_preserves_the_spelling_and_projects_one_shared_owner() {
-    let expected = r#"a\"""\\b"#.repeat(80);
+    let expected = concat!(r#"a\"""\\b"#, "\n\r\t\x08\x0c").repeat(80);
     let encoded = serde_json::to_string(&expected).unwrap();
     let (text, end) = JsonString::quoted(&format!("{encoded},42"))
         .ok()

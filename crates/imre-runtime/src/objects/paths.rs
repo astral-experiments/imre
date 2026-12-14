@@ -1220,10 +1220,33 @@ pub unsafe extern "C" fn imre_path_glob(
     follow: u32,
     recursive: u32,
 ) -> *const Object {
+    // SAFETY: both inputs are rooted by the caller.
+    unsafe { path_glob::<false>(path, pattern, case, follow, recursive) }
+}
+
+/// # Safety
+/// As for imre_path_glob, both inputs stay rooted during construction.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn imre_path_glob_default(
+    path: *const Object,
+    pattern: *const Str,
+    recursive: u32,
+) -> *const Object {
+    // SAFETY: both inputs are rooted by the caller.
+    unsafe { path_glob::<true>(path, pattern, 0, 0, recursive) }
+}
+
+unsafe fn path_glob<const DEFAULT: bool>(
+    path: *const Object,
+    pattern: *const Str,
+    case: usize,
+    follow: u32,
+    recursive: u32,
+) -> *const Object {
     // SAFETY: construction has no user callbacks and no borrowed input escapes.
     let result = unsafe {
         object(path).0.with(|storage| {
-            traversal::Glob::new(
+            traversal::Glob::new::<DEFAULT>(
                 Str::from(storage.path()),
                 &*pattern,
                 case,
@@ -1939,7 +1962,8 @@ mod tests {
         let root = Str::from(directory.0.to_str().unwrap());
         let glob = |root, pattern| {
             PathIterator::Glob(
-                traversal::Glob::new(root, pattern, 0, false, false).unwrap_or_else(|_| panic!()),
+                traversal::Glob::new::<true>(root, pattern, 0, false, false)
+                    .unwrap_or_else(|_| panic!()),
             )
         };
         let mut eager = PathIterator::iterdir(root.clone()).unwrap_or_else(|_| panic!());

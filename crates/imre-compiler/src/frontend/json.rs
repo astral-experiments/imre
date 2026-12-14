@@ -8,6 +8,98 @@ use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 pub(super) const UPDATE_TARGET: &str =
     "JSON field updates require a local assigned once directly from json.load or json.loads";
 
+/// Trace nested stores back through local bindings. This only selects storage
+/// at a fresh parse. The checker still resolves the call and checks every use.
+/// Root-only field assignments keep their cheaper, separately validated path.
+fn mutable_parses(body: &[ast::Stmt]) -> HashSet<TextRange> {
+    #[derive(Default)]
+    struct Uses<'n> {
+        sources: HashMap<&'n str, Option<&'n ast::Expr>>,
+        stores: Vec<(&'n ast::Expr, bool)>,
+    }
+    impl<'n> Visitor<'n> for Uses<'n> {
+        fn visit_stmt(&mut self, stmt: &'n ast::Stmt) {
+            let binding = match stmt {
+                ast::Stmt::FunctionDef(_) | ast::Stmt::ClassDef(_) => return,
+                ast::Stmt::Assign(a) if a.targets.len() == 1 => {
+                    Some((&a.targets[0], a.value.as_ref()))
+                }
+                ast::Stmt::AnnAssign(a) => a.value.as_deref().map(|v| (a.target.as_ref(), v)),
+                ast::Stmt::For(f)
+                    if let ast::Expr::Tuple(pair) = &*f.target
+                        && let [_, item] = pair.elts.as_slice()
+                        && let ast::Expr::Call(call) = &*f.iter
+                        && matches!(&*call.func, ast::Expr::Attribute(m) if m.attr.as_str() == "items") =>
+                {
+                    Some((item, f.iter.as_ref()))
+                }
+                _ => None,
+            };
+            if let Some((ast::Expr::Name(name), source)) = binding {
+                self.sources
+                    .entry(name.id.as_str())
+                    .and_modify(|v| *v = None)
+                    .or_insert(Some(source));
+            }
+            walk_stmt(self, stmt);
+        }
+
+        fn visit_expr(&mut self, expr: &'n ast::Expr) {
+            match expr {
+                ast::Expr::Lambda(_)
+                | ast::Expr::ListComp(_)
+                | ast::Expr::DictComp(_)
+                | ast::Expr::SetComp(_)
+                | ast::Expr::Generator(_) => return,
+                ast::Expr::Subscript(s) if s.ctx == ast::ExprContext::Store => {
+                    self.stores.push((&s.value, false));
+                }
+                ast::Expr::Call(c)
+                    if let ast::Expr::Attribute(m) = &*c.func
+                        && m.attr.as_str() == "setdefault" =>
+                {
+                    self.stores.push((&m.value, true));
+                }
+                _ => {}
+            }
+            walk_expr(self, expr);
+        }
+    }
+    let mut uses = Uses::default();
+    uses.visit_body(body);
+    let mut seen = HashSet::new();
+    let mut parses = HashSet::new();
+    for (mut expr, mut nested) in uses.stores {
+        loop {
+            expr = match expr {
+                ast::Expr::Name(n)
+                    if seen.insert((n.id.as_str(), nested))
+                        && let Some(Some(value)) = uses.sources.get(n.id.as_str()) =>
+                {
+                    value
+                }
+                ast::Expr::Subscript(s) => {
+                    nested = true;
+                    &s.value
+                }
+                ast::Expr::Call(c)
+                    if let ast::Expr::Attribute(m) = &*c.func
+                        && matches!(m.attr.as_str(), "get" | "items" | "setdefault") =>
+                {
+                    nested = true;
+                    &m.value
+                }
+                ast::Expr::Call(c) if nested => {
+                    parses.insert(c.range());
+                    break;
+                }
+                _ => break,
+            };
+        }
+    }
+    parses
+}
+
 /// Updating a parsed document can replace its read-only representation. Every
 /// use of the destination must therefore be a store or an encoder input, even
 /// in branches and exception handlers that never see the store.
@@ -659,10 +751,35 @@ impl Checker<'_> {
         } else {
             self.coerce(value, Type::Str, text)?
         };
-        Ok(Expr {
-            ty: Type::JsonRoot,
-            kind: ExprKind::Builtin(Builtin::JsonLoads, vec![text]),
-        })
+        let module = self.graph.modules[self.module].parsed.syntax();
+        let nodes = ast::find_node::covering_node(module.into(), call.range());
+        let (scope, body) = nodes
+            .ancestors()
+            .find_map(|n| match n {
+                ast::AnyNodeRef::StmtFunctionDef(f) => Some((f.range(), &f.body)),
+                _ => None,
+            })
+            .unwrap_or((module.range(), &module.body));
+        let mutable = self
+            .graph
+            .mutable_json
+            .borrow_mut()
+            .entry((self.module, scope))
+            .or_insert_with(|| mutable_parses(body))
+            .contains(&call.range());
+        if mutable {
+            let parse = if text.ty == Type::Bytes {
+                ir::DocumentOp::ParseJsonBytes
+            } else {
+                ir::DocumentOp::ParseJson
+            };
+            Ok(documents::op(parse, documents::ANY, vec![text]))
+        } else {
+            Ok(Expr {
+                ty: Type::JsonRoot,
+                kind: ExprKind::Builtin(Builtin::JsonLoads, vec![text]),
+            })
+        }
     }
 
     /// TOML shares concrete field layouts and defaults, but its document root
@@ -1283,6 +1400,38 @@ mod tests {
 
     fn lower(source: &str) -> std::result::Result<ir::Module, String> {
         super::super::lower(&SourceGraph::single(source)?)
+    }
+
+    #[test]
+    fn only_nested_updates_choose_mutable_storage_at_parse() {
+        let module = lower(
+            r#"
+import json
+from json import loads as parse
+def run(text: str):
+    original = parse(text)
+    patched = parse(text)
+    root = parse(text)
+    child = patched["child"]
+    child["key"] = 3
+    root["copy"] = original["child"]
+    print(json.dumps(root), json.dumps(patched))
+run('{"child":{}}')
+"#,
+        )
+        .unwrap();
+        let mut mutable_parses = 0;
+        let mut root_stores = 0;
+        for function in &module.functions {
+            ir::walk_expressions(&function.body, &mut |value| match &value.kind {
+                ExprKind::Builtin(Builtin::Document(ir::DocumentOp::ParseJson), _) => {
+                    mutable_parses += 1;
+                }
+                ExprKind::Builtin(Builtin::JsonSetField(_), _) => root_stores += 1,
+                _ => {}
+            });
+        }
+        assert_eq!((mutable_parses, root_stores), (1, 1));
     }
 
     #[test]

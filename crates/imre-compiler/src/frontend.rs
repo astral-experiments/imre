@@ -6226,8 +6226,11 @@ impl<'a> Checker<'a> {
             }
             ast::Stmt::AnnAssign(assign) if let ast::Expr::Name(name) = &*assign.target => {
                 let document = documents::annotation(self.graph, self.module, &assign.annotation);
+                let table_hint = self.document_table_hint(&assign.annotation);
                 let ty = if document == Some(documents::ANY) {
                     Type::ObjectValue
+                } else if table_hint {
+                    Type::JsonObject
                 } else {
                     annotation_in_class(
                         &assign.annotation,
@@ -6260,6 +6263,13 @@ impl<'a> Checker<'a> {
                     ty
                 };
                 let checked = match (assign.value.as_deref(), document) {
+                    // The open inner dict supplies no schema. An existing tagged
+                    // value keeps its shape until a lookup or method needs it.
+                    (Some(rhs), _) if table_hint => {
+                        Some(self.expr_expected_if(rhs, ty, |_, t| {
+                            matches!(t, documents::ANY | documents::MAP)
+                        })?)
+                    }
                     (Some(rhs), Some(document)) => {
                         Some(self.document_annotation_value(rhs, ty, document)?)
                     }
@@ -9253,14 +9263,19 @@ impl<'a> Checker<'a> {
                 {
                     let key = self.expr(&compare.operands[0])?;
                     let receiver = Self::string_value(self.expr(&compare.operands[1])?);
-                    if matches!(
-                        receiver.ty,
-                        Type::JsonRoot | Type::JsonValue | Type::JsonObject
-                    ) && matches!(key.ty, Type::Str | Type::StrLiteral(_))
+                    let contains = match receiver.ty {
+                        Type::JsonRoot | Type::JsonValue | Type::JsonObject => {
+                            Some(Builtin::JsonContains)
+                        }
+                        Type::Document(_) => Some(Builtin::Document(ir::DocumentOp::ContainsStr)),
+                        _ => None,
+                    };
+                    if let Some(contains) = contains
+                        && matches!(key.ty, Type::Str | Type::StrLiteral(_))
                     {
                         let found = Expr {
                             ty: Type::Bool,
-                            kind: ExprKind::Builtin(Builtin::JsonContains, vec![key, receiver]),
+                            kind: ExprKind::Builtin(contains, vec![key, receiver]),
                         };
                         return Ok(if compare.ops[0] == ast::CmpOp::NotIn {
                             Expr::not(found)
@@ -9524,6 +9539,9 @@ impl<'a> Checker<'a> {
                     });
                 }
                 let mut values = self.numeric_union_comparison(values);
+                if let Some(eq) = self.document_string_equality(&mut values, &compare.ops) {
+                    return Ok(eq);
+                }
                 if !self.graph.plain_native
                     && let Some(result) =
                         text::slice_equality(self.types, &mut values, &compare.ops)
@@ -10051,6 +10069,14 @@ impl<'a> Checker<'a> {
                 }
                 let list = match list.ty {
                     documents::LIST => self.document_list(list),
+                    documents::ANY | documents::SCALAR if !subscript.slice.is_slice_expr() => {
+                        let key = self.expr_expected(&subscript.slice, Type::Str)?;
+                        return Ok(documents::op(
+                            ir::DocumentOp::GetItem,
+                            documents::ANY,
+                            vec![list, key],
+                        ));
+                    }
                     Type::Document(_) => self.document_map(list),
                     _ => list,
                 };

@@ -1,4 +1,32 @@
 [[script]]
+name = "uv-checksums"
+samples = 30
+source = "astral-sh/uv/0c1b869685cb586f0eca1fcaeb91721732fe9c4f/scripts/patch-dist-manifest-checksums.py"
+sha256 = "3c20c9b25b86353907a5ec62c4d8462ad16e8d2675e595a7c95fe6cf9a816adf"
+cargo_bin = "dist-checksums"
+sidecars_sha256 = "675e25e1b2e36c0a8d19ddd3b1f54274b23fc94de038f138a757345233d123b2"
+[script.manifest]
+source = "https://github.com/astral-sh/uv/releases/download/0.13.15/dist-manifest.json"
+sha256 = "ec6eb13ef0416ffabc95f5a41bcef6a3bb97231529b9c8751f442ae5e43bb758"
+[script.sums]
+source = "https://github.com/astral-sh/uv/releases/download/0.13.15/sha256.sum"
+sha256 = "61f32dc9c534687c49562f1d033fdf4cb5e00792ed38661b4f160a55971a65ac"
+
+[[script]]
+name = "ruff-checksums"
+samples = 30
+source = "astral-sh/ruff/d2d83ab1b059d55a9e2a9255ed14d1ef5ac19b55/scripts/patch-dist-manifest-checksums.py"
+sha256 = "72326f9f9e4093d29d598a2d43538648f739151d9c4eb0f65bb4aa8bdcda533c"
+cargo_bin = "dist-checksums"
+sidecars_sha256 = "468e43774a7c481051328186ed20b91b1604a17df59e9b0fa4ffad7432c2d1d7"
+[script.manifest]
+source = "https://github.com/astral-sh/ruff/releases/download/0.17.7/dist-manifest.json"
+sha256 = "5353dccb51e7328999bedbe404f657d3c68710c9c9846c0f859438715db4fcbb"
+[script.sums]
+source = "https://github.com/astral-sh/ruff/releases/download/0.17.7/sha256.sum"
+sha256 = "d473062b98ad815c7d1f609bf11a678bea05e692ae41ebff1b2f2aa2fc82c73e"
+
+[[script]]
 name = "uv-trampoline"
 cargo_bin = "uv-locks"
 source = "astral-sh/uv/0c1b869685cb586f0eca1fcaeb91721732fe9c4f/scripts/check-trampoline-version-consistency.py"

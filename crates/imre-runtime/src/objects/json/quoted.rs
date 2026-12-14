@@ -16,6 +16,19 @@ fn masks(block: &[u8; 16]) -> (u16, u16, u16) {
     }
 }
 
+/// Short escapes emitted by both of CPython's JSON string encoders.
+pub(super) fn short_escape(b: u8) -> Option<u8> {
+    Some(match b {
+        b'"' | b'\\' => b,
+        b'b' => 8,
+        b'f' => 12,
+        b'n' => b'\n',
+        b'r' => b'\r',
+        b't' => b'\t',
+        _ => return None,
+    })
+}
+
 fn end<const CANONICAL: bool>(mut rest: &[u8]) -> Option<usize> {
     let len = rest.len();
     let mut escape = false;
@@ -26,10 +39,10 @@ fn end<const CANONICAL: bool>(mut rest: &[u8]) -> Option<usize> {
             let (quotes, slashes, invalid) = masks(block);
             let escaped = (slashes << 1) | u16::from(escape);
             // Without adjacent backslashes, each escapes exactly the next byte.
-            // Use the scalar loop for runs whose parity determines the result.
-            if escaped & slashes == 0 {
+            // Scalar code checks backslash parity and other canonical escapes.
+            if escaped & slashes == 0 && (!CANONICAL || escaped & !quotes == 0) {
                 let closing = (quotes & !escaped).trailing_zeros();
-                if CANONICAL && (invalid | (escaped & !quotes)).trailing_zeros() < closing {
+                if CANONICAL && invalid.trailing_zeros() < closing {
                     return None;
                 }
                 if closing < 16 {
@@ -43,8 +56,8 @@ fn end<const CANONICAL: bool>(mut rest: &[u8]) -> Option<usize> {
         let (block, tail) = rest.split_at(rest.len().min(16));
         for (i, &b) in block.iter().enumerate() {
             escape = match (escape, b) {
-                (true, b'"' | b'\\') => false,
-                (true, _) if CANONICAL => return None,
+                (true, _) if !CANONICAL || short_escape(b).is_some() => false,
+                (true, _) => return None,
                 (false, b'"') => return Some(base + i),
                 (false, b'\\') => true,
                 (_, b' '..=b'~') => false,
@@ -61,7 +74,7 @@ pub(super) fn closing_quote(rest: &[u8]) -> Option<usize> {
     end::<false>(rest)
 }
 
-/// Only printable ASCII, with escapes solely for double quotes and backslashes.
+/// Only printable ASCII and canonical short escapes.
 pub(super) fn canonical_ascii_end(rest: &[u8]) -> Option<usize> {
     end::<true>(rest)
 }
@@ -79,7 +92,11 @@ mod tests {
                 assert_eq!(closing_quote(tail.as_bytes()), expected);
                 assert_eq!(canonical_ascii_end(tail.as_bytes()), expected);
             }
-            for bad in ["\\n", "\0", "é", "\x7f", "\\/"] {
+            for good in ["\\n", "\\t", "\\r", "\\b", "\\f"] {
+                let tail = format!("{}{good}\"é", "a".repeat(pad));
+                assert_eq!(canonical_ascii_end(tail.as_bytes()), Some(pad + 2));
+            }
+            for bad in ["\\x", "\0", "é", "\x7f", "\\/"] {
                 let tail = format!("{}{bad}\"                  ", "a".repeat(pad));
                 assert_eq!(closing_quote(tail.as_bytes()), Some(pad + bad.len()));
                 assert_eq!(canonical_ascii_end(tail.as_bytes()), None);

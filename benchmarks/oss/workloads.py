@@ -47,6 +47,10 @@ class Job:
     absolute_path_count: int = 1
     creates_directory: Path | None = None
     input_pins: dict[str, dict[str, str]] = field(default_factory=dict)
+    checks: tuple["Job", ...] = ()
+    traceback: str = (
+        ""  # Untimed checks can require an exact traceback or the final line.
+    )
 
 
 def graph_inputs(work, name, cache):
@@ -307,6 +311,132 @@ def sized_inputs(spec, job):
         yield replace(job, name="galaxy-fastq-150bp", outputs=spec["long"])
 
 
+def executable_sidecars(dist, published, sums, expected):
+    """Write sidecars whose bytes match the GitHub release assets."""
+    manifest = json.loads(published)
+    checksums = {
+        file: digest
+        for digest, file in (
+            line.split(" *") for line in sums.decode().strip().splitlines()
+        )
+    }
+    dist.mkdir()
+    digests = []
+    for archive, entry in sorted(manifest["artifacts"].items()):
+        if entry["kind"] != "executable-zip":
+            continue
+        if not re.fullmatch(r"[\w.-]+\.(zip|tar\.gz)", archive):
+            raise ValueError(f"Unexpected release filename: {archive}")
+        checksum = checksums[archive]
+        if entry.pop("checksums") != {"sha256": checksum}:
+            raise ValueError(f"Manifest and sha256.sum disagree for {archive}")
+        raw = f"{checksum}  {archive}\n".encode()
+        digests.append(sha256(raw).digest())
+        (dist / f"{archive}.sha256").write_bytes(raw)
+        # Ruff tests is_file(); neither CLI opens the executable archive.
+        (dist / archive).touch()
+    if sha256(b"".join(digests)).hexdigest() != expected:
+        raise ValueError("Sidecars differ from GitHub release asset digests")
+    return (json.dumps(manifest, indent=2) + "\n").encode(), len(digests)
+
+
+def dist_checksums(spec, work, cache):
+    """Require the published manifest byte for byte and check the failure paths."""
+    name = spec["name"]
+    project = spec["source"].split("/")[1]
+    pins = {key: spec[key] for key in ("manifest", "sums")}
+    published, sums = (
+        cache.fetch(pin["source"], pin["sha256"]).read_bytes() for pin in pins.values()
+    )
+    dist = work / "dist"
+    original, count = executable_sidecars(
+        dist, published, sums, spec["sidecars_sha256"]
+    )
+    last = max(dist.glob("*.sha256")).name
+
+    def case(directory, output, stdout="", stderr="", status=0, traceback=""):
+        return Job(
+            name if directory == "dist" else f"{name}-{directory}",
+            [["--manifest", "manifest.json", "--artifacts-dir", directory]],
+            {
+                "stdout": sha256(stdout.encode()).hexdigest(),
+                "manifest.json": sha256(output).hexdigest(),
+            },
+            in_place={"manifest.json": original},
+            env={"CHECKSUM_PROJECT": project},
+            stderr=stderr,
+            status=status,
+            traceback=traceback,
+        )
+
+    def failure(directory, error, traceback="exact"):
+        return case(
+            directory, original, stderr=error + "\n", status=1, traceback=traceback
+        )
+
+    (work / "empty").mkdir()
+    shutil.copytree(dist, work / "malformed")
+    (work / "malformed" / last).write_bytes(b"bad\n")
+    if project == "uv":
+        report = f"patched {count} artifact checksum(s) in manifest.json"
+        job = case("dist", published, stderr=report + "\n")
+        shutil.copytree(dist, work / "warning")
+        (work / "warning/unmatched.sha256").touch()
+        warning = "warning: checksum file unmatched.sha256 does not match any artifact in manifest.json\n"
+        checks = [
+            case(
+                "warning",
+                published,
+                stderr=warning + report + " (1 checksum file(s) skipped)\n",
+            ),
+            failure(
+                "empty", "error: no artifact checksums were patched from empty", ""
+            ),
+        ]
+        reason = "unexpected sha256 length"
+    else:
+
+        def archive_report(n):
+            return f"patched {n} archive checksum(s) in manifest.json\n"
+
+        job = case("dist", published, stdout=archive_report(count))
+        shutil.copytree(dist, work / "omitted")
+        archive = last.removesuffix(".sha256")
+        (work / "omitted" / archive).unlink()
+        partial = json.loads(published)
+        del partial["artifacts"][archive]["checksums"]
+        shutil.copytree(dist, work / "missing")
+        (work / "missing" / last).unlink()
+        checks = [
+            case(
+                "omitted",
+                (json.dumps(partial, indent=2) + "\n").encode(),
+                stdout=archive_report(count - 1),
+            ),
+            failure("empty", "ValueError: no executable archives found in empty"),
+            failure(
+                "missing",
+                f"FileNotFoundError: [Errno 2] No such file or directory: 'missing/{last}'",
+                traceback="last-line",
+            ),
+        ]
+        reason = "invalid SHA-256 checksum"
+    checks.append(
+        failure("malformed", f"ValueError: {reason} in malformed/{last}: 'bad'")
+    )
+    # Also exercise setdefault on an existing object whose digest must change.
+    stale = json.loads(published)
+    stale["artifacts"][last.removesuffix(".sha256")]["checksums"]["sha256"] = "0" * 64
+    checks.append(
+        replace(
+            job,
+            name=name + "-stale",
+            in_place={"manifest.json": json.dumps(stale).encode()},
+        )
+    )
+    return replace(job, input_pins=pins, checks=tuple(checks))
+
+
 def uv_locks(spec, work, cache):
     name = spec["name"]
     pins = spec["input"]
@@ -377,6 +507,9 @@ def prepare(spec, work, cache):
     name = spec["name"]
     if name in ("uv-trampoline", "uv-lock-changes"):
         yield from uv_locks(spec, work, cache)
+        return
+    if name in ("uv-checksums", "ruff-checksums"):
+        yield dist_checksums(spec, work, cache)
         return
     if repo in gpu.ARCHIVES:
         calls, outputs = gpu.prepare(repo, rev, work, cache.fetch)

@@ -122,7 +122,7 @@ pub(in crate::objects) struct Glob {
 }
 
 impl Glob {
-    pub(super) fn new(
+    pub(super) fn new<const DEFAULT: bool>(
         root: Str,
         pattern: &str,
         case: usize,
@@ -149,6 +149,9 @@ impl Glob {
         if pattern.ends_with('/') || (recursive && pattern.is_empty()) {
             input.push("");
         }
+        // Default POSIX globs never compile a regex. Keep that constructor
+        // independently linkable so they don't pull in the regex engine.
+        let (case, follow) = if DEFAULT { (0, false) } else { (case, follow) };
         let sensitive = case != 1;
         let mut input = input.into_iter().peekable();
         let mut parts = Vec::new();
@@ -158,17 +161,15 @@ impl Glob {
                 ".." => Part::Parent,
                 "**" => {
                     while input.next_if(|s| *s == "**").is_some() {}
-                    let mut tail = vec!["**"];
-                    if follow {
+                    if follow && input.peek().is_some_and(|s| !matches!(*s, "" | "." | "..")) {
+                        let mut tail = vec!["**"];
                         while let Some(next) = input.next_if(|s| !matches!(*s, "" | "." | "..")) {
                             tail.push(next);
                         }
-                    }
-                    Part::Recursive(if tail.len() == 1 {
-                        None
+                        Part::Recursive(Some(glob_regex(&tail.join("/"), sensitive, true, '/')?))
                     } else {
-                        Some(glob_regex(&tail.join("/"), sensitive, true, '/')?)
-                    })
+                        Part::Recursive(None)
+                    }
                 }
                 literal if case == 0 && !literal.contains(['*', '?', '[']) => {
                     Part::Literal(literal.into())

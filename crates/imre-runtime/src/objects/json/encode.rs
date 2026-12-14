@@ -597,7 +597,7 @@ impl Encoder<'_> {
         if self.stream.is_some()
             && !matches!(
                 schema.kind,
-                NONE | BOOLEAN | INTEGER | FLOAT | STRING | OPTIONAL | JSON_VIEW
+                NONE | BOOLEAN | INTEGER | FLOAT | STRING | OPTIONAL | JSON_VIEW | DOCUMENT
             )
         {
             self.emit_prefix()?;
@@ -646,28 +646,43 @@ impl Encoder<'_> {
                         )
                     })?;
                 }
-                DOCUMENT => object(word as *const Object).0.with(|storage| {
-                    let Storage::Document(doc) = storage else {
-                        unreachable!("checked native document")
-                    };
-                    let view = doc.view()?;
-                    self.document(&view, view.index, depth)
-                })?,
-                JSON_VIEW => object(word as *const Object).0.with(|storage| {
-                    if let Storage::Dictionary(fields) = storage {
-                        // A privately updated root is an ordered mapping of JSON views.
+                DOCUMENT | JSON_VIEW => object(word as *const Object).0.with(|storage| {
+                    use readonly::document::Value;
+                    // Mutable documents and privately updated JSON roots own
+                    // native mappings. Each child shares its parent's schema.
+                    let mut map = |fields: &crate::objects::mappings::Mapping| {
                         self.emit_prefix()?;
-                        return self.dictionary(
+                        self.dictionary(
                             fields.document_entries().map(|(k, v)| (k, v, schema)),
                             depth,
                             |a, b| a.cmp(b),
                             |out, key| out.string(key),
-                        );
-                    }
-                    let Storage::Json(view) = storage else {
-                        unreachable!("checked JSON view")
+                        )
                     };
-                    self.document(view, view.index, depth)
+                    match storage {
+                        Storage::Dictionary(fields) => map(fields),
+                        Storage::Json(view) => self.document(view, view.index, depth),
+                        Storage::Document(value) => match value {
+                            Value::Table(t) => t.0.with(|s| map(s.dictionary())),
+                            Value::Array(a) => {
+                                self.emit_prefix()?;
+                                a.0.with(|s| {
+                                    self.array(
+                                        s.sequence_storage().values.iter().map(|&v| (v, schema)),
+                                        depth,
+                                    )
+                                })
+                            }
+                            Value::Null => self.append("null"),
+                            Value::Bool(v) => self.append(if *v { "true" } else { "false" }),
+                            Value::Integer(v) => self.integer(v),
+                            Value::Float(v) => self.float(*v),
+                            Value::Nan(_) => self.float(f64::NAN),
+                            Value::String(v) => v.write(&mut self.output, self.ensure_ascii),
+                            Value::Datetime(_) => self.document(&value.view()?, 0, depth),
+                        },
+                        _ => unreachable!("checked document storage"),
+                    }
                 })?,
                 TUPLE => {
                     self.array(

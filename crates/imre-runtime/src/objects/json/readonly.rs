@@ -561,14 +561,7 @@ fn string(raw: &RawValue, source: Source<'_>) -> Result<Str, serde_json::Error> 
     while let Some((plain, escaped)) = rest.split_once('\\') {
         out.push_str(plain);
         let (ch, used) = match escaped.as_bytes()[0] {
-            b'"' => ('"', 1),
-            b'\\' => ('\\', 1),
             b'/' => ('/', 1),
-            b'b' => ('\x08', 1),
-            b'f' => ('\x0c', 1),
-            b'n' => ('\n', 1),
-            b'r' => ('\r', 1),
-            b't' => ('\t', 1),
             b'u' => {
                 let first = u16::from_str_radix(&escaped[1..5], 16).unwrap();
                 if (0xd800..=0xdbff).contains(&first) {
@@ -581,7 +574,10 @@ fn string(raw: &RawValue, source: Source<'_>) -> Result<Str, serde_json::Error> 
                     (char::from_u32(u32::from(first)).unwrap(), 5)
                 }
             }
-            _ => unreachable!("validated JSON escape"),
+            b => (
+                char::from(super::quoted::short_escape(b).expect("validated JSON escape")),
+                1,
+            ),
         };
         out.push(ch);
         rest = &escaped[used..];
@@ -862,16 +858,19 @@ pub(crate) fn json_bom_error(doc: StrOwner) -> Error {
 pub unsafe extern "C" fn imre_json_loads(text: *const Str) -> *const Object {
     // SAFETY: text is a live immutable string for the entire parse.
     let source = unsafe { &*text };
-    // The str entry rejects its BOM before scanning. The binary entry already
-    // consumed its encoding marker; a second one is ordinary invalid JSON.
     // SAFETY: the caller roots this immutable string while the error takes its own reference.
     let owner = || unsafe { StrOwner::acquire_word(text as usize) };
-    let result = if source.starts_with('\u{feff}') {
-        Err(json_bom_error(owner()))
-    } else {
-        loads(source, || Some(owner()))
-    };
+    let result = reject_text_bom(source, owner).and_then(|()| loads(source, || Some(owner())));
     finish(result, std::ptr::null())
+}
+
+/// Apply only to str. Binary decoding has already consumed its encoding marker.
+fn reject_text_bom(source: &str, retain: impl FnOnce() -> StrOwner) -> Result<(), Error> {
+    if source.starts_with('\u{feff}') {
+        Err(json_bom_error(retain()))
+    } else {
+        Ok(())
+    }
 }
 
 thread_local! {

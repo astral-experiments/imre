@@ -366,14 +366,20 @@ impl Emitter<'_, '_> {
             PathOperation::Iterdir | PathOperation::Glob { .. } => {
                 let path = &args[0].value.operand;
                 let call = if let PathOperation::Glob { recursive } = operation {
-                    let follow =
-                        self.instruction(format!("zext i1 {} to i32", args[3].value.operand));
-                    format!(
-                        "call ptr @imre_path_glob(ptr {path}, ptr {}, i64 {}, i32 {follow}, i32 {})",
-                        args[1].value.operand,
-                        args[2].value.operand,
-                        u32::from(recursive)
-                    )
+                    let pattern = &args[1].value.operand;
+                    let case = &args[2].value.operand;
+                    let follow = &args[3].value.operand;
+                    let recursive = u32::from(recursive);
+                    if case == "0" && follow == "0" {
+                        format!(
+                            "call ptr @imre_path_glob_default(ptr {path}, ptr {pattern}, i32 {recursive})"
+                        )
+                    } else {
+                        let follow = self.instruction(format!("zext i1 {follow} to i32"));
+                        format!(
+                            "call ptr @imre_path_glob(ptr {path}, ptr {pattern}, i64 {case}, i32 {follow}, i32 {recursive})"
+                        )
+                    }
                 } else {
                     format!("call ptr @imre_path_iterdir(ptr {path})")
                 };

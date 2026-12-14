@@ -200,6 +200,13 @@ fn string<const PLAIN: bool>(cursor: &mut Cursor<'_>) -> Result<Str, Problem> {
 
 const MAX_RESERVE: usize = 1 << 16;
 
+pub(super) fn arena_hint(text: &str) -> ArenaHint {
+    let sample = &text.as_bytes()[..text.len().min(MAX_RESERVE)];
+    let nodes = node_bound(sample);
+    let fields = if sample.contains(&b'{') { nodes } else { 0 };
+    ArenaHint { nodes, fields }
+}
+
 /// Materialize an already validated span with the parent document's key
 /// identities. Numeric limits were applied when the document was read.
 pub(super) fn flat_array(text: &str, keys: &KeyMemo) -> Result<Option<View>, Error> {
@@ -212,9 +219,7 @@ pub(super) fn flat_array(text: &str, keys: &KeyMemo) -> Result<Option<View>, Err
         source: text,
         pos: 0,
     };
-    let nodes = node_bound(&bytes[..bytes.len().min(MAX_RESERVE)]);
-    let fields = if bytes.contains(&b'{') { nodes } else { 0 };
-    let nodes = parse::<true>(&mut cursor, ArenaHint { nodes, fields }, keys, 0)
+    let nodes = parse::<true>(&mut cursor, arena_hint(text), keys, 0)
         .map_err(|problem| problem.finish(text, || None))?;
     Ok(Some(View {
         index: nodes.len() - 1,
@@ -347,17 +352,17 @@ impl Problem {
     }
 }
 
-pub(super) fn loads<const PLAIN: bool>(
+pub(super) fn validated_nodes<const PLAIN: bool>(
     text: &str,
     owner: impl FnOnce() -> Option<StrOwner>,
     hint: ArenaHint,
-) -> Result<*const Object, Error> {
+) -> Result<Vec<Node>, Error> {
     let mut cursor = Cursor {
         source: text,
         pos: 0,
     };
     cursor.space();
-    let mut nodes = parse::<PLAIN>(
+    parse::<PLAIN>(
         &mut cursor,
         hint,
         &KeyMemo::default(),
@@ -371,7 +376,15 @@ pub(super) fn loads<const PLAIN: bool>(
             Err((cursor.pos, "Extra data").into())
         }
     })
-    .map_err(|problem| problem.finish(text, owner))?;
+    .map_err(|problem| problem.finish(text, owner))
+}
+
+pub(super) fn loads<const PLAIN: bool>(
+    text: &str,
+    owner: impl FnOnce() -> Option<StrOwner>,
+    hint: ArenaHint,
+) -> Result<*const Object, Error> {
+    let mut nodes = validated_nodes::<PLAIN>(text, owner, hint)?;
     let index = nodes.len() - 1;
     // A standard root list, unlike its nested views, may be mutated by its caller.
     if let Node::Array(children) = &mut nodes[index] {

@@ -9,6 +9,7 @@ import os
 import platform
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -83,8 +84,12 @@ def environment(work):
     return {"PATH": os.defpath, "HOME": str(work), "LC_ALL": "C.UTF-8"}
 
 
-def check_status(proc, trace=(), status=0, stderr=""):
+def check_status(proc, trace=(), status=0, stderr="", *, traceback=False):
     actual = proc.stderr
+    if traceback:
+        if not actual.startswith(b"Traceback (most recent call last):\n"):
+            raise ValueError(f"{proc.args}: missing traceback: {actual!r}")
+        actual = actual.splitlines(keepends=True)[-1]
     if trace == MISS:
         actual = b"".join(
             line
@@ -99,7 +104,30 @@ def check_status(proc, trace=(), status=0, stderr=""):
         )
 
 
-def invoke(job, command, work, *, env=None, trace=()):
+def run_timed(command, *, timeout, **kwargs):
+    """Block on child exit. CPython's timed wait can sleep 1 ms after pipe EOF."""
+
+    def expired(signum, frame):
+        raise subprocess.TimeoutExpired(command, timeout)
+
+    if any(signal.getitimer(signal.ITIMER_REAL)):
+        raise RuntimeError("benchmark needs the process alarm")
+    # Arm only after launch so we can kill and reap the child on timeout.
+    with subprocess.Popen(command, **kwargs) as child:
+        previous = signal.signal(signal.SIGALRM, expired)
+        try:
+            signal.setitimer(signal.ITIMER_REAL, timeout)
+            stdout, stderr = child.communicate()
+        except BaseException:
+            child.kill()
+            raise
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous)
+        return subprocess.CompletedProcess(command, child.returncode, stdout, stderr)
+
+
+def execute(job, command, work, *, env=None, trace=(), traceback=False):
     env = (env or environment(work)) | job.env
     if job.creates_directory and job.creates_directory.exists():
         shutil.rmtree(job.creates_directory)
@@ -113,9 +141,8 @@ def invoke(job, command, work, *, env=None, trace=()):
     ):
         start = time.perf_counter_ns()
         for args in job.calls:
-            proc = subprocess.run(
+            proc = run_timed(
                 [*command, *args],
-                check=False,
                 cwd=job.cwd or work,
                 env=env,
                 stdin=inp,
@@ -123,7 +150,7 @@ def invoke(job, command, work, *, env=None, trace=()):
                 stderr=subprocess.PIPE,
                 timeout=60,
             )
-            check_status(proc, trace, job.status, job.stderr)
+            check_status(proc, trace, job.status, job.stderr, traceback=traceback)
         elapsed = time.perf_counter_ns() - start
     for name, expected in job.outputs.items():
         if expected is None:
@@ -144,7 +171,31 @@ def invoke(job, command, work, *, env=None, trace=()):
             raise ValueError(
                 f"{job.name} ({command[0]}) {name}: {actual} != {expected}"
             )
-    return elapsed
+    return elapsed, proc.stderr
+
+
+def invoke(job, command, work, **kwargs):
+    return execute(job, command, work, **kwargs)[0]
+
+
+def verify_case(case, commands, work):
+    """Check alternate inputs once, outside the timing samples."""
+    if len(case.calls) != 1 or case.traceback not in ("", "exact", "last-line"):
+        raise ValueError(f"Invalid acceptance case {case.name}")
+    errors = {}
+    for key, command in commands.items():
+        _, errors[key] = execute(
+            case, command, work, traceback=bool(case.traceback) and key != "rust"
+        )
+    if case.traceback == "exact" and errors["imre"] != errors["cpython"]:
+        raise ValueError(f"{case.name}: traceback mismatch: {errors!r}")
+    return dict(
+        name=case.name,
+        outputs=case.outputs,
+        exit_status=case.status,
+        stderr=case.stderr,
+        traceback=case.traceback,
+    )
 
 
 def measure_latency(args, job, work, source, flags):
@@ -152,7 +203,7 @@ def measure_latency(args, job, work, source, flags):
     original = source.read_bytes()
     samples = {"cold_build": [], "cold_run": [], "cached_run": [], "edit_run": []}
     run = [args.compiler, "run", *flags, source, "--"]
-    for _ in range(args.samples):
+    for _ in range(args.samples or 6):
         with tempfile.TemporaryDirectory() as tmp:
             env = dict(
                 environment(work), IMRE_CACHE_DIR=tmp + "/build", IMRE_CACHE_TRACE="1"
@@ -186,6 +237,20 @@ def measure_latency(args, job, work, source, flags):
             finally:
                 source.write_bytes(original)
     return samples
+
+
+def engine_order(commands, sample):
+    order = tuple(commands)
+    if len(order) == 3:
+        # Each permutation ends where the next starts, including warmup (-1).
+        # In six samples each engine follows itself and each peer twice.
+        a, b, c = order
+        cycle = ((a, b, c), (c, b, a), (a, c, b), (b, a, c), (c, a, b), (b, c, a))
+        return cycle[sample % len(cycle)]
+    if len(order) > 3 and sample > 0:
+        offset = (sample // 2) % len(order)
+        order = order[offset:] + order[:offset]
+    return order if sample % 2 else order[::-1]
 
 
 def measure(args, spec, work, cache):
@@ -310,13 +375,14 @@ def measure(args, spec, work, cache):
             "glib-gunibreak",
         ):
             metadata["speedup_goal"] = 3
+        if job.checks:
+            metadata["checks"] = [
+                verify_case(case, commands, work) for case in job.checks
+            ]
         wall = {key: [] for key in commands}
-        order = list(commands)
-        for sample in range(-1, args.samples):
-            # Balance pairwise order and rotate which engines run first.
-            if len(order) >= 3 and sample > 0 and sample % 2 == 0:
-                order = order[1:] + order[:1]
-            for key in order if sample % 2 else reversed(order):
+        samples = args.samples or spec.get("samples", 6)
+        for sample in range(-1, samples):
+            for key in engine_order(commands, sample):
                 if launcher and sample < 0:
                     # Measure the fresh child with wait4 on the discarded warmup.
                     metrics = work / "metrics"
@@ -608,7 +674,7 @@ def main():
     )
     p.add_argument("--clang", help="Override the native toolchain and skip CLI latency")
     p.add_argument("--cpu", type=int)
-    p.add_argument("--samples", type=int, default=6)
+    p.add_argument("--samples", type=int, help="Override the per-workload sample count")
     subset = p.add_mutually_exclusive_group()
     subset.add_argument(
         "--workload", choices=[s["name"] for s in specs], help="Only run this script"
@@ -631,7 +697,9 @@ def main():
         "--output", type=Path, required=True, help="New file for raw JSON measurements"
     )
     args = p.parse_args()
-    if args.output.exists() or args.samples < 2 or args.samples % 2:
+    if args.output.exists() or (
+        args.samples is not None and (args.samples < 2 or args.samples % 2)
+    ):
         p.error("use a new output path and a positive even sample count")
     if sys.implementation.name != "cpython":
         p.error("use the reference CPython interpreter")

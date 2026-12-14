@@ -1,14 +1,14 @@
 //! Mutable TOML/JSON views reuse native ordered dictionaries and list storage.
 //! A subscript or shallow spread retains the same nested container owner.
 
+use super::strings::JsonString;
 use crate::StrOwner;
 use ::toml::de::{DeTable, DeValue};
+use imre_ast::document::DocumentOp as Op;
 use std::collections::{HashMap, HashSet};
 
 use super::{KeyMemo, Node, Nodes, View};
-use crate::objects::mappings::{
-    dict_set, imre_dict_contains, imre_dict_delete, imre_dict_get, imre_dict_new,
-};
+use crate::objects::mappings::{dict_set, document_map, imre_dict_delete, try_lookup};
 use crate::objects::{Error, Int, Kind, Object, Storage, StorageCell, Str, Words, object};
 
 #[derive(Clone)]
@@ -17,7 +17,9 @@ pub(in crate::objects) enum Value {
     Bool(bool),
     Integer(Int),
     Float(f64),
-    String(StrOwner),
+    // Preserve NaN identity from the source view for container equality.
+    Nan(Option<crate::shared::Shared<f64>>),
+    String(JsonString),
     Datetime(Str),
     Array(crate::ObjectOwner),
     Table(crate::ObjectOwner),
@@ -92,20 +94,7 @@ impl Value {
     fn table(
         pairs: impl Iterator<Item = Result<(StrOwner, crate::ObjectOwner), Error>>,
     ) -> Result<Self, Error> {
-        // SAFETY: a fresh string/object dictionary transfers one owner.
-        let dict = unsafe { crate::ObjectOwner::from_raw(imre_dict_new(3, 5)) };
-        for pair in pairs {
-            let (key, value) = pair?;
-            // SAFETY: the three owners root the exact mapping, string, and document.
-            unsafe {
-                dict_set(
-                    crate::ObjectOwner::as_ptr(&dict),
-                    StrOwner::as_ptr(&key) as usize,
-                    crate::ObjectOwner::as_ptr(&value) as usize,
-                )?
-            };
-        }
-        Ok(Self::Table(dict))
+        document_map(pairs).map(Self::Table)
     }
     pub(in crate::objects) fn items(source: &Object) -> Vec<(StrOwner, crate::ObjectOwner)> {
         // SAFETY: this operation copies all owners before traversing child values.
@@ -132,7 +121,8 @@ impl Value {
                 crate::shared::Shared::try_new(*x).map_err(|_| Error::allocation())?,
             )),
             Self::Float(x) => Node::Float(*x),
-            Self::String(x) => Node::string(x.clone()),
+            Self::Nan(v) => Node::Nan(v.clone()),
+            Self::String(x) => Node::String(x.clone()),
             Self::Datetime(x) => Node::Datetime(super::copy_text(x)?),
             Self::Array(_) | Self::Table(_) => unreachable!("container requires child nodes"),
         })
@@ -213,44 +203,49 @@ impl Value {
         let index = self.snapshot(&mut nodes, &mut HashMap::new(), 0)?;
         snapshot_view(nodes, index)
     }
-    fn from_json(view: &View, index: usize) -> Result<Self, Error> {
-        Self::from_json_at(view, index, 0)
+    /// A writable result needs all descendants. Scan once, then publish native
+    /// containers directly from the validated arena, with no read-only handles.
+    fn parse_json(text: &str, owner: impl FnOnce() -> Option<StrOwner>) -> Result<Self, Error> {
+        let nodes =
+            super::deep::validated_nodes::<false>(text, owner, super::deep::arena_hint(text))?;
+        Self::from_nodes(&nodes, nodes.len() - 1, 0)
     }
 
-    fn from_json_at(view: &View, index: usize, depth: usize) -> Result<Self, Error> {
-        if index == view.index
-            && let Some(root) = view.snapshot_root()?
-        {
-            return Self::from_json_at(&root, root.index, depth);
-        }
+    fn from_json(view: &View, depth: usize) -> Result<Self, Error> {
+        let snapshot = view.snapshot_root()?;
+        let source = snapshot.as_ref().unwrap_or(view);
+        Self::from_nodes(&source.nodes, source.index, depth)
+    }
+
+    fn from_nodes(nodes: &[Node], index: usize, depth: usize) -> Result<Self, Error> {
         if depth >= super::super::MAX_DEPTH
-            && matches!(&view.nodes[index], Node::Array(_) | Node::Object(_))
+            && matches!(&nodes[index], Node::Array(_) | Node::Object(_))
         {
             return Err(Error::new(
                 Kind::ValueError,
                 "document nesting exceeds 128 containers",
             ));
         }
-        Ok(match &view.nodes[index] {
+        Ok(match &nodes[index] {
             Node::Deferred(array) => {
                 let child = array.try_view()?;
-                Self::from_json_at(child, child.index, depth)?
+                Self::from_json(child, depth)?
             }
             Node::Null => Self::Null,
             Node::Bool(x) => Self::Bool(*x),
             Node::Integer(x) => Self::Integer(x.clone()),
             Node::Float(x) => Self::Float(*x),
-            Node::Nan(v) => Self::Float(v.as_deref().copied().unwrap_or(f64::NAN)),
-            Node::String(x) => Self::String(StrOwner::clone(x)),
+            Node::Nan(v) => Self::Nan(v.clone()),
+            Node::String(x) => Self::String(x.clone()),
             Node::Datetime(x) => Self::Datetime(x.clone()),
             Node::Array(a) => Self::array(
                 a.iter()
-                    .map(|&index| Self::from_json_at(view, index, depth + 1).map(Self::object)),
+                    .map(|&index| Self::from_nodes(nodes, index, depth + 1).map(Self::object)),
             )?,
             Node::Object(t) => Self::table(t.iter().map(|(key, index)| {
                 Ok((
                     t.owner(key)?,
-                    Self::from_json_at(view, *index, depth + 1)?.object(),
+                    Self::from_nodes(nodes, *index, depth + 1)?.object(),
                 ))
             }))?,
         })
@@ -262,7 +257,7 @@ impl Value {
         }
 
         Ok(match node {
-            DeValue::String(value) => Self::String(string(value.as_ref())?),
+            DeValue::String(value) => Self::String(string(value.as_ref())?.into()),
             DeValue::Integer(value) => Self::Integer(Int::new(
                 num_bigint::BigInt::parse_bytes(value.as_str().as_bytes(), value.radix())
                     .ok_or_else(|| Error::new(Kind::TomlDecodeError, "invalid integer"))?,
@@ -338,6 +333,31 @@ impl Value {
             ))
         }
     }
+    fn item_target(self, assignment: bool) -> Result<crate::ObjectOwner, Error> {
+        let message = match self {
+            Self::Table(t) => return Ok(t),
+            Self::Array(_) => "list indices must be integers or slices, not str".to_owned(),
+            Self::String(_) if !assignment => {
+                "string indices must be integers, not 'str'".to_owned()
+            }
+            scalar => {
+                let kind = scalar.scalar_node()?.kind();
+                if assignment {
+                    format!("'{kind}' object does not support item assignment")
+                } else {
+                    format!("'{kind}' object is not subscriptable")
+                }
+            }
+        };
+        Err(Error::new(Kind::TypeError, message))
+    }
+    pub(in crate::objects) fn display_text(&self) -> Option<&str> {
+        match self {
+            Self::String(s) => Some(s.as_str()),
+            Self::Datetime(d) => Some(d.as_str()),
+            _ => None,
+        }
+    }
     pub(in crate::objects) fn truth(&self) -> bool {
         match self {
             Self::Null => false,
@@ -345,7 +365,7 @@ impl Value {
             Self::Integer(i) => i.as_small() != Some(0),
             Self::Float(f) => *f != 0.0,
             Self::String(s) => !s.is_empty(),
-            Self::Datetime(_) => true,
+            Self::Datetime(_) | Self::Nan(_) => true,
             // SAFETY: these owners keep the list or table alive for the length read.
             Self::Array(a) => unsafe { a.0.with(|s| !s.sequence_storage().values.is_empty()) },
             // SAFETY: this owner pins a native dictionary with its original storage.
@@ -404,77 +424,102 @@ impl Value {
     }
 }
 
-/// # Safety
-/// The compiler pairs each opcode with three rooted words in its exact representations.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn imre_document(op: u32, a: usize, b: usize, c: usize) -> usize {
-    // SAFETY: the opcode determines the concrete ABI types for raw inputs.
-    let run = || unsafe {
+macro_rules! export_operations {
+    ($($op:ident => $symbol:expr,)*) => {
+        $(const _: () = {
+            #[unsafe(export_name = $symbol)]
+            unsafe extern "C" fn call(a: usize, b: usize, c: usize) -> usize {
+                // SAFETY: lowering supplies the rooted words for this operation.
+                crate::finish(unsafe { execute(Op::$op, a, b, c) }, 0)
+            }
+        };)*
+    };
+}
+imre_ast::document_operations!(export_operations);
+
+// Inline into each export so that branches for other operations disappear.
+#[inline(always)]
+unsafe fn execute(op: Op, a: usize, b: usize, c: usize) -> Result<usize, Error> {
+    // SAFETY: the operation determines the concrete ABI types for raw inputs.
+    unsafe {
         let object = |word: usize| object(word as *const Object);
         let doc = |word| Value::read(object(word));
         let str_ = |word| &*(word as *const Str);
         let ptr = |v: crate::ObjectOwner| crate::ObjectOwner::into_raw(v) as usize;
         Ok(match op {
-            0 => Value::Null.word(),
-            1 => Value::table(std::iter::empty())?.word(),
-            2 => Value::array(std::iter::empty())?.word(),
-            3 => Value::String(crate::StrOwner::acquire_word(a)).word(),
-            4 => Value::Bool(a != 0).word(),
-            5 => Value::Integer((*Int::borrow(a)).clone()).word(),
-            6 => Value::Float(f64::from_bits(a as u64)).word(),
-            7 => object(a).0.with(|s| {
+            Op::Null => Value::Null.word(),
+            Op::EmptyMap => Value::table(std::iter::empty())?.word(),
+            Op::EmptyList => Value::array(std::iter::empty())?.word(),
+            Op::FromStr => Value::String(crate::StrOwner::acquire_word(a).into()).word(),
+            Op::FromBool => Value::Bool(a != 0).word(),
+            Op::FromInt => Value::Integer((*Int::borrow(a)).clone()).word(),
+            Op::FromFloat => Value::Float(f64::from_bits(a as u64)).word(),
+            Op::ParseJson => {
+                let owner = || StrOwner::acquire_word(a);
+                super::reject_text_bom(str_(a), owner)?;
+                Value::parse_json(str_(a), || Some(owner()))?.word()
+            }
+            Op::ParseJsonBytes => {
+                let bytes = crate::acquire_bytes(a);
+                let text = super::super::binary::decode(&bytes)?;
+                Value::parse_json(&text, || {
+                    Str::try_new(text.as_ref()).ok().map(StrOwner::new)
+                })?
+                .word()
+            }
+            Op::FromJson => object(a).0.with(|s| {
                 let Storage::Json(view) = s else {
                     unreachable!()
                 };
-                Value::from_json(view, view.index).map(Value::word)
+                Value::from_json(view, 0).map(Value::word)
             })?,
-            8 => Value::Array(crate::ObjectOwner::acquire_word(a)).word(),
-            9 => Value::Table(crate::ObjectOwner::acquire_word(a)).word(),
-            10 => ptr(doc(a).map()?),
-            11 => ptr(doc(a).list()?),
-            12 => {
+            Op::WrapList => Value::Array(crate::ObjectOwner::acquire_word(a)).word(),
+            Op::WrapMap => Value::Table(crate::ObjectOwner::acquire_word(a)).word(),
+            Op::MapView => ptr(doc(a).map()?),
+            Op::ListView => ptr(doc(a).list()?),
+            Op::AsStr => {
                 let Value::String(s) = doc(a) else {
                     return Err(Error::new(Kind::TypeError, "expected a document string"));
                 };
-                StrOwner::into_raw(s) as usize
+                StrOwner::into_raw(s.into()) as usize
             }
-            13 | 14 => {
-                if op == 13 {
+            Op::RequireMap | Op::RequireList => {
+                if op == Op::RequireMap {
                     doc(a).map()?;
                 } else {
                     doc(a).list()?;
                 }
                 ptr(crate::ObjectOwner::acquire_word(a))
             }
-            15 => usize::from(matches!(doc(a), Value::Null)),
-            16 => usize::from(matches!(doc(a), Value::Table(_))),
-            17 => usize::from(matches!(doc(a), Value::Array(_))),
-            18 => usize::from(matches!(doc(a), Value::String(_))),
-            19 => {
+            Op::IsNull => usize::from(matches!(doc(a), Value::Null)),
+            Op::IsMap => usize::from(matches!(doc(a), Value::Table(_))),
+            Op::IsList => usize::from(matches!(doc(a), Value::Array(_))),
+            Op::IsStr => usize::from(matches!(doc(a), Value::String(_))),
+            Op::Repr => {
                 let mut repr = String::new();
                 doc(a)
                     .view()?
                     .try_write_repr(&mut crate::objects::values::ReprWriter(&mut repr))?;
                 crate::checked_owned_str(Str::from(repr))? as usize
             }
-            20 => usize::from(doc(a).truth()),
-            21 => {
+            Op::Truth => usize::from(doc(a).truth()),
+            Op::ParseToml => {
                 let parsed = DeTable::parse(str_(a))
                     .map_err(|e| Error::new(Kind::TomlDecodeError, e.to_string()))?;
                 Value::from_toml(&DeValue::Table(parsed.into_inner()))?.word()
             }
-            22 | 27 => {
+            Op::DumpToml | Op::WriteToml => {
                 let view = doc(a).view()?;
                 let mut text = String::new();
                 let result = view.table(view.index, "", false, &mut text);
-                if op == 27 {
+                if op == Op::WriteToml {
                     object(b).0.with_mut(|s| {
                         let Storage::File(f) = s else { unreachable!() };
                         f.write_bytes(text.as_bytes())
                     })?;
                 }
                 result?;
-                if op == 22 {
+                if op == Op::DumpToml {
                     StrOwner::into_raw(
                         StrOwner::try_new(Str::from(text)).map_err(|_| Error::allocation())?,
                     ) as usize
@@ -482,7 +527,7 @@ pub unsafe extern "C" fn imre_document(op: u32, a: usize, b: usize, c: usize) ->
                     0
                 }
             }
-            23 => {
+            Op::UpdateMap => {
                 let target = doc(a).map()?;
                 let source = doc(b).map()?;
                 for (key, val) in Value::items(&source) {
@@ -494,17 +539,32 @@ pub unsafe extern "C" fn imre_document(op: u32, a: usize, b: usize, c: usize) ->
                 }
                 ptr(crate::ObjectOwner::acquire_word(a))
             }
-            24 => {
-                let target = doc(a).map()?;
-                if imre_dict_contains(crate::ObjectOwner::as_ptr(&target), b) != 0 {
-                    let old = imre_dict_get(crate::ObjectOwner::as_ptr(&target), b);
-                    imre_dict_delete(crate::ObjectOwner::as_ptr(&target), b);
-                    old
+            // pop(key, default) and setdefault(key, default) both probe
+            // after evaluating the default, which may have changed this map.
+            Op::PopDefault | Op::SetDefault => {
+                let value = doc(a);
+                if op == Op::PopDefault && matches!(value, Value::Array(_)) {
+                    return Err(Error::new(
+                        Kind::TypeError,
+                        "pop expected at most 1 argument, got 2",
+                    ));
+                }
+                let target = value.map()?;
+                let map = crate::ObjectOwner::as_ptr(&target);
+                if let Some(old) = try_lookup(map, b)? {
+                    if op == Op::PopDefault {
+                        imre_dict_delete(map, b);
+                    }
+                    old.into_word()
                 } else {
+                    if op == Op::SetDefault {
+                        doc(c).check_acyclic(&target)?;
+                        dict_set(map, b, c)?;
+                    }
                     ptr(crate::ObjectOwner::acquire_word(c))
                 }
             }
-            25 => {
+            Op::ReplaceItems => {
                 let target = doc(b).list()?;
                 let values = Value::elements(object(a));
                 for value in &values {
@@ -525,13 +585,13 @@ pub unsafe extern "C" fn imre_document(op: u32, a: usize, b: usize, c: usize) ->
                 }
                 0
             }
-            26 => {
-                let target = doc(b).map()?;
+            Op::SetItem => {
+                let target = doc(b).item_target(true)?;
                 doc(a).check_acyclic(&target)?;
                 dict_set(crate::ObjectOwner::as_ptr(&target), c, a)?;
                 0
             }
-            28 => Value::table(
+            Op::BoxNullMap => Value::table(
                 object(a)
                     .0
                     .with(|s| s.dictionary().document_null_keys())
@@ -539,12 +599,60 @@ pub unsafe extern "C" fn imre_document(op: u32, a: usize, b: usize, c: usize) ->
                     .map(|s| Ok((s, Value::Null.object()))),
             )?
             .word(),
-            29 => doc(a).view()?.into_handle() as usize,
-            30 => View::try_handle(Storage::Json(tomllib_view(str_(a))?))? as usize,
-            _ => unreachable!("valid document opcode"),
+            Op::FreezeMap => doc(a).view()?.into_handle() as usize,
+            Op::ParseTomllib => View::try_handle(Storage::Json(tomllib_view(str_(a))?))? as usize,
+            // Resolve the method before the caller evaluates its arguments.
+            Op::GetReceiver | Op::SetDefaultReceiver | Op::ItemsReceiver | Op::PopReceiver => {
+                let value = doc(a);
+                if !(matches!(value, Value::Table(_))
+                    || op == Op::PopReceiver && matches!(value, Value::Array(_)))
+                {
+                    let kind = match value {
+                        Value::Array(_) => "list",
+                        scalar => scalar.scalar_node()?.kind(),
+                    };
+                    let method = match op {
+                        Op::GetReceiver => "get",
+                        Op::SetDefaultReceiver => "setdefault",
+                        Op::ItemsReceiver => "items",
+                        _ => "pop",
+                    };
+                    return Err(Error::new(
+                        Kind::AttributeError,
+                        format!("'{kind}' object has no attribute '{method}'"),
+                    ));
+                }
+                ptr(crate::ObjectOwner::acquire_word(a))
+            }
+            Op::EqualsStr => usize::from(matches!(doc(a), Value::String(text) if text.as_str() == str_(b))),
+            Op::GetItem => {
+                let target = doc(a).item_target(false)?;
+                crate::objects::mappings::imre_dict_get(crate::ObjectOwner::as_ptr(&target), b)
+            }
+            Op::ContainsStr => usize::from(match doc(b) {
+                Value::Table(t) => {
+                    crate::objects::mappings::imre_dict_contains(crate::ObjectOwner::as_ptr(&t), a)
+                        != 0
+                }
+                Value::String(s) => s.contains(str_(a).as_str()),
+                Value::Array(t) => t.0.with(|s| {
+                    s.sequence_storage()
+                        .values
+                        .iter()
+                        .any(|&item| matches!(doc(item), Value::String(text) if text.as_str() == str_(a)))
+                }),
+                scalar => {
+                    return Err(Error::new(
+                        Kind::TypeError,
+                        format!(
+                            "argument of type '{}' is not a container or iterable",
+                            scalar.scalar_node()?.kind()
+                        ),
+                    ));
+                }
+            }),
         })
-    };
-    crate::finish(run(), 0)
+    }
 }
 
 #[cfg(test)]

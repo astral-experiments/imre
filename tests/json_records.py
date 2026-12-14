@@ -53,10 +53,25 @@ REJECTED = {
         '    row["x"] = json.loads("[1]")[0]\n'
         '    print(json.dumps(row), json.dumps(row["x"]))\nchange()\n'
     ),
-    "update_nested_object": (
-        "import json\ndef change() -> None:\n    row = json.loads('{\"part\":{}}')\n"
-        '    row["part"]["x"] = json.loads("[1]")[0]\n'
-        '    print(json.dumps(row))\nchange()\n'
+    "non_string_setdefault_key": (
+        "import json\ndef change() -> None:\n    doc = json.loads('{\"part\":{}}')\n"
+        '    doc["part"].setdefault(1, {})\nchange()\n'
+    ),
+    "detached_setdefault_alias": (
+        "import json\ndef change() -> None:\n    doc = json.loads('{\"part\":{}}')\n"
+        '    default = json.loads("{}")\n'
+        '    doc["part"].setdefault("saved", default)["x"] = 1\n'
+        '    print(json.dumps(default))\nchange()\n'
+    ),
+    "detached_null_map_alias": (
+        "import json\ndef change() -> None:\n    doc = json.loads('{\"part\":{}}')\n"
+        '    default: dict[str, None] = {"old": None}\n'
+        '    doc["part"].setdefault("saved", default)["new"] = None\n'
+        '    print(default)\nchange()\n'
+    ),
+    "setdefault_read_only_row": (
+        "import json\nfrom typing import Any\ndef change(row: dict[str, Any]) -> None:\n"
+        '    row.setdefault("key", {})["x"] = 1\nchange(json.loads("{}"))\n'
     ),
     "temporary_updated_root": 'import json\njson.loads("{}")["x"] = json.loads("[1]")[0]\n',
     "unknown_intrinsic": "from imre.json import loads\n",

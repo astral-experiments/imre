@@ -4454,6 +4454,42 @@ impl Emitter<'_, '_> {
         })
     }
 
+    /// A direct truth or None test cannot observe the match object. Only skip
+    /// the receiver if it is a checked literal, and keep wrong-subject errors.
+    fn regex_fullmatch_predicate(&mut self, result: &Expr, absent: bool) -> Option<Value> {
+        let ExprKind::Builtin(Builtin::RegexFullMatch, args) = &result.kind else {
+            return None;
+        };
+        let [receiver, text] = args.as_slice() else {
+            return None;
+        };
+        let ExprKind::Builtin(Builtin::RegexCompile { pattern, .. }, _) = &receiver.kind else {
+            return None;
+        };
+        if text.ty != Type::Str {
+            return None;
+        }
+        let repeat = pattern.ascii_repeat.as_ref()?;
+        let members = self.byte_array(repeat.members.to_vec());
+        let text = self.operand(text);
+        let matched = self.instruction(format!(
+            "call i1 @imre_regex_ascii_fullmatch(ptr {}, ptr @{members}, i64 {}, i64 {})",
+            text.value.operand,
+            repeat.min,
+            repeat.max.map_or(u64::MAX, u64::from),
+        ));
+        self.release_operand(&text);
+        Some(Value {
+            ty: Type::Bool,
+            operand: if absent {
+                self.instruction(format!("xor i1 {matched}, true"))
+            } else {
+                matched
+            },
+            small_integer: false,
+        })
+    }
+
     /// A native length can count regex runs without allocating the intermediate list.
     fn regex_run_count(&mut self, sequence: &Expr) -> Option<Value> {
         let ExprKind::Builtin(
@@ -4612,6 +4648,13 @@ impl Emitter<'_, '_> {
         } = builtin
         {
             return self.regex_literal(&expressions[0], pattern, *supplied_flags);
+        }
+        if !self.plain_native
+            && let (Builtin::IsNone | Builtin::Bool, [result]) = (builtin, expressions)
+            && let Some(value) =
+                self.regex_fullmatch_predicate(result, matches!(builtin, Builtin::IsNone))
+        {
+            return value;
         }
         if !self.plain_native
             && let (Builtin::Len, [sequence]) = (builtin, expressions)
@@ -5722,8 +5765,8 @@ impl Emitter<'_, '_> {
                 }
                 let [a, b, c] = words;
                 let word = self.checked_instruction(format!(
-                    "call i64 @imre_document(i32 {}, i64 {a}, i64 {b}, i64 {c})",
-                    *operation as u32
+                    "call i64 @{}(i64 {a}, i64 {b}, i64 {c})",
+                    operation.symbol()
                 ));
                 self.unpack_word(word, returns)
             }
@@ -11114,6 +11157,9 @@ fn none() -> Value {
 // Declare every runtime entry here, including those used by optional templates,
 // so tests/runtime_abi.py can check the full interface from one emitted module.
 fn write_declarations(output: &mut String) {
+    for op in crate::ir::DocumentOp::ALL {
+        writeln!(output, "declare i64 @{}(i64, i64, i64)", op.symbol()).unwrap();
+    }
     output.push_str(
         r#"
 declare void @imre_on_call_stack(ptr, ptr)
@@ -11194,7 +11240,6 @@ declare void @imre_callable_init_cache(ptr, ptr, i64, i32) nounwind
 declare ptr @imre_callable_cache_parameter(ptr, i32)
 declare void @imre_cache_clear(ptr, i32, i32)
 declare ptr @imre_module_cache(i64, i32, i32)
-declare i64 @imre_document(i32, i64, i64, i64)
 declare i64 @imre_string_hash(ptr)
 declare i64 @imre_bytes_hash(ptr)
 declare void @imre_prepare_record_key(ptr)
@@ -11407,6 +11452,7 @@ declare ptr @imre_tempdir_new(ptr, ptr, ptr)
 declare void @imre_tempdir_cleanup(ptr)
 declare ptr @imre_path_iterdir(ptr)
 declare ptr @imre_path_glob(ptr, ptr, i64, i32, i32)
+declare ptr @imre_path_glob_default(ptr, ptr, i32)
 declare ptr @imre_os_walk(ptr, i32, i32, ptr)
 declare ptr @imre_path_walk(ptr, i32, i32, ptr)
 declare ptr @imre_path_next(ptr)
@@ -12224,6 +12270,7 @@ declare ptr @imre_patch_path(ptr)
 declare i64 @imre_patch_source_start(ptr)
 declare ptr @imre_patch_hunk_text(ptr)
 declare ptr @imre_regex_execute(ptr, ptr, i32, i32)
+declare i1 @imre_regex_ascii_fullmatch(ptr, ptr, i64, i64)
 declare ptr @imre_regex_search_text(ptr, ptr, i1, i1)
 declare ptr @imre_regex_replace(ptr, ptr, ptr, i64, ptr)
 declare ptr @imre_regex_escape(ptr, i32)
@@ -12930,6 +12977,32 @@ print(bool(Patterns.ALSO.match('jkl')))
         assert_eq!(llvm.matches("call ptr @imre_regex_literal(").count(), 2);
         let error = compile(&source.replace("'abc'", "'('"), &options).unwrap_err();
         assert!(error.contains("unclosed group"));
+    }
+
+    #[test]
+    fn ascii_fullmatch_predicates_need_neither_pattern_nor_match_objects() {
+        let source = r#"import re
+def check(s: str) -> None:
+    print(re.fullmatch(r"[0-9a-fA-F]{64}", s) is None)
+    print(bool(re.fullmatch(r"\w+", s, re.ASCII)))
+check("a")
+"#;
+        let mut options = CompileOptions::default();
+        let predicate = "call i1 @imre_regex_ascii_fullmatch(";
+        let execute = "call ptr @imre_regex_execute(";
+        let llvm = compile(source, &options).unwrap();
+        assert_eq!(llvm.matches(predicate).count(), 2);
+        assert!(!llvm.contains("call ptr @imre_regex_literal("));
+        assert!(!llvm.contains(execute));
+
+        let unicode = compile(&source.replace(", re.ASCII", ""), &options).unwrap();
+        assert_eq!(unicode.matches(predicate).count(), 1);
+        assert_eq!(unicode.matches(execute).count(), 1);
+
+        options.plain_native = true;
+        let plain = compile(source, &options).unwrap();
+        assert!(!plain.contains(predicate));
+        assert_eq!(plain.matches(execute).count(), 2);
     }
 
     #[test]

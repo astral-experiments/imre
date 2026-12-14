@@ -8,9 +8,10 @@ license = "MIT OR Apache-2.0"
 [workspace]
 
 [features]
-default = ["bazel-lock", "uv-locks"]
+default = ["bazel-lock", "uv-locks", "dist-checksums"]
 bazel-lock = ["dep:serde_json"]
 uv-locks = ["dep:serde", "dep:toml"]
+dist-checksums = ["dep:serde_json"]
 
 [dependencies]
 serde_json = { version = "=1.0.151", features = ["preserve_order"], optional = true }
@@ -26,3 +27,8 @@ required-features = ["bazel-lock"]
 name = "uv-locks"
 path = "uv-locks.rs"
 required-features = ["uv-locks"]
+
+[[bin]]
+name = "dist-checksums"
+path = "dist-checksums.rs"
+required-features = ["dist-checksums"]
