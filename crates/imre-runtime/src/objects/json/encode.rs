@@ -521,7 +521,7 @@ impl Encoder<'_> {
                 ))
             }
             Node::Bool(value) => self.append(if *value { "true" } else { "false" }),
-            Node::String(text) => self.string(text),
+            Node::String(text) => text.write(&mut self.output, self.ensure_ascii),
             Node::Integer(value) => self.integer(value),
             Node::Float(value) => self.float(*value),
             Node::ConstantNan => self.float(f64::NAN),
@@ -566,19 +566,22 @@ impl Encoder<'_> {
             Node::Object(fields) => {
                 self.emit_prefix()?;
                 self.begin('{', depth)?;
-                let nonempty = self.ordered(
-                    readonly::keys(fields),
-                    |a, b| a.cmp(b),
-                    |this, i, key| {
-                        this.separator(i, depth, true)?;
-                        this.string(key)?;
-                        this.key_separator()?;
-                        this.emit()?;
-                        this.document(view, node.lookup(key).unwrap(), depth + 1)?;
-                        this.emit()
-                    },
-                )?;
-                self.end('}', nonempty, depth)
+                if self.stream.is_some() && !fields.is_empty() {
+                    self.emit()?;
+                }
+                let mut entries = fields.unique_entries()?;
+                if self.sort_keys {
+                    entries.sort_unstable_by_key(|&(key, _)| key);
+                }
+                for (i, &(key, child)) in entries.iter().enumerate() {
+                    self.separator(i, depth, true)?;
+                    self.string(key)?;
+                    self.key_separator()?;
+                    self.emit()?;
+                    self.document(view, child, depth + 1)?;
+                    self.emit()?;
+                }
+                self.end('}', !entries.is_empty(), depth)
             }
         }
     }
@@ -1050,6 +1053,8 @@ fn push_character(output: &mut String, character: char, ensure_ascii: bool) {
     match character {
         '"' => output.push_str("\\\""),
         '\\' => output.push_str("\\\\"),
+        // Even heavily escaped text often contains mostly single-byte characters.
+        ' '..='~' => output.push(character),
         '\u{8}' => output.push_str("\\b"),
         '\u{c}' => output.push_str("\\f"),
         '\n' => output.push_str("\\n"),
@@ -1058,7 +1063,7 @@ fn push_character(output: &mut String, character: char, ensure_ascii: bool) {
         '\0'..='\u{1f}' => {
             push_escape(output, character as u16);
         }
-        _ if ensure_ascii && !(' '..='~').contains(&character) => {
+        _ if ensure_ascii => {
             let mut buffer = [0; 2];
             for &unit in character.encode_utf16(&mut buffer).iter() {
                 push_escape(output, unit);
