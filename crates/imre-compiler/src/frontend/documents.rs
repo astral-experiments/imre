@@ -473,3 +473,25 @@ run("[sub]\nn=2")
         assert!(error.contains("cannot preserve aliases"), "{error}");
     }
 }
+
+#[test]
+fn generated_toml_record_checks_the_callers_document() {
+    let source = r#"
+from dataclasses import dataclass, field
+from typing import Any
+import tomli_w
+@dataclass(frozen=True)
+class Settings:
+    table: dict[str, Any] = field(default_factory=dict)
+    def __hash__(self) -> int:
+        return hash(tomli_w.dumps({"table": self.table}))
+print(tomli_w.dumps(Settings().table))
+print(tomli_w.dumps(Settings(table={"n": 7}).table))
+"#;
+    crate::check(source).unwrap();
+    let alias = format!(
+        "import tomllib\n{source}\ndef store(text: str):\n    table = tomllib.loads(text)\n    return Settings(table=table)\nstore('n=7')\n"
+    );
+    let error = crate::check(&alias).unwrap_err();
+    assert!(error.contains("cannot preserve aliases"), "{error}");
+}

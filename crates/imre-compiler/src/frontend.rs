@@ -1907,6 +1907,16 @@ annotation_in_class(value, graph,module,classes,types,owner)
         {
             none_defaults.push(index);
         }
+        // Bind TOML-hashed records in the same representation as their
+        // fields so alias checks see the original operand at the call site.
+        let ty = if ty == Some(Type::JsonObject)
+            && method.is_some_and(|m| {
+                m.generated_initializer(classes) && classes.definitions[m.class].toml_hash
+            }) {
+            Some(documents::MAP)
+        } else {
+            ty
+        };
         if ty == Some(Type::JsonObject) {
             document_parameters.push(index);
         }
