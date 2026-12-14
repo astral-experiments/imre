@@ -28,6 +28,7 @@ mod callables;
 mod character_filters;
 mod conditionals;
 mod contextvars;
+mod decimal_rows;
 mod disabled_logging;
 mod finally;
 mod int_buffers;
@@ -3142,6 +3143,54 @@ impl Emitter<'_, '_> {
         true
     }
 
+    /// The prefix and suffix are immutable literals. Only transfer a computed value,
+    /// leaving slot/projection borrows and specialized format fragments alone.
+    fn surround_literal(&mut self, prefix: &str, middle: &Expr, suffix: &str) -> Option<Value> {
+        // Default f-string formatting of an exact str is an identity operation.
+        let middle = match &middle.kind {
+            ExprKind::Builtin(Builtin::FormatField(_), args) if args.len() == 1 => &args[0],
+            _ => middle,
+        };
+        if !self.unobserved_identity
+            || middle.ty != Type::Str
+            || !matches!(
+                middle.kind,
+                ExprKind::Call(..)
+                    | ExprKind::Invoke { .. }
+                    | ExprKind::Scope { .. }
+                    | ExprKind::Binary(..)
+                    | ExprKind::Builtin(Builtin::StringJoin | Builtin::JoinBufferFinish, _)
+            )
+        {
+            return None;
+        }
+        let middle = self.expr(middle);
+        let after = self.byte_array(suffix.as_bytes().to_vec());
+        let instruction = if prefix.is_empty() {
+            format!(
+                "call ptr @imre_str_append_utf8_owned(ptr {}, ptr @{after}, i64 {})",
+                middle.operand,
+                suffix.len()
+            )
+        } else {
+            let before = self.byte_array(prefix.as_bytes().to_vec());
+            format!(
+                "call ptr @imre_str_surround_owned(ptr {}, ptr @{before}, i64 {}, ptr @{after}, i64 {})",
+                middle.operand,
+                prefix.len(),
+                suffix.len()
+            )
+        };
+        // On failure the original owner remains live for error-path cleanup.
+        let operand = self.checked_pointer(instruction);
+        self.forget(&middle);
+        Some(self.owned(Value {
+            ty: Type::Str,
+            operand,
+            small_integer: false,
+        }))
+    }
+
     /// Fuses only exact immutable string concatenation. Leaves are evaluated in
     /// source order and computed values stay owned across later mutation/errors;
     /// literal spans need no runtime string owner. Exact str(Int) conversions
@@ -3149,28 +3198,23 @@ impl Emitter<'_, '_> {
     /// string. The completed result is published only after allocation succeeds.
     /// Unique entry-block scratch avoids loop stack growth and nested overwrite.
     fn concat(&mut self, expressions: Vec<&Expr>) -> Value {
-        if self.unobserved_identity
-            && let [left, right] = expressions.as_slice()
-            && matches!(left.kind, ExprKind::Call(..) | ExprKind::Scope { .. })
-            && let ExprKind::Str(suffix) = &right.kind
-            && suffix.len() <= INLINE_CONCAT_LITERAL
-        {
-            // A literal cannot alias the call's writable result. The runtime
-            // copies a shared string and reuses capacity only for a unique owner.
-            let left = self.expr(left);
-            let data = self.byte_array(suffix.as_bytes().to_vec());
-            let operand = self.checked_pointer(format!(
-                "call ptr @imre_str_append_utf8_owned(ptr {}, ptr @{data}, i64 {})",
-                left.operand,
-                suffix.len()
-            ));
-            // Failed appends restore the input owner for error-path cleanup.
-            self.forget(&left);
-            return self.owned(Value {
-                ty: Type::Str,
-                operand,
-                small_integer: false,
-            });
+        let wrapped = match expressions.as_slice() {
+            [middle, end] if let ExprKind::Str(suffix) = &end.kind => {
+                self.surround_literal("", middle, suffix)
+            }
+            [start, middle] if let ExprKind::Str(prefix) = &start.kind => {
+                self.surround_literal(prefix, middle, "")
+            }
+            [start, middle, end]
+                if let (ExprKind::Str(prefix), ExprKind::Str(suffix)) =
+                    (&start.kind, &end.kind) =>
+            {
+                self.surround_literal(prefix, middle, suffix)
+            }
+            _ => None,
+        };
+        if let Some(result) = wrapped {
+            return result;
         }
         if let [left, right] = expressions.as_slice()
             && !matches!(left.kind, ExprKind::Str(_))
@@ -4531,6 +4575,12 @@ impl Emitter<'_, '_> {
     }
 
     fn builtin(&mut self, builtin: &Builtin, expressions: &[Expr], returns: Type) -> Value {
+        if !self.plain_native
+            && let (Builtin::JoinBufferAppend, [collector, row]) = (builtin, expressions)
+            && self.append_decimal_row(collector, row)
+        {
+            return none();
+        }
         // Fixed patterns have already passed syntax and engine validation.
         // An unread binding needs no matcher in the startup literal pool.
         if let (Builtin::GlobalSet(slot), [value]) = (builtin, expressions)
@@ -6848,12 +6898,17 @@ impl Emitter<'_, '_> {
             },
             Builtin::JoinDecimalBytes => self.call(
                 if args[1].value.ty == Type::ByteArray {
-                    "imre_join_decimal_bytearray"
+                    "imre_join_decimal_bytearray_slice"
                 } else {
-                    "imre_join_decimal_bytes"
+                    "imre_join_decimal_bytes_slice"
                 },
                 Type::Str,
-                &[&args[0].value, &args[1].value],
+                &[
+                    &args[0].value,
+                    &args[1].value,
+                    &args[2].value,
+                    &args[3].value,
+                ],
             ),
             Builtin::BytesHex => self.call("imre_bytes_hex", Type::Str, &[&args[0].value]),
             Builtin::Decode => self.call("imre_bytes_decode", Type::Str, &[&args[0].value]),
@@ -11429,8 +11484,8 @@ declare ptr @imre_str_encode(ptr)
 declare ptr @imre_str_encode_options(ptr, ptr, ptr)
 declare ptr @imre_bytes_decode_splitlines(ptr)
 declare ptr @imre_bytes_hex(ptr)
-declare ptr @imre_join_decimal_bytes(ptr, ptr)
-declare ptr @imre_join_decimal_bytearray(ptr, ptr)
+declare ptr @imre_join_decimal_bytes_slice(ptr, ptr, i64, i64)
+declare ptr @imre_join_decimal_bytearray_slice(ptr, ptr, i64, i64)
 declare ptr @imre_bytes_decode(ptr)
 declare ptr @imre_bytes_decode_ascii(ptr)
 declare ptr @imre_bytes_decode_latin1(ptr)
@@ -11901,6 +11956,7 @@ declare ptr @imre_str_repeat(ptr, i64)
 declare ptr @imre_str_concat_parts(ptr, i64)
 declare ptr @imre_str_concat_parts_owned(ptr, ptr, i64)
 declare ptr @imre_str_append_utf8_owned(ptr, ptr, i64)
+declare ptr @imre_str_surround_owned(ptr, ptr, i64, ptr, i64)
 declare ptr @imre_str_append_literal_owned(ptr, ptr, ptr, i64)
 declare i32 @imre_str_get_part(ptr, i64, ptr, ptr)
 declare ptr @imre_int_str_part_into(i64, ptr, ptr)
@@ -11991,6 +12047,7 @@ declare ptr @imre_heap_merge(ptr, i64, i32, i32)
 declare void @imre_sort_keys_by_comparator(ptr, i32, ptr, i32, ptr, ptr, i32, i32, i32)
 declare ptr @imre_str_join(ptr, ptr)
 declare ptr @imre_join_buffer_new(ptr)
+declare i32 @imre_join_buffer_append_decimal(ptr, ptr, ptr, ptr, i1 zeroext, i64, i64, ptr)
 declare i32 @imre_join_buffer_append(ptr, ptr)
 declare ptr @imre_join_buffer_finish(ptr)
 declare ptr @imre_str_format(ptr, ptr, i64)
@@ -13083,6 +13140,28 @@ print(show("x"))
             assert_eq!(
                 llvm.contains("call ptr @imre_str_append_utf8_owned("),
                 !plain_native
+            );
+        }
+    }
+
+    #[test]
+    fn literal_wrappers_transfer_only_computed_text() {
+        for (expression, wraps) in [
+            ("'<%s>' % make(n)", true),
+            ("'<' + make(n) + '>'", true),
+            ("f'<{make(n)}>'", true),
+            ("'<%% %s>' % make(n)", false),
+            ("'<%s>' % text", false),
+            ("'<' + text + '>'", false),
+        ] {
+            let source = format!(
+                "def make(n: int) -> str: return 'é' * n\ndef wrap(n: int, text: str) -> str: return {expression}\nprint(wrap(32, 'x'))\n"
+            );
+            let llvm = compile(&source, &CompileOptions::default()).unwrap();
+            assert_eq!(
+                llvm.contains("call ptr @imre_str_surround_owned("),
+                wraps,
+                "{expression}"
             );
         }
     }

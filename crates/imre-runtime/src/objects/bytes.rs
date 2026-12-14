@@ -1,6 +1,9 @@
 //! Immutable byte values with exact ownership, Python repr, and strict UTF-8.
 
+mod decimal;
 mod output_window;
+
+pub(super) use decimal::DecimalRow;
 
 use crate::StrOwner;
 
@@ -8,7 +11,7 @@ use num_traits::ToPrimitive;
 use ruff_python_literal::escape::{AsciiEscape, Escape};
 
 use super::exceptions::{Error, Kind, Result, finish};
-use super::sequences::SliceIndices;
+use super::sequences::{SliceIndices, decimal_slice};
 use super::words::{OwnedWord, WordKind};
 use super::{Bytes, Int, List, Object, Storage, StorageCell, Str, fail};
 
@@ -583,40 +586,40 @@ pub unsafe extern "C" fn imre_bytes_release(value: *const Bytes) {
 }
 
 fn join_decimal(separator: &str, data: &[u8]) -> *const Str {
-    static DIGITS: std::sync::LazyLock<[Str; 256]> = std::sync::LazyLock::new(|| {
-        std::array::from_fn(|n| Str::new(itoa::Buffer::new().format(n)))
-    });
-    let digits = &*DIGITS;
-    let parts = data.iter().map(|&b| digits[usize::from(b)].as_str());
-    let joined = super::stdlib::join_native_parts(separator, data.len(), parts)
+    let joined = DecimalRow::new("", separator, data, "")
         .ok_or_else(Error::memory_error)
-        .and_then(super::stdlib::own_joined);
+        .and_then(|row| row.materialize());
     finish(joined.map(StrOwner::into_raw), std::ptr::null())
 }
 
 /// # Safety
-/// Both the immutable separator and bytes are rooted through the call.
+/// The caller roots the separator, bytes and both optional integer bounds.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn imre_join_decimal_bytes(
+pub unsafe extern "C" fn imre_join_decimal_bytes_slice(
     separator: *const Str,
     data: *const Bytes,
+    start: usize,
+    stop: usize,
 ) -> *const Str {
-    // SAFETY: both inputs are immutable; no borrowed strings escape.
-    unsafe { join_decimal(&*separator, &*data) }
+    // SAFETY: all inputs are rooted and no borrowed bytes escape.
+    unsafe { join_decimal(&*separator, decimal_slice(&*data, start, stop)) }
 }
 
 /// # Safety
-/// Both the separator and exact bytearray are rooted through the call.
+/// The caller roots the separator, bytearray and both optional integer bounds.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn imre_join_decimal_bytearray(
+pub unsafe extern "C" fn imre_join_decimal_bytearray_slice(
     separator: *const Str,
     data: *const Object,
+    start: usize,
+    stop: usize,
 ) -> *const Str {
-    // SAFETY: formatting byte integers cannot invoke a callback or mutate data.
+    // SAFETY: take the borrow after bound evaluation. Normalizing integers
+    // and formatting bytes cannot invoke callbacks or mutate this buffer.
     unsafe {
-        super::object(data)
-            .0
-            .with(|storage| join_decimal(&*separator, storage.bytearray()))
+        super::object(data).0.with(|storage| {
+            join_decimal(&*separator, decimal_slice(storage.bytearray(), start, stop))
+        })
     }
 }
 

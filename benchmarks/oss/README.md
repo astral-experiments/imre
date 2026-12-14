@@ -359,3 +359,11 @@ stdout and the complete header on every invocation.
 The CI summary and JSON (`goals_met`) report whether the large DuckDB
 and both large FASTQ jobs met their targets on that run. A performance
 miss is advisory. An output mismatch fails the run.
+
+DuckDB finishes formatting before it opens the destination file. Imre
+keeps that order. The local `lines` list is used only for appends and
+the final join, so Imre can write each decimal row directly into the
+joined string. It reads contiguous bytearray slices while formatting
+each row and reuses the finished string for the enclosing template
+when it has a single owner. An alias that reads individual list items
+keeps the ordinary native list.
