@@ -125,14 +125,7 @@ impl SourceContract {
             None
         };
         let diagnostics = owner.as_deref().unwrap_or(&graph.session);
-        for (id, segment) in graph.initializers(true) {
-            infer_constructor_scopes(
-                &diagnostics.db,
-                diagnostics.files[id],
-                segment.start,
-                segment.end,
-            );
-        }
+        diagnostics.prepare_field_dependencies(graph);
         Ok(Self {
             skipped,
             overloads,
@@ -1250,6 +1243,12 @@ impl Session {
     fn write_file(&mut self, path: &str, source: &str) -> Result<File, String> {
         self.seed_parser_input(Path::new(path), source)?;
         system_path_to_file(&self.db, path).map_err(|error| error.to_string())
+    }
+
+    pub(crate) fn prepare_field_dependencies(&self, graph: &crate::modules::SourceGraph) {
+        for (id, segment) in graph.initializers(true) {
+            infer_constructor_scopes(&self.db, self.files[id], segment.start, segment.end);
+        }
     }
 
     fn parsed(&self, file: File) -> ParsedModuleRef {
@@ -3251,7 +3250,17 @@ fn infer_constructor_scopes(db: &dyn Db, file: File, start: usize, end: usize) {
         fn visit_stmt(&mut self, stmt: &'a Stmt) {
             if let Stmt::FunctionDef(function) = stmt {
                 if function.name.as_str() == "__init__"
-                    && let Some(store) = function.body.iter().find_map(Stmt::as_assign_stmt)
+                    && let Some(store) =
+                        function
+                            .body
+                            .iter()
+                            .filter_map(Stmt::as_assign_stmt)
+                            .find(|store| {
+                                ruff_python_ast::helpers::any_over_expr(
+                                    &store.value,
+                                    &Expr::is_attribute_expr,
+                                )
+                            })
                 {
                     // An expression type query checks its entire enclosing scope.
                     store.value.inferred_type(&self.0);

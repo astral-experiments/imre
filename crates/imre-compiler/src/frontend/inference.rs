@@ -1001,6 +1001,11 @@ struct SequenceParameter {
     observed: Option<Type>,
 }
 
+enum MissingInput {
+    Uncalled,
+    NoneDefault,
+}
+
 /// Checked calls and function bodies supply missing parameter and return types.
 /// Once signatures settle, the final body check produces the operations for local callbacks.
 #[derive(Default)]
@@ -1615,7 +1620,7 @@ impl Inference {
             .find_map(|(i, param)| {
                 let (module, failure) = conflicts.remove(&(signature.id, i))?;
                 Some(failure.map_message(|detail| format!(
-                    "parameter '{}' of '{name}' needs one native type across calls ({detail})", param.name
+                    "parameter '{}' of '{name}' needs one native type across calls ({detail}). Use the same type at every call or split the implementation", param.name
                 )).terminal_in(graph, module).classified(Kind::UnsupportedRepresentation))
             })
     }
@@ -1646,8 +1651,9 @@ impl Inference {
 
     /// At a fixed point, fill only missing inputs with evidence shared by
     /// all called copies. Distinct receiver specializations stay independent.
-    fn infer_inherited_parameters(&self, copies: &[Vec<usize>], defaults: bool) -> bool {
+    fn infer_inherited_parameters(&self, copies: &[Vec<usize>], input: MissingInput) -> bool {
         let mut pending = self.pending.borrow_mut();
+        let defaults = matches!(input, MissingInput::NoneDefault);
         let missing = defaults.then_some(Type::None);
         let mut changed = false;
         for ids in copies {
@@ -2105,7 +2111,7 @@ impl Inference {
             };
             if self.revision.get() == before
                 && self.field_updates.borrow().is_empty()
-                && self.infer_inherited_parameters(&inherited_defaults, true)
+                && self.infer_inherited_parameters(&inherited_defaults, MissingInput::NoneDefault)
             {
                 self.layout_changed();
             }
@@ -2146,7 +2152,7 @@ impl Inference {
                     return Err(primary.with_following(reports.into_iter()));
                 }
                 let inherited = Self::inherited_methods(definitions, classes);
-                if self.infer_inherited_parameters(&inherited, false) {
+                if self.infer_inherited_parameters(&inherited, MissingInput::Uncalled) {
                     continue;
                 }
                 let mut reports = reports.into_iter();
@@ -2195,11 +2201,12 @@ impl Inference {
         }
         // The analysis marker has no native representation and must never escape to IR.
         for (module, function, signature) in definitions.iter() {
-            if let Some(conflict) = self.argument_conflict(signature, &function.name, graph) {
-                return Err(conflict);
-            }
             for parameter in &signature.params {
                 if parameter.ty == Type::Unrepresented {
+                    if let Some(conflict) = self.argument_conflict(signature, &function.name, graph)
+                    {
+                        return Err(conflict);
+                    }
                     return Err(graph.modules[*module].diagnostic(&function.name, &format!(
                         "parameter '{}' of '{}' needs a single concrete type across calls. Use one type for all callers or split the function",
                         parameter.name, function.name
@@ -2787,7 +2794,13 @@ mod tests {
         std::fs::write(dir.path().join("model.py"), source).unwrap();
         let entry = dir.path().join("main.py");
         std::fs::write(&entry, "from model import C\nprint(C(1).f128)\n").unwrap();
-        crate::check_file(&entry, None).unwrap();
+        for reachable_only in [false, true] {
+            let options = crate::CompileOptions {
+                reachable_only,
+                ..Default::default()
+            };
+            crate::check_file_with_options(&entry, None, &options).unwrap();
+        }
     }
 
     #[test]

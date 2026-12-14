@@ -4210,6 +4210,9 @@ impl<'a> Loader<'a> {
             .map(|module| (module, graph.entry_profile.ranges(module).collect()))
             .collect::<Vec<_>>();
         graph.session.set_profile_exclusions(exclusions);
+        // Reachability and lowering can ask ty for an instance member before
+        // the ordinary file check has visited the constructor.
+        graph.session.prepare_field_dependencies(&graph);
         if reachable_only {
             graph.reachable = Some(Arc::new(reachability::Reachable::collect(&graph)));
         }
