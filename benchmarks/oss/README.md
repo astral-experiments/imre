@@ -44,6 +44,7 @@ revision and toolchain, and check the input pins and CPU.
 |---|---|
 | llama.cpp OpenCL embedding | 297 kernels in CMake order, including Adreno. Compare each generated header with an independent C++ raw string encoding. OpenCL is optional. |
 | HarfBuzz shader embedding | 16 inputs in Meson order. Compare the headers and copies with those committed upstream. |
+| uv and Ruff release checksums | Run the [uv](https://github.com/astral-sh/uv/blob/0c1b869685cb586f0eca1fcaeb91721732fe9c4f/.github/workflows/release.yml#L198) and [Ruff](https://github.com/astral-sh/ruff/blob/d2d83ab1b059d55a9e2a9255ed14d1ef5ac19b55/.github/workflows/release.yml#L229) release steps against 18 and 17 executable archive sidecars. Require the published manifests byte for byte. |
 | uv trampoline versions | Run the [version check](https://github.com/astral-sh/uv/blob/0c1b869685cb586f0eca1fcaeb91721732fe9c4f/.github/workflows/test-windows-trampolines.yml#L37) on both workspaces’ lockfiles. Both pin `windows` 0.61.3. Substituting the trampoline lockfile from uv 0.6.0 (0.59.0) must report the mismatch on stderr and exit 1. |
 | uv lockfile changes | Run the [fork PR check](https://github.com/astral-sh/uv/blob/0c1b869685cb586f0eca1fcaeb91721732fe9c4f/.github/workflows/ci.yml#L170) on a local Git history of three upstream `Cargo.lock` snapshots. Accept [#23527](https://github.com/astral-sh/uv/pull/23527), which reuses `indexmap`, and an empty diff. Reject the `reflink-copy` upgrade in [#23754](https://github.com/astral-sh/uv/pull/23754) with the package diagnostic on stdout and exit 1. |
 | BEDTools genome coverage test | The upstream generator writes a million SAM records to a file. |
@@ -95,8 +96,8 @@ We generate scores of both signs with one music utterance per three speech
 utterances.
 
 Both CPython and Imre must return the expected exit status and stderr and reproduce
-every expected digest, including stdout, even in warmup. The digests outside
-the GPU and Arrow jobs come from CPython 3.14.5. Data preparation and output
+every expected digest, including stdout, even in warmup. Most digests come
+from CPython 3.14.5. Data preparation and output
 hashing are outside the timer.
 The compiler checks each unchanged script and produces a standalone native
 executable at O3. Only the CLI edit measurement below changes a temporary copy.
@@ -144,6 +145,28 @@ path and SHA-256 of both lockfiles by role. Compare elapsed time in the
 “Standalone wall time against Rust” table. For offline runs,
 first cache the Rust dependencies with `cargo fetch --locked --manifest-path
 benchmarks/oss/Cargo.toml`.
+
+### Release manifests
+
+Use `--workload uv-checksums` or `--workload ruff-checksums`. The runner
+fetches `dist-manifest.json` and `sha256.sum` from the pinned
+[uv 0.13.15](https://github.com/astral-sh/uv/releases/tag/0.13.15) and
+[Ruff 0.17.7](https://github.com/astral-sh/ruff/releases/tag/0.17.7) releases.
+It removes executable checksums from each manifest and reconstructs the
+individual `.sha256` files from the checksum list. The `sidecars_sha256`
+pin hashes GitHub's binary SHA-256 asset digests for those files in sorted
+archive-name order. Empty archive markers satisfy Ruff's presence check.
+Neither script reads the archives.
+
+Only reconstruction is timed. The [Rust reference](dist-checksums.rs),
+CPython and Imre must all reproduce the complete published file. Untimed
+cases in the JSON `checks` verify a stale digest, an empty directory and a
+malformed final checksum. They also cover uv's warning for an unknown
+sidecar and Ruff's distinction between an omitted archive and a missing
+sidecar. Failures must leave the original file unchanged. For explicit
+`ValueError` exceptions, Imre must reproduce CPython's full traceback.
+For a missing file, only the final exception line is compared. Rust must
+report the same final diagnostic and exit status.
 
 ### Native CLI latency
 
@@ -318,10 +341,10 @@ set its `workload` name in `survey.toml` and add the corresponding job
 in `workloads.toml` with reviewed inputs and output checks. The runner
 reuses the original source pin for the timed job.
 
-Both modes accept 18/30 survey scripts. The catalog runs 105 timed jobs
-covering 81 standalone scripts and two modules imported by local drivers.
+Both modes accept 18/30 survey scripts. The catalog runs 107 timed jobs
+covering 83 standalone scripts and two modules imported by local drivers.
 Of the standalone scripts, 18 come from the survey, 25 from the independent
-sample, 27 from the challenge and 11 appear only in the catalog.
+sample, 27 from the challenge and 13 appear only in the catalog.
 
 ## Milestone 17 challenge
 

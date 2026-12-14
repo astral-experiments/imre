@@ -83,8 +83,12 @@ def environment(work):
     return {"PATH": os.defpath, "HOME": str(work), "LC_ALL": "C.UTF-8"}
 
 
-def check_status(proc, trace=(), status=0, stderr=""):
+def check_status(proc, trace=(), status=0, stderr="", *, traceback=False):
     actual = proc.stderr
+    if traceback:
+        if not actual.startswith(b"Traceback (most recent call last):\n"):
+            raise ValueError(f"{proc.args}: missing traceback: {actual!r}")
+        actual = actual.splitlines(keepends=True)[-1]
     if trace == MISS:
         actual = b"".join(
             line
@@ -99,7 +103,7 @@ def check_status(proc, trace=(), status=0, stderr=""):
         )
 
 
-def invoke(job, command, work, *, env=None, trace=()):
+def execute(job, command, work, *, env=None, trace=(), traceback=False):
     env = (env or environment(work)) | job.env
     if job.creates_directory and job.creates_directory.exists():
         shutil.rmtree(job.creates_directory)
@@ -123,7 +127,7 @@ def invoke(job, command, work, *, env=None, trace=()):
                 stderr=subprocess.PIPE,
                 timeout=60,
             )
-            check_status(proc, trace, job.status, job.stderr)
+            check_status(proc, trace, job.status, job.stderr, traceback=traceback)
         elapsed = time.perf_counter_ns() - start
     for name, expected in job.outputs.items():
         if expected is None:
@@ -144,7 +148,31 @@ def invoke(job, command, work, *, env=None, trace=()):
             raise ValueError(
                 f"{job.name} ({command[0]}) {name}: {actual} != {expected}"
             )
-    return elapsed
+    return elapsed, proc.stderr
+
+
+def invoke(job, command, work, **kwargs):
+    return execute(job, command, work, **kwargs)[0]
+
+
+def verify_case(case, commands, work):
+    """Check alternate inputs once, outside the timing samples."""
+    if len(case.calls) != 1 or case.traceback not in ("", "exact", "last-line"):
+        raise ValueError(f"Invalid acceptance case {case.name}")
+    errors = {}
+    for key, command in commands.items():
+        _, errors[key] = execute(
+            case, command, work, traceback=bool(case.traceback) and key != "rust"
+        )
+    if case.traceback == "exact" and errors["imre"] != errors["cpython"]:
+        raise ValueError(f"{case.name}: traceback mismatch: {errors!r}")
+    return dict(
+        name=case.name,
+        outputs=case.outputs,
+        exit_status=case.status,
+        stderr=case.stderr,
+        traceback=case.traceback,
+    )
 
 
 def measure_latency(args, job, work, source, flags):
@@ -310,6 +338,10 @@ def measure(args, spec, work, cache):
             "glib-gunibreak",
         ):
             metadata["speedup_goal"] = 3
+        if job.checks:
+            metadata["checks"] = [
+                verify_case(case, commands, work) for case in job.checks
+            ]
         wall = {key: [] for key in commands}
         order = list(commands)
         for sample in range(-1, args.samples):
