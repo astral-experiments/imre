@@ -1,35 +1,101 @@
 # <img src="docs/assets/imre-mark.svg" width="24" height="24" alt=""> Imre
 
-Imre compiles a subset of Python ahead of time into standalone native programs.
-It infers types where it can and uses annotations as contracts. If an operation
-needs the general Python object runtime, compilation fails. There is no fallback
-to an interpreter.
+Imre is an experimental ahead-of-time compiler for Python. It turns a
+`.py` file into a native executable that runs without Python or Imre installed.
+
+Imre supports a small subset of Python and its standard library. If you use
+an unsupported feature, the compiler points you to the line that needs to
+change. It never falls back to an interpreter.
 
 > [!WARNING]
-> This README includes human edits. The original code, PR summaries, and additional
-> documentation were authored entirely by GPT-6 Astra in [Codex](https://openai.com/codex/).
->
-> Imre implements only a small part of Python and its standard library,
-> with no guarantee of future development or maintenance. Use at your own risk.
+> GPT-6 Astra wrote the original code, pull request summaries, and documentation
+> in [Codex](https://openai.com/codex/). This README includes human edits.
+> Future development and maintenance aren't guaranteed. Use at your own risk.
 
 ## Installation
-
-Install Imre on Linux or Apple Silicon macOS with the shell installer.
-If you're upgrading from 0.1.x, see the [native-only migration guide](docs/native-only.md).
 
 ```sh
 curl --proto '=https' --tlsv1.2 -LsSf https://labs.astral.sh/imre/install.sh | sh
 ```
 
-Linux releases require glibc 2.39 or newer on x86-64 or ARM64. The installer
-places Clang 18, LLD 18, and their link inputs in `imre-toolchain/` beside
-`imre`. On Apple Silicon macOS, install the Xcode Command Line Tools.
+- **Linux** (x86-64 or ARM64) requires glibc 2.39 or newer. Imre bundles
+  Clang 18 and LLD 18 in `imre-toolchain/`.
+- **macOS** (Apple Silicon) requires the Xcode Command Line Tools
+  (`xcode-select --install`).
 
-You can distribute the executable produced by `imre build` without the
-compiler, toolchain, or Python.
+Upgrading from 0.1.x? See the [migration guide](docs/native-only.md).
 
-To build from source, install the pinned [Rust toolchain](rust-toolchain.toml)
-and Clang. From the repository root, build the compiler and runtime together.
+## Try it
+
+Here's a small tool that prints the five most common lines in its input.
+Save it as `top5.py`.
+
+```python
+import sys
+from collections import Counter
+
+counts = Counter(line.strip() for line in sys.stdin)
+for line, count in counts.most_common(5):
+    print(count, line)
+```
+
+`imre run` compiles and runs it in one step.
+
+```console
+$ printf 'Ada\nGrace\nAda\n' | imre run top5.py --quiet
+2 Ada
+1 Grace
+```
+
+Use `imre build` to keep the executable. Try it in a Git checkout to see
+which authors made the most commits.
+
+```sh
+imre build top5.py
+git log --format=%aN | ./top5
+```
+
+## Will it compile my code?
+
+Run `imre check main.py` to find out. It checks your script and its imports
+without building an executable. Add `--watch` to recheck as you edit.
+
+`top5.py` works without type annotations. Since `line.strip()` returns a
+string, Imre can infer that `counts` maps strings to integers. If you
+provide annotations, Imre enforces them.
+
+The input can change on every run, but the operations have to be known
+ahead of time. That's why Imre can compile `top5.py` and rejects `exec(input())`.
+
+Of [100 open-source scripts we tested](benchmarks/oss/README.md#independent-compilation-sample),
+Imre 0.2.0 compiled 25 without changes, including
+[Bazel's lockfile merger](https://github.com/bazelbuild/bazel/blob/241f456ccc8c3114e1459b4e915d8a2573e27221/scripts/merge_dist_lockfile.py).
+All 25 produced the expected output.
+
+Support varies by function, even within a module. See the
+[Python subset](docs/subset.md) and [standard library tests](benchmarks/stdlib/README.md).
+
+## How fast is it?
+
+The goal is Rust-like speed for ordinary Python. Here's how two unchanged
+Python scripts fared against equivalent Rust programs.
+
+| Task | CPython 3.14.5 | Imre | Rust |
+| --- | ---: | ---: | ---: |
+| Merge 151,740 pairs of tables | 280 ms | 88 ms | 53 ms |
+| Compare 198,744 pairs of substrings | 365 ms | 49 ms | 12 ms |
+
+Times are medians of six runs on one AMD EPYC core, including startup and I/O.
+Compiling the table merger took an extra 225 ms. On that input, CPython was
+faster for a single run. By the second run, Imre had made up the difference.
+
+[Benchmark details](benchmarks/oss/README.md#unannotated-constructors) ·
+[All benchmarks](benchmarks/README.md)
+
+## Building from source
+
+Install the [pinned Rust toolchain](rust-toolchain.toml) and Clang, then
+build the compiler and runtime together from the repository root.
 
 ```sh
 cargo build --workspace --release --locked
@@ -37,122 +103,29 @@ export PATH="$PWD/target/release:$PATH"
 imre --version
 ```
 
-Imre defaults to native optimization level 3. Set `IMRE_DEFAULT_NATIVE_OPT_LEVEL`
-to 0, 1, 2, or 3 when building the compiler to choose a different default.
-The compiled-in default also applies to isolated Python invocations (`-I`).
+<details>
+<summary>Changing the compiler defaults</summary>
 
-On Linux, a source build uses `/bin:/usr/bin` to find Clang and its linker
-when the calling environment omits `PATH`. To install against tools elsewhere,
-set `IMRE_DEFAULT_TOOL_PATH` when building Imre, either in the build environment
-or in Cargo's `[env]` configuration. Use colon-separated absolute directories
-containing Clang and the linker. An explicit runtime `PATH` takes precedence.
-This search path applies only to the compiler subprocess.
+Set these variables at build time in the environment or Cargo's `[env]` section.
 
-## Getting started
+- `IMRE_DEFAULT_NATIVE_OPT_LEVEL` sets the default optimization level
+  (`0`, `1`, `2`, or `3`). The default is `3`, including in isolated mode (`-I`).
+- On Linux, `IMRE_DEFAULT_TOOL_PATH` sets the search path for Clang and its
+  linker when you run Imre without a `PATH`. Use a colon-separated list of
+  absolute directories. The default is `/bin:/usr/bin`. An explicit `PATH`
+  takes precedence. This setting only affects compiler subprocesses.
 
-Save the following program as `totals.py`.
+</details>
 
-```python
-from sys import argv
+Run `cargo test --workspace --locked` for the Rust tests.
 
-
-def total(quantities: list[int]) -> int:
-    result = 0
-    for quantity in quantities:
-        result += quantity
-    return result
-
-
-print(f"Total: {total([int(value) for value in argv[1:]])}")
-```
-
-Compile and run it in one command.
-
-```console
-imre run totals.py -- 10 20 12
-Total: 42
-```
-
-Use `imre check --watch totals.py` to see diagnostics as you edit the script or its imports.
-
-Use `imre build` to create a native executable in the current directory. You can then run `./totals` directly.
-
-```console
-imre build totals.py
-./totals 10 20 12
-Total: 42
-```
-
-## Language support
-
-Imre compiles a restricted subset of Python into native executables that run
-without a Python installation. This program prints the names of everyone who
-scored at least eight points, in alphabetical order.
-
-```python
-from dataclasses import dataclass
-
-
-@dataclass
-class Result:
-    name: str
-    score: int
-
-
-def finalists(results: list[Result], cutoff: int) -> list[str]:
-    return sorted(result.name for result in results if result.score >= cutoff)
-
-
-results = [Result("Mira", 8), Result("Jo", 4), Result("Ada", 10)]
-print(", ".join(finalists(results, 8)))  # Ada, Mira
-```
-
-Imre resolves both fields at compile time. It also supports checked integer
-arithmetic with arbitrary precision, typed containers and selected standard
-library operations. A module being importable does not imply that every
-operation in it is supported.
-
-- [Native-only compilation and migration](docs/native-only.md)
-- [Supported language and library operations](docs/subset.md)
-- [Compiler design](docs/design.md)
-- [Building native extensions](docs/extensions.md)
-
-## Performance
-
-The goal is to run much faster than CPython and approach Rust performance on
-compute-heavy tasks. Compilation alone cannot guarantee a speedup. Both
-indexed scans and direct iteration over a Unicode string run in linear time.
-Use `for char in text` when the index is unnecessary to avoid building
-[character offset metadata](docs/subset.md#conditional-expressions-and-sequence-access).
-
-[Kernel benchmarks](benchmarks/kernels/README.md) track dictionary, Unicode and
-integer workloads against CPython and optimized Rust on each PR and main build.
-The [application benchmarks](benchmarks/applications/README.md) compare Python
-CLIs with Rust implementations and validate their output. The published
-measurements predate the native-only transition. Run the benchmarks against
-your build to measure current performance.
-
-## Testing
-
-Run the Rust tests from the repository root.
-
-```sh
-cargo test --workspace --locked
-```
-
-The [test guide](tests/README.md) explains how to run the native programs
-at optimization levels 0 and 3, compare them with CPython and check errors
-for unsupported code.
+[Test guide](tests/README.md) · [Compiler design](docs/design.md) ·
+[Native extensions](docs/extensions.md)
 
 ## License
 
-Imre is licensed under either of
-
-- Apache License, Version 2.0, ([LICENSE-APACHE](LICENSE-APACHE) or
-  <https://www.apache.org/licenses/LICENSE-2.0>)
-- MIT license ([LICENSE-MIT](LICENSE-MIT) or <https://opensource.org/licenses/MIT>)
-
-at your option.
+You can use Imre under either the [Apache 2.0](LICENSE-APACHE) or
+[MIT](LICENSE-MIT) license.
 
 Code adapted from CPython retains the
 [Python Software Foundation License](crates/imre-runtime/native/PSF-LICENSE).
