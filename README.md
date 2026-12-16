@@ -11,7 +11,7 @@ Imre compiles a subset of Python ahead of time into standalone native programs.
 
 ## Installation
 
-Install Imre on Linux or macOS with the shell installer.
+Install Imre on Linux or macOS with:
 
 ```sh
 curl --proto '=https' --tlsv1.2 -LsSf https://labs.astral.sh/imre/install.sh | sh
