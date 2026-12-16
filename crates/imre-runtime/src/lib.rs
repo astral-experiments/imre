@@ -2197,13 +2197,8 @@ pub unsafe extern "C" fn imre_list_reverse(list: *const List) {
 /// The arguments must be live list and integer handles, respectively.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn imre_list_get(list: *const List, at: usize) -> usize {
-    // SAFETY: the rooted list keeps its element live until the retain.
-    let word = unsafe { imre_list_borrow(list, at) };
-    if word != 0 {
-        // SAFETY: no mutation or reentry can occur between lookup and retain.
-        unsafe { imre_int_retain(word) };
-    }
-    word
+    // SAFETY: both handles are rooted and cloning the integer cannot reenter.
+    unsafe { read_int_item(list, at, |item| item.clone().into_raw()) }
 }
 
 /// Borrows a nonzero integer word at a Python index, or returns zero on error.
@@ -2213,6 +2208,15 @@ pub unsafe extern "C" fn imre_list_get(list: *const List, at: usize) -> usize {
 /// the selected element in place until the borrowed word has been consumed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn imre_list_borrow(list: *const List, at: usize) -> usize {
+    // SAFETY: the caller keeps the selected word live after this lookup.
+    unsafe { read_int_item(list, at, |item| item.0) }
+}
+
+/// Acquire the word on the successful edge so owned reads need no second check.
+///
+/// # Safety
+/// Both handles must be rooted and `read` must not reenter or mutate the list.
+unsafe fn read_int_item(list: *const List, at: usize, read: impl FnOnce(&Int) -> usize) -> usize {
     // Even negative indices within MAX_LIST_LEN fit a tagged integer.
     // SAFETY: the caller roots the index for this access.
     if let Some(index) = unsafe { Int::borrow(at) }.as_small() {
@@ -2220,7 +2224,7 @@ pub unsafe extern "C" fn imre_list_borrow(list: *const List, at: usize) -> usize
         let item = unsafe {
             (&*list).0.with(|items| {
                 let items = items.as_slice();
-                normalized_index(index as isize, items.len()).map(|index| items[index].0)
+                normalized_index(index as isize, items.len()).map(|index| read(&items[index]))
             })
         };
         if let Some(item) = item {
