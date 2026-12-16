@@ -332,9 +332,12 @@ impl Emitter<'_, '_> {
         }
         if !self.plain_native
             && let (Builtin::Print, [line]) = (op, args)
-            && let ExprKind::Builtin(Builtin::FormatJoin, parts) = &line.kind
+            && (matches!(line.kind, ExprKind::Builtin(Builtin::FormatJoin, _))
+                || line
+                    .string_addends()
+                    .is_some_and(|(a, b)| a.is_string_concat() || b.is_string_concat()))
         {
-            let (scratch, count, owners) = self.concat_parts(parts.iter().collect());
+            let (scratch, count, owners) = self.concat_parts(super::concat_leaves(self, line));
             self.checked_status(format!(
                 "call i32 @imre_print_parts(ptr {scratch}, i64 {count})"
             ));

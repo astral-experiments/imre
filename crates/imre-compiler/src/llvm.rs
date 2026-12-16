@@ -4245,8 +4245,8 @@ impl Emitter<'_, '_> {
         }
     }
 
-    /// A single ASCII scalar can be compared using just the leading UTF-8 byte.
-    fn indexed_ascii_literal<'a>(left: &'a Expr, right: &'a Expr) -> Option<(&'a [Expr], u8)> {
+    /// Encode a single character in the same tagged form as ord(text[i]).
+    fn indexed_char_literal<'a>(left: &'a Expr, right: &'a Expr) -> Option<(&'a [Expr], String)> {
         let (args, literal) = match (&left.kind, &right.kind) {
             (ExprKind::Builtin(Builtin::StringGet, args), ExprKind::Str(literal))
             | (ExprKind::Str(literal), ExprKind::Builtin(Builtin::StringGet, args)) => {
@@ -4254,53 +4254,42 @@ impl Emitter<'_, '_> {
             }
             _ => return None,
         };
-        let [byte] = literal.as_bytes() else {
+        let mut chars = literal.chars();
+        let ch = chars.next()?;
+        if chars.next().is_some() {
             return None;
-        };
-        Some((args, *byte))
+        }
+        Some((args, small(ch as i64).operand))
     }
 
-    /// Evaluate the checked subscript at its original position and retain only its leading byte.
-    fn indexed_leading_byte(&mut self, args: &[Expr]) -> String {
+    fn indexed_codepoint(&mut self, args: &[Expr]) -> String {
         let source = self.operand(&args[0]);
         let index = self.operand(&args[1]);
-        let buffer = self.entry_alloca("[4 x i8]");
-        let part = self.entry_alloca("{ ptr, i64 }");
-        let status = self.instruction(format!(
-            "call i32 @imre_str_get_part(ptr {}, i64 {}, ptr {buffer}, ptr {part})",
-            source.value.operand, index.value.operand
-        ));
-        let failed = self.instruction(format!("icmp eq i32 {status}, 0"));
-        self.check_failed(&failed);
+        let value = self.get_item(&source.value, &index.value, Type::Int, false);
         self.release_operand(&source);
         self.release_operand(&index);
-        self.instruction(format!("load i8, ptr {buffer}"))
+        value.operand
     }
 
-    /// Compare one character lookup with an ASCII literal without owning the character.
-    fn indexed_ascii_comparison(
-        &mut self,
-        left: &Expr,
-        right: &Expr,
-        op: Compare,
-    ) -> Option<Value> {
+    /// Compare one character without allocating or encoding its UTF-8 bytes.
+    fn indexed_char_comparison(&mut self, left: &Expr, right: &Expr, op: Compare) -> Option<Value> {
         let predicate = match op {
             Compare::Equal => "eq",
             Compare::NotEqual => "ne",
             _ => return None,
         };
-        let (args, literal) = Self::indexed_ascii_literal(left, right)?;
-        let byte = self.indexed_leading_byte(args);
+        let (args, literal) = Self::indexed_char_literal(left, right)?;
+        let code = self.indexed_codepoint(args);
         Some(Value {
             ty: Type::Bool,
-            operand: self.instruction(format!("icmp {predicate} i8 {byte}, {literal}")),
+            operand: self.instruction(format!("icmp {predicate} i64 {code}, {literal}")),
             small_integer: false,
         })
     }
 
     /// An immutable local string and an unchanged integer index give the same
     /// character throughout a short-circuit chain of literal comparisons.
-    fn indexed_ascii_membership(&mut self, and: bool, values: &[Expr]) -> Option<Value> {
+    fn indexed_char_membership(&mut self, and: bool, values: &[Expr]) -> Option<Value> {
         if values.len() < 2 {
             return None;
         }
@@ -4314,7 +4303,7 @@ impl Emitter<'_, '_> {
             if !matches!((and, *op), (true, CmpOp::NotEq) | (false, CmpOp::Eq)) {
                 return None;
             }
-            Self::indexed_ascii_literal(left, right)
+            Self::indexed_char_literal(left, right)
         });
         let (args, first) = tests.next()??;
         let ExprKind::Local(source) = args[0].kind else {
@@ -4337,11 +4326,11 @@ impl Emitter<'_, '_> {
             }
             literals.push(literal);
         }
-        let byte = self.indexed_leading_byte(args);
+        let code = self.indexed_codepoint(args);
         let (predicate, combine) = if and { ("ne", "and") } else { ("eq", "or") };
-        let mut result = self.instruction(format!("icmp {predicate} i8 {byte}, {first}"));
+        let mut result = self.instruction(format!("icmp {predicate} i64 {code}, {first}"));
         for literal in literals {
-            let test = self.instruction(format!("icmp {predicate} i8 {byte}, {literal}"));
+            let test = self.instruction(format!("icmp {predicate} i64 {code}, {literal}"));
             result = self.instruction(format!("{combine} i1 {result}, {test}"));
         }
         Some(Value {
@@ -4375,7 +4364,7 @@ impl Emitter<'_, '_> {
         }
         if let ([left, right], [op]) = (values, ops)
             && let Some(op) = Compare::from_operator(*op)
-            && let Some(result) = self.indexed_ascii_comparison(left, right, op)
+            && let Some(result) = self.indexed_char_comparison(left, right, op)
         {
             return Some(result);
         }
@@ -4456,7 +4445,7 @@ impl Emitter<'_, '_> {
     }
 
     fn boolean_specialization(&mut self, and: bool, values: &[Expr]) -> Option<Value> {
-        self.indexed_ascii_membership(and, values).or_else(|| {
+        self.indexed_char_membership(and, values).or_else(|| {
             (!and)
                 .then(|| self.ascii_affix_alternatives(values))
                 .flatten()
@@ -10940,10 +10929,15 @@ fn concat_leaves<'e>(emitter: &Emitter<'_, '_>, expression: &'e Expr) -> Vec<&'e
                 ExprKind::Builtin(Builtin::StringGet, args)
                     if matches!(args[1].kind, ExprKind::Local(_) | ExprKind::Int(_))
                         && emitter.ascii_index_literal(right).is_some());
+            // Every exact float has a bounded representation. A bare local
+            // requires no checked subscription or user code to produce it.
+            let local_float = matches!(&right.kind, ExprKind::Builtin(Builtin::Str, args)
+                if matches!(args.as_slice(), [Expr { ty: Type::Float, kind: ExprKind::Local(_), .. }]));
             if matches!(
                 right.kind,
                 ExprKind::Str(_) | ExprKind::Local(_) | ExprKind::Builtin(Builtin::GlobalGet(_), _)
             ) || bounded_read
+                || local_float
             {
                 visit(emitter, left, output);
             } else {
@@ -12860,12 +12854,12 @@ mod tests {
     }
 
     #[test]
-    fn ascii_membership_shares_only_stable_character_lookups() {
+    fn character_membership_shares_only_stable_character_lookups() {
         let llvm = compile(
-            "def check(s: str, i: int, j: int) -> bool:\n    return (s[i] == '+' or '-' == s[i] or s[i] == '.') and (s[i] != '/' and s[j] != ':')\n\nprint(check('ab', 0, 1))\n",
+            "def check(s: str, i: int, j: int) -> bool:\n    return (s[i] == '+' or '🦊' == s[i] or s[i] == '.') and (s[i] != '/' and s[j] != ':')\n\nprint(check('ab', 0, 1))\n",
             &CompileOptions::default(),
         ).unwrap();
-        assert_eq!(llvm.matches("call i32 @imre_str_get_part(").count(), 3);
+        assert_eq!(llvm.matches("call i64 @imre_str_get_codepoint(").count(), 3);
     }
 
     #[test]
@@ -13248,6 +13242,19 @@ print(show("x"))
         assert_eq!(llvm.matches("call i64 @imre_int_literal(").count(), 1);
         assert!(llvm.contains("call void @imre_bytes_release(ptr %literal_"));
         assert!(llvm.contains("call void @imre_int_release(i64 %literal_"));
+    }
+
+    #[test]
+    fn printed_additions_keep_checked_operations_in_order() {
+        let body = function_body(
+            "def show(s: str, f: float, values: dict[str, int]) -> None:\n    print(s + ':' + str(f) + ':' + str(values[s]))\n",
+        );
+        let (before, after) = body.split_once("call i64 @imre_dict_get(").unwrap();
+        assert_eq!(
+            before.matches("call ptr @imre_str_concat_parts(").count(),
+            1
+        );
+        assert!(after.contains("call i32 @imre_print_parts("));
     }
 
     #[test]
