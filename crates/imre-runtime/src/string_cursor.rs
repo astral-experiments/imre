@@ -170,7 +170,23 @@ pub(crate) fn region(text: &StrOwner, first: isize, last: isize) -> &str {
             (bound as usize).min(len)
         }
     };
-    if text.known_ascii() || (bytes < MIN_BYTES && text.is_ascii()) {
+    let known_ascii = text.known_ascii();
+    if first >= 0 && last >= 0 {
+        let start = first as usize;
+        let stop = (last as usize).min(bytes);
+        if start >= stop {
+            return "";
+        }
+        // A short ASCII prefix needs neither a full scan nor a cursor.
+        if known_ascii || (stop <= 16 && text.as_bytes()[..stop].is_ascii()) {
+            return &text[start..stop];
+        }
+    }
+    // A scan of a short string can prove every subsequent slice byte-indexable.
+    if known_ascii || (bytes < MIN_BYTES && text.is_ascii()) {
+        if !known_ascii && bytes > 16 {
+            text.mark_ascii();
+        }
         return text
             .get(offset(first, bytes)..offset(last, bytes))
             .unwrap_or("");
@@ -192,15 +208,6 @@ pub(crate) fn region(text: &StrOwner, first: isize, last: isize) -> &str {
             }
         };
         return text.get(boundary(first)..boundary(last)).unwrap_or("");
-    }
-    if first >= 0 && last >= 0 {
-        if first >= last || first as usize >= bytes {
-            return "";
-        }
-        // A comparison of short prefixes needn't create a cache entry.
-        if (last as usize) < MIN_BYTES && text.as_bytes()[..last as usize].is_ascii() {
-            return &text[first as usize..last as usize];
-        }
     }
     indexed(text, |cursor| {
         let limit = if first < 0 || last < 0 {
