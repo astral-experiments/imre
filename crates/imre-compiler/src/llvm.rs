@@ -7,9 +7,9 @@ use std::fmt::Write;
 
 use crate::borrows::{self, FunctionBorrows};
 use crate::contracts::{
-    BYTE_OUTPUT_APPEND, BYTE_OUTPUT_APPEND_PAIR, LIST_APPEND, LIST_APPEND_PAIR, LIST_BORROW_INDEX,
-    LIST_COPY_INDEX, LIST_GET, LIST_GET_INDEX, LIST_POP, LIST_SET, LIST_SET_INDEX,
-    WEAK_PROXY_TARGET, runtime_call_may_raise,
+    BYTE_OUTPUT_APPEND, BYTE_OUTPUT_APPEND_PAIR, LIST_ADD_AT, LIST_APPEND, LIST_APPEND_PAIR,
+    LIST_BORROW, LIST_BORROW_INDEX, LIST_COPY_INDEX, LIST_GET, LIST_GET_INDEX, LIST_POP, LIST_SET,
+    LIST_SET_INDEX, WEAK_PROXY_TARGET, runtime_call_may_raise,
 };
 use crate::effects::{self, ExceptionEffects};
 use crate::ir::{
@@ -1659,9 +1659,7 @@ impl Emitter<'_, '_> {
             self.branch(&immediate, &end, &slow);
         }
         self.start(&slow);
-        let ordinary = self
-            .runtime_call(&LIST_GET, [receiver, index])
-            .into_value(self);
+        let ordinary = self.runtime_call(&LIST_GET, [receiver, index]);
         // The join takes ownership of the value acquired on this edge.
         self.forget(&ordinary);
         let slow_exit = self.body.current.clone();
@@ -4389,11 +4387,11 @@ impl Emitter<'_, '_> {
         }
         if let ([left, right], [op]) = (values, ops)
             && let Some(op) = Compare::from_operator(*op)
-            && read_only_integer(left)
-            && read_only_integer(right)
+            && left.ty == Type::Int
+            && right.ty == Type::Int
         {
-            let left = self.read_only_integer_operand(left);
-            let right = self.read_only_integer_operand(right);
+            let left = self.integer_operand(left, Some(right));
+            let right = self.integer_operand(right, None);
             let result = self.compare(op, &left.value, &right.value);
             self.release_operand(&left);
             self.release_operand(&right);
@@ -4402,35 +4400,46 @@ impl Emitter<'_, '_> {
         None
     }
 
-    /// Borrows a direct integer-list read under its local root. Callers prove the
-    /// entire operation is read-only, so the element stays live through its use.
-    fn read_only_integer_operand(&mut self, expression: &Expr) -> Operand {
-        debug_assert!(read_only_integer(expression));
+    /// An immediate integer operation cannot mutate a field or list. Borrow a word
+    /// only if its lookup and any later operand preserve the entire path from
+    /// the local root to the word. Earlier operands have already run.
+    fn integer_operand(&mut self, expression: &Expr, later: Option<&Expr>) -> Operand {
+        let stable = || read_only_integer(expression) && later.is_none_or(read_only_integer);
+        if matches!(expression.kind, ExprKind::Field(..)) && stable() {
+            return self.immediate_receiver(expression);
+        }
         if let ExprKind::Builtin(op @ Builtin::ListGet(_), args) = &expression.kind
+            && stable()
             && let [receiver, index] = args.as_slice()
-            && receiver.ty == Type::ListInt
-            && let ExprKind::Local(slot) = receiver.kind
-            && (self.int_buffers.contains_key(&slot) || self.nonnegative_index(index))
+            && let Some(list) = self.immediate_projection(receiver)
         {
             let nonnegative = self.nonnegative_index(index);
-            let list = self.operand(receiver);
             let index = self.operand(index);
             let borrowed = self.at_builtin_origin(op, |e| {
-                if e.int_buffers.contains_key(&slot) {
+                if let ExprKind::Local(slot) = receiver.kind
+                    && e.int_buffers.contains_key(&slot)
+                {
                     Operand {
                         value: e.int_buffer_borrow(slot, &index.value, nonnegative),
                         ownership: Ownership::Borrowed,
                     }
                 } else {
-                    let at = e.native_index(&index.value);
-                    e.runtime_call(&LIST_BORROW_INDEX, [&list.value, &at])
+                    e.borrow_int_item(&list, &index.value, nonnegative)
                 }
             });
             self.release_operand(&index);
-            self.release_operand(&list);
             return borrowed;
         }
         self.operand(expression)
+    }
+
+    fn borrow_int_item(&mut self, list: &Value, index: &Value, nonnegative: bool) -> Operand {
+        if nonnegative {
+            let at = self.native_index(index);
+            self.runtime_call(&LIST_BORROW_INDEX, [list, &at])
+        } else {
+            self.runtime_call(&LIST_BORROW, [list, index])
+        }
     }
 
     fn integer_absolute(&mut self, value: &Value) -> Value {
@@ -4832,9 +4841,8 @@ impl Emitter<'_, '_> {
                     )
                 } else if !self.plain_native
                     && matches!(builtin, Builtin::IntBitCount | Builtin::IntBitLength)
-                    && read_only_integer(arg)
                 {
-                    self.read_only_integer_operand(arg)
+                    self.integer_operand(arg, None)
                 } else if borrow_probe
                     || (matches!(builtin, Builtin::Int(_)) && expressions.len() == 1)
                     || (index == 0
@@ -8256,14 +8264,11 @@ impl Emitter<'_, '_> {
                     )
                 {
                     value.operand
-                } else if self.nonnegative_index(&expressions[1]) {
-                    let index = self.native_index(&args[1].value);
-                    self.runtime_call(&LIST_BORROW_INDEX, [&args[0].value, &index])
+                } else {
+                    let nonnegative = self.nonnegative_index(&expressions[1]);
+                    self.borrow_int_item(&args[0].value, &args[1].value, nonnegative)
                         .value
                         .operand
-                } else {
-                    self.runtime_call(&LIST_GET, [&args[0].value, &args[1].value])
-                        .into_proven_small_word()
                 };
                 let narrow = in_bounds
                     && (IntRange { min, max }).fits_u32()
@@ -9522,7 +9527,6 @@ impl Emitter<'_, '_> {
             Builtin::Pop => {
                 if args[0].value.ty == Type::ListInt {
                     self.runtime_call(&LIST_POP, [&args[0].value])
-                        .into_value(self)
                 } else {
                     let word = self.checked_instruction(format!(
                         "call i64 @imre_seq_pop(ptr {})",
@@ -10583,6 +10587,19 @@ impl Emitter<'_, '_> {
 
     /// Combine the lookup and store only when the RHS cannot raise or change the entry.
     fn accumulate_int_item(&mut self, table: &Value, key: &Value, op: Binary, rhs: &Expr) -> bool {
+        if table.ty == Type::ListInt && op == Binary::Add && rhs.ty == Type::Int {
+            // The receiver and index have already been evaluated. A bound local
+            // stays rooted through this call and a tagged literal cannot raise.
+            let delta = if let ExprKind::Local(slot) = rhs.kind {
+                self.borrow_slot(slot)
+            } else if let Some(value) = rhs.tagged_integer_literal() {
+                small(value)
+            } else {
+                return false;
+            };
+            self.runtime_call(&LIST_ADD_AT, [table, key, &delta]);
+            return true;
+        }
         let Some(operation) = self.int_item_operation(table.ty, key.ty, op) else {
             return false;
         };
@@ -10806,13 +10823,12 @@ impl Emitter<'_, '_> {
                 self.unpack_word(word, returns)
             }
             Type::ListInt => {
-                let word = if nonnegative {
+                if nonnegative {
                     let index = self.native_index(index);
                     self.runtime_call(&LIST_GET_INDEX, [table, &index])
                 } else {
                     self.runtime_call(&LIST_GET, [table, index])
-                };
-                word.into_value(self)
+                }
             }
             _ => {
                 let suffix = if nonnegative { "_index" } else { "" };
@@ -10884,30 +10900,22 @@ fn read_only_field_operand(expression: &Expr) -> bool {
 
 /// Proves only that integer evaluation cannot mutate a list or invoke user
 /// code. Allocation, arithmetic errors, and current bounds checks remain in
-/// their original order. Both complete comparison operands must pass before
-/// borrowing any element; integer temporaries have no user-defined finalizers.
+/// their original order. Integer temporaries have no user-defined finalizers.
 fn read_only_integer(expression: &Expr) -> bool {
     if expression.ty != Type::Int {
         return false;
     }
     match &expression.kind {
-        ExprKind::Int(_) | ExprKind::Local(_) => true,
-        ExprKind::Binary(op, left, right) => {
-            matches!(
-                op,
-                Binary::Add
-                    | Binary::Subtract
-                    | Binary::Multiply
-                    | Binary::FloorDivide
-                    | Binary::Modulo
-            ) && read_only_integer(left)
-                && read_only_integer(right)
-        }
-        ExprKind::Unary(UnaryOp::USub, value) => read_only_integer(value),
+        ExprKind::Int(_) | ExprKind::Local(_) | ExprKind::Builtin(Builtin::GlobalGet(_), _) => true,
+        ExprKind::Field(..) => read_only_field_operand(expression),
+        // Exact integer operators cannot dispatch user code, including bitwise
+        // expressions commonly used to mask an index.
+        ExprKind::Binary(_, left, right) => read_only_integer(left) && read_only_integer(right),
+        ExprKind::Unary(_, value) => read_only_integer(value),
         ExprKind::Builtin(Builtin::ListGet(_), args) => {
             matches!(args.as_slice(), [receiver, index]
                 if receiver.ty == Type::ListInt
-                    && matches!(receiver.kind, ExprKind::Local(_))
+                    && read_only_field_operand(receiver)
                     && read_only_integer(index))
         }
         _ => false,
@@ -12519,8 +12527,10 @@ declare void @imre_list_release(ptr)
 {WEAK_PROXY_TARGET}
 {LIST_GET}
 {LIST_SET}
+{LIST_ADD_AT}
 {LIST_GET_INDEX}
 {LIST_SET_INDEX}
+{LIST_BORROW}
 {LIST_BORROW_INDEX}
 declare i64 @imre_list_borrow_index_proven(ptr, i64) nounwind memory(argmem: read)
 declare ptr @imre_list_data_readonly(ptr) nounwind memory(argmem: read)
@@ -12856,6 +12866,50 @@ mod tests {
             &CompileOptions::default(),
         ).unwrap();
         assert_eq!(llvm.matches("call i32 @imre_str_get_part(").count(), 3);
+    }
+
+    #[test]
+    fn integer_list_updates_fuse_only_inert_addends() {
+        let source = "def update(items: list[int], i: int, delta: int) -> None:
+    items[i] += delta
+    items[i] += -1
+    items[i] += items.pop()
+";
+        for plain_native in [false, true] {
+            let options = CompileOptions {
+                plain_native,
+                ..Default::default()
+            };
+            let llvm = compile(source, &options).unwrap();
+            let fused = if plain_native { 0 } else { 2 };
+            assert_eq!(llvm.matches("call i32 @imre_list_add_at(").count(), fused);
+            assert_eq!(llvm.matches("call i64 @imre_list_get(").count(), 3 - fused);
+            assert_eq!(llvm.matches("call i32 @imre_list_set(").count(), 3 - fused);
+        }
+    }
+
+    #[test]
+    fn integer_list_update_reuses_only_stable_storage() {
+        let stable = function_body(
+            "def add(items: list[int], n: int) -> None:
+    while n > 0:
+        n -= 1
+        items[n] += 1
+",
+        );
+        assert_eq!(stable.matches("@imre_list_update_view(").count(), 1);
+        assert!(!stable.contains("@imre_list_add_at("));
+
+        let growing = function_body(
+            "def add(items: list[int], other: list[int], n: int) -> None:
+    while n > 0:
+        n -= 1
+        items[n] += 1
+        other.append(n)
+",
+        );
+        assert!(!growing.contains("@imre_list_update_view("));
+        assert!(growing.contains("@imre_list_add_at("));
     }
 
     #[test]
@@ -14210,6 +14264,22 @@ def handler(a: defaultdict[str, list[int]], b: defaultdict[str, list[int]]) -> l
             "def mutate(rows: list[list[int]]) -> None:\n    rows[0].append(len(rows.pop()))\n",
         );
         assert!(!mutation.contains("@imre_seq_borrow("));
+    }
+
+    #[test]
+    fn integer_arithmetic_borrows_only_while_the_element_is_rooted() {
+        let body = function_body(
+            "def add(values: list[int], i: int) -> int:\n    return values[i] + values[i + 1]\n",
+        );
+        assert_eq!(body.matches("@imre_list_borrow(").count(), 2);
+
+        // When i names the last element, pop().bit_length() can release its
+        // final list reference before addition. The earlier read must own it.
+        let body = function_body(
+            "def add(values: list[int], i: int) -> int:\n    return values[i] + values.pop().bit_length()\n",
+        );
+        assert!(body.contains("@imre_list_get("));
+        assert!(!body.contains("@imre_list_borrow("));
     }
 
     #[test]
