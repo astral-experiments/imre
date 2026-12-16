@@ -11,16 +11,14 @@ Imre compiles a subset of Python ahead of time into standalone native programs.
 
 ## Installation
 
-Install Imre on Linux or Apple Silicon macOS with the shell installer.
-If you're upgrading from 0.1.x, see the [native-only migration guide](docs/native-only.md).
+Install Imre on Linux or macOS with the shell installer.
 
 ```sh
 curl --proto '=https' --tlsv1.2 -LsSf https://labs.astral.sh/imre/install.sh | sh
 ```
 
-Linux releases require glibc 2.39 or newer on x86-64 or ARM64. The installer
-places Clang 18, LLD 18, and their link inputs in `imre-toolchain/` beside
-`imre`. On Apple Silicon macOS, install the Xcode Command Line Tools.
+On Linux, Imre requires x86-64 or ARM64 with glibc 2.39 or newer.
+On macOS, it requires Apple Silicon and the Xcode Command Line Tools.
 
 You can distribute the executable produced by `imre build` without the
 compiler, toolchain, or Python.
@@ -95,7 +93,6 @@ Imre resolves both fields at compile time. It also supports checked integer
 arithmetic with arbitrary precision, typed containers and selected standard
 library operations.
 
-- [Native-only compilation and migration](docs/native-only.md)
 - [Supported language and library operations](docs/subset.md)
 - [Compiler design](docs/design.md)
 - [Building native extensions](docs/extensions.md)
