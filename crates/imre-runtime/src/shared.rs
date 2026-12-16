@@ -31,12 +31,13 @@ struct Allocation<T> {
 
 impl<T> Allocation<T> {
     fn forget_metadata(&self) {
+        if self.weak.get() & FLAGS == 0 {
+            return;
+        }
         if self.weak.get() & CACHED != 0 {
             crate::string_cache::forget(std::ptr::from_ref(self).addr());
         }
-        if self.weak.get() & FLAGS != 0 {
-            self.weak.set(self.weak.get() & !FLAGS);
-        }
+        self.weak.set(self.weak.get() & !FLAGS);
     }
 }
 

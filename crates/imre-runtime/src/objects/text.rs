@@ -1108,13 +1108,7 @@ fn search_offset(start: Option<&Int>, length: impl FnOnce() -> usize) -> Option<
 
 fn find_text(source: &StrOwner, needle: &str, start: Option<&Int>) -> Option<usize> {
     let start = search_offset(start, || crate::string_cursor::length(source))?;
-    if start == 0 {
-        // An unbounded search need not allocate cursor metadata.
-        let offset = source.find(needle)?;
-        Some(source[..offset].chars().count())
-    } else {
-        crate::string_cursor::find(source, needle, start)
-    }
+    crate::string_cursor::find(source, needle, start)
 }
 
 /// Returns the first matching Unicode-scalar position, or -1 when absent.
