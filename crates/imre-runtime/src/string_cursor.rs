@@ -156,20 +156,12 @@ pub(crate) fn with_cursor<R>(text: &StrOwner, f: impl FnOnce(&mut Cursor) -> R) 
     }
 }
 
-/// The prefix can be ASCII even when the rest of the string is not. Bound the
-/// scan so increasing slice offsets never rescan a long prefix.
-fn ascii_prefix(text: &StrOwner, stop: usize) -> bool {
-    if text.known_ascii() {
-        return true;
+fn offset(bound: isize, len: usize) -> usize {
+    if bound < 0 {
+        len.saturating_sub(bound.unsigned_abs())
+    } else {
+        (bound as usize).min(len)
     }
-    if stop >= MIN_BYTES || !text.as_bytes()[..stop].is_ascii() {
-        return false;
-    }
-    // Remember a full scan, but avoid a write for very small strings.
-    if stop == text.len() && stop > 16 {
-        text.mark_ascii();
-    }
-    true
 }
 
 /// Resolve a bound close to either end without counting the string.
@@ -200,16 +192,25 @@ fn edge_boundary(text: &str, bound: isize) -> Option<usize> {
 /// Positive bounds only need the prefix up to the requested boundary. Distant
 /// negative bounds on long strings share the cached character count with len.
 pub(crate) fn region(text: &StrOwner, first: isize, last: isize) -> &str {
-    let bytes = text.len();
+    let source = text.as_str();
+    let bytes = source.len();
     if first == 0 && last >= bytes as isize {
-        return text;
+        return source;
     }
-    let offset = |bound: isize, len: usize| {
-        if bound < 0 {
-            len.saturating_sub(bound.unsigned_abs())
-        } else {
-            (bound as usize).min(len)
+    // The prefix can be ASCII even when the rest of the string is not. Bound
+    // the scan so increasing slice offsets never rescan a long prefix.
+    let ascii_prefix = |stop| {
+        if text.known_ascii() {
+            return true;
         }
+        if stop >= MIN_BYTES || !source.as_bytes()[..stop].is_ascii() {
+            return false;
+        }
+        // Remember a full scan, but avoid a write for very small strings.
+        if stop == bytes && bytes > 16 {
+            text.mark_ascii();
+        }
+        true
     };
     if first >= 0 && last >= 0 {
         let start = first as usize;
@@ -217,25 +218,31 @@ pub(crate) fn region(text: &StrOwner, first: isize, last: isize) -> &str {
         if start >= stop {
             return "";
         }
-        if ascii_prefix(text, stop) {
-            return &text[start..stop];
+        if ascii_prefix(stop) {
+            return &source[start..stop];
         }
-    } else if ascii_prefix(text, bytes) {
-        return text
+    } else if ascii_prefix(bytes) {
+        return source
             .get(offset(first, bytes)..offset(last, bytes))
             .unwrap_or("");
-    } else if let Some(start) = edge_boundary(text, first)
-        && let Some(stop) = edge_boundary(text, last)
+    } else if let Some(start) = edge_boundary(source, first)
+        && let Some(stop) = edge_boundary(source, last)
     {
-        return text.get(start..stop).unwrap_or("");
+        return source.get(start..stop).unwrap_or("");
     }
+    cursor_region(text, first, last)
+}
+
+// Keep the cursor and its stack space off the ASCII path.
+#[inline(never)]
+fn cursor_region(text: &StrOwner, first: isize, last: isize) -> &str {
     // For positive bounds the second seek can continue from the first, even
     // with a temporary cursor on a short Unicode string.
     with_cursor(text, |cursor| {
         let limit = if first < 0 || last < 0 {
             cursor.length(text)
         } else {
-            bytes
+            text.len()
         };
         let start = offset(first, limit);
         let stop = offset(last, limit);

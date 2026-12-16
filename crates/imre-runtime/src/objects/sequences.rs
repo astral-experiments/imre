@@ -13,15 +13,10 @@ use super::{Int, List, Object, Storage, StorageCell, Str, fail, object};
 ///
 /// # Safety
 /// Zero denotes an omitted/None component; every other word is a rooted Int.
+#[inline]
 unsafe fn slice_component(word: usize) -> Option<isize> {
-    if word == 0 {
-        return None;
-    }
-    // SAFETY: nonzero components borrow canonical integer handles.
-    let value = unsafe { Int::borrow(word) };
-    Some(if let Some(value) = value.as_small() {
-        value as isize
-    } else {
+    #[cold]
+    fn large_bound(value: &Int) -> isize {
         let value = value.big();
         value.to_isize().unwrap_or_else(|| {
             if value.is_negative() {
@@ -30,6 +25,16 @@ unsafe fn slice_component(word: usize) -> Option<isize> {
                 isize::MAX
             }
         })
+    }
+
+    if word == 0 {
+        return None;
+    }
+    // SAFETY: nonzero components borrow canonical integer handles.
+    let value = unsafe { Int::borrow(word) };
+    Some(match value.as_small() {
+        Some(n) => n as isize,
+        None => large_bound(&value),
     })
 }
 
@@ -305,21 +310,23 @@ pub unsafe extern "C" fn imre_str_slice_equal(
     right_start: usize,
     right_stop: usize,
 ) -> u32 {
+    unsafe fn region(text: &StrOwner, start: usize, stop: usize) -> &str {
+        // In comparisons like text[:n] == prefix, borrow the whole second operand.
+        if start == 0 && stop == 0 {
+            return text;
+        }
+        // SAFETY: the caller roots both bounds.
+        let (first, last) = unsafe { (slice_component(start), slice_component(stop)) };
+        string_cursor::region(text, first.unwrap_or(0), last.unwrap_or(isize::MAX))
+    }
+
     // SAFETY: the caller roots both string owners and all supplied integer bounds.
     // Each region borrows its string, never the cache (the two owners can alias).
     unsafe {
         let left = std::mem::ManuallyDrop::new(StrOwner::from_raw(left));
         let right = std::mem::ManuallyDrop::new(StrOwner::from_raw(right));
-        let a = string_cursor::region(
-            &left,
-            slice_component(left_start).unwrap_or(0),
-            slice_component(left_stop).unwrap_or(isize::MAX),
-        );
-        let b = string_cursor::region(
-            &right,
-            slice_component(right_start).unwrap_or(0),
-            slice_component(right_stop).unwrap_or(isize::MAX),
-        );
+        let a = region(&left, left_start, left_stop);
+        let b = region(&right, right_start, right_stop);
         u32::from(a == b)
     }
 }
