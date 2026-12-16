@@ -441,7 +441,9 @@ mod tests {
 
     #[test]
     fn a_spare_slot_waits_for_the_last_weak_observer() {
-        let first = Shared::new(crate::Str::new("first"));
+        let first = Shared::new(crate::Str::new("abcdefgh"));
+        assert_eq!(crate::string_cursor::length(&first), 8);
+        assert!(first.known_ascii());
         let address = Shared::as_ptr(&first);
         let weak = Shared::downgrade(&first);
         drop(first);
@@ -450,9 +452,10 @@ mod tests {
         let other = Shared::new(crate::Str::new("other"));
         assert_ne!(Shared::as_ptr(&other), address);
         drop(weak);
-        let next = Shared::new(crate::Str::new("next"));
+        let next = Shared::new(crate::Str::new("é"));
         assert_eq!(Shared::as_ptr(&next), address);
-        assert_eq!(next.as_str(), "next");
+        assert!(!next.known_ascii());
+        assert_eq!(crate::string_cursor::length(&next), 1);
     }
 
     #[test]

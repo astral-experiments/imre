@@ -12,6 +12,8 @@ def windows(text: str) -> None:
         stop = start + 3
         print(repr(text[start:stop]), text[start:stop] == shifted[start + 1:stop + 1])
         print(text[-stop:-start] != saved[start:stop], repr(text[stop:start:-2]))
+    for i in [63, 64, 65, -1]:
+        print(text[i] == "é" or text[i] == "\x00" or text[i] == "🦊")
     for step in [64, 65, -64, -65]:
         print(repr(text[::step]))
     huge = 10**40
