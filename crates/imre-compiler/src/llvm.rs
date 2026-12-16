@@ -10932,10 +10932,15 @@ fn concat_leaves<'e>(emitter: &Emitter<'_, '_>, expression: &'e Expr) -> Vec<&'e
                 ExprKind::Builtin(Builtin::StringGet, args)
                     if matches!(args[1].kind, ExprKind::Local(_) | ExprKind::Int(_))
                         && emitter.ascii_index_literal(right).is_some());
+            // Every exact float has a bounded representation. A bare local
+            // requires no checked subscription or user code to produce it.
+            let local_float = matches!(&right.kind, ExprKind::Builtin(Builtin::Str, args)
+                if matches!(args.as_slice(), [Expr { ty: Type::Float, kind: ExprKind::Local(_), .. }]));
             if matches!(
                 right.kind,
                 ExprKind::Str(_) | ExprKind::Local(_) | ExprKind::Builtin(Builtin::GlobalGet(_), _)
             ) || bounded_read
+                || local_float
             {
                 visit(emitter, left, output);
             } else {
@@ -13194,6 +13199,19 @@ print(show("x"))
         assert_eq!(llvm.matches("call i64 @imre_int_literal(").count(), 1);
         assert!(llvm.contains("call void @imre_bytes_release(ptr %literal_"));
         assert!(llvm.contains("call void @imre_int_release(i64 %literal_"));
+    }
+
+    #[test]
+    fn printed_additions_keep_checked_operations_in_order() {
+        let body = function_body(
+            "def show(s: str, f: float, values: dict[str, int]) -> None:\n    print(s + ':' + str(f) + ':' + str(values[s]))\n",
+        );
+        let (before, after) = body.split_once("call i64 @imre_dict_get(").unwrap();
+        assert_eq!(
+            before.matches("call ptr @imre_str_concat_parts(").count(),
+            1
+        );
+        assert!(after.contains("call i32 @imre_print_parts("));
     }
 
     #[test]
