@@ -197,8 +197,13 @@ impl Emitter<'_, '_> {
         {
             return value;
         }
-        let a = self.operand(left);
-        let b = self.operand(right);
+        let (a, b) = if !self.plain_native && left.ty == Type::Int && right.ty == Type::Int {
+            let a = self.integer_operand(left, Some(right));
+            let b = self.integer_operand(right, None);
+            (a, b)
+        } else {
+            (self.operand(left), self.operand(right))
+        };
         let result = self
             .bounded_binary(op, expr, (left, &a.value), (right, &b.value))
             .unwrap_or_else(|| self.binary(op, &a.value, &b.value));
