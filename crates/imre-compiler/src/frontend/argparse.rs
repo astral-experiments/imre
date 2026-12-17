@@ -1080,10 +1080,6 @@ impl Parsers {
             });
             for (statement, parameters, body, top_level) in functions.chain(entry).chain(guarded) {
                 let mut specialize = |start: usize, name: &ast::ExprName, ctor: &ast::ExprCall| {
-                    if !ctor.arguments.args.is_empty() {
-                        return Err(module
-                            .error(ctor, "ArgumentParser requires named literal configuration"));
-                    }
                     let kw = keywords(
                         ctor,
                         &[
@@ -1124,14 +1120,17 @@ impl Parsers {
                     } else {
                         false
                     };
-                    let prog = if let Some(&value) = kw.get("prog") {
-                        literal(value, module)?
-                    } else {
-                        graph.modules[graph.entry]
+                    let prog = match (ctor.arguments.args.as_ref(), kw.get("prog").copied()) {
+                        ([value], None) | ([], Some(value)) => literal(value, module)?,
+                        ([], None) => graph.modules[graph.entry]
                             .path
                             .file_name()
                             .and_then(|name| name.to_str())
-                            .unwrap()
+                            .unwrap(),
+                        _ => {
+                            return Err(module
+                                .error(ctor, "ArgumentParser accepts at most one prog argument"));
+                        }
                     };
                     let description = kw.get("description").copied();
                     if let Some(expr) = description
