@@ -109,7 +109,7 @@ impl Checker<'_> {
             let args = self.accumulate_args(scan)?;
             if let Some(expected) = element {
                 self.expect(expected, args.element, source)
-                    .map_err(|_| self.unsupported_builtin("itertools.accumulate", scan))?;
+                    .map_err(Failure::unsupported_operand)?;
             }
             if !self.graph.plain_native
                 && args.source.ty == Type::ListInt
@@ -480,27 +480,37 @@ impl Checker<'_> {
 
     /// Multiply in iteration order, preserving the starting type on empty input.
     pub(super) fn math_product(&mut self, call: &ast::ExprCall) -> Result<Expr, String> {
-        let [source] = call.arguments.args.as_ref() else {
-            return Err(error(
-                self.source,
-                call,
-                "math.prod requires one positional iterable",
-            ));
+        let source = match call.arguments.args.as_ref() {
+            [source] => source,
+            [] => {
+                return Err(calls::missing_required_argument(self.source, call, "iterable").into());
+            }
+            [_, extra, ..] => {
+                return Err(error(
+                    self.source,
+                    extra,
+                    "math.prod accepts one positional argument. Pass start by keyword",
+                ));
+            }
         };
-        if call.arguments.keywords.len() > 1
-            || call.arguments.keywords.first().is_some_and(|keyword| {
-                keyword.arg.as_ref().map(|name| name.as_str()) != Some("start")
-            })
-        {
-            return Err(error(
-                self.source,
-                call,
-                "math.prod accepts only the keyword argument start",
-            ));
+        for (i, keyword) in call.arguments.keywords.iter().enumerate() {
+            if i != 0 || keyword.arg.as_ref().map(|name| name.as_str()) != Some("start") {
+                return Err(error(
+                    self.source,
+                    keyword,
+                    "math.prod accepts only the keyword argument start",
+                ));
+            }
         }
         let (input, convert) = self.consumer_input(source, None)?;
         let start = match call.arguments.keywords.first() {
-            Some(kw) => self.expr(&kw.value)?,
+            Some(kw) => {
+                let value = self.expr(&kw.value)?;
+                if !matches!(value.ty, Type::Int | Type::Float) {
+                    return Err(self.type_mismatch(&kw.value, "int or float", value.ty));
+                }
+                value
+            }
             None => Expr::integer("1"),
         };
         let floats = !convert
@@ -518,7 +528,6 @@ impl Checker<'_> {
         if start.ty == Type::Float || floats {
             return self.float_product(call, input, start, convert);
         }
-        self.expect(Type::Int, start.ty, call)?;
         let result = self.hidden(Type::Int);
         self.integer_fold(call, input, start, result, convert, Binary::Multiply)
     }

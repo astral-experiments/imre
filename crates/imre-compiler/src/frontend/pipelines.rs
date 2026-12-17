@@ -834,24 +834,40 @@ impl<'s> Checker<'s> {
                 }
                 checker.evaluated_argument(node)
             })
-            .map_err(|_| self.unsupported_builtin("itertools.accumulate", call))?;
+            .map_err(Failure::unsupported_operand)?;
         let [source, func, start] = args.order[..] else {
             unreachable!()
         };
         let Some(element @ (Type::Int | Type::Float)) =
             self.cursor_source_element(args.values[source].ty)
         else {
-            return Err(self.unsupported_builtin("itertools.accumulate", call));
+            return Err(self
+                .type_mismatch(
+                    &params[0].site(call, 0),
+                    "an iterable of int or float",
+                    args.values[source].ty,
+                )
+                .unsupported_operand());
         };
         let operation = args.values[func].ty;
-        if (operation != Type::None
+        if operation != Type::None
             && !self
                 .types
                 .signature(operation)
-                .is_some_and(|(params, result)| params == [element, element] && result == element))
-            || (args.values[start].ty != Type::None && args.values[start].ty != element)
+                .is_some_and(|(params, result)| params == [element, element] && result == element)
         {
-            return Err(self.unsupported_builtin("itertools.accumulate", call));
+            let ty = self.type_name(element);
+            return Err(self
+                .type_mismatch(
+                    &params[1].site(call, 1),
+                    format_args!("None or ({ty}, {ty}) -> {ty}"),
+                    operation,
+                )
+                .unsupported_operand());
+        }
+        if args.values[start].ty != Type::None {
+            self.expect(element, args.values[start].ty, &params[2].site(call, 2))
+                .map_err(Failure::unsupported_operand)?;
         }
         let mut scope = calls::ArgumentScope::default();
         let values: Vec<_> = args

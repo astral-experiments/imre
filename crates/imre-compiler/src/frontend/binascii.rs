@@ -31,16 +31,25 @@ impl Checker<'_> {
             .arguments_with(call, params, None, |checker, _, node| {
                 checker.evaluated_argument(node)
             })
-            .map_err(|_| self.unsupported_builtin(name, call))?;
+            .map_err(Failure::unsupported_operand)?;
         let input = args.values[args.order[0]].ty;
         let text = accepts_text && matches!(input, Type::Str | Type::StrLiteral(_));
-        if (input != Type::Bytes && !text)
-            || params[1..]
-                .iter()
-                .zip(&args.order[1..])
-                .any(|(param, &i)| args.values[i].ty != param.ty)
-        {
-            return Err(self.unsupported_builtin(name, call));
+        if input != Type::Bytes && !text {
+            let expected = if accepts_text {
+                "bytes or str"
+            } else {
+                "bytes"
+            };
+            return Err(self
+                .type_mismatch(&params[0].site(call, 0), expected, input)
+                .unsupported_operand());
+        }
+        for (i, param) in params.iter().enumerate().skip(1) {
+            let actual = args.values[args.order[i]].ty;
+            if actual != param.ty {
+                self.expect(param.ty, actual, &param.site(call, i))
+                    .map_err(Failure::unsupported_operand)?;
+            }
         }
         let mut scope = calls::ArgumentScope::default();
         let values: Vec<_> = args

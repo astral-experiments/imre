@@ -1115,14 +1115,23 @@ impl Checker<'_> {
             return Err(self.unsupported_builtin("str.replace", call));
         };
         let mut string_argument = |node: &ast::Expr| {
-            if fixed_replace_operand(call, node) {
-                let value = self
-                    .expr(node)
-                    .map_err(|_| self.unsupported_builtin("str.replace", call))?;
-                self.coerce(value, Type::Str, node)
+            let fixed = fixed_replace_operand(call, node);
+            let value = if fixed {
+                self.expr(node)
             } else {
                 self.expr_expected(node, Type::Str)
-                    .map_err(|_| self.unsupported_builtin("str.replace", call))
+            };
+            match value {
+                Ok(value) if fixed => self.coerce(value, Type::Str, node),
+                Ok(value) => Ok(value),
+                Err(Failure::PendingSignature { .. }) => {
+                    Err(self.unsupported_builtin("str.replace", call))
+                }
+                // A literal container already rules out the string overload.
+                Err(Failure::Diagnostic(reason)) if fixed && reason.kind == Kind::ExactType => Err(
+                    reason.with_context(self.source, call, "str.replace requires string operands"),
+                ),
+                Err(reason) => Err(reason.unsupported_operand()),
             }
         };
         let old = string_argument(old)?;

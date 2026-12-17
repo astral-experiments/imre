@@ -3342,14 +3342,17 @@ impl<'a> Checker<'a> {
                 "operand needs a runtime type check",
             ))
         } else {
-            Err(Diagnostic::exact_type(
-                self.source,
-                node,
-                self.type_name(expected),
-                self.type_name(actual),
-            )
-            .into())
+            Err(self.type_mismatch(node, self.type_name(expected), actual))
         }
+    }
+
+    fn type_mismatch(
+        &self,
+        node: &impl Ranged,
+        expected: impl std::fmt::Display,
+        actual: Type,
+    ) -> Failure {
+        Diagnostic::exact_type(self.source, node, expected, self.type_name(actual)).into()
     }
 
     fn type_name(&self, ty: Type) -> String {
@@ -11805,7 +11808,7 @@ impl<'a> Checker<'a> {
                 return self
                     .prepare_container(source, false, input, false)
                     .and_then(|items| self.collect_set(items, input))
-                    .map_err(|_| self.unsupported_builtin("set", call));
+                    .map_err(Failure::unsupported_operand);
             }
             return Err(self.unsupported_builtin("set", call));
         }
@@ -12096,13 +12099,7 @@ impl<'a> Checker<'a> {
                             .as_ref()
                             .is_some_and(|name| matches!(name.as_str(), "lo" | "hi"))
                     });
-                let key_none = call.arguments.keywords.iter().any(|keyword| {
-                    keyword
-                        .arg
-                        .as_ref()
-                        .is_some_and(|name| name.as_str() == "key")
-                        && matches!(&keyword.value, ast::Expr::NoneLiteral(_))
-                });
+                let has_key = call.arguments.find_keyword("key").is_some();
                 let mut params = vec![
                     parameter("a", Type::ListInt, None),
                     parameter("x", Type::Int, None),
@@ -12111,21 +12108,25 @@ impl<'a> Checker<'a> {
                     params.push(parameter("lo", Type::Int, Some(Expr::integer(0))));
                     params.push(parameter("hi", Type::Int, Some(Expr::integer(-1))));
                 }
-                if key_none {
+                if has_key {
                     params.push(ParameterKind::KeywordOnly.parameter("key", Type::None, None));
                 }
                 let mut tuple = false;
                 let mut args = self
                     .arguments_with(call, &params, None, |checker, index, source| {
-                        if index == 3 && matches!(source, ast::Expr::NoneLiteral(_)) {
-                            return Ok(Expr::integer(-1));
-                        }
-                        if key_none && index == params.len() - 1 {
+                        if has_key && index == params.len() - 1 {
                             return if matches!(source, ast::Expr::NoneLiteral(_)) {
                                 Ok(Expr::none())
                             } else {
-                                Err(checker.unsupported_builtin(name, source))
+                                Err(error(
+                                    checker.source,
+                                    source,
+                                    &format!("{name} only supports key=None"),
+                                ))
                             };
+                        }
+                        if index == 3 && matches!(source, ast::Expr::NoneLiteral(_)) {
+                            return Ok(Expr::integer(-1));
                         }
                         let value = checker.expr(source)?;
                         if index == 0 {
@@ -12134,15 +12135,19 @@ impl<'a> Checker<'a> {
                             } else if checker.types.var_tuple_element(value.ty) == Some(Type::Int) {
                                 tuple = true;
                             } else {
-                                return Err(checker.unsupported_builtin(name, source));
+                                return Err(checker.type_mismatch(
+                                    source,
+                                    "list[int] or tuple[int, ...]",
+                                    value.ty,
+                                ));
                             }
-                        } else if value.ty != params[index].ty {
-                            return Err(checker.unsupported_builtin(name, source));
+                        } else {
+                            checker.expect(params[index].ty, value.ty, source)?;
                         }
                         Ok(value)
                     })
-                    .map_err(|_| self.unsupported_builtin(name, call))?;
-                if key_none {
+                    .map_err(Failure::unsupported_operand)?;
+                if has_key {
                     let immediate = args.order.pop().unwrap();
                     args.values.remove(immediate);
                     for index in &mut args.order {
@@ -12274,10 +12279,10 @@ impl<'a> Checker<'a> {
             ))) => {
                 return self.math_reduction(call, name);
             }
-            Some(Binding::Intrinsic(Intrinsic::Named(name @ "math.prod"))) => {
+            Some(Binding::Intrinsic(Intrinsic::Named("math.prod"))) => {
                 return self
                     .math_product(call)
-                    .map_err(|_| self.unsupported_builtin(name, call));
+                    .map_err(Failure::unsupported_operand);
             }
             Some(Binding::Intrinsic(Intrinsic::Named("_signal.pause"))) => {
                 if call.arguments.is_empty() {
@@ -13441,7 +13446,7 @@ impl<'a> Checker<'a> {
                 ];
                 let args = self
                     .arguments(call, &params, Some(receiver))
-                    .map_err(|_| self.unsupported_builtin("int.to_bytes", call))?;
+                    .map_err(Failure::unsupported_operand)?;
                 return Ok(self.ordered_builtin(Builtin::IntToBytes, Type::Bytes, args));
             }
             if receiver.ty == Type::SqliteConnection {

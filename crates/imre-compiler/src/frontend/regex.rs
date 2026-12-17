@@ -7,6 +7,30 @@ use imre_regex::flags::{
 };
 use ruff_python_ast::UnaryOp;
 
+fn pattern_error(source: &str, pattern: &ast::Expr, reason: imre_regex::PatternError) -> Failure {
+    let site = reason.range.and_then(|range| {
+        let (content, value) = match pattern {
+            ast::Expr::StringLiteral(s) => {
+                let part = s.as_single_part_string()?;
+                (part.content_range(), part.as_str().as_bytes())
+            }
+            ast::Expr::BytesLiteral(b) => {
+                let part = b.as_single_part_bytestring()?;
+                (part.content_range(), part.as_slice())
+            }
+            _ => return None,
+        };
+        // Python escapes can change the offsets in the decoded pattern.
+        if source[content].as_bytes() != value {
+            return None;
+        }
+        let start = content.start() + TextSize::try_from(range.start).ok()?;
+        let end = content.start() + TextSize::try_from(range.end).ok()?;
+        Some(TextRange::new(start, end))
+    });
+    Diagnostic::at(source, &site.unwrap_or(pattern.range()), reason.message).into()
+}
+
 #[derive(Clone)]
 pub(super) struct CaptureLayout(pub(super) std::sync::Arc<crate::fixed_regex::FixedPattern>);
 
@@ -489,11 +513,11 @@ impl Checker<'_> {
             !bytes_pattern,
             multiline,
         )
-        .map_err(|message| {
-            if message == crate::fixed_regex::NEEDS_CLASS_WARNING {
+        .map_err(|reason| {
+            if reason.message == crate::fixed_regex::NEEDS_CLASS_WARNING {
                 return self.unsupported_builtin("regex class warning", pattern);
             }
-            error(self.source, pattern, &message)
+            pattern_error(self.source, pattern, reason)
         })?;
         if ascii && !bytes_pattern && spelling.contains("(?u:") {
             return Err(self.unsupported_builtin("re.compile", pattern));
@@ -589,7 +613,7 @@ impl Checker<'_> {
         };
         let receiver = self
             .expr(&attribute.value)
-            .map_err(|_| self.unsupported_builtin(method, call))?;
+            .map_err(Failure::unsupported_operand)?;
         self.collect_regex(call, receiver, subject, split, method, true)
     }
 
@@ -613,10 +637,10 @@ impl Checker<'_> {
         if let Some(program) =
             crate::fixed_regex::collection(&layout.0, !split, kind == Type::Bytes)
         {
-            let text = Self::string_value(self.expr(subject)?);
-            if text.ty != kind {
-                return Err(self.unsupported_builtin(method, call));
-            }
+            let text =
+                Self::string_value(self.expr(subject).map_err(Failure::unsupported_operand)?);
+            self.expect(kind, text.ty, subject)
+                .map_err(Failure::unsupported_operand)?;
             let value = self.regex_collection_expr(program, split, kind, text);
             // Bound collectors must still evaluate the receiver before the subject.
             return Ok(if bound {
