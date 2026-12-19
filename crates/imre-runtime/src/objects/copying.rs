@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use super::mappings::TableOwner;
-use super::records::{allocate_record, descriptor};
+use super::records::{allocate_like, descriptor};
 use super::words::WordKind;
 use super::{Error, List, Object, OwnedWord, Storage, StorageCell, Words};
 
@@ -34,10 +34,9 @@ impl Graph {
                 Task::Tuple(source, len) => {
                     let start = results.len() - len;
                     let record = source.word as *const usize;
-                    // SAFETY: the rooted plain tuple has len initialized fields.
-                    let metadata = unsafe { descriptor(record) };
                     let changed = results[start..].iter().enumerate().any(|(i, value)| {
-                        // SAFETY: the output and input field have this exact kind.
+                        // SAFETY: the rooted plain tuple has len initialized fields, and
+                        // the output and input field have this exact kind.
                         value.word != unsafe { value.kind.read_record_field(record.add(i)) }
                     });
                     if !changed {
@@ -49,8 +48,8 @@ impl Graph {
                         push(&mut results, source)?;
                         continue;
                     }
-                    // SAFETY: the same immutable descriptor outlives both tuples.
-                    let output = unsafe { allocate_record(metadata) };
+                    // SAFETY: the owned source is live.
+                    let output = unsafe { allocate_like(record) };
                     if output.is_null() {
                         return Err(Error::allocation());
                     }

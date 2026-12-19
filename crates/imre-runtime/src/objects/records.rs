@@ -605,6 +605,31 @@ pub(super) unsafe fn allocate_record(descriptor: *const RecordDescriptor) -> *mu
     unsafe { allocate_record_payload(descriptor_value, descriptor_value.allocated_words()) }
 }
 
+/// Returns a record with zeroed fields and the layout of another record, or
+/// null on allocation failure. Tuples built at run time share an owned layout,
+/// so the new record takes its own reference to it.
+///
+/// # Safety
+/// `source` is a live record.
+pub(super) unsafe fn allocate_like(source: *const usize) -> *mut usize {
+    // SAFETY: the live record has a header and a layout, and the new record
+    // keeps an owned layout alive.
+    unsafe {
+        let header = &*source.cast::<Header>().sub(1);
+        let record = allocate_record(header.descriptor());
+        if let Some(layout) = header.tuple_layout()
+            && !record.is_null()
+        {
+            Rc::increment_strong_count(layout);
+            // The records share an immutable layout, not an identity.
+            (*record.cast::<Header>().sub(1))
+                .descriptor
+                .set(header.layout_pointer());
+        }
+        record
+    }
+}
+
 /// Initialize the header and zero the payload of a prevalidated record layout.
 ///
 /// # Safety
@@ -666,21 +691,9 @@ pub unsafe extern "C" fn imre_record_try_cached_result(payload: *const usize) ->
         header.references.set(2);
         payload.cast_mut()
     } else {
-        // SAFETY: a fresh record uses the cache's static descriptor; it does not
+        // SAFETY: the rooted cache has a live layout. A fresh record doesn't
         // expose or mutate any existing tuple's observable field values.
-        unsafe {
-            let next = imre_record_try_new(header.descriptor());
-            if let Some(layout) = header.tuple_layout()
-                && !next.is_null()
-            {
-                Rc::increment_strong_count(layout);
-                // The new record shares its immutable layout, not the cache's identity.
-                (*next.cast::<Header>().sub(1))
-                    .descriptor
-                    .set(header.layout_pointer());
-            }
-            next
-        }
+        checked_record_allocation(unsafe { allocate_like(payload) })
     }
 }
 
