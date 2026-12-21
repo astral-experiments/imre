@@ -3344,6 +3344,7 @@ impl<'a> Checker<'a> {
             return Err(self.unsupported_builtin("conditional module binding", node));
         }
         let conflicts = if let Some(&Binding::Value(site)) = binding {
+            let local = local || self.comprehension_targets.contains(name);
             let source = &self.graph.modules[site.module];
             if source.value_name_at(site).is_none() {
                 true
