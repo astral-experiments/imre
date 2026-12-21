@@ -148,6 +148,8 @@ pub(crate) struct Class<'syntax> {
     pub(crate) storage_base: Option<usize>,
     /// Ancestors in Python method lookup order.
     pub(crate) bases: Vec<usize>,
+    /// Concrete descriptors participate in field lookup even when their body is pruned.
+    pub(crate) concrete_methods: HashSet<String>,
     pub(crate) abstract_methods: HashSet<String>,
     pub(crate) abc: bool,
     /// This layout inherits the collections.abc.Mapping primitives and mixins.
@@ -721,6 +723,11 @@ fn collect_class<'syntax>(
     }
     let mut names = HashSet::new();
     let mut class_bindings = HashSet::new();
+    let mut concrete_methods: HashSet<_> = parents
+        .iter()
+        .flatten()
+        .flat_map(|(_, parent)| parent.concrete_methods.iter().cloned())
+        .collect();
     let mut abstract_methods = base
         .map(|(_, parent)| parent.abstract_methods.clone())
         .unwrap_or_default();
@@ -893,11 +900,17 @@ fn collect_class<'syntax>(
                         module.diagnostic(field, &format!("duplicate class member {name:?}"))
                     );
                 }
-                if base
-                    .is_some_and(|(_, base)| base.methods.iter().any(|m| m.name.as_str() == name))
-                {
-                    return Err(module
-                        .diagnostic(field, "a fixed field cannot replace an inherited method"));
+                if concrete_methods.contains(name) {
+                    return Err(module.diagnostic(
+                        field,
+                        &format!("a fixed field cannot replace method {name:?}"),
+                    ));
+                }
+                if dataclass.is_some() && field.value.is_none() && abstract_methods.contains(name) {
+                    return Err(module.diagnostic(
+                        field,
+                        "a dataclass field inherits a default from an abstract method. Use dataclasses.field() for a required field",
+                    ));
                 }
                 let declared_field = dataclasses::field(
                     graph,
@@ -943,6 +956,17 @@ fn collect_class<'syntax>(
             ast::Stmt::FunctionDef(method) => {
                 let abstract_method = marked_abstract(method);
                 let name = method.name.as_str();
+                if fields.iter().any(|field| field.name == name) {
+                    return Err(module.diagnostic(
+                        method,
+                        &format!("a method cannot replace fixed field {name:?}"),
+                    ));
+                }
+                if abstract_method && abc {
+                    concrete_methods.remove(name);
+                } else {
+                    concrete_methods.insert(name.to_owned());
+                }
                 let omitted = !abstract_method && !graph.includes_method(definition.module, method);
                 // A special method can affect operations that never spell out its name.
                 // Validate the slot on live source classes even if its body is unused.
@@ -956,11 +980,6 @@ fn collect_class<'syntax>(
                 }
                 if method.type_params.is_some() {
                     return Err(module.diagnostic(method, "method type parameters are unsupported"));
-                }
-                if base.is_some_and(|(_, base)| base.fields.iter().any(|field| field.name == name))
-                {
-                    return Err(module
-                        .diagnostic(method, "a method cannot replace an inherited fixed field"));
                 }
                 // Only ABCMeta enforces abstract methods. On an ordinary
                 // class the decorated function remains callable.
@@ -1173,6 +1192,7 @@ fn collect_class<'syntax>(
                 if !names.insert(name.id.to_string()) {
                     return Err(module.diagnostic(name, "duplicate property binding"));
                 }
+                concrete_methods.insert(name.id.to_string());
                 for (index, operand) in accessors.iter().enumerate() {
                     let Some(accessor) = operand.as_name_expr() else {
                         if index == 0 {
@@ -1263,7 +1283,7 @@ fn collect_class<'syntax>(
                     || (member.starts_with("__") && member != "__doc__" && !protocol && !slots)
                     || base.is_some_and(|(_, b)| {
                         b.fields.iter().any(|f| f.name == member)
-                            || (!protocol && b.methods.iter().any(|m| m.name.as_str() == member))
+                            || (!protocol && b.concrete_methods.contains(member))
                             || b.exception_aliases.contains_key(member)
                     })
                 {
@@ -1491,10 +1511,7 @@ fn collect_class<'syntax>(
     }
     for field in &fields {
         if matches!(field.ty, FieldType::InitialStore(_))
-            && (field.name.starts_with("__")
-                || methods
-                    .iter()
-                    .any(|method| method.name.as_str() == field.name))
+            && (field.name.starts_with("__") || concrete_methods.contains(&field.name))
         {
             return Err(graph.modules[field.module].diagnostic(
                 &field.ty,
@@ -1597,6 +1614,7 @@ fn collect_class<'syntax>(
         method_origins,
         storage_base: base.map(|(id, _)| id),
         bases,
+        concrete_methods,
         abstract_methods,
         abc,
         mapping,

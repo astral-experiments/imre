@@ -1814,6 +1814,14 @@ Generated equality follows modern CPython: an object equals itself; otherwise in
 
 Fixed classes and dataclasses can define `__str__(self) -> str`. `str(record)`, `print(record)`, `f"{record}"`, and `f"{record!s}"` call this method once. Without an override they use the record’s repr. The method also supports ordinary instance calls and bound method values.
 
+In reachable builds, a program can compare two records even when an uncalled
+`__eq__` writes out the generated dataclass comparison. Imre verifies that
+the method returns `NotImplemented` for other types and compares each
+participating field in order. The class must be sealed, and the field
+comparison must agree with generated equality even for `x == x`. For
+example, an explicit comparison of a float field could change the result
+for NaN and is rejected.
+
 Generated dataclass repr includes field names and values in declaration order, omitting `field(repr=False)`. `repr(record)`, `f"{record!r}"`, and representations of records inside containers use this repr even when the record defines `__str__`. With `repr=False`, the class uses the ordinary object repr, which includes its address. Resource fields require `repr=False` on the field or class.
 
 Fixed classes reserve field names beginning with `__`. A fixed class can extend one concrete base and inherit its fields and methods. Its instances keep a statically known field layout. The compiler rejects multiple concrete bases, metaclasses and dynamically added fields. Class-field ownership types must form an acyclic graph, following list elements, dictionary values, tuple positions, and optional payloads. For example, fields `children: list["Node"]`, `named: dict[str, "Node"]`, and `parent: "Node | None"` inside class `Node` are rejected even when unused or initialized empty. Methods may accept or return their own class because those signatures do not create stored references.

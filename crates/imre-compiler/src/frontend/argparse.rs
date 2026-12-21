@@ -930,6 +930,7 @@ fn namespace_class(
         method_origins: Vec::new(),
         storage_base: None,
         bases: Vec::new(),
+        concrete_methods: Default::default(),
         abstract_methods: Default::default(),
         custom_eq: None,
         toml_hash: false,

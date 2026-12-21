@@ -1719,6 +1719,16 @@ owner = Owner()
             compile(&explicit, &options).unwrap();
             let inherited = "from dataclasses import dataclass\nclass Base:\n    def first(self) -> int: return 1\n@dataclass\nclass Cold(Base):\n    first: int\n    second: int\nprint(42)\n";
             assert!(compile(inherited, &options).is_err());
+            let abstract_base = inherited.replace(
+                "class Base:\n    def first(self) -> int: return 1",
+                "from abc import ABC, abstractmethod\nclass Base(ABC):\n    @abstractmethod\n    def first(self) -> int: pass",
+            );
+            assert!(compile(&abstract_base, &options).is_err());
+            compile(
+                include_str!("../../../../tests/fixtures/classes/abc_metaclass.py"),
+                &options,
+            )
+            .unwrap();
         }
     }
 
