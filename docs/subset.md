@@ -875,7 +875,7 @@ a second iteration.
 An entry script can initialize a global with one assignment in each arm
 of an `if`/`else`. Both values must fit one native type. To update a
 module-level counter inside a function, declare it `global` before
-using `+=`.
+using `+=`. A local variable of the same name leaves the counter alone.
 
 An `enumerate` index initialized to `None` stays `None` on empty input.
 A helper that always exits via `sys.exit` can terminate an exception
@@ -1046,8 +1046,7 @@ For example, `import package.operations` binds `package`, `import package.operat
 
 Imported modules, including package `__init__.py` files, run their typed top-level code once before their importer continues. Dependencies initialize in import order, and each initializer follows source order. Direct unconditional `NAME = expression` and `NAME: T = expression` assignments create typed exported value bindings. Aliases and re-exports share the same storage, so mutations to an imported dictionary remain visible in the defining module. Chained, unpacked, or conditional initializer locals are not exported. A module can import postponed annotations and read its own module docstring through `__doc__`. Initialized global owners are released on normal and exceptional process exits.
 
-In an entry script, an unconditional assignment to a global can follow a
-function that reads it.
+You can define a function in an entry script before assigning a global it reads.
 
 ```python
 def report():
@@ -1064,7 +1063,12 @@ Default arguments are evaluated earlier, when the `def` executes.
 Before a top-level assignment to `__package__`, a direct read gets the
 value supplied by the loader. Similarly, `__doc__` initially holds the
 module's docstring or `None`. Keep relative imports above assignments
-to `__package__`.
+to `__package__`. Changing a package's search path (`__path__`) or a
+module's `__builtins__` is unsupported.
+
+To load a child module explicitly, use `import plugins.ext`. Imre
+rejects `from plugins import ext` if that lookup might call the package's
+`__getattr__`.
 
 An optional `if __name__ == "__main__":` guard without an `else` is supported. Every loaded module is type-checked and lowered for validation, including unused functions and inactive guards. The fixed `__name__` string is `"__main__"` in the entry and the qualified module name in imported code.
 
@@ -1709,8 +1713,9 @@ and `__firstlineno__`. In an inherited method, the implicit
 `__class__` still refers to the class that defined the method.
 
 Python changes names like `__port` to `_Net__port` inside a class
-named `Net`. Imre can reject a global lookup through `__port` or a
-method that uses both spellings for the same local variable.
+named `Net`. Imre rejects global lookups through `__port`. It can also
+reject variables that use both spellings in the same file, even in
+separate functions. This check ignores attribute names and keyword labels.
 
 Class bodies may bind a string literal or a fixed tuple of up to 1024 string
 literals. A tuple may alias an earlier tuple in the same class or concatenate

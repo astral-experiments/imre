@@ -4021,7 +4021,8 @@ struct Loader<'a> {
     modules: Vec<SourceModule>,
     by_name: HashMap<String, ModuleId>,
     by_path: HashMap<PathBuf, ModuleId>,
-    loading: HashSet<ModuleId>,
+    /// Import site where each active module is currently suspended.
+    loading: HashMap<ModuleId, TextSize>,
     /// Newly discovered definition re-exports whose grouped from-import is still loading children.
     pending_reexports: Vec<(ModuleId, ast::name::Name)>,
     /// A from-import of a still-initializing module observes the value at that point.
@@ -4090,7 +4091,7 @@ impl<'a> Loader<'a> {
             modules: Vec::new(),
             by_name: HashMap::new(),
             by_path: HashMap::new(),
-            loading: HashSet::new(),
+            loading: HashMap::new(),
             pending_reexports: Vec::new(),
             partial_value_imports: HashSet::new(),
             ordered_imports: false,
@@ -4165,7 +4166,7 @@ impl<'a> Loader<'a> {
         let id = self.modules.len();
         self.by_name.insert(name.clone(), id);
         self.by_path.insert(identity, id);
-        self.loading.insert(id);
+        self.loading.insert(id, TextSize::new(0));
         self.modules.push(SourceModule {
             path,
             name,
@@ -4570,6 +4571,7 @@ impl<'a> Loader<'a> {
                         segment = index;
                     }
                     let pending = self.pending_reexports.len();
+                    self.loading.insert(id, statement.start());
                     let imported = self.import(id, index, statement);
                     self.pending_reexports.truncate(pending);
                     imported.map_err(|error| self.modules[id].error(statement, &error))?;
@@ -4886,6 +4888,19 @@ impl<'a> Loader<'a> {
         Ok(binding)
     }
 
+    fn may_have_getattr(&self, id: ModuleId) -> bool {
+        let source = &self.modules[id];
+        let at = self
+            .loading
+            .get(&id)
+            .copied()
+            .unwrap_or_else(|| source.parsed.syntax().end());
+        source.bindings.contains_key("__getattr__")
+            || !self
+                .session
+                .import_precedes_stores(id, "__getattr__", at, &source.type_guards)
+    }
+
     fn package_child(
         &mut self,
         parent: ModuleId,
@@ -4893,23 +4908,7 @@ impl<'a> Loader<'a> {
         source_exports: bool,
     ) -> Result<Binding, String> {
         let name = format!("{}.{member}", self.modules[parent].name);
-        let source = &self.modules[parent];
-        let next = self
-            .initialization
-            .iter()
-            .rev()
-            .find(|(id, _)| *id == parent)
-            .map_or(0, |(_, range)| range.end);
-        let at = source
-            .parsed
-            .suite()
-            .get(next)
-            .map_or(source.parsed.syntax().end(), Ranged::start);
-        if source.bindings.contains_key("__getattr__")
-            || !self
-                .session
-                .import_precedes_stores(parent, "__getattr__", at, &source.type_guards)
-        {
+        if self.may_have_getattr(parent) {
             return Err(format!(
                 "cannot resolve {name:?} without calling the package's __getattr__"
             ));
@@ -4923,7 +4922,7 @@ impl<'a> Loader<'a> {
             ));
         }
         if let Some(&child) = self.by_name.get(&name)
-            && self.loading.contains(&child)
+            && self.loading.contains_key(&child)
             && self.partial_source(child)
         {
             // A fromlist can find the loading child before its parent publishes it.
@@ -5192,7 +5191,7 @@ impl<'a> Loader<'a> {
                 // Only a from-import may read an explicitly ready binding from a loading module.
                 let target = match self.by_name.get(&name).copied() {
                     Some(target)
-                        if self.loading.contains(&target)
+                        if self.loading.contains_key(&target)
                             && (self.modules[target].is_package || self.partial_source(target)) =>
                     {
                         target
@@ -5200,11 +5199,16 @@ impl<'a> Loader<'a> {
                     _ if unread => self.load_source(&name, ImportUse::Initialization)?,
                     _ => self.load_source(&name, ImportUse::Named)?,
                 };
+                if !self.modules[target].is_package && self.may_have_getattr(target) {
+                    return Err(format!(
+                        "from-import checks {name:?} for __path__, which may call the module's __getattr__"
+                    ));
+                }
                 for (member, alias) in import.names.iter().enumerate() {
                     let binding = if let Some(binding) =
                         self.modules[target].export(alias.name.as_str())
                     {
-                        if self.loading.contains(&target) {
+                        if self.loading.contains_key(&target) {
                             let package = self.modules[target].is_package;
                             let available = match binding {
                                 Binding::Definition(def) => {
@@ -5214,7 +5218,7 @@ impl<'a> Loader<'a> {
                                     // an earlier from-import of the loading package.
                                     let published = || {
                                         package
-                                            && !self.loading.contains(&def.module)
+                                            && !self.loading.contains_key(&def.module)
                                             && !self.pending_reexports.iter().any(|(id, name)| {
                                                 *id == target && *name == alias.name.id
                                             })
@@ -5253,7 +5257,7 @@ impl<'a> Loader<'a> {
                             }
                         }
                         if let Binding::Module(child) = binding {
-                            if self.loading.contains(&child) {
+                            if self.loading.contains_key(&child) {
                                 return Err(format!(
                                     "cyclic import through {:?}",
                                     self.modules[child].name
@@ -5266,7 +5270,7 @@ impl<'a> Loader<'a> {
                         binding
                     } else if self.modules[target].is_package {
                         self.package_child(target, alias.name.as_str(), false)?
-                    } else if !self.loading.contains(&target)
+                    } else if !self.loading.contains_key(&target)
                         && self.modules[target].archive.is_none()
                         // A stored binding rejected by export() is deliberately private.
                         && !self.modules[target].bindings.contains_key(alias.name.as_str())
@@ -5280,7 +5284,7 @@ impl<'a> Loader<'a> {
                         ));
                     };
                     if let Binding::Value(def) = binding
-                        && self.loading.contains(&def.module)
+                        && self.loading.contains_key(&def.module)
                     {
                         self.partial_value_imports.insert(def);
                     }
@@ -5640,7 +5644,7 @@ impl<'a> Loader<'a> {
             return Err("the private textwrap implementation is not an importable module".into());
         }
         if let Some(&id) = self.by_name.get(name) {
-            if self.loading.contains(&id) {
+            if self.loading.contains_key(&id) {
                 return Err(format!(
                     "cyclic import through {name:?} (the entry module cannot import itself)"
                 ));
@@ -5787,7 +5791,7 @@ impl<'a> Loader<'a> {
             return Ok(None);
         };
         let id = match self.by_name.get(parent).copied() {
-            Some(id) if self.loading.contains(&id) && self.modules[id].is_package => id,
+            Some(id) if self.loading.contains_key(&id) && self.modules[id].is_package => id,
             _ if unread => self.load_source(parent, ImportUse::Initialization)?,
             _ => self.load_module(parent)?,
         };
@@ -6031,7 +6035,7 @@ impl<'a> Loader<'a> {
         let parent = self.package_parent(name, unread)?;
         // Parent initialization can have loaded this child while exposing re-exports.
         if let Some(&id) = self.by_name.get(name) {
-            if self.loading.contains(&id) {
+            if self.loading.contains_key(&id) {
                 return Err(format!("cyclic import through {name:?}"));
             }
             return Ok(Some(id));

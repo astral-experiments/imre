@@ -26,6 +26,16 @@ SCORE_DEFAULT = (
     "    except NameError: return -1\n"
     "class First:\n    value = read()\n"
 )
+PLUGIN_FILES = {
+    "plugins/__init__.py": (
+        "import sys\n"
+        "def disabled(name: str): return 'disabled'\n"
+        "if len(sys.argv) == 1:\n"
+        "    __getattr__ = disabled\n"
+    ),
+    "plugins/ext/__init__.py": "from . import __version__\nprint('loaded ext', __version__.number)\n",
+    "plugins/ext/__version__.py": "number = '0.1'\n",
+}
 
 # The wrong call is never executed. Checked builds must diagnose it in either source order.
 LOCALE_CALL = "def typed(n: int) -> int: return n\ndef unused() -> int: return typed({argument})\n"
@@ -478,7 +488,16 @@ REJECTED = {
         "pkg/__init__.py": "def __getattr__(name: str) -> str:\n    print(name)\n    return \"custom\"\n",
         "pkg/http.py": "import pkg.child as child\n",
         "pkg/child.py": "from . import http as partial\nprint(\"child finished\")\n",
-    }, "cyclic import through \"pkg.http\""),
+    }, "cannot resolve \"pkg.http\" without calling the package's __getattr__"),
+    "package_hook_can_hide_child": ({
+        **PLUGIN_FILES,
+        "main.py": "from plugins import ext\n",
+    }, "cannot resolve \"plugins.ext\" without calling the package's __getattr__"),
+    "builtin_attribute_hides_child": ({
+        "pkg/__init__.py": "",
+        "pkg/__repr__.py": "print('loaded formatter')\n",
+        "main.py": "from pkg import __repr__\n",
+    }, '"__repr__" is a builtin module attribute of "pkg"'),
     "unpublished_class_in_same_fromlist": ({
         "main.py": "import pkg\n",
         "pkg/__init__.py": "from .api import Item as Published, child\n",
@@ -779,6 +798,26 @@ REJECTED = {
         "other/__init__.py": "",
         "other/settings.py": "LABEL = 'redirected'\n",
     }, "relative import may use a rebound __package__"),
+    "clear_package_search_path": ({
+        "jobs/__init__.py": "__path__: list[str] = []\n",
+        "jobs/worker.py": "NAME = 'local'\n",
+        "main.py": "import jobs.worker\nprint(jobs.worker.NAME)\n",
+    }, "jobs/__init__.py:1:1: Imre: native modules cannot change __path__"),
+    "closure_created_without_builtins": ({
+        "main.py": (
+            "def count():\n"
+            "    def size(): return len('abc')\n"
+            "    return size()\n"
+            "__builtins__: dict[str, int] = {}\n"
+            "try: print(count())\n"
+            "except NameError: print('len is unavailable')\n"
+        ),
+    }, "main.py:4:1: Imre: native modules cannot change __builtins__"),
+    "child_import_replaces_builtins": ({
+        "jobs/__init__.py": "def count():\n    def size(): return len('abc')\n    return size()\n",
+        "jobs/__builtins__.py": "def len(s: str): return 1\n",
+        "main.py": "import jobs.__builtins__\nprint(jobs.count())\n",
+    }, 'native modules cannot change __builtins__ by importing "jobs.__builtins__"'),
     "class_method_hides_builtin_type": ({
         "main.py": (
             "class C:\n"
@@ -849,6 +888,7 @@ ACCEPTED = {
         "pkg/feature.py": "",
         "main.py": "import pkg\nprint(pkg.bridge.label)\n",
     },
+    "explicit_child_with_package_hook": {**PLUGIN_FILES, "main.py": "import plugins.ext\n"},
     "class_method_hides_import": {
         "helper.py": "def ord(s: str) -> int: return len(s.encode())\n",
         "main.py": (

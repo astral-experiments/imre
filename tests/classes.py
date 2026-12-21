@@ -74,6 +74,15 @@ REJECTED = {
         "    default = __port\n"
         "print(Net.default)\n"
     ),
+    "private_override": (
+        "class Defaults:\n"
+        "    @staticmethod\n"
+        "    def _Net__timeout(): return 30\n"
+        "class Net(Defaults):\n"
+        "    @staticmethod\n"
+        "    def __timeout(): return 1\n"
+        "print(Net._Net__timeout())\n"
+    ),
     "super_with_global_class": (
         "class Reader:\n"
         "    def text(self): return 'ok'\n"
@@ -239,9 +248,11 @@ CHECKED = {
 }
 
 EXPECTED_DIAGNOSTICS = {
+    **dict.fromkeys(INVALID_OBJECT_BASES, "the base must be a known fixed-layout class"),
     "direct_field_cycle": "cyclic heap types are unsupported",
     "mutual_field_cycle": "cyclic heap types are unsupported",
     "private_global_in_class": "class-private name '__port' requires lookup as '_Net__port'",
+    "private_override": "unsupported special method on a fixed-layout class",
     "super_with_global_class": "super() requires the defining method's __class__ cell",
     "private_parameter_written_by_full_name": "two spellings of the same binding",
 }
@@ -391,17 +402,18 @@ def main() -> None:
         for name, files in rejected.items():
             case = temporary / name
             write_files(case, files)
-            result = run([compiler, "check", str(case / "main.py")], temporary)
-            assert result.returncode == 1 and result.stderr, (name, result.stdout, result.stderr)
-            assert "panicked" not in result.stderr and "AddressSanitizer" not in result.stderr, (name, result.stderr)
             if name in INVALID_OBJECT_BASES:
                 reference = run([python, "-I", str(case / "main.py")], temporary)
                 assert reference.returncode and not reference.stdout and "TypeError:" in reference.stderr, name
-                reachable = run([compiler, "check", str(case / "main.py"), "--reachable-only"], temporary)
-                for rejection in (result, reachable):
-                    assert rejection.returncode and "the base must be a known fixed-layout class" in rejection.stderr, (name, rejection.stderr)
-            if name in EXPECTED_DIAGNOSTICS:
-                assert EXPECTED_DIAGNOSTICS[name] in result.stderr, (name, result.stderr)
+            modes = [[]]
+            if name in INVALID_OBJECT_BASES or name == "private_override":
+                modes.append(["--reachable-only"])
+            for flags in modes:
+                result = run([compiler, "check", str(case / "main.py"), *flags], temporary)
+                assert result.returncode == 1 and result.stderr, (name, flags, result.stdout, result.stderr)
+                assert "panicked" not in result.stderr and "AddressSanitizer" not in result.stderr, (name, flags, result.stderr)
+                if name in EXPECTED_DIAGNOSTICS:
+                    assert EXPECTED_DIAGNOSTICS[name] in result.stderr, (name, flags, result.stderr)
             checks += 1
     print(f"Passed {checks} class checks ({len(REJECTED) + len(IMPORTED_REJECTIONS)} rejections; optimization levels {args.opt_levels}; ASan={args.sanitize})")
 

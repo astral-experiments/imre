@@ -29,6 +29,14 @@ REJECTED = {
     },
     "entry_call_before_definition": {"main.py": "VALUE = make()\ndef make() -> int:\n    return 1\n"},
     "entry_early_read": {"main.py": "def read() -> int:\n    return SECOND\nFIRST = read()\nSECOND = 2\n"},
+    "loop_overwrites_docstring": {
+        "main.py": (
+            '"""Original title"""\n'
+            "def title(): return __doc__\n"
+            "for __doc__ in ('Draft', 'Release'): pass\n"
+            "print(title())\n"
+        ),
+    },
     "early_class_entry_enum": {
         "main.py": 'from enum import StrEnum\ndef read() -> str:\n    return Later.ITEM.value\nVALUE = read()\nclass Later(StrEnum):\n    ITEM = "item"\nprint(VALUE)\n',
     },
@@ -66,9 +74,6 @@ REJECTED = {
     "wrong_annotation": {"library.py": 'VALUE: int = "wrong"\n'},
     "wrong_mutation": {
         "library.py": 'VALUES: dict[str, int] = {"a": 1}\ndef change() -> None:\n    VALUES["a"] = "wrong"\n'
-    },
-    "local_shadow": {
-        "library.py": "VALUE = 1\ndef change() -> int:\n    VALUE = 2\n    return VALUE\n"
     },
     "wrong_global_rebinding": {
         "library.py": 'VALUE: int = 1\ndef change() -> None:\n    global VALUE\n    VALUE = "wrong"\n'
@@ -177,6 +182,8 @@ def main() -> None:
             assert "panicked" not in actual.stderr, (name, actual.stderr)
             if name == "entry_early_read":
                 assert 'main.py:3:1: Imre: this statement may read "SECOND"' in actual.stderr, actual.stderr
+            if name == "loop_overwrites_docstring":
+                assert 'this target cannot update shared global "__doc__"' in actual.stderr, actual.stderr
             if name.startswith("early_class_"):
                 assert 'may use "Later" before the definition' in actual.stderr, actual.stderr
             if name == "early_builtin_shadow_in_callback":
