@@ -380,8 +380,7 @@ impl Checker<'_> {
         if n == 0 {
             // Do evaluate the supplied expression, but do not call iter on it.
             // range is represented by a private cursor even in this discarded position.
-            let value = if matches!(source, ast::Expr::Call(call) if matches!(&*call.func, ast::Expr::Name(name) if name.id == "range")
-                && self.resolve(&call.func).is_none() && !self.names.contains_key("range"))
+            let value = if matches!(source, ast::Expr::Call(call) if self.unshadowed_builtin(&call.func, "range"))
             {
                 self.cursor_source(source)?.0
             } else {

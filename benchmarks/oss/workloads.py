@@ -929,6 +929,11 @@ def prepare(spec, work, cache):
             path = work / header
             path.parent.mkdir(parents=True)
             path.write_text("".join(rows), encoding="ascii")
+    elif name == "systemd-dns-gperf":
+        # Same extraction as systemd's generate-dns_type-list.sed.
+        header = (work / "dns-type.h").read_text(encoding="utf-8")
+        names = re.findall(r".* DNS_TYPE_(\w+)", header)
+        (work / "dns_type-list.txt").write_text("\n".join(names) + "\n", encoding="ascii")
     elif name == "systemd-gperf":
         (work / "names").write_text("".join(f"CODE_{i}\n" for i in range(1000)))
         job.calls = [["error", "ERR_", "names", "<stddef.h>", '"errors.h"']]

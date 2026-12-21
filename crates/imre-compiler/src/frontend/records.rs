@@ -80,21 +80,16 @@ pub(super) fn executable_method<'a>(
                     "yield from a mapping's items requires a fresh, unaliased local mapping",
                 ));
             }
-            value = Box::new(ast::Expr::Call(ast::ExprCall {
+            value = Box::new(ast::Expr::List(ast::ExprList {
                 node_index: ast::AtomicNodeIndex::NONE,
-                range_start: range.start(),
-                func: Box::new(ast::Expr::Name(ast::ExprName {
-                    range,
+                range,
+                elts: vec![ast::Expr::Starred(ast::ExprStarred {
                     node_index: ast::AtomicNodeIndex::NONE,
-                    id: "list".into(),
+                    range,
+                    value,
                     ctx: ast::ExprContext::Load,
-                })),
-                arguments: ast::Arguments {
-                    range,
-                    node_index: ast::AtomicNodeIndex::NONE,
-                    args: [*value].into_iter().collect(),
-                    keywords: Default::default(),
-                },
+                })],
+                ctx: ast::ExprContext::Load,
             }));
         }
         *method.to_mut().body.last_mut().unwrap() = ast::Stmt::Return(ast::StmtReturn {

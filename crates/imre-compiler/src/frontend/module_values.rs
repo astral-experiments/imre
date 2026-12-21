@@ -22,7 +22,7 @@ pub(super) struct ModuleValues {
     /// The current body or initializer used a return that can still change this round.
     pub(super) provisional_return: Cell<bool>,
     definitions: RefCell<HashMap<(DefinitionId, usize), ModuleSlot>>,
-    container_origins: RefCell<HashMap<usize, ValueSource>>,
+    value_origins: RefCell<HashMap<usize, ValueSource>>,
     class_slots: RefCell<HashMap<(DefinitionId, usize), usize>>,
     pub(super) unittest_skips: RefCell<HashMap<(DefinitionId, usize), (usize, usize)>>,
     literal_tuples: RefCell<HashMap<ClassLiteral, usize>>,
@@ -116,10 +116,10 @@ impl ModuleValues {
         }
     }
 
-    pub(super) fn container_origin(&self, value: &Expr) -> Option<ValueSource> {
+    pub(super) fn value_origin(&self, value: &Expr) -> Option<ValueSource> {
         match &value.kind {
             ExprKind::Builtin(Builtin::GlobalGet(slot), _) => {
-                self.container_origins.borrow().get(slot).cloned()
+                self.value_origins.borrow().get(slot).cloned()
             }
             _ => None,
         }
@@ -593,11 +593,8 @@ impl Checker<'_> {
             for (member, (value, provisional)) in values.into_iter().enumerate() {
                 self.globals.provisional_return.set(provisional);
                 let slot = self.globals.insert_member(definition, member, value.ty);
-                if let Some(origin) = self.globals.container_origin(&value) {
-                    self.globals
-                        .container_origins
-                        .borrow_mut()
-                        .insert(slot, origin);
+                if let Some(origin) = self.globals.value_origin(&value) {
+                    self.globals.value_origins.borrow_mut().insert(slot, origin);
                 }
                 if let Some(target) = self.globals.saved_function(&value) {
                     self.globals.publish_function(slot, target);
@@ -655,6 +652,8 @@ impl Checker<'_> {
         // A native frozenset predicate captures only its already-initialized immutable set.
         let frozen_predicate = matches!(&value.kind, ExprKind::Callable { receiver: Some(set), .. }
             if set.ty == Type::FrozenStrings);
+        // An unpatched builtin len can't call back into a partially initialized module.
+        let fixed_len = rebound.is_none() && self.fixed_len(&value);
         let saved = self
             .globals
             .saved_function(&value)
@@ -672,6 +671,7 @@ impl Checker<'_> {
             .filter(|_| rebound.is_none());
         if !exact_parser
             && !frozen_predicate
+            && !fixed_len
             && saved.is_none()
             && callables::contains_callable(value.ty, self.types)
             && callables::handler_signature(value.ty, self.types).is_none()
@@ -723,8 +723,10 @@ impl Checker<'_> {
             value
         };
         let slot = self.globals.insert(definition, value.ty);
-        if rebound.is_none() && self.types.is_display_container(value.ty) {
-            let origin = match statement {
+        let origin = if fixed_len {
+            Some(ValueSource::BuiltinLen)
+        } else if rebound.is_none() && self.types.is_display_container(value.ty) {
+            match statement {
                 ast::Stmt::AnnAssign(assign) => {
                     let declaration = TypeDeclaration {
                         module: self.module,
@@ -750,13 +752,12 @@ impl Checker<'_> {
                     }
                 }
                 _ => None,
-            };
-            if let Some(origin) = origin {
-                self.globals
-                    .container_origins
-                    .borrow_mut()
-                    .insert(slot, origin);
             }
+        } else {
+            None
+        };
+        if let Some(origin) = origin {
+            self.globals.value_origins.borrow_mut().insert(slot, origin);
         }
         if let Some(target) = saved {
             self.globals.publish_function(slot, target);

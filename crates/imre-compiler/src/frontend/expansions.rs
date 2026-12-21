@@ -712,7 +712,7 @@ impl Checker<'_> {
             }
             Iteration::Prepared(_)
                 if !matches!(source, ast::Expr::Call(call)
-                if matches!(&*call.func, ast::Expr::Name(name) if name.id == "reversed")) =>
+                if self.unshadowed_builtin(&call.func, "reversed")) =>
             {
                 vec![reserve]
             }
@@ -841,7 +841,7 @@ impl Checker<'_> {
                     items: false,
                 }));
             }
-            if matches!(&*call.func, ast::Expr::Name(name) if name.id == "range") {
+            if self.unshadowed_builtin(&call.func, "range") {
                 return self
                     .iteration_input(expression, None, false)
                     .map(ExpansionSource::Iteration);

@@ -81,8 +81,7 @@ impl Reads<'_> {
             }
             Some(Binding::Module(child))
                 if !self.bindings.0[module].contains_key(name)
-                    && self.graph.modules[*child].name.rsplit_once('.')
-                        == Some((self.graph.modules[module].name.as_str(), name)) =>
+                    && self.graph.is_package_child(module, name, *child) =>
             {
                 // A qualified package.child lookup requires publication on the parent.
                 // A local alias obtained from the sys.modules fallback has no such requirement.
@@ -101,8 +100,9 @@ impl<'ast> Visitor<'ast> for Reads<'_> {
         match expr {
             ast::Expr::Name(name)
                 if name.ctx == ast::ExprContext::Load
-                    && !matches!(self.graph.modules[self.owner].bindings.get(name.id.as_str()),
-                        Some(Binding::Definition(id)) if self.graph.builtin_before_function(self.owner, expr, *id)) =>
+                    && self
+                        .graph
+                        .may_read_module_binding(self.owner, expr, name.id.as_str()) =>
             {
                 self.name(self.owner, name.id.as_str())
             }

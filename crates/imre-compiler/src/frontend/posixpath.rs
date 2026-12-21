@@ -8,7 +8,7 @@ impl Checker<'_> {
     /// str/bytes union when needed, so mixed types reach Python's runtime error.
     fn posix_commonpath(&mut self, expression: &ast::Expr) -> phase::Result<Expr, String> {
         let expression = if let ast::Expr::Call(call) = expression
-            && self.is_builtin_iter(call)
+            && self.unshadowed_builtin(&call.func, "iter")
             && call.arguments.keywords.is_empty()
             && let [sequence] = call.arguments.args.as_ref()
         {

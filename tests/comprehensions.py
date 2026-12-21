@@ -17,6 +17,14 @@ BOOTSTRAP = (
 )
 
 REJECTED = {
+    "callee_changes_between_iterations": dedent("""\
+        def custom(text: str) -> int:
+            return -7
+
+        for word in ["a", "b"]:
+            print([len(text) for text in [word]])
+            len = custom
+    """),
     "heterogeneous_source": 'values = [value for value in [1, "wrong"]]\n',
     "readonly_sequence_method": "from collections.abc import Sequence\ndef mutate(xs: Sequence[int]) -> None:\n    xs.append(2)  # ty: ignore[unresolved-attribute]\n",
     "readonly_sequence_alias": "from typing import Sequence\ndef leak(xs: Sequence[int]) -> None:\n    alias = xs\n    alias[0] = 1\n",

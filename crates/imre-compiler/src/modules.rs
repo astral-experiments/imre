@@ -5,6 +5,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use imre_ast::providers::BUILTIN_FUNCTIONS;
 use ruff_db::parsed::ParsedModuleRef;
 use ruff_python_ast::{self as ast, name::Name};
 use ruff_text_size::{Ranged, TextRange, TextSize};
@@ -3461,12 +3462,34 @@ impl SourceGraph {
             return self.local_import_value(module, expression, import);
         }
         let binding = resolve_binding(&self.modules, module, expression)?;
-        if let Binding::Definition(id) = binding
-            && self.builtin_before_function(module, expression, id)
-        {
-            return None;
+        let root = namespace_root(expression);
+        self.may_read_module_binding(module, root, root.as_name_expr()?.id.as_str())
+            .then_some(binding)
+    }
+
+    fn may_read_module_binding(&self, module: ModuleId, expr: &ast::Expr, name: &str) -> bool {
+        if BUILTIN_FUNCTIONS.contains(&name) && self.reads_builtin(module, expr, name) {
+            // An eager read before the assignment or import still reaches the builtin.
+            return false;
         }
-        Some(binding)
+        self.session.may_read_module_binding(module, expr)
+    }
+
+    fn is_package_child(&self, parent: ModuleId, name: &str, child: ModuleId) -> bool {
+        self.modules[child].name.rsplit_once('.')
+            == Some((self.modules[parent].name.as_str(), name))
+    }
+
+    pub(crate) fn reads_builtin(&self, module: ModuleId, expr: &ast::Expr, name: &str) -> bool {
+        // Importing pkg.name creates a global in pkg even without a lexical store there.
+        let source = &self.modules[module];
+        if source.is_package
+            && let Some(&Binding::Module(child)) = source.bindings.get(name)
+            && self.is_package_child(module, name, child)
+        {
+            return false;
+        }
+        self.session.reads_builtin(module, expr, name)
     }
 
     pub(crate) fn builtin_function_shadow(
@@ -3477,30 +3500,10 @@ impl SourceGraph {
         let Binding::Definition(id) = binding else {
             return None;
         };
-        if !crate::frontend::reserved_builtin_function(name) {
+        if !BUILTIN_FUNCTIONS.contains(&name) {
             return None;
         }
         self.modules[id.module].parsed.syntax().body[id.statement].as_function_def_stmt()
-    }
-
-    /// A bare read during module initialization can still reach the builtin before a local def.
-    fn builtin_before_function(
-        &self,
-        module: ModuleId,
-        expression: &ast::Expr,
-        id: DefinitionId,
-    ) -> bool {
-        let ast::Expr::Name(name) = expression else {
-            return false;
-        };
-        let statement = &self.modules[id.module].parsed.syntax().body[id.statement];
-        id.module == module
-            && name.start() < statement.end()
-            && statement
-                .as_function_def_stmt()
-                .is_some_and(|function| function.name.id == name.id)
-            && crate::frontend::reserved_builtin_function(name.id.as_str())
-            && self.session.is_unbound_module_read(module, expression)
     }
 
     /// Recognize Protocol and Protocol[T] at the point where the class is defined.
@@ -3529,11 +3532,7 @@ impl SourceGraph {
         if imports.is_empty() {
             return None;
         }
-        let mut root = expression;
-        while let ast::Expr::Attribute(attr) = root {
-            root = &attr.value;
-        }
-        let name = root.as_name_expr()?.id.as_str();
+        let name = namespace_root(expression).as_name_expr()?.id.as_str();
         imports
             .iter()
             .find(|i| i.name == name && i.body.contains_range(expression.range()))
@@ -3731,6 +3730,13 @@ fn stdlib_attribute(
         return Ok(binding);
     }
     stdlib_symbol(modules, target, attr.attr.as_str())
+}
+
+fn namespace_root(mut expr: &ast::Expr) -> &ast::Expr {
+    while let ast::Expr::Attribute(attr) = expr {
+        expr = &attr.value;
+    }
+    expr
 }
 
 fn resolve_binding(
@@ -4273,6 +4279,8 @@ impl<'a> Loader<'a> {
             );
             self.modules[id].local_static_imports = imports;
         }
+        // A function defined earlier can read a shadow assigned at the end
+        // of the script. Include that assignment in the ordered initializer.
         let last_declaration = suite.iter().rposition(|statement| {
             matches!(
                 statement,
@@ -4280,7 +4288,11 @@ impl<'a> Loader<'a> {
                     | ast::Stmt::ClassDef(_)
                     | ast::Stmt::Import(_)
                     | ast::Stmt::ImportFrom(_)
-            )
+            ) || is_entry
+                && value_name(statement).is_some_and(|name| {
+                    BUILTIN_FUNCTIONS.contains(&name)
+                        && self.session.has_deferred_module_read(id, name)
+                })
         });
         let mut executable = false;
         let mut segment = 0;
@@ -4545,7 +4557,7 @@ impl<'a> Loader<'a> {
                     }
                     let entry_global = is_entry
                         && !executable
-                        && (last_declaration.is_some_and(|last| index < last)
+                        && (last_declaration.is_some_and(|last| index <= last)
                             || matches!(
                                 module_value(statement),
                                 Some(ast::Expr::Call(call)) if resolve_binding(&self.modules, id, &call.func) == Some(Binding::Intrinsic(Intrinsic::RegexCompile))
@@ -4626,7 +4638,7 @@ impl<'a> Loader<'a> {
             let module = &mut self.modules[id];
             // Optional imports and type aliases keep their import-scan rules. Execute
             // their prefix in the same initializer as the intervening declarations.
-            let prefix = module.executable.partition_point(|&index| index < last);
+            let prefix = module.executable.partition_point(|&index| index <= last);
             if prefix != 0 {
                 module
                     .entry_globals
@@ -6066,6 +6078,9 @@ impl<'a> Loader<'a> {
         parent: Option<(ModuleId, &str)>,
     ) -> Result<(), String> {
         if let Some((parent, child)) = parent {
+            // An earlier read in the parent could still reach the builtin. Require
+            // proof of publication before treating a bare name as this module.
+            self.ordered_imports |= BUILTIN_FUNCTIONS.contains(&child);
             let binding = Binding::Module(id);
             if let Some(previous) = self.modules[parent].bindings.get(child)
                 && *previous != binding

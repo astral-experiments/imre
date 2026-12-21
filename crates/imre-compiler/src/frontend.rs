@@ -8,6 +8,7 @@ use std::result::Result as StdResult;
 use std::sync::Arc;
 
 pub(crate) use imre_ast::exceptions::builtin_id as exception_kind;
+use imre_ast::providers::BUILTIN_FUNCTIONS;
 use imre_ast::source_encoding::is_utf8_codec;
 use ruff_python_ast as ast;
 use ruff_text_size::{Ranged, TextRange, TextSize};
@@ -604,10 +605,6 @@ const RESERVED: &[&str] = &[
     "__file__",
 ];
 
-pub(crate) fn reserved_builtin_function(name: &str) -> bool {
-    RESERVED.contains(&name) && imre_ast::providers::BUILTIN_FUNCTIONS.contains(&name)
-}
-
 fn reserved(name: &str) -> bool {
     RESERVED.contains(&name) || exception_kind(name).is_some()
 }
@@ -700,6 +697,8 @@ fn lower_graph(
         }
         for (name, binding) in &module.bindings {
             if reserved(name)
+                && !(matches!(binding, Binding::Value(_))
+                    && BUILTIN_FUNCTIONS.contains(&name.as_str()))
                 && graph.builtin_function_shadow(name, *binding).is_none()
                 && !matches!(
                     (name.as_str(), binding),
@@ -1585,9 +1584,7 @@ fn lower_body(
     checker.bind_function_signature(definition, signature, |slot| params.push(slot))?;
     if !checker.graph.plain_native {
         checker.joined_lines = joined_lines::find(&definition.body);
-        checker.consuming_lists = consuming_lists::find(&definition.body, |func| {
-            checker.unshadowed_builtin(func, "sorted")
-        });
+        checker.consuming_lists = consuming_lists::find(&definition.body, &checker);
     }
     let statements = checker.function_statements(definition);
     let mut cannot_return = false;
@@ -3223,8 +3220,23 @@ impl<'a> Checker<'a> {
         Ok(())
     }
 
+    /// The index describes Python bindings. Checker slots also include
+    /// compiler-created locals such as captured comprehension targets.
+    fn unshadowed_builtin(&self, expression: &ast::Expr, name: &str) -> bool {
+        self.graph.reads_builtin(self.module, expression, name)
+            && !self.names.contains_key(name)
+            && !self.is_class_receiver(expression)
+            && self.resolve(expression).is_none()
+            && self.local_function_binding(expression).is_none()
+    }
+
+    fn builtin_name<'n>(&self, expression: &'n ast::Expr) -> Option<&'n str> {
+        let name = expression.as_name_expr()?.id.as_str();
+        self.unshadowed_builtin(expression, name).then_some(name)
+    }
+
     fn parameter_shadows_builtin(&self, name: &str) -> bool {
-        RESERVED.contains(&name)
+        (RESERVED.contains(&name) || BUILTIN_FUNCTIONS.contains(&name))
             && name.starts_with(|c: char| c.is_ascii_lowercase())
             && self.graph.modules[self.module]
                 .bindings
@@ -3288,7 +3300,7 @@ impl<'a> Checker<'a> {
         {
             return Err(self.unsupported_builtin("conditional module binding", node));
         }
-        if reserved(name) && !local
+        if reserved(name) && !BUILTIN_FUNCTIONS.contains(&name) && !local
             || (self.graph.modules[self.module].bindings.get(name).is_some_and(|binding| {
                     !matches!(binding, Binding::Value(def) if self.graph.modules[def.module].implicit_value_name(def.statement).is_some())
                 })
@@ -4415,7 +4427,7 @@ impl<'a> Checker<'a> {
             }
             ast::Expr::Call(call)
                 if let Some(element) = self.types.set_element(concrete)
-                    && matches!(&*call.func, ast::Expr::Name(name) if name.id == "set")
+                    && self.unshadowed_builtin(&call.func, "set")
                     && call.arguments.args.is_empty()
                     && call.arguments.keywords.is_empty() =>
             {
@@ -4697,8 +4709,7 @@ impl<'a> Checker<'a> {
                 || matches!(arm, ast::Expr::List(l) if l.elts.is_empty())
                 || matches!(arm, ast::Expr::Call(c) if c.arguments.args.is_empty()
                     && c.arguments.keywords.is_empty()
-                    && matches!(&*c.func, ast::Expr::Name(n) if n.id == "set"
-                        && !checker.names.contains_key(n.id.as_str()) && checker.resolve(&c.func).is_none()))
+                    && checker.unshadowed_builtin(&c.func, "set"))
         }
         // An empty display obtains its invariant element type from its sibling
         // when no surrounding annotation supplied one.
@@ -4770,12 +4781,11 @@ impl<'a> Checker<'a> {
     }
 
     fn apply_facts(&mut self, test: &ast::Expr, truth: bool) {
-        for name in narrowing::guaranteed_assignments(test, Some((truth, &self.stable_selections)))
-        {
-            if let Some(&slot) = self.names.get(&name) {
-                self.assigned.insert(slot);
-            }
-        }
+        let branch = narrowing::Branch {
+            truth,
+            stable_selections: &self.stable_selections,
+            is_builtin_bool: &|func| self.unshadowed_builtin(func, "bool"),
+        };
         let always_truthy = |name: &str| {
             self.names.get(name).is_some_and(|&slot| {
                 self.types
@@ -4783,7 +4793,13 @@ impl<'a> Checker<'a> {
                     .is_some_and(|payload| self.known_truth(payload) == Some(true))
             })
         };
-        for (name, present) in narrowing::facts(test, truth, &always_truthy) {
+        let facts = narrowing::facts(test, branch, &always_truthy);
+        for name in narrowing::guaranteed_assignments(test, Some(branch)) {
+            if let Some(&slot) = self.names.get(&name) {
+                self.assigned.insert(slot);
+            }
+        }
+        for (name, present) in facts {
             if let Some(&slot) = self.names.get(&name)
                 && let Some(payload) = self.types.payload(self.locals[slot])
             {
@@ -4914,7 +4930,7 @@ impl<'a> Checker<'a> {
                 let source = self.value_source(yes)?;
                 (self.value_source(no).as_ref() == Some(&source)).then_some(source)
             }
-            _ => self.globals.container_origin(value),
+            _ => self.globals.value_origin(value),
         }
     }
 
@@ -4937,7 +4953,8 @@ impl<'a> Checker<'a> {
             | ValueSource::CoroutineCallback(declaration, _) => Some(declaration),
             ValueSource::Container(owner) => owner.declaration.get(),
             ValueSource::CapturedArgument(_, declaration) => declaration,
-            ValueSource::LiteralStrings(_)
+            ValueSource::BuiltinLen
+            | ValueSource::LiteralStrings(_)
             | ValueSource::InferredListReturn(_)
             | ValueSource::InferredListParameter { .. }
             | ValueSource::Function(_)
@@ -5424,8 +5441,7 @@ impl<'a> Checker<'a> {
         let [source @ ast::Expr::Name(name)] = call.arguments.args.as_ref() else {
             return Ok(None);
         };
-        if !matches!(&*call.func, ast::Expr::Name(name) if name.id == "enumerate")
-            || !call.arguments.keywords.is_empty()
+        if !self.unshadowed_builtin(&call.func, "enumerate") || !call.arguments.keywords.is_empty()
         {
             return Ok(None);
         }
@@ -8495,7 +8511,7 @@ impl<'a> Checker<'a> {
         if let Some(name) = self.unsupported_builtin_callable(expression) {
             return Err(self.unsupported_builtin(name, expression));
         }
-        if self.unshadowed_len(expression) {
+        if self.unshadowed_builtin(expression, "len") {
             return Ok(self.builtin_len());
         }
         let binding = self.resolve(expression);
@@ -9139,7 +9155,7 @@ impl<'a> Checker<'a> {
                             "comprehension local may be uninitialized on this path",
                         ));
                     }
-                    if (imre_ast::providers::BUILTIN_FUNCTIONS.contains(&name)
+                    if (BUILTIN_FUNCTIONS.contains(&name)
                         || imre_ast::exceptions::builtin_kind(name).is_some())
                         && binding.is_none()
                         && self.local_function_binding(expression).is_none()
@@ -10344,16 +10360,12 @@ impl<'a> Checker<'a> {
                     return self.namedtuple_class_attribute(attribute, &declaration);
                 }
                 if let Some(method) = ir::StrDescriptor::named(attribute.attr.as_str())
-                    && matches!(&*attribute.value, ast::Expr::Name(n) if n.id == "str")
-                    && !self.names.contains_key("str")
-                    && base_binding.is_none()
+                    && self.unshadowed_builtin(&attribute.value, "str")
                 {
                     return Ok(inspect::descriptor(method));
                 }
                 if attribute.attr.as_str() == "join"
-                    && matches!(&*attribute.value, ast::Expr::Name(n) if n.id == "str")
-                    && !self.names.contains_key("str")
-                    && base_binding.is_none()
+                    && self.unshadowed_builtin(&attribute.value, "str")
                 {
                     return Ok(self.string_join_value(None));
                 }
@@ -11128,11 +11140,7 @@ impl<'a> Checker<'a> {
         if let Some(registration) = self.immediate_registration(call)? {
             return Ok(registration);
         }
-        if call
-            .func
-            .as_name_expr()
-            .is_some_and(|n| n.id == "object" && !self.names.contains_key("object"))
-            && binding.is_none()
+        if self.unshadowed_builtin(&call.func, "object")
             && call.arguments.args.is_empty()
             && call.arguments.keywords.is_empty()
         {
@@ -11187,7 +11195,7 @@ impl<'a> Checker<'a> {
         binding: Option<Binding>,
     ) -> Result<Expr, String> {
         if binding == Some(Binding::Intrinsic(Intrinsic::BuiltinsLen))
-            || self.graph.mutable_builtin_len && self.unshadowed_len(&call.func)
+            || self.graph.mutable_builtin_len && self.unshadowed_builtin(&call.func, "len")
         {
             let callable = self.builtin_len();
             return self.invoke(call, callable);
@@ -11242,9 +11250,7 @@ impl<'a> Checker<'a> {
             return Ok(result);
         }
         if receiver.is_none()
-            && matches!(&*call.func,ast::Expr::Name(n) if n.id.as_str()=="len")
-            && !self.names.contains_key("len")
-            && binding.is_none()
+            && self.unshadowed_builtin(&call.func, "len")
             && call.arguments.keywords.is_empty()
             && let [arg] = call.arguments.args.as_ref()
             && self.resolve(arg) == Some(Binding::Intrinsic(Intrinsic::OverloadRegistry))
@@ -11781,8 +11787,7 @@ impl<'a> Checker<'a> {
         {
             return Err(error(self.source, call, calls::UNSUPPORTED_UNPACKING));
         }
-        if matches!(&*call.func, ast::Expr::Name(name) if name.id == "dict" && !self.names.contains_key(name.id.as_str()))
-            && binding.is_none()
+        if self.unshadowed_builtin(&call.func, "dict")
             && call.arguments.args.is_empty()
             && !call.arguments.keywords.is_empty()
         {
@@ -13041,9 +13046,7 @@ impl<'a> Checker<'a> {
         }
         if let Some((attribute, base)) = attribute {
             if let Some(method) = ir::StrDescriptor::named(attribute.attr.as_str())
-                && matches!(&*attribute.value, ast::Expr::Name(n) if n.id == "str")
-                && !self.names.contains_key("str")
-                && base.is_none()
+                && self.unshadowed_builtin(&attribute.value, "str")
             {
                 return self.invoke_descriptor(call, inspect::descriptor(method), method);
             }
@@ -14167,9 +14170,21 @@ impl<'a> Checker<'a> {
                 "only statically bound direct calls are supported",
             ));
         };
-        self.named_builtin_call(call, name.id.as_str())
+        let name = name.id.as_str();
+        if !self.unshadowed_builtin(&call.func, name) {
+            if !crate::analysis::is_builtin_name(name) {
+                return Err(self.unsupported_call(call));
+            }
+            return Err(error(
+                self.source,
+                &*call.func,
+                &format!("cannot determine which binding of '{name}' this call uses"),
+            ));
+        }
+        self.named_builtin_call(call, name)
     }
 
+    /// Dispatch after resolving a bare name or an explicit import from builtins.
     fn named_builtin_call(&mut self, call: &ast::ExprCall, name: &str) -> Result<Expr, String> {
         if name == "print"
             && let [field] = call.arguments.keywords.as_slice()
@@ -14289,7 +14304,7 @@ impl<'a> Checker<'a> {
             }
             return Ok(scope.finish(Expr::none()));
         }
-        if self.unshadowed_builtin(&call.func, "tuple")
+        if name == "tuple"
             && call.arguments.keywords.is_empty()
             && let [source @ ast::Expr::Generator(_)] = call.arguments.args.as_ref()
         {
@@ -14300,7 +14315,7 @@ impl<'a> Checker<'a> {
             "sorted" => return self.sorted_call(call, None),
             "abs" => return self.abs_call(call),
             "pow" => return self.pow_call(call),
-            "round" if self.unshadowed_builtin(&call.func, name) => return self.round_call(call),
+            "round" => return self.round_call(call),
             "next" => return self.next_cursor(call),
             "iter" if call.arguments.args.len() == 1 => return self.iter_cursor(call),
             "sum" => return self.sum_call(call),
@@ -14315,13 +14330,10 @@ impl<'a> Checker<'a> {
             }
             _ => {}
         }
-        if name == "ord" && !self.names.contains_key("ord") && self.resolve(&call.func).is_none() {
+        if name == "ord" {
             return self.ordinal_call(call);
         }
-        if name == "ascii"
-            && !self.names.contains_key("ascii")
-            && self.resolve(&call.func).is_none()
-        {
+        if name == "ascii" {
             return self.ascii_call(call);
         }
         let keywords = self.reject_builtin_keywords(call);
@@ -14396,9 +14408,8 @@ impl<'a> Checker<'a> {
                 kind: ExprKind::Builtin(Builtin::Bytes, vec![value]),
             });
         }
-        let tuple_dir = self.unshadowed_builtin(&call.func, "dir")
-            && call.arguments.keywords.is_empty()
-            && call.arguments.args.len() == 1;
+        let tuple_dir =
+            name == "dir" && call.arguments.keywords.is_empty() && call.arguments.args.len() == 1;
         if tuple_dir {
             // Static tuple declarations may be used as constructors but not as first-class values.
             let target = &call.arguments.args[0];
@@ -14420,7 +14431,7 @@ impl<'a> Checker<'a> {
                 Err(failure) => return Err(keywords.err().unwrap_or(failure)),
             };
             if self.terminating_operand(&value)
-                && (imre_ast::providers::BUILTIN_FUNCTIONS.contains(&name)
+                && (BUILTIN_FUNCTIONS.contains(&name)
                     || imre_ast::providers::BUILTIN_TYPES.contains(&name))
                 && let Some(returns) = self
                     .graph
@@ -14439,7 +14450,7 @@ impl<'a> Checker<'a> {
             }
             args.push(value);
         }
-        if self.unshadowed_builtin(&call.func, "int")
+        if name == "int"
             && args.len() == 1
             && let [base] = call.arguments.keywords.as_ref()
             && base.arg.as_deref() == Some("base")
@@ -14451,7 +14462,7 @@ impl<'a> Checker<'a> {
         if name == "str" && args.len() == 1 {
             return self.checked_string(args.into_iter().next().unwrap(), call);
         }
-        if self.unshadowed_builtin(&call.func, "str")
+        if name == "str"
             && call.arguments.keywords.is_empty()
             && let [bytes, encoding] = args.as_slice()
             && bytes.ty == Type::Bytes
@@ -14470,7 +14481,7 @@ impl<'a> Checker<'a> {
             return Err(self.unsupported_builtin("dir", call));
         }
         if let [operand] = args.as_slice()
-            && self.unshadowed_builtin(&call.func, "type")
+            && name == "type"
             && let Some(class) = match operand.ty {
                 Type::StrLiteral(_) => Some("str"),
                 Type::ByteArray => Some("bytearray"),
@@ -14489,14 +14500,13 @@ impl<'a> Checker<'a> {
         {
             return Ok(value);
         }
-        if self.unshadowed_builtin(&call.func, "tuple")
+        if name == "tuple"
             && let [value] = args.as_slice()
             && let Some(tuple) = self.iterable_tuple(value)
         {
             return Ok(tuple);
         }
         if name == "tuple"
-            && self.unshadowed_builtin(&call.func, "tuple")
             && let [value] = args.as_slice()
             && let Some(fields) = self.types.library_tuple_fields(value.ty)
         {
@@ -14548,7 +14558,7 @@ impl<'a> Checker<'a> {
             if matches!(value.ty, Type::CmpKey(..)) {
                 return Ok(self.cmp_key_hash(value.clone()));
             }
-            if value.ty == Type::Unrepresented && self.unshadowed_builtin(&call.func, "hash") {
+            if value.ty == Type::Unrepresented {
                 return Err(self.unsupported_builtin("hash", call));
             }
             let args = match value.ty {
@@ -14793,7 +14803,7 @@ impl<'a> Checker<'a> {
         if cfg!(unix)
             && let [value] = args.as_slice()
             && matches!(value.ty, Type::Popen(..) | Type::ActivePopen)
-            && self.unshadowed_builtin(&call.func, "repr")
+            && name == "repr"
         {
             return Err(self.unsupported_builtin("subprocess.Popen repr", call));
         }
@@ -14843,8 +14853,6 @@ impl<'a> Checker<'a> {
         if name == "hasattr"
             && let [receiver, key] = args.as_slice()
             && receiver.ty == Type::SysImplementation
-            && self.resolve(&call.func).is_none()
-            && !self.names.contains_key("hasattr")
         {
             self.reject_builtin_keywords(call)?;
             let key = self.coerce(key.clone(), Type::Str, &call.arguments.args[1])?;
@@ -14853,14 +14861,13 @@ impl<'a> Checker<'a> {
         if matches!(
             (name, args.len()),
             ("getattr", 2 | 3) | ("hasattr" | "delattr", 2) | ("setattr", 3)
-        ) && self.unshadowed_builtin(&call.func, name)
-            && matches!(args[0].ty, Type::Coroutine(_))
+        ) && matches!(args[0].ty, Type::Coroutine(_))
             && matches!(&args[1].kind, ExprKind::Str(member) if member == "cr_origin")
         {
             self.reject_builtin_keywords(call)?;
             return Err(self.unsupported_builtin("coroutine.cr_origin", call));
         }
-        if self.unshadowed_builtin(&call.func, "getattr")
+        if name == "getattr"
             && let [receiver, attribute] | [receiver, attribute, _] = args.as_slice()
             && let ExprKind::Str(member) = &attribute.kind
             && (calendar::unsupported_date_arithmetic(receiver.ty, member)
@@ -14871,19 +14878,15 @@ impl<'a> Checker<'a> {
         }
         if matches!(name, "getattr" | "hasattr" | "vars")
             && args.first().is_some_and(|arg| arg.ty == Type::NativeModule)
-            && self.resolve(&call.func).is_none()
-            && !self.names.contains_key(name)
         {
             return self.errno_builtin(name, call, &args);
         }
         if name == "getattr"
-            && self.unshadowed_builtin(&call.func, name)
             && let Some(value) = self.finite_field_getattr(&args, call, field_names)?
         {
             return Ok(value);
         }
         if matches!(name, "vars" | "hasattr" | "getattr")
-            && self.unshadowed_builtin(&call.func, name)
             && let Some(value) = self.record_namespace_builtin(name, &args, call)?
         {
             return Ok(value);
@@ -14935,7 +14938,7 @@ impl<'a> Checker<'a> {
             return Ok(length);
         }
         let (builtin, ty) = match name {
-            "bin" | "oct" if self.unshadowed_builtin(&call.func, name) => {
+            "bin" | "oct" => {
                 if args.len() != 1
                     || !matches!(args[0].ty, Type::Int | Type::Bool)
                     || !call.arguments.keywords.is_empty()
@@ -14945,7 +14948,7 @@ impl<'a> Checker<'a> {
                 let spec = if name == "bin" { "#b" } else { "#o" };
                 return self.literal_format_value(args.into_iter().next().unwrap(), spec, call);
             }
-            "bytearray" if self.unshadowed_builtin(&call.func, "bytearray") => {
+            "bytearray" => {
                 if !matches!(
                     args.as_slice(),
                     [] | [Expr {
@@ -14959,7 +14962,7 @@ impl<'a> Checker<'a> {
                 (Builtin::ByteArrayNew, Type::ByteArray)
             }
             "input" if args.is_empty() => (Builtin::Input, Type::Str),
-            "input" if args.len() == 1 && self.unshadowed_builtin(&call.func, "input") => {
+            "input" if args.len() == 1 => {
                 return self.input_prompt(args.into_iter().next().unwrap(), call);
             }
             "chr" if args.len() == 1 && matches!(args[0].ty, Type::Int | Type::Bool) => {
@@ -14985,8 +14988,7 @@ impl<'a> Checker<'a> {
             }
             "type"
                 if let [operand] = args.as_slice()
-                    && let Type::Class(class) = operand.ty
-                    && self.unshadowed_builtin(&call.func, "type") =>
+                    && let Type::Class(class) = operand.ty =>
             {
                 return self.dispatch_record(class, operand.clone(), call, |checker, layout, _| {
                     Ok(checker.record_class_object(layout))
@@ -14995,42 +14997,25 @@ impl<'a> Checker<'a> {
             "type"
                 if let [value] = args.as_slice()
                     && self.has_plain_factory_metaclass(value.ty)
-                    && self.unshadowed_builtin(&call.func, "type")
                     && fixed_positional_arguments(call) =>
             {
                 return Ok(
                     self.evaluated_receiver(Some(value.clone()), annotations::class_value("type"))
                 );
             }
-            "type"
-                if args.len() == 1
-                    && args[0].ty == Type::Hash
-                    && self.unshadowed_builtin(&call.func, "type") =>
-            {
+            "type" if args.len() == 1 && args[0].ty == Type::Hash => {
                 (Builtin::HashType, Type::BuiltinClass)
             }
-            name @ ("type" | "id")
-                if args.len() == 1
-                    && self.types.is_url_split_result(args[0].ty)
-                    && self.unshadowed_builtin(&call.func, name) =>
-            {
+            "type" | "id" if args.len() == 1 && self.types.is_url_split_result(args[0].ty) => {
                 return Err(self.unsupported_builtin("urllib.parse.urlsplit result identity", call));
             }
-            "id" if args.len() == 1
-                && args[0].ty == Type::Float
-                && self.unshadowed_builtin(&call.func, "id") =>
-            {
+            "id" if args.len() == 1 && args[0].ty == Type::Float => {
                 return Err(self.unsupported_builtin("float identity", call));
             }
-            "id" if args.len() == 1
-                && matches!(args[0].ty, Type::Hash | Type::VarTuple(_))
-                && self.unshadowed_builtin(&call.func, "id") =>
-            {
+            "id" if args.len() == 1 && matches!(args[0].ty, Type::Hash | Type::VarTuple(_)) => {
                 (Builtin::PointerIdentity, Type::Int)
             }
             "id" if args.len() == 1
-                && !self.names.contains_key("id")
-                && self.resolve(&call.func).is_none()
                 && matches!(args[0].ty, Type::Popen(..) | Type::ActivePopen) =>
             {
                 (
@@ -15196,13 +15181,10 @@ impl<'a> Checker<'a> {
             {
                 return Err(self.unsupported_builtin("printing a bytearray", call));
             }
-            "complex"
-                if self.graph.command_startup.is_some()
-                    && self.unshadowed_builtin(&call.func, "complex") =>
-            {
+            "complex" if self.graph.command_startup.is_some() => {
                 return Err(self.unsupported_builtin("complex constructor", call));
             }
-            "set" | "frozenset" if self.unshadowed_builtin(&call.func, name) => {
+            "set" | "frozenset" => {
                 return Err(self.unsupported_builtin(name, call));
             }
             _ => return Err(self.unsupported_builtin(name, call)),

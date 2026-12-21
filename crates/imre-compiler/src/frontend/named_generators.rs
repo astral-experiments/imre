@@ -32,15 +32,26 @@ impl Plan {
 
 /// Only a leftmost iterable is acquired once. An inner clause or filter
 /// could run many times even if the name has only one syntactic use.
-fn source(expr: &ast::Expr, iterable: bool) -> Option<&ast::ExprName> {
+fn source<'a>(
+    checker: &Checker<'_>,
+    expr: &'a ast::Expr,
+    iterable: bool,
+) -> Option<&'a ast::ExprName> {
     match expr {
         ast::Expr::Name(name) if iterable => Some(name),
-        ast::Expr::Generator(g) => source(&g.generators.first()?.iter, true),
-        ast::Expr::Call(call) => match call.func.as_name_expr()?.id.as_str() {
-            "sum" | "any" | "all" => source(call.arguments.args.first()?, true),
-            "print" => source(call.arguments.args.first()?, false),
-            _ => None,
-        },
+        ast::Expr::Generator(g) => source(checker, &g.generators.first()?.iter, true),
+        ast::Expr::Call(call) => {
+            let consumes = match call.func.as_name_expr()?.id.as_str() {
+                name @ ("sum" | "any" | "all") if checker.unshadowed_builtin(&call.func, name) => {
+                    true
+                }
+                // Look inside print(sum(g)). Only the inner call consumes g.
+                // The outer callee is still resolved and evaluated normally.
+                "print" => false,
+                _ => return None,
+            };
+            source(checker, call.arguments.args.first()?, consumes)
+        }
         _ => None,
     }
 }
@@ -49,15 +60,15 @@ fn source(expr: &ast::Expr, iterable: bool) -> Option<&ast::ExprName> {
 struct Uses<'a>(HashMap<&'a str, (TextRange, TextRange)>);
 
 impl<'a> Uses<'a> {
-    fn collect(&mut self, body: &'a [ast::Stmt]) {
+    fn collect(&mut self, checker: &Checker<'_>, body: &'a [ast::Stmt]) {
         for (index, stmt) in body.iter().enumerate() {
             let assign = match stmt {
                 ast::Stmt::With(w) => {
-                    self.collect(&w.body);
+                    self.collect(checker, &w.body);
                     continue;
                 }
                 ast::Stmt::Try(t) => {
-                    self.collect(&t.body);
+                    self.collect(checker, &t.body);
                     continue;
                 }
                 ast::Stmt::Assign(a) if a.value.is_generator_expr() => a,
@@ -66,6 +77,7 @@ impl<'a> Uses<'a> {
             let [ast::Expr::Name(name)] = assign.targets.as_slice() else {
                 continue;
             };
+            let source = |expr: &'a ast::Expr, iterable| source(checker, expr, iterable);
             let reader = match body.get(index + 1) {
                 Some(ast::Stmt::Assign(a)) => source(&a.value, false),
                 Some(ast::Stmt::Return(r)) => r.value.as_deref().and_then(|v| source(v, false)),
@@ -132,7 +144,7 @@ impl<'ast> Visitor<'ast> for Uses<'_> {
 impl Checker<'_> {
     pub(super) fn plan_named_generators(&mut self, body: &[ast::Stmt]) {
         let mut uses = Uses::default();
-        uses.collect(body);
+        uses.collect(self, body);
         if !uses.0.is_empty() {
             uses.visit_body(body);
             self.named_generators.sites = uses.0.into_values().collect();

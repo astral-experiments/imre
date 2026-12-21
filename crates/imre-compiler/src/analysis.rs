@@ -1,6 +1,7 @@
 //! Hosts ty's real semantic analysis and Ruff's cached parser over one source snapshot.
 
 mod bindings;
+mod builtin_reads;
 #[cfg(test)]
 mod closed_program_tests;
 mod correlated_calls;
@@ -17,6 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+pub(crate) use builtin_reads::is_builtin_name;
 use ruff_db::diagnostic::{Diagnostic, DiagnosticId, DisplayDiagnosticConfig, Severity};
 use ruff_db::files::{File, Files, system_path_to_file};
 use ruff_db::parsed::ParsedModuleRef;
@@ -194,12 +196,6 @@ enum ScalarMatch {
 impl<'session> OperandTypes<'session> {
     pub(crate) fn parsed(self) -> ParsedModuleRef {
         self.session.parsed(self.session.files[self.module])
-    }
-
-    /// A forwarded operand can retain a source index while naming a different value.
-    pub(crate) fn is_original_operand(self, operand: &Expr) -> bool {
-        self.original_operand(&self.parsed(), operand.into())
-            .is_some()
     }
 
     pub(crate) fn scalar_type(self, operand: &Expr) -> Option<crate::ir::Type> {

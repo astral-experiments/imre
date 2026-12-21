@@ -25,11 +25,6 @@ impl Checker<'_> {
         }
     }
 
-    pub(super) fn unshadowed_len(&self, expr: &ast::Expr) -> bool {
-        matches!(expr, ast::Expr::Name(name) if name.id == "len" && !self.names.contains_key("len"))
-            && self.resolve(expr).is_none()
-    }
-
     /// Pack and retain the actual argument for a direct, cached or iterator call to len.
     pub(super) fn pack_len_value(
         &mut self,
@@ -410,9 +405,9 @@ impl Checker<'_> {
         call: &ast::ExprCall,
         binding: Option<Binding>,
     ) -> Result<Option<Expr>, String> {
-        if matches!(&*call.func, ast::Expr::Name(name) if name.id == "hasattr" && !self.names.contains_key("hasattr"))
-            && binding.is_none()
-            && call.arguments.keywords.is_empty()
+        let hasattr =
+            self.unshadowed_builtin(&call.func, "hasattr") && call.arguments.keywords.is_empty();
+        if hasattr
             && let [module, ast::Expr::StringLiteral(name)] = call.arguments.args.as_slice()
             && self.resolve(module)
                 == Some(Binding::IntrinsicModule(
@@ -425,9 +420,7 @@ impl Checker<'_> {
                 kind: ExprKind::Builtin(Builtin::BuiltinsHasLast, vec![]),
             }));
         }
-        if matches!(&*call.func, ast::Expr::Name(name) if name.id == "hasattr" && !self.names.contains_key("hasattr"))
-            && binding.is_none()
-            && call.arguments.keywords.is_empty()
+        if hasattr
             && let [module, ast::Expr::StringLiteral(attr)] = call.arguments.args.as_slice()
             && let Some(Binding::IntrinsicModule(namespace @ crate::modules::IntrinsicModule::Sys)) =
                 self.resolve(module)
