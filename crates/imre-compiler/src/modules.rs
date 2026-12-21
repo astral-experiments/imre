@@ -4655,7 +4655,8 @@ impl<'a> Loader<'a> {
                             .filter(|_| module_value(statement).is_some())
                             .or_else(|| branch.map(|(name, _, _)| name))
                         && !self.modules[id].bindings.contains_key(name)
-                        && self.session.needs_module_slot(id, name)
+                        && (self.modules[id].implicit_value_name(0) == Some(name)
+                            || self.session.needs_module_slot(id, name))
                         && !local_only
                             .get_or_insert_with(|| {
                                 self.session.local_only_stores(id, &parsed, declaration_end)

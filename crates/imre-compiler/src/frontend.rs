@@ -3348,21 +3348,13 @@ impl<'a> Checker<'a> {
             if source.value_name_at(site).is_none() {
                 true
             } else if self.module_scope && !local {
-                // Only the entry frame can shadow its own unshared initial docstring.
-                let private = source.implicit_value_name(site.statement).is_some()
-                    && site.module == self.module
-                    && self.module == self.graph.entry
-                    && !self.graph.session.needs_module_slot(self.module, name);
-                if !private {
-                    return Err(error(
-                        self.source,
-                        node,
-                        &format!(
-                            "this target cannot update shared global {name:?}. Bind a local here and update the global with a separate `{name} = ...` assignment"
-                        ),
-                    ));
-                }
-                false
+                return Err(error(
+                    self.source,
+                    node,
+                    &format!(
+                        "this target cannot update shared global {name:?}. Bind a local here and update the global with a separate `{name} = ...` assignment"
+                    ),
+                ));
             } else {
                 // A function local may reuse the spelling. Refuse unsupported
                 // targets if they could be writing through a global statement.

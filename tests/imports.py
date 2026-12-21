@@ -929,13 +929,10 @@ ACCEPTED = {
             "__doc__ = DESCRIPTION\n"
         ),
         "main.py": (
-            '"""Job runner."""\n'
             "import jobs\n"
             "def main():\n    jobs.describe()\n    print(__package__)\n"
             "__package__ = 'runner'\n"
             "main()\n"
-            "titles = [(__doc__ := title) for title in ('Draft', 'Release')]\n"
-            "print(titles, __doc__)\n"
         ),
     },
     "imported_encoding": {"main.py": IMPORT, "helper.py": "# coding: latin1\n" + HELPER},

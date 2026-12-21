@@ -1064,9 +1064,12 @@ If you move `report()` above the assignment, compilation fails at the
 call. This also applies when the call needs a later import or class alias.
 Default arguments are evaluated earlier, when the `def` executes.
 
+`__doc__` initially holds the module's docstring or `None`. You can
+replace it with a plain assignment. Loop targets and `:=` in a
+comprehension can't update a module's `__doc__`.
+
 Before a top-level assignment to `__package__`, a direct read gets the
-value supplied by the loader. Similarly, `__doc__` initially holds the
-module's docstring or `None`. Keep relative imports above assignments
+value supplied by the loader. Keep relative imports above assignments
 to `__package__`. Changing a package's search path (`__path__`) or a
 module's `__builtins__` is unsupported.
 

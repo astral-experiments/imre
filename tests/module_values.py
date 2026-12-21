@@ -37,6 +37,13 @@ REJECTED = {
             "print(title())\n"
         ),
     },
+    "comprehension_overwrites_docstring": {
+        "main.py": (
+            '"""Original title"""\n'
+            "titles = [(__doc__ := title) for title in ('Draft', 'Release')]\n"
+            "print(titles, __doc__)\n"
+        ),
+    },
     "early_class_entry_enum": {
         "main.py": 'from enum import StrEnum\ndef read() -> str:\n    return Later.ITEM.value\nVALUE = read()\nclass Later(StrEnum):\n    ITEM = "item"\nprint(VALUE)\n',
     },
@@ -182,7 +189,7 @@ def main() -> None:
             assert "panicked" not in actual.stderr, (name, actual.stderr)
             if name == "entry_early_read":
                 assert 'main.py:3:1: Imre: this statement may read "SECOND"' in actual.stderr, actual.stderr
-            if name == "loop_overwrites_docstring":
+            if name in {"loop_overwrites_docstring", "comprehension_overwrites_docstring"}:
                 assert 'this target cannot update shared global "__doc__"' in actual.stderr, actual.stderr
             if name.startswith("early_class_"):
                 assert 'may use "Later" before the definition' in actual.stderr, actual.stderr
