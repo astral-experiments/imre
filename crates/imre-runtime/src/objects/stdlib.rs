@@ -963,10 +963,9 @@ fn replace_byte(value: &str, first: usize, from: u8, to: u8) -> crate::Result<St
     let mut result = Str::try_new(value).map_err(|_| Error::memory_error())?;
     // SAFETY: Replacing ASCII with ASCII preserves UTF-8.
     let bytes = unsafe { result.as_mut_str().as_bytes_mut() };
+    // Unconditional stores let LLVM replace a vector of bytes at a time.
     for byte in &mut bytes[first..] {
-        if *byte == from {
-            *byte = to;
-        }
+        *byte = if *byte == from { to } else { *byte };
     }
     Ok(result)
 }
@@ -996,15 +995,16 @@ fn replace_matches(
     let mut remaining = &mut (unsafe { result.spare_capacity_mut() })[..len];
     let mut copied = 0;
     for index in std::iter::once(first).chain(matches) {
-        let part = &value[copied..index];
-        let (prefix, rest) = remaining.split_at_mut(part.len());
-        prefix.write_copy_of_slice(part.as_bytes());
-        let (replacement, rest) = rest.split_at_mut(new.len());
-        replacement.write_copy_of_slice(new.as_bytes());
-        remaining = rest;
+        for part in [&value[copied..index], new] {
+            let (out, rest) = remaining.split_at_mut(part.len());
+            out.write_copy_of_slice(part.as_bytes());
+            remaining = rest;
+        }
         copied = index + width;
     }
-    remaining.write_copy_of_slice(value[copied..].as_bytes());
+    // Slice as str so the final fragment also starts at a UTF-8 boundary.
+    let suffix = &value[copied..];
+    remaining.write_copy_of_slice(suffix.as_bytes());
     // SAFETY: All len bytes are initialized and each fragment is valid UTF-8.
     unsafe { result.set_len(len) };
     Ok(result)
