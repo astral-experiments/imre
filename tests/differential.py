@@ -147,6 +147,10 @@ TRACEBACK_ERRORS = {
         "rows = [['x', 'y'], ['z']]\nprint(','.join(a for a, b in rows))\n",
         "ValueError",
     ),
+    "eager_join_digit_limit": (
+        "print(','.join([f'{n}' for n in [10**4300]]))\n",
+        "ValueError",
+    ),
     "nested_join_digit_limit": (
         "def write(values: list[int]):\n"
         "    print('\\t'.join(['chr1', ','.join(str(n) for n in values) + ',']))\n"

@@ -613,7 +613,7 @@ impl Checker<'_> {
             [clause] if clause.ifs.is_empty() => Some((
                 join,
                 clause.target.as_name_expr()?,
-                self.join_candidate(&input)?,
+                self.join_candidate(&input),
             )),
             _ => None,
         });
@@ -638,7 +638,7 @@ impl Checker<'_> {
                 if let Some((join, name, row)) = candidate.take()
                     && let Some(&target) = cx.names.get(name.id.as_str())
                 {
-                    join.check(cx, Some(row), target, item);
+                    join.check(cx, row, target, item);
                 }
                 integers.is_some() || mapping.is_some() || cx.unrepresented.borrow().is_some()
             },
