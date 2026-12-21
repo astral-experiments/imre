@@ -279,6 +279,14 @@ name = "simdutf"
 stdout = "cbdf7ee4006b73c06bde6e2d7e953feb6b6e526e4fb06484a50cff7e31b31a66"
 
 [[script]]
+name = "systemd-dns-gperf"
+args = ["dns_type", "DNS_TYPE_", "dns_type-list.txt"]
+stdout = "89970174c22bd884bcfa40592429922cf11f1583ee4d861f9cc3efa92293f58b"
+[[script.input]]
+source = "systemd/systemd/781d9d0789379d1ea1f2ecefb804d41e9c8b6c38/src/resolve/dns-type.h"
+sha256 = "07e2cca65d97cf7fbf707a179d5d0b14bedf6de2c97f256fbc7995b3cc99a24a"
+
+[[script]]
 name = "systemd-gperf"
 stdout = "d3b4b54b4dcfd4fc99b0eabd0c2d1ca8fdd665b59d1fb455408d9dd1e3b215c1"
 arphrd_stdout = "34761bd643b4b0fde8970dd4e2e92ef5f0c3839ced8ae6bb222adc5d8d75fd9f"
@@ -606,6 +614,15 @@ stdout = "6ebce85ee20fc8ed3781fa0b68d39267363a8d6e884cac1c6fe5391c3fab7b37"
 [[script.input]]
 source = "wireshark/wireshark/009a163470b581c7d3ee66d89c819cef1f9e50fe/tools/pre-commit-ignore.conf"
 sha256 = "64b22af22fb4d966572c73e12e2ee169dcf9f408573c76d7769caab6cd01f835"
+
+[[script]]
+name = "wireshark-rdps"
+args = ["print.ps", "ps.c"]
+[script.files]
+"ps.c" = "8cb7fa9396dabfa1032c94cba40c2c14cd11ef89786d10f15448a7cbebd85b5b"
+[[script.input]]
+source = "wireshark/wireshark/009a163470b581c7d3ee66d89c819cef1f9e50fe/epan/print.ps"
+sha256 = "fb8284b97cbbf7270af6ee41820e79bdd09b1037bf2a6d0724f377bc8dabe7a9"
 
 [[script]]
 name = "zephyr-strerror"

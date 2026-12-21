@@ -80,6 +80,8 @@ revision and toolchain, and check the input pins and CPU.
 | CPython MD5 table | Hash the 1,812,777-byte pip wheel distributed with CPython as a proxy for a Windows installer artifact. Check the filename, digest, size and column spacing. |
 | simdutf Base64 tables | Generate the six 16-entry NEON lookup tables for regular, URL and hybrid decoding. The script takes no input. |
 | systemd gperf generator | For `systemd-arphrd`, run the [ARPHRD build step](https://github.com/systemd/systemd/blob/781d9d0789379d1ea1f2ecefb804d41e9c8b6c38/src/basic/meson.build#L126). Extract 68 hardware type names from Linux's pinned `if_arp.h` in Clang's macro order. The `systemd-gperf` job converts 1,000 generated names using two include arguments. |
+| systemd DNS lookup | Extract all 90 type names from systemd's enum and check the complete table passed to gperf. |
+| Wireshark PostScript | Generate `ps.c` from Wireshark's `print.ps` and check every byte of the C source. |
 | GraphAligner graph renumbering | Verify the renumbered segments and links and the separate name map on four graph inputs. |
 | ODGI adjacency list conversion | Extract each graph's directed links and verify the sorted graph on stdout. |
 | Keon Fenwick tree (imported module) | A [local driver](keon-crossings.py) counts edge crossings between two layers ordered by node ID. It uses the same directed links as ODGI on Poales and MHC. Expected counts are 10,672,446 and 25,870 respectively. |
@@ -145,7 +147,7 @@ to faster processing. The JSON includes raw times, output hashes, toolchain
 and harness hashes, and both diagnostic results per survey entry.
 
 Use `--workload glib-data` to run all three GLib inputs and
-`--workload systemd-gperf` for both gperf inputs. Use `glib-gconstructor`
+`--workload systemd-gperf` for hardware and error names. Use `glib-gconstructor`
 to estimate savings in a normal build and `glib-gunibreak` to measure
 per-character formatting at scale. Meson does not embed the larger header.
 
@@ -381,9 +383,9 @@ set its `workload` name in `survey.toml` and add the corresponding job
 in `workloads.toml` with reviewed inputs and output checks. The runner
 reuses the original source pin for the timed job.
 
-Both modes accept 19/30 survey scripts. The catalog runs 114 timed jobs
-covering 86 standalone scripts and two modules imported by local drivers.
-Of the standalone scripts, 19 come from the survey, 25 from the independent
+Both modes accept 21/30 survey scripts. The catalog runs 116 timed jobs
+covering 88 standalone scripts and two modules imported by local drivers.
+Of the standalone scripts, 21 come from the survey, 25 from the independent
 sample, 27 from the challenge and 15 appear only in the catalog.
 
 ## Milestone 17 challenge

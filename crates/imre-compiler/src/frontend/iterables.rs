@@ -148,24 +148,8 @@ impl Checker<'_> {
                 kind: ExprKind::Builtin(Builtin::CollectIntCursor, vec![cursor]),
             });
         }
-        if let Some(call) = call_input
-            && binding == Some(Binding::Intrinsic(Intrinsic::Ndiff))
-        {
-            let diff = self.materialize_ndiff(call)?;
-            if let Some(element) = element {
-                self.expect(element, Type::Str, source)?;
-            }
-            return Ok(diff);
-        }
-        if !self.graph.plain_native
-            && let ast::Expr::Generator(generator) = source
-            && let Some(filtered) = self.string_list_filter(
-                &imre_ast::comprehension::Plan::generator(generator),
-                element,
-                None,
-            )?
-        {
-            return Ok(filtered);
+        if let Some(list) = self.collect_lazy_list(source, element)? {
+            return Ok(list);
         }
         let (input, mapped) = self.consumer_source(source, element)?;
         match input {
@@ -260,8 +244,27 @@ impl Checker<'_> {
         Ok((body, result))
     }
 
-    /// Materializes the default line differ where the caller immediately exhausts it.
-    fn materialize_ndiff(&mut self, call: &ast::ExprCall) -> Result<Expr, String> {
+    /// Both `list(source)` and `[*source]` immediately exhaust the iterable.
+    pub(super) fn collect_lazy_list(
+        &mut self,
+        source: &ast::Expr,
+        element: Option<Type>,
+    ) -> Result<Option<Expr>, String> {
+        if let ast::Expr::Generator(generator) = source
+            && !self.graph.plain_native
+        {
+            return self.string_list_filter(
+                &imre_ast::comprehension::Plan::generator(generator),
+                element,
+                None,
+            );
+        }
+        let Some(call) = source
+            .as_call_expr()
+            .filter(|call| self.resolve(&call.func) == Some(Binding::Intrinsic(Intrinsic::Ndiff)))
+        else {
+            return Ok(None);
+        };
         self.reject_builtin_keywords(call)?;
         let [before, after] = call.arguments.args.as_ref() else {
             return Err(error(
@@ -273,10 +276,13 @@ impl Checker<'_> {
         let ty = self.types.list(Type::Str);
         let before = self.expr_expected(before, ty)?;
         let after = self.expr_expected(after, ty)?;
-        Ok(Expr {
+        if let Some(element) = element {
+            self.expect(element, Type::Str, source)?;
+        }
+        Ok(Some(Expr {
             ty,
             kind: ExprKind::Builtin(Builtin::Ndiff, vec![before, after]),
-        })
+        }))
     }
 
     /// `map` acquires its source iterator before `start` is evaluated, but

@@ -192,11 +192,7 @@ impl Checker<'_> {
         } else {
             self.types.list(Type::FunctionRef)
         };
-        if let ast::Expr::Name(n) = argument
-            && matches!(n.id.as_str(), "sum" | "print")
-            && !self.names.contains_key(n.id.as_str())
-            && self.resolve(argument).is_none()
-        {
+        if let Some(name @ ("sum" | "print")) = self.builtin_name(argument) {
             let text = |v: &str| Expr {
                 ty: Type::Str,
                 kind: ExprKind::Str(v.into()),
@@ -208,7 +204,7 @@ impl Checker<'_> {
                 } else {
                     Op::GetBuiltin
                 },
-                vec![text("builtins"), text(n.id.as_str())],
+                vec![text("builtins"), text(name)],
             ));
         }
         let f = self.expr(argument)?;

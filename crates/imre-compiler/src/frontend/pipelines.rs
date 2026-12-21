@@ -399,6 +399,14 @@ pub(super) enum CallbackPipeline<'e> {
     },
 }
 
+enum PipelineBuiltin<'e> {
+    Iter,
+    Zip,
+    Reversed,
+    Enumerate,
+    Callback(CallbackPipeline<'e>),
+}
+
 enum ItemCallback<'e, 's> {
     Value(Expr),
     Function(&'e ast::Expr, &'s Signature),
@@ -624,10 +632,7 @@ pub(super) fn is_pipeline_expression(checker: &Checker<'_>, expression: &ast::Ex
         || binding == Some(Binding::Intrinsic(Intrinsic::ZipLongest))
         || binding == Some(Binding::Intrinsic(Intrinsic::Chain))
         || checker.is_chain_from_iterable(call)
-        || checker.is_builtin_iter(call)
-        || matches!(&*call.func, ast::Expr::Name(name)
-            if binding.is_none()
-                && matches!(name.id.as_str(), "zip" | "reversed" | "map" | "filter" | "enumerate"))
+        || checker.pipeline_builtin(call).is_some()
         || matches!(&*call.func, ast::Expr::Attribute(attribute)
             if matches!(attribute.attr.as_str(), "iterdir" | "glob" | "rglob" | "walk"))
 }
@@ -695,15 +700,6 @@ pub(super) fn check_range_step(step: Expr) -> Statement {
 }
 
 impl<'s> Checker<'s> {
-    pub(super) fn is_builtin_iter(&self, call: &ast::ExprCall) -> bool {
-        self.unshadowed_builtin(&call.func, "iter")
-            && !self.is_class_receiver(&call.func)
-            && self
-                .graph
-                .session
-                .is_stdlib_function(self.module, &call.func, "builtins", "iter")
-    }
-
     fn is_chain_from_iterable(&self, call: &ast::ExprCall) -> bool {
         let ast::Expr::Attribute(method) = &*call.func else {
             return false;
@@ -969,29 +965,38 @@ impl<'s> Checker<'s> {
         })
     }
 
-    /// Select both written callables before the consuming operation chooses a representation.
+    fn pipeline_builtin<'e>(&self, call: &'e ast::ExprCall) -> Option<PipelineBuiltin<'e>> {
+        Some(match self.builtin_name(&call.func)? {
+            "iter" => PipelineBuiltin::Iter,
+            "zip" => PipelineBuiltin::Zip,
+            "reversed" => PipelineBuiltin::Reversed,
+            "enumerate" => PipelineBuiltin::Enumerate,
+            "filter" => PipelineBuiltin::Callback(CallbackPipeline::Filter),
+            "map" => PipelineBuiltin::Callback(self.map_callback(call)),
+            _ => return None,
+        })
+    }
+
     pub(super) fn bound_callback_pipeline<'e>(
         &self,
         call: &'e ast::ExprCall,
     ) -> Option<CallbackPipeline<'e>> {
-        let callee = call.func.as_name_expr()?;
-        let name = callee.id.as_str();
-        if !matches!(name, "map" | "filter") || !self.unshadowed_builtin(&call.func, name) {
-            return None;
+        match self.pipeline_builtin(call)? {
+            PipelineBuiltin::Callback(callback) => Some(callback),
+            _ => None,
         }
-        if name == "filter" {
-            return Some(CallbackPipeline::Filter);
+    }
+
+    fn map_callback<'e>(&self, call: &'e ast::ExprCall) -> CallbackPipeline<'e> {
+        if let [first @ ast::Expr::Name(converter), source] = call.arguments.args.as_slice()
+            && matches!(
+                self.builtin_name(first),
+                Some("tuple" | "int" | "str" | "ord")
+            )
+        {
+            return CallbackPipeline::MapBuiltin { converter, source };
         }
-        if let [first @ ast::Expr::Name(converter), rest @ ..] = call.arguments.args.as_ref() {
-            let spelling = converter.id.as_str();
-            if let [source] = rest
-                && matches!(spelling, "tuple" | "int" | "str" | "ord")
-                && self.unshadowed_builtin(first, spelling)
-            {
-                return Some(CallbackPipeline::MapBuiltin { converter, source });
-            }
-        }
-        Some(CallbackPipeline::Map)
+        CallbackPipeline::Map
     }
 
     /// Recognizes only sealed constructor syntax at a direct consumer boundary.
@@ -1038,9 +1043,6 @@ impl<'s> Checker<'s> {
             return Ok(Some(Iteration::Prepared(
                 self.prepare_accumulate(call, args)?,
             )));
-        }
-        if self.is_builtin_iter(call) && call.arguments.args.len() != 1 {
-            return Ok(Some(Iteration::Prepared(self.sentinel_input(call)?)));
         }
         if matches!(
             binding,
@@ -1134,12 +1136,14 @@ impl<'s> Checker<'s> {
             };
             return self.iteration_value(iterable, false, call).map(Some);
         }
-        let ast::Expr::Name(name) = &*call.func else {
+        let Some(pipeline) = self.pipeline_builtin(call) else {
             return Ok(None);
         };
-        let input = match name.id.as_str() {
-            "zip" => self.zip_input(call, element)?,
-            "reversed" => {
+        let input = match pipeline {
+            PipelineBuiltin::Iter if call.arguments.args.len() == 1 => return Ok(None),
+            PipelineBuiltin::Iter => self.sentinel_input(call)?,
+            PipelineBuiltin::Zip => self.zip_input(call, element)?,
+            PipelineBuiltin::Reversed => {
                 if !call.arguments.keywords.is_empty() || call.arguments.args.len() != 1 {
                     return Err(error(
                         self.source,
@@ -1153,10 +1157,10 @@ impl<'s> Checker<'s> {
                 input.evaluate.append(&mut input.acquire);
                 input
             }
-            "map" | "filter" if let Some(pipeline) = self.bound_callback_pipeline(call) => {
+            PipelineBuiltin::Callback(pipeline) => {
                 self.callback_input(call, element, pipeline, Consumption::Normal, join)?
             }
-            "enumerate" => {
+            PipelineBuiltin::Enumerate => {
                 if !call.arguments.keywords.is_empty()
                     || !(1..=2).contains(&call.arguments.args.len())
                 {
@@ -1249,7 +1253,6 @@ impl<'s> Checker<'s> {
                 input.clear.extend([counter, value]);
                 input
             }
-            _ => return Ok(None),
         };
         Ok(Some(Iteration::Prepared(input)))
     }
@@ -3375,6 +3378,20 @@ impl<'s> Checker<'s> {
         };
         let item = self.local(input.value);
         let argument = if self.types.is_len_argument(*parameter) {
+            if let Some(binding) = self.fixed_len(&callback)
+                && let Some(op) = sys::native_len(item.ty)
+            {
+                if let callables::FixedLen::Global = binding {
+                    input
+                        .evaluate
+                        .insert(evaluation_index, Statement::Expr(callback));
+                }
+                let result = Expr {
+                    ty: Type::Int,
+                    kind: ExprKind::Builtin(op, vec![item]),
+                };
+                return Ok((result, None));
+            }
             if matches!(item.ty, Type::None | Type::Bool | Type::Int) {
                 return Err(error(
                     self.source,

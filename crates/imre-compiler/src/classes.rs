@@ -542,17 +542,10 @@ fn identity_skip_decorator(graph: &SourceGraph, module: usize, decorator: &ast::
             value
         }
         ast::Expr::Call(probe)
-            if probe
-                .func
-                .as_name_expr()
-                .is_some_and(|name| name.id == "hasattr")
-                && graph.resolve(module, &probe.func).is_none()
+            if graph.reads_builtin(module, &probe.func, "hasattr")
                 && probe.arguments.keywords.is_empty()
                 && let [object @ ast::Expr::Name(_), ast::Expr::StringLiteral(name)] =
                     probe.arguments.args.as_ref()
-                && graph
-                    .session
-                    .is_stdlib_function(module, &probe.func, "builtins", "hasattr")
                 && graph.session.is_stdlib_module(module, object, "os")
                 && graph.resolve(module, object)
                     == Some(Binding::IntrinsicModule(IntrinsicModule::Os))
@@ -757,12 +750,17 @@ fn collect_class<'syntax>(
     let mut methods: Vec<ClassMethod> = Vec::new();
     let mut method_kinds = Vec::new();
     let mut initializer = None;
-    let slot_root = !is_enum && dataclass.is_none() && !exception_layout && !abc && !mapping
+    let slot_root = !is_enum
+        && dataclass.is_none()
+        && !exception_layout
+        && !abc
+        && !mapping
         && parents.iter().all(Option::is_none)
         && node.arguments.as_ref().is_none_or(|args| {
-            args.keywords.is_empty() && (args.args.is_empty()
-                || matches!(args.args.as_ref(), [ast::Expr::Name(name)]
-                    if name.id == "object" && graph.resolve(definition.module, &args.args[0]).is_none()))
+            args.keywords.is_empty()
+                && (args.args.is_empty()
+                    || matches!(args.args.as_ref(), [base]
+                    if graph.reads_builtin(definition.module, base, "object")))
         });
     let marked_abstract = |method: &ast::StmtFunctionDef| {
         matches!(method.decorator_list.as_slice(), [decorator]
@@ -1584,10 +1582,7 @@ pub(crate) fn property_accessors<'a>(
     let ast::Expr::Call(call) = value else {
         return None;
     };
-    if !matches!(&*call.func, ast::Expr::Name(n) if n.id == "property")
-        || graph.resolve(module, &call.func).is_some()
-        || !call.arguments.keywords.is_empty()
-    {
+    if !graph.reads_builtin(module, &call.func, "property") || !call.arguments.keywords.is_empty() {
         return None;
     }
     let args = call.arguments.args.as_ref();
@@ -1607,9 +1602,8 @@ fn class_static_binding(
     locals: &HashSet<String>,
 ) -> Option<Binding> {
     let (value, wrapped) = if let ast::Expr::Call(c) = expr {
-        if !matches!(&*c.func, ast::Expr::Name(n) if n.id == "staticmethod")
+        if !graph.reads_builtin(module, &c.func, "staticmethod")
             || locals.contains("staticmethod")
-            || graph.resolve(module, &c.func).is_some()
             || !c.arguments.keywords.is_empty()
         {
             return None;
@@ -1696,7 +1690,7 @@ pub(crate) fn method_kind(
         return Ok(MethodKind::Instance);
     }
     if let ast::Expr::Name(name) = &decorator.expression
-        && graph.resolve(module_id, &decorator.expression).is_none()
+        && graph.reads_builtin(module_id, &decorator.expression, name.id.as_str())
         && !class_names.contains(name.id.as_str())
     {
         match name.id.as_str() {

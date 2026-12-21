@@ -22,7 +22,7 @@ pub(super) struct ModuleValues {
     /// The current body or initializer used a return that can still change this round.
     pub(super) provisional_return: Cell<bool>,
     definitions: RefCell<HashMap<(DefinitionId, usize), ModuleSlot>>,
-    container_origins: RefCell<HashMap<usize, ValueSource>>,
+    value_origins: RefCell<HashMap<usize, ValueSource>>,
     class_slots: RefCell<HashMap<(DefinitionId, usize), usize>>,
     pub(super) unittest_skips: RefCell<HashMap<(DefinitionId, usize), (usize, usize)>>,
     literal_tuples: RefCell<HashMap<ClassLiteral, usize>>,
@@ -116,10 +116,10 @@ impl ModuleValues {
         }
     }
 
-    pub(super) fn container_origin(&self, value: &Expr) -> Option<ValueSource> {
+    pub(super) fn value_origin(&self, value: &Expr) -> Option<ValueSource> {
         match &value.kind {
             ExprKind::Builtin(Builtin::GlobalGet(slot), _) => {
-                self.container_origins.borrow().get(slot).cloned()
+                self.value_origins.borrow().get(slot).cloned()
             }
             _ => None,
         }
@@ -593,11 +593,8 @@ impl Checker<'_> {
             for (member, (value, provisional)) in values.into_iter().enumerate() {
                 self.globals.provisional_return.set(provisional);
                 let slot = self.globals.insert_member(definition, member, value.ty);
-                if let Some(origin) = self.globals.container_origin(&value) {
-                    self.globals
-                        .container_origins
-                        .borrow_mut()
-                        .insert(slot, origin);
+                if let Some(origin) = self.globals.value_origin(&value) {
+                    self.globals.value_origins.borrow_mut().insert(slot, origin);
                 }
                 if let Some(target) = self.globals.saved_function(&value) {
                     self.globals.publish_function(slot, target);
@@ -655,6 +652,7 @@ impl Checker<'_> {
         // A native frozenset predicate captures only its already-initialized immutable set.
         let frozen_predicate = matches!(&value.kind, ExprKind::Callable { receiver: Some(set), .. }
             if set.ty == Type::FrozenStrings);
+        let fixed_len = rebound.is_none() && self.fixed_len(&value).is_some();
         let saved = self
             .globals
             .saved_function(&value)
@@ -672,6 +670,7 @@ impl Checker<'_> {
             .filter(|_| rebound.is_none());
         if !exact_parser
             && !frozen_predicate
+            && !fixed_len
             && saved.is_none()
             && callables::contains_callable(value.ty, self.types)
             && callables::handler_signature(value.ty, self.types).is_none()
@@ -723,8 +722,10 @@ impl Checker<'_> {
             value
         };
         let slot = self.globals.insert(definition, value.ty);
-        if rebound.is_none() && self.types.is_display_container(value.ty) {
-            let origin = match statement {
+        let origin = if fixed_len {
+            Some(ValueSource::BuiltinLen)
+        } else if rebound.is_none() && self.types.is_display_container(value.ty) {
+            match statement {
                 ast::Stmt::AnnAssign(assign) => {
                     let declaration = TypeDeclaration {
                         module: self.module,
@@ -750,13 +751,12 @@ impl Checker<'_> {
                     }
                 }
                 _ => None,
-            };
-            if let Some(origin) = origin {
-                self.globals
-                    .container_origins
-                    .borrow_mut()
-                    .insert(slot, origin);
             }
+        } else {
+            None
+        };
+        if let Some(origin) = origin {
+            self.globals.value_origins.borrow_mut().insert(slot, origin);
         }
         if let Some(target) = saved {
             self.globals.publish_function(slot, target);
@@ -897,18 +897,20 @@ impl Initialization {
             {
                 continue;
             }
+            let erased = module.type_guards.binary_search(&index).is_ok();
+            if checker.graph.has_ordered_imports()
+                && (matches!(statement, ast::Stmt::Import(_) | ast::Stmt::ImportFrom(_))
+                    || erased && statement.is_assign_stmt())
+            {
+                available.insert(definition);
+            }
             // Module-level PEP 695 alias bodies are lazy. Annotations use
             // their resolved type, and reading an alias object stays unsupported.
             if matches!(statement, ast::Stmt::TypeAlias(a) if a.type_params.is_none())
-                || module.type_guards.binary_search(&index).is_ok()
+                || erased
                 || local_functions::type_variable(checker.graph, checker.module, statement)
             {
                 continue;
-            }
-            if checker.graph.has_ordered_imports()
-                && matches!(statement, ast::Stmt::Import(_) | ast::Stmt::ImportFrom(_))
-            {
-                available.insert(definition);
             }
 
             match statement {
@@ -1175,6 +1177,16 @@ impl ModuleValues {
                         &current,
                     );
                 }
+                let at = &module.parsed.syntax().body[checkpoint.statement];
+                let before_assignment = |name: Option<&str>| {
+                    let value = name.map_or_else(|| "a value".into(), |name| format!("{name:?}"));
+                    module.error(
+                        at,
+                        &format!(
+                            "this statement may read {value} before its module assignment runs"
+                        ),
+                    )
+                };
                 if let Some(read) = required_bindings
                     .difference(&checkpoint.definitions)
                     .min_by_key(|read| (read.module, read.statement))
@@ -1191,11 +1203,12 @@ impl ModuleValues {
                         Some(ast::Stmt::FunctionDef(_)) => {
                             "module initialization references a function before it is available"
                         }
+                        Some(stmt) if let Some(name) = crate::modules::value_name(stmt) => {
+                            return Err(before_assignment(Some(name)));
+                        }
                         _ => "module initialization references a class before it is available",
                     };
-                    return Err(
-                        module.error(&module.parsed.syntax().body[checkpoint.statement], reason)
-                    );
+                    return Err(module.error(at, reason));
                 }
                 if references.iter().any(|&id| {
                     callables
@@ -1203,15 +1216,22 @@ impl ModuleValues {
                         .is_some_and(|definition| !checkpoint.definitions.contains(definition))
                 }) {
                     return Err(module.error(
-                        &module.parsed.syntax().body[checkpoint.statement],
+                        at,
                         "module initialization references a function before it is available",
                     ));
                 }
-                if reads.iter().any(|&slot| slot >= checkpoint.initialized) {
-                    return Err(module.error(
-                        &module.parsed.syntax().body[checkpoint.statement],
-                        "module initialization may read a value before it is initialized",
-                    ));
+                if let Some(slot) = reads
+                    .into_iter()
+                    .filter(|&i| i >= checkpoint.initialized)
+                    .min()
+                {
+                    let name = self
+                        .definitions
+                        .borrow()
+                        .iter()
+                        .find(|(_, s)| s.index == slot)
+                        .and_then(|(&(id, _), _)| graph.modules[id.module].value_name_at(id));
+                    return Err(before_assignment(name));
                 }
             }
         }

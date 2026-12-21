@@ -116,6 +116,7 @@ pub(super) enum ValueSource {
     /// A refused capture is an argument contract only if this partial is invoked.
     CapturedArgument(std::rc::Rc<Failure>, Option<TypeDeclaration>),
     LiteralStrings(Type),
+    BuiltinLen,
     Function(usize),
     /// A different source method can occupy this captured slot when it is called.
     ReboundMethod,

@@ -348,9 +348,7 @@ impl Checker<'_> {
         let ast::Expr::Call(ty) = &*call.func else {
             return Ok(None);
         };
-        if !matches!(&*ty.func, ast::Expr::Name(n) if n.id == "type" && !self.names.contains_key("type") && self.resolve(&ty.func).is_none())
-            || !ty.arguments.keywords.is_empty()
-        {
+        if !self.unshadowed_builtin(&ty.func, "type") || !ty.arguments.keywords.is_empty() {
             return Ok(None);
         }
         let [arg] = ty.arguments.args.as_ref() else {

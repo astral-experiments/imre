@@ -22,6 +22,23 @@ impl MethodContext {
     }
 }
 
+/// Materialize the iterable without looking up `list` in the caller's scope.
+fn starred_list(value: Box<ast::Expr>) -> ast::Expr {
+    let range = value.range();
+    let items = ast::ExprStarred {
+        node_index: ast::AtomicNodeIndex::NONE,
+        range,
+        value,
+        ctx: ast::ExprContext::Load,
+    };
+    ast::Expr::List(ast::ExprList {
+        node_index: ast::AtomicNodeIndex::NONE,
+        range,
+        elts: vec![items.into()],
+        ctx: ast::ExprContext::Load,
+    })
+}
+
 /// Validate the original receiver before preparing the checked method body.
 pub(super) fn executable_method<'a>(
     binding: &'a crate::classes::ClassMethod,
@@ -80,22 +97,7 @@ pub(super) fn executable_method<'a>(
                     "yield from a mapping's items requires a fresh, unaliased local mapping",
                 ));
             }
-            value = Box::new(ast::Expr::Call(ast::ExprCall {
-                node_index: ast::AtomicNodeIndex::NONE,
-                range_start: range.start(),
-                func: Box::new(ast::Expr::Name(ast::ExprName {
-                    range,
-                    node_index: ast::AtomicNodeIndex::NONE,
-                    id: "list".into(),
-                    ctx: ast::ExprContext::Load,
-                })),
-                arguments: ast::Arguments {
-                    range,
-                    node_index: ast::AtomicNodeIndex::NONE,
-                    args: [*value].into_iter().collect(),
-                    keywords: Default::default(),
-                },
-            }));
+            value = Box::new(starred_list(value));
         }
         *method.to_mut().body.last_mut().unwrap() = ast::Stmt::Return(ast::StmtReturn {
             range,
@@ -2175,7 +2177,9 @@ impl Checker<'_> {
             .find(|stmt| !matches!(stmt, ast::Stmt::Expr(e) if e.value.is_string_literal_expr()))?;
         let (_, value) = crate::classes::initializer_assignment(init, first)?;
         let list = value.as_call_expr()?;
-        if !matches!(&*list.func, ast::Expr::Name(n) if n.id == "list")
+        if !self
+            .graph
+            .reads_builtin(class.definition.module, &list.func, "list")
             || !list.arguments.keywords.is_empty()
         {
             return None;
@@ -2226,11 +2230,7 @@ impl Checker<'_> {
             }
             &mut cloned.arguments.keywords[i].value
         };
-        let mut list = list.clone();
-        list.range_start = argument.start();
-        list.arguments.range = argument.range();
-        list.arguments.args = vec![argument.clone()].into();
-        *argument = ast::Expr::Call(list);
+        *argument = starred_list(Box::new(argument.clone()));
         Some(cloned)
     }
 

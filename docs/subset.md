@@ -861,6 +861,17 @@ ordering stops at the first unequal field.
 
 ## Assignment and container expansion
 
+You can name a variable or typed callback `len`. A local assignment to
+`len` hides the builtin throughout that function, even before the assignment.
+Some names, including `int` and `map`, are reserved at module scope.
+
+A top-level call to `ord("A")` returns `65` before `ord = len`. A function
+that calls `ord("A")` after that assignment gets `1`, even if you defined
+it earlier. If Imre can't tell whether a call refers to the builtin or the
+module variable, it reports a compile-time error. For example, Imre can
+reject a loop that calls and reassigns `ord`, even if a `break` prevents
+a second iteration.
+
 An entry script can initialize a global before its function declarations
 with one assignment in each arm of an `if`/`else`. Both values must fit
 one native type.

@@ -3,6 +3,12 @@
 
 use super::*;
 
+pub(super) enum FixedLen {
+    Builtin,
+    /// Keep the global read so initializer ordering is checked.
+    Global,
+}
+
 impl Signature {
     pub(super) fn positional_declaration(
         &self,
@@ -784,8 +790,26 @@ impl<'a> Checker<'a> {
         })
     }
 
+    pub(super) fn fixed_len(&self, value: &Expr) -> Option<FixedLen> {
+        if self.graph.mutable_builtin_len {
+            return None;
+        }
+        if matches!(value.kind, ExprKind::Builtin(Builtin::BuiltinsLen, _)) {
+            return Some(FixedLen::Builtin);
+        }
+        (self.globals.value_origin(value) == Some(ValueSource::BuiltinLen))
+            .then_some(FixedLen::Global)
+    }
+
     /// Callable types contain positional types, not parameter names or defaults.
     pub(super) fn invoke(&mut self, call: &ast::ExprCall, callable: Expr) -> Result<Expr, String> {
+        if let Some(binding) = self.fixed_len(&callable) {
+            let result = self.named_builtin_call(call, "len")?;
+            return Ok(match binding {
+                FixedLen::Builtin => result,
+                FixedLen::Global => partials::after(callable, result),
+            });
+        }
         if callable.ty == Type::Unrepresented {
             return Err(self.unsupported_call(call));
         }
