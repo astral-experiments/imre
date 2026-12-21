@@ -38,11 +38,15 @@ def main():
         env.pop("IMRE_CACHE_DIR", None)
         cache = Path(env["XDG_CACHE_HOME"]) / "imre/v1"
 
-        def cli(mode, *flags, output=None, arg="one", e=env, source=entry, cwd=project):
+        def cli(mode, *flags, output=None, arg="one", e=env, source=entry, cwd=project, objects=None):
             cmd = [compiler, mode, "--quiet", source, *flags]
             cmd += ["--", arg] if mode == "run" else ["-o", output or root / "build-output"]
             cp = subprocess.run(cmd, capture_output=True, env=e, cwd=cwd)
             log = cp.stderr.decode().splitlines()
+            if objects is not None:
+                assert sorted(s for s in log if s.startswith("imre object ")) == sorted(
+                    f"imre object {event} {name}" for name, event in objects.items()
+                ), log
             return cp.returncode, cp.stdout.decode(), [s for s in log if s.startswith("imre cache ")], [s for s in log if not s.startswith(("imre cache ", "imre object "))]
 
         def ok(call, trace, stdout=None):
@@ -273,6 +277,50 @@ def main():
             assert out == expected("alpha", "two", root / f"race-{i}"), out
         ok(cli("run", e=cold), HIT, expected("alpha"))
         checks.append("Two concurrent cold builds published a complete reusable executable")
+
+        driver = project / "driver.py"
+        scores = project / "scores.py"
+        driver.write_text("from scores import score\nprint(score())\n")
+        body = "def score(base: int = 1) -> int:\n    return base + 1\n"
+        unused = "import math\ndef unused() -> int:\n    return math.Missing()\n"
+        scores.write_text(body + unused)
+        relink = ["imre cache relink"]
+
+        def reachable(mode="run", **objects):
+            return cli(mode, "--reachable-only", source=driver, objects=objects)
+
+        ok(reachable("build", driver="miss", scores="miss"), relink)
+        ok(reachable(driver="hit", scores="hit"), relink, "2\n")
+        failed(cli("run", source=driver), plain_miss, "Missing")
+        driver.write_text("from scores import score\nprint(score() + 10)\n")
+        ok(reachable(driver="miss", scores="hit"), relink, "12\n")
+        body = body.replace("+ 1", "+ 2")
+        scores.write_text(body + unused)
+        ok(reachable(driver="hit", scores="miss"), relink, "13\n")
+        # Only the caller emits the default argument, even though we edited scores.py.
+        body = body.replace("= 1", "= 3")
+        scores.write_text(body + unused)
+        ok(reachable(driver="miss", scores="hit"), relink, "15\n")
+        ok(cli("run", "--reachable-only", "--no-cache", source=driver, objects={}), BYPASS, "15\n")
+        ok(cli("run", "--reachable-only", "--whole-program", source=driver, objects={}), BYPASS, "15\n")
+        checks.append("Reachable builds reused unchanged objects and recompiled callers of an edited default")
+
+        scores.write_text(body.replace("base + 2", "unused()") + unused)
+        bad = reachable()
+        failed(bad, relink, "Missing")
+        code, stdout, _, errors = bad
+        direct = cli("run", "--reachable-only", "--no-cache", source=driver)
+        assert not stdout and direct == (code, stdout, BYPASS, errors), (bad, direct)
+        scores.write_text(body)
+        ok(cli("run", source=driver), MISS, "15\n")
+        ok(cli("run", "--reachable-only", source=driver), relink, "15\n")
+        profile = project / "profile.json"
+        profile.write_text("{}")
+        ok(cli("run", "--entry-profile", profile, source=driver), relink, "15\n")
+        profile.write_text('{"scores.unknown": {}}')
+        failed(cli("run", "--entry-profile", profile, source=driver, objects={}), relink, "scores.unknown")
+        ok(cli("run", source=driver), HIT, "15\n")
+        checks.append("Switching modes and reaching invalid code preserved diagnostics and the strict cache")
     if args.output:
         args.output.write_text(json.dumps({"passed": len(checks), "checks": checks}, indent=2) + "\n")
     print(f"{len(checks)} cache behavior groups passed")
