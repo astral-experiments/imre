@@ -824,7 +824,7 @@ impl Checker<'_> {
                     body: vec![Statement::Return(result)],
                 },
                 calls: helper.calls,
-                class_reads: helper.class_reads.into_inner(),
+                binding_reads: helper.binding_reads.into_inner(),
                 source_frame: false,
             },
         );

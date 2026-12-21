@@ -222,6 +222,19 @@ pub(crate) fn super_method(call: &ast::ExprCall) -> Option<(&ast::ExprAttribute,
         .then_some((method, &proxy.func))
 }
 
+/// Forwarding plans can replace this call before ordinary method lowering.
+pub(crate) fn resolved_super_init(
+    graph: &SourceGraph,
+    module: usize,
+    call: &ast::ExprCall,
+) -> bool {
+    super_method(call).is_some_and(|(method, name)| {
+        method.attr.as_str() == "__init__"
+            && graph.reads_builtin(module, name, "super")
+            && graph.session.class_cell(module, name).is_some()
+    })
+}
+
 pub(crate) fn super_init(call: &ast::ExprCall) -> bool {
     super_method(call).is_some_and(|(method, _)| method.attr.as_str() == "__init__")
 }

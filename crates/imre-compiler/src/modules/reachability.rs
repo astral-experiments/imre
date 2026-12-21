@@ -1,6 +1,6 @@
 //! Conservative closed-world roots for native compilation of a program entry.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use imre_ast::literal_tuple_element as literal;
 use ruff_python_ast as ast;
@@ -22,7 +22,7 @@ pub(super) struct Reachable {
     initialization_only: HashSet<DefinitionId>,
     attributes: HashSet<String>,
     properties: HashSet<String>,
-    class_attributes: HashSet<(DefinitionId, String)>,
+    class_attributes: HashMap<DefinitionId, HashSet<String>>,
     instance_attributes: HashSet<String>,
     http_commands: bool,
     uses_logger: bool,
@@ -31,6 +31,7 @@ pub(super) struct Reachable {
 struct References<'a> {
     graph: &'a SourceGraph,
     module: ModuleId,
+    class: Option<DefinitionId>,
     found: &'a mut Reachable,
 }
 
@@ -159,6 +160,16 @@ impl<'a> Visitor<'a> for References<'_> {
     }
 
     fn visit_expr(&mut self, expr: &'a ast::Expr) {
+        if let Some(owner) = self.class
+            && let ast::Expr::Call(call) = expr
+            && let Some(name) = self.graph.class_local_name(self.module, &call.func)
+        {
+            self.found
+                .class_attributes
+                .entry(owner)
+                .or_default()
+                .insert(name.to_owned());
+        }
         if let ast::Expr::Call(call) = expr
             && self.graph.resolve(self.module, &call.func).is_none()
             && call.func.as_name_expr().is_some_and(|n| n.id == "getattr")
@@ -390,7 +401,11 @@ impl<'a> Visitor<'a> for References<'_> {
                 );
             }
             if let Some(Binding::Definition(owner)) = self.graph.resolve(self.module, &attr.value) {
-                self.found.class_attributes.insert((owner, name.clone()));
+                self.found
+                    .class_attributes
+                    .entry(owner)
+                    .or_default()
+                    .insert(name.clone());
                 self.found.attributes.insert(name);
             } else if self.graph.session.data_attribute(self.module, expr) {
                 self.found.properties.insert(name);
@@ -571,9 +586,14 @@ impl Reachable {
         }
     }
 
+    fn reads_class_attribute(&self, owner: DefinitionId, name: &str) -> bool {
+        self.class_attributes
+            .get(&owner)
+            .is_some_and(|names| names.contains(name))
+    }
+
     pub(super) fn inherited_class_method(&self, owner: DefinitionId, name: &str) -> bool {
-        self.instance_attributes.contains(name)
-            || self.class_attributes.contains(&(owner, name.to_owned()))
+        self.instance_attributes.contains(name) || self.reads_class_attribute(owner, name)
     }
     pub(super) fn collect(graph: &SourceGraph) -> Self {
         Self::collect_with_reprs(graph, &HashSet::new())
@@ -608,6 +628,7 @@ impl Reachable {
                     _ => References {
                         graph,
                         module,
+                        class: None,
                         found: &mut found,
                     }
                     .visit_stmt(node),
@@ -670,6 +691,7 @@ impl Reachable {
                 let mut refs = References {
                     graph,
                     module: id.module,
+                    class: node.is_class_def_stmt().then_some(id),
                     found: &mut found,
                 };
                 if let ast::Stmt::ClassDef(class) = node {
@@ -726,6 +748,10 @@ impl Reachable {
                     for item in items() {
                         if let ast::Stmt::FunctionDef(method) = item {
                             let name = method.name.as_str();
+                            let runtime_name = ty_python_core::private_name::canonical_identifier(
+                                Some(class.name.as_str()),
+                                name,
+                            );
                             // These protocols have implicit call sites in the supported language.
                             // An unsupported operator still fails when checking its expression.
                             let property = accessors.contains(name) || (refs.found.properties.contains(name)
@@ -773,6 +799,9 @@ impl Reachable {
                                     _ => false,
                                 };
                             if (property
+                                || refs.found.reads_class_attribute(id, name)
+                                // A skipped private override would expose the base method.
+                                || (runtime_name != name && (refs.found.reads_class_attribute(id, &runtime_name) || refs.found.attributes.contains(runtime_name.as_ref())))
                                 || unittest_method
                                 || assertion_helper
                                 || mock_dispatch

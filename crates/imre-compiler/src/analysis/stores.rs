@@ -1,13 +1,16 @@
-//! Recover written contracts from the selected source bindings. Inferred locals
-//! and fields have no such contract, even when ty gives them a concrete type.
+//! Select native storage for source bindings and recover their written type contracts.
+
+use std::collections::{HashMap, HashSet};
 
 use super::{
-    Session, annotation_type, concrete_scalar, contract_initializer, resolved_name_definition,
-    with_alias_value,
+    NameLookup, Session, annotation_type, concrete_scalar, contract_initializer, is_builtin_name,
+    name_lookup, resolved_name_definition, with_alias_value,
 };
 use crate::frontend::phase::Diagnostic;
 use ruff_db::{files::File, parsed::ParsedModuleRef};
-use ruff_python_ast::{AnyNodeRef, Expr, ExprSubscript, find_node::covering_node};
+use ruff_python_ast::{
+    AnyNodeRef, Expr, ExprSubscript, Stmt, find_node::covering_node, name::Name,
+};
 use ruff_text_size::{Ranged, TextRange};
 use ty_python_core::{
     SemanticIndex,
@@ -486,9 +489,168 @@ pub(super) fn value_error<'db>(
     }
 }
 
-fn implicit_cell(name: &str) -> bool {
+pub(super) fn implicit_cell(name: &str) -> bool {
     matches!(
         name,
         "__class__" | "__classdict__" | "__conditional_annotations__"
     )
+}
+
+#[derive(Clone, Copy, Default, Eq, PartialEq, salsa::SalsaValue)]
+pub(super) struct Uses {
+    pub(super) implicit: bool,
+    pub(super) shadowed: bool,
+    pub(super) nested_write: bool,
+    needs_slot: bool,
+}
+
+/// Find names with initial values and globals that must survive the entry script's frame.
+#[salsa::tracked(returns(ref))]
+pub(super) fn module_uses(db: &dyn Db, file: File) -> HashMap<Name, Uses> {
+    let index = ty_python_core::semantic_index(db, db.program_file(file));
+    let globals = index.place_table(FileScopeId::global());
+    let mut result = HashMap::<Name, Uses>::new();
+    for scope in index.scope_ids() {
+        let scope = scope.file_scope_id(db);
+        let table = index.place_table(scope);
+        // A generator local to the script is consumed in its entry frame.
+        // Only a separately lowered body needs longer-lived storage.
+        let separate_body = separate_frame(index, scope);
+        // An explicit global in a class body also writes outside the script's frame.
+        let separate_writer = separate_body || index.scope(scope).kind().is_class();
+        for symbol in table.symbols() {
+            let implicit = is_builtin_name(symbol.name())
+                || matches!(symbol.name().as_str(), "__package__" | "__doc__");
+            let module_read = separate_body
+                && symbol.is_used()
+                && globals
+                    .symbol_by_name(symbol.name())
+                    .is_some_and(|s| s.is_bound())
+                && name_lookup::lookup(index, scope, table.symbol_id(symbol.name()).unwrap())
+                    != NameLookup::Slot;
+            let nested_write = !scope.is_global() && symbol.is_global() && symbol.is_bound();
+            if !implicit && !module_read && !nested_write {
+                continue;
+            }
+            let uses = result.entry(symbol.name().clone()).or_default();
+            uses.implicit = implicit;
+            uses.shadowed |= symbol.is_bound() || symbol.is_declared();
+            uses.nested_write |= nested_write;
+            uses.needs_slot |= module_read || nested_write && separate_writer;
+        }
+    }
+    result
+}
+
+fn separate_frame(index: &SemanticIndex<'_>, scope: FileScopeId) -> bool {
+    index.ancestor_scopes(scope).any(|(_, s)| !s.is_eager())
+}
+
+/// Find writes that can only use a local variable, such as a loop target.
+/// Keep a site for the diagnostic if a function needs that name as a global.
+#[salsa::tracked(returns(ref))]
+fn local_only_stores(db: &dyn Db, file: File, start: usize) -> HashMap<Name, TextRange> {
+    let file = db.program_file(file);
+    let parsed = ruff_db::parsed::parsed_module(db, file.python_file(db)).load(db);
+    let tail = &parsed.suite()[start..];
+    let mut locals = HashMap::new();
+    let Some(first) = tail.first() else {
+        return locals;
+    };
+    let mut shared = HashSet::new();
+    for write in crate::modules::value_writes(tail) {
+        // Deletions don't define a value, so ty doesn't list them below.
+        if let Stmt::Delete(delete) = write {
+            for target in &delete.targets {
+                ruff_python_ast::helpers::any_over_expr(target, |e| {
+                    if let Expr::Name(n) = e
+                        && n.ctx.is_del()
+                    {
+                        locals.entry(n.id.clone()).or_insert(n.range());
+                    }
+                    false
+                });
+            }
+        } else if let Some(target) = crate::modules::write_target(write) {
+            shared.insert(target.range());
+        }
+    }
+    let index = ty_python_core::semantic_index(db, file);
+    let start = first.start();
+    for scope in index.scope_ids() {
+        let scope = scope.file_scope_id(db);
+        if separate_frame(index, scope) {
+            continue;
+        }
+        let table = index.place_table(scope);
+        for (_, def, _) in index.use_def_map(scope).definitions_with_usage() {
+            let Some(id) = def.place(db).as_symbol() else {
+                continue;
+            };
+            let kind = def.kind(db);
+            if matches!(
+                kind,
+                DefinitionKind::LoopHeader(_) | DefinitionKind::NestedBindings(_)
+            ) || !index.symbol_resolves_to_global_scope(id, scope)
+            {
+                continue;
+            }
+            let target = kind.target_range(&parsed);
+            if target.start() >= start && !shared.contains(&target) {
+                locals
+                    .entry(table.symbol(id).name().clone())
+                    .or_insert(target);
+            }
+        }
+    }
+    locals
+}
+
+impl Session {
+    pub(crate) fn local_only_store(
+        &self,
+        module: usize,
+        name: &str,
+        start: usize,
+    ) -> Option<TextRange> {
+        local_only_stores(&self.db, self.files[module], start)
+            .get(name)
+            .copied()
+    }
+
+    /// Determine if an entry assignment needs storage visible to later calls.
+    pub(crate) fn needs_module_slot(&self, module: usize, name: &str) -> bool {
+        module_uses(&self.db, self.files[module])
+            .get(name)
+            .is_some_and(|u| u.needs_slot)
+    }
+
+    pub(crate) fn needs_mutable_slot(&self, module: usize, name: &str) -> bool {
+        module_uses(&self.db, self.files[module])
+            .get(name)
+            .is_some_and(|u| u.needs_slot && u.nested_write)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::Session;
+
+    #[test]
+    fn slot_requirements_refresh_after_edits() {
+        let root = Path::new("/project");
+        let mut session = Session::new(root, &[]).unwrap();
+        let body = "def copy():\n    global right\n    right = left\n";
+        let path = root.join("main.py");
+        session
+            .add(&path, &format!("{body}left = 1\n"), crate::SourceKind::File)
+            .unwrap();
+        assert!(session.needs_module_slot(0, "left"));
+        assert!(session.needs_module_slot(0, "right"));
+        session.write_file(path.to_str().unwrap(), body).unwrap();
+        assert!(!session.needs_module_slot(0, "left"));
+        assert!(session.needs_module_slot(0, "right"));
+    }
 }

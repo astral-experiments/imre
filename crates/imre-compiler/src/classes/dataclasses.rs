@@ -24,7 +24,10 @@ pub(crate) struct DataclassOptions {
 pub(crate) enum FieldDefault {
     Scalar(ast::Expr),
     Factory(ContainerFactory),
-    Record(DefinitionId),
+    Record {
+        target: DefinitionId,
+        lambda: Option<ast::ExprLambda>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -227,8 +230,8 @@ fn factory(
     } else {
         (!shadowed(value, class_names)).then_some(value)
     };
-    if let Some(Binding::Definition(id)) =
-        constructor.and_then(|target| graph.resolve(module_id, target))
+    if let Some(constructor) = constructor
+        && let Some(Binding::Definition(id)) = graph.resolve(module_id, constructor)
         && matches!(
             graph.modules[id.module].parsed.syntax().body[id.statement],
             ast::Stmt::ClassDef(_)
@@ -241,7 +244,10 @@ fn factory(
             return Err(graph.modules[module_id]
                 .diagnostic(value, "a direct default factory must already be defined"));
         }
-        return Ok(FieldDefault::Record(id));
+        return Ok(FieldDefault::Record {
+            target: id,
+            lambda: value.as_lambda_expr().cloned(),
+        });
     }
     if !shadowed(value, class_names)
         && graph.resolve(module_id, value) == Some(Binding::Intrinsic(Intrinsic::Counter))

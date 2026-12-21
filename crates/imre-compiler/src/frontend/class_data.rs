@@ -303,7 +303,7 @@ impl Checker<'_> {
         let c = self
             .cell(class, attr.attr.as_str())
             .ok_or_else(|| error(self.source, attr, "class data is not initialized"))?;
-        self.class_reads
+        self.binding_reads
             .borrow_mut()
             .insert(self.classes.declarations.definitions[class].definition);
         let value = self.coerce(value, c.ty, attr)?;

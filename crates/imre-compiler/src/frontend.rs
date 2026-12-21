@@ -2,6 +2,7 @@
 
 use ruff_python_ast::CmpOp;
 use ruff_python_ast::UnaryOp;
+use ruff_python_ast::visitor::Visitor;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::result::Result as StdResult;
@@ -685,6 +686,7 @@ fn lower_graph(
     typing::collect_sites(graph, &types);
     namedtuples::collect(graph, &types)?;
     let mut declarations = Classes::collect(graph)?;
+    graph.check_name_collisions()?;
     namedtuples::typed_layouts(graph, &mut declarations, &types)?;
     let (mut classes, mut initializer_defaults) = ClassInfo::new(graph, &types, &mut declarations)?;
     dataclass_values::validate(&classes, graph, &types)?;
@@ -1050,10 +1052,10 @@ fn lower_graph(
             classes.nonreturning_functions.insert(signature.id);
         }
     }
-    let entry_statements = graph.modules[graph.entry].executable_statements();
+    let entry_statements = graph.modules[graph.entry].script();
     inference.solve(
         graph,
-        &entry_statements,
+        entry_statements,
         &callable_definitions,
         &mut definitions,
         &mut signatures,
@@ -1108,23 +1110,9 @@ fn lower_graph(
         || graph.modules[graph.entry].parsed.syntax().body.iter().any(|stmt| {
             matches!(stmt, ast::Stmt::FunctionDef(def) if inspect::marks_function(graph, graph.entry, def))
         });
-    let helpers = Helpers::new(inference.len() + graph.initializers(entry_declarations).count());
+    let helpers = Helpers::new(inference.len() + graph.initializer_helpers(entry_declarations));
     let globals = ModuleValues::default();
     let mut initializations = Vec::new();
-    let mut available = HashSet::new();
-    for (module, range) in graph.initializers(entry_declarations) {
-        let checker = Checker::new(
-            graph,
-            module,
-            &signatures,
-            &classes,
-            &types,
-            &helpers,
-            &globals,
-        );
-        Initialization::lower(checker, &mut available, range, Some(&mut initializations))
-            .map_err(|error| error.terminal_in(graph, module))?;
-    }
     let checker_for = |module| {
         Checker::new(
             graph,
@@ -1136,6 +1124,18 @@ fn lower_graph(
             &globals,
         )
     };
+    let mut ordered_entry = None;
+    for (module, range) in graph.initializers(entry_declarations) {
+        let tail = graph.is_ordered_script(module, &range);
+        let initialization = Initialization::lower(checker_for(module), range, true)
+            .map_err(|error| error.terminal_in(graph, module))?
+            .expect("a lowered initializer has checkpoints");
+        if tail {
+            ordered_entry = Some((initialization.function, initialization.order));
+        } else {
+            initializations.push(initialization);
+        }
+    }
     let mut startup = Vec::new();
     if let Some(cache) = cache.as_deref_mut() {
         cache.validate_abi(&definitions, &globals);
@@ -1145,7 +1145,7 @@ fn lower_graph(
     let mut zip_sums = Vec::new();
     let mut owners = Vec::new();
     let mut call_graph = Vec::new();
-    let mut class_reads = Vec::new();
+    let mut binding_reads = Vec::new();
     let mut body_reports = Vec::new();
     for (module_id, source, signature) in &definitions {
         let definition = source.as_ref();
@@ -1169,10 +1169,9 @@ fn lower_graph(
         let LoweredBody { function, facts } = body;
         let FunctionFacts {
             calls,
-            class_reads: mut reads,
+            binding_reads: reads,
             ..
         } = facts;
-        graph.ordered_reads(*module_id, &definition.body, true, &mut reads);
         let (function, calls, reads) = if let Some(&policy) = classes.cached.get(&signature.id) {
             let raw = helpers.reserve();
             helpers.finish(
@@ -1181,7 +1180,7 @@ fn lower_graph(
                     module: *module_id,
                     function,
                     calls,
-                    class_reads: reads,
+                    binding_reads: reads,
                     source_frame: false,
                 },
             );
@@ -1197,34 +1196,41 @@ fn lower_graph(
         owners.push(*module_id);
         completed.push(function);
         call_graph.push(calls);
-        class_reads.push(reads);
+        binding_reads.push(reads);
     }
     let mut reports = body_reports.into_iter();
     if let Some(primary) = reports.next() {
         return Err(primary.with_following(reports));
     }
     let mut factories = Vec::with_capacity(record_factories.len());
-    for class in record_factories {
-        let module = classes.declarations.definitions[class].definition.module;
+    for factory in record_factories {
+        let module = classes.declarations.definitions[factory.class]
+            .definition
+            .module;
         factories.push(
             checker_for(module)
-                .record_factory_body(class)
+                .record_factory_body(factory)
                 .map_err(|error| error.terminal_in(graph, module))?,
         );
     }
-    let mut checker = checker_for(graph.entry);
-    checker.module_scope = true;
-    checker.nonreturning_functions = &completed_calls;
-    let mut body = Vec::new();
-    let result = checker.lower_block(&entry_statements, Some(&mut body));
-    checker
-        .finish_region(result)
-        .map_err(|error| error.terminal_in(graph, graph.entry))?;
-    let mut entry = ir::Function {
-        params: Vec::new(),
-        returns: Type::None,
-        locals: checker.locals,
-        body,
+    let (mut entry, entry_order) = if let Some((entry, order)) = ordered_entry {
+        (entry, Some(order))
+    } else {
+        let mut checker = checker_for(graph.entry);
+        checker.module_scope = true;
+        checker.nonreturning_functions = &completed_calls;
+        let mut body = Vec::new();
+        let result = checker.lower_block(entry_statements, Some(&mut body));
+        checker
+            .finish_region(result)
+            .map_err(|error| error.terminal_in(graph, graph.entry))?;
+        let entry = ir::Function {
+            params: Vec::new(),
+            returns: Type::None,
+            locals: checker.locals,
+            body,
+        };
+        (entry, None)
     };
     let functions = &mut completed;
     let first_initializer = functions.len() + factories.len();
@@ -1238,7 +1244,7 @@ fn lower_graph(
             module: module_id,
             function: initialization.function,
             calls: initialization.calls,
-            class_reads: HashSet::new(),
+            binding_reads: HashSet::new(),
             source_frame: module.archive.is_none(),
         }
     });
@@ -1257,7 +1263,7 @@ fn lower_graph(
         owners.push(helper.module);
         functions.push(helper.function);
         call_graph.push(helper.calls);
-        class_reads.push(helper.class_reads);
+        binding_reads.push(helper.binding_reads);
     }
     let mut entry_operations = EntryOperations::default();
     let mut callable_targets = crate::callables::TargetCollector::default();
@@ -1358,10 +1364,13 @@ fn lower_graph(
             }
         }
         globals.validate_initializers(
-            initializer_ids.clone().zip(&initialization_order),
+            functions[initializer_ids.clone()]
+                .iter()
+                .zip(&initialization_order)
+                .chain(entry_order.as_ref().map(|order| (&entry, order))),
             graph,
             functions,
-            &class_reads,
+            &binding_reads,
             &callable_definitions,
             &callable_targets.constructed,
         )?;
@@ -1560,7 +1569,7 @@ struct LoweredBody {
 struct FunctionFacts {
     cannot_return: bool,
     calls: HashSet<usize>,
-    class_reads: HashSet<DefinitionId>,
+    binding_reads: HashSet<DefinitionId>,
     default_reads: Option<Vec<caller_cache::DefaultId>>,
 }
 
@@ -1621,6 +1630,7 @@ fn lower_body(
         )
     } else if classes.keyword_copies.contains(&signature.id) {
         let class = signature.method.unwrap().class;
+        checker.source_reads().visit_body(&definition.body);
         let value = checker.dispatch_record(
             class,
             checker.local(params[0]),
@@ -2985,7 +2995,10 @@ struct Checker<'a> {
     locals: Vec<Type>,
     assigned: assignments::Assigned,
     calls: HashSet<usize>,
-    class_reads: std::cell::RefCell<HashSet<DefinitionId>>,
+    /// Nested bodies emitted as separate native functions.
+    outlined: HashSet<TextRange>,
+    binding_reads: std::cell::RefCell<HashSet<DefinitionId>>,
+    class_namespace: Option<module_values::ClassNamespace>,
     default_reads: Option<Vec<caller_cache::DefaultId>>,
     loop_breaks: Vec<Option<LocalState>>,
     block_depth: usize,
@@ -3005,7 +3018,32 @@ struct Checker<'a> {
     initializing: bool,
 }
 
+enum Suite<'a> {
+    Block,
+    Function(&'a ast::StmtFunctionDef),
+    Entry(&'a mut module_values::ModuleBlock),
+}
+
 impl<'a> Checker<'a> {
+    fn function_body(
+        &mut self,
+        definition: &ast::StmtFunctionDef,
+        statements: &[ast::Stmt],
+        output: Option<&mut Vec<Statement>>,
+    ) -> Result<bool, String> {
+        let emitted = output.is_some();
+        let falls = self.lower_function_suite(definition, statements, output)?;
+        if emitted {
+            self.source_reads().visit_body(statements);
+        }
+        Ok(falls)
+    }
+
+    fn source_reads(&mut self) -> crate::modules::SourceReads<'_> {
+        self.graph
+            .source_reads(self.module, &self.outlined, self.binding_reads.get_mut())
+    }
+
     /// Move the function and the dependencies established while checking its operations together.
     fn completed_body(
         self,
@@ -3025,7 +3063,7 @@ impl<'a> Checker<'a> {
                 facts: FunctionFacts {
                     cannot_return,
                     calls: self.calls,
-                    class_reads: self.class_reads.into_inner(),
+                    binding_reads: self.binding_reads.into_inner(),
                     default_reads: self.default_reads,
                 },
             },
@@ -3105,7 +3143,9 @@ impl<'a> Checker<'a> {
             locals: Vec::new(),
             assigned: assignments::Assigned::default(),
             calls: HashSet::new(),
-            class_reads: Default::default(),
+            outlined: HashSet::new(),
+            binding_reads: Default::default(),
+            class_namespace: None,
             default_reads: None,
             loop_breaks: Vec::new(),
             block_depth: 0,
@@ -3129,13 +3169,6 @@ impl<'a> Checker<'a> {
         bound && ty == Type::Unrepresented && !self.module_scope && self.names.contains_key(name)
             || self.mapping_class_import(name)
             || match self.graph.modules[self.module].bindings.get(name) {
-                Some(Binding::Value(definition))
-                    if self.graph.modules[definition.module]
-                        .implicit_value_name(definition.statement)
-                        .is_some() =>
-                {
-                    true
-                }
                 Some(Binding::Value(_) | Binding::ImportedValue(..) | Binding::TypeAlias(..)) => {
                     bound && !self.module_scope
                 }
@@ -3301,24 +3334,39 @@ impl<'a> Checker<'a> {
         default: Option<&Expr>,
     ) -> Result<usize, String> {
         let local = self.shadowing_locals.contains(name);
-        let shadows = || {
-            local
-                || self.parameter_shadows_binding(name, ty, bound)
-                || default.is_some_and(Expr::is_unrepresented)
+        let may_shadow = || {
+            !self.module_scope
+                && (self.block_depth == 0 || self.names.contains_key(name))
+                && (local
+                    || self.parameter_shadows_binding(name, ty, bound)
+                    || default.is_some_and(Expr::is_unrepresented))
         };
-        if self.module_scope
-            && self.graph.modules[self.module].bindings.get(name)
-                == Some(&Binding::ConditionalValue)
-        {
+        let binding = self.graph.modules[self.module].bindings.get(name);
+        if self.module_scope && binding == Some(&Binding::ConditionalValue) {
             return Err(self.unsupported_builtin("conditional module binding", node));
         }
+        let conflicts = match binding {
+            Some(&Binding::Value(site))
+                if self.graph.modules[site.module]
+                    .value_name_at(site)
+                    .is_some() =>
+            {
+                // A function local may reuse the spelling. Refuse unsupported
+                // targets if they could be writing through a global statement.
+                if !local
+                    && !self.comprehension_targets.contains(name)
+                    && (self.module_scope
+                        || !may_shadow()
+                            && self.graph.session.needs_mutable_slot(self.module, name))
+                {
+                    return Err(self.unsupported_global_target(name, node));
+                }
+                false
+            }
+            _ => binding.is_some() && !may_shadow(),
+        };
         if reserved(name) && !BUILTIN_FUNCTIONS.contains(&name) && !local
-            || (self.graph.modules[self.module].bindings.get(name).is_some_and(|binding| {
-                    !matches!(binding, Binding::Value(def) if self.graph.modules[def.module].implicit_value_name(def.statement).is_some())
-                })
-                && (self.module_scope
-                    || !shadows()
-                    || (self.block_depth != 0 && !self.names.contains_key(name))))
+            || conflicts
             || self.local_functions.contains_key(name)
             || self.local_classes.contains_key(name)
             || self.class_receiver.as_deref() == Some(name)
@@ -3329,8 +3377,12 @@ impl<'a> Checker<'a> {
                 "rebinding a builtin, definition, or imported module is unsupported",
             );
             if self.module_scope
-                && let Some(Binding::Definition(owner)) = self.graph.modules[self.module].bindings.get(name)
-                && self.functions.get(owner).is_some_and(|signature| signature.returns == Type::Unrepresented)
+                && let Some(Binding::Definition(owner)) =
+                    self.graph.modules[self.module].bindings.get(name)
+                && self
+                    .functions
+                    .get(owner)
+                    .is_some_and(|signature| signature.returns == Type::Unrepresented)
             {
                 return Err(failure.classify(Kind::UnsupportedRepresentation));
             }
@@ -3356,6 +3408,16 @@ impl<'a> Checker<'a> {
     /// Reads a hidden binding at its storage type, without source-level narrowing.
     fn local(&self, slot: usize) -> Expr {
         Expr::local(slot, self.locals[slot])
+    }
+
+    fn unsupported_global_target(&self, name: &str, node: &impl Ranged) -> Failure {
+        error(
+            self.source,
+            node,
+            &format!(
+                "this target cannot update shared global {name:?}. Use a separate `{name} = value` statement to update the global, or choose a different name for a local"
+            ),
+        )
     }
 
     fn classified_error(&self, kind: Kind, node: &impl Ranged, message: &str) -> Failure {
@@ -5782,14 +5844,14 @@ impl<'a> Checker<'a> {
         statements: &[ast::Stmt],
         output: Option<&mut Vec<Statement>>,
     ) -> Result<bool, String> {
-        self.lower_function_block(statements, output, None)
+        self.lower_suite(statements, output, Suite::Block)
     }
 
-    fn lower_function_block(
+    fn lower_suite(
         &mut self,
         statements: &[ast::Stmt],
         mut output: Option<&mut Vec<Statement>>,
-        function: Option<&ast::StmtFunctionDef>,
+        mut suite: Suite<'_>,
     ) -> Result<bool, String> {
         if let Some(reason) = statements.first().and_then(|first| {
             self.graph
@@ -5814,6 +5876,10 @@ impl<'a> Checker<'a> {
         }
 
         if self.block_depth == 0 && !self.module_scope {
+            let function = match suite {
+                Suite::Function(f) => Some(f),
+                _ => None,
+            };
             if let Some(ast::Stmt::For(last)) = function.and_then(|f| f.body.last())
                 && last.orelse.is_empty()
             {
@@ -5873,6 +5939,19 @@ impl<'a> Checker<'a> {
         // incoming loop values or bindings from a different branch.
         let mut first_store = self.locals.len();
         for (index, statement) in statements.iter().enumerate() {
+            let emitting = output.is_some();
+            let body = output.as_deref_mut().unwrap_or(&mut discarded);
+            self.reachable = reachable && falls_through;
+            if let Suite::Entry(init) = &mut suite
+                && init.declaration(self, index, body)?
+            {
+                falls_through &= self.reachable;
+                previous_sum = false;
+                length_guard = None;
+                fallthrough_field = None;
+                first_store = self.locals.len();
+                continue;
+            }
             let mut fresh = None;
             if let ast::Stmt::Assign(assignment) = statement
                 && let [ast::Expr::Tuple(targets)] = assignment.targets.as_slice()
@@ -5945,7 +6024,6 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
-            self.reachable = reachable && falls_through;
             let sum = zip_sums::rhs(statement);
             self.zip_sum_rhs = sum.filter(|_| {
                 !self.graph.plain_native
@@ -5955,8 +6033,6 @@ impl<'a> Checker<'a> {
             previous_sum = sum.is_some();
             let tuple = length_guard.and_then(|guard| self.guarded_tuple(statement, guard));
             let enclosing_tuple = std::mem::replace(&mut self.fixed_tuple, tuple);
-            let emitting = output.is_some();
-            let body = output.as_deref_mut().unwrap_or(&mut discarded);
 
             let ops = body.len();
             let continues = if let Some((name, ast::Expr::Generator(generator))) = fresh
@@ -6009,6 +6085,9 @@ impl<'a> Checker<'a> {
                 unbound_locals::assigned(statement).and_then(|n| self.bound_flags.get(n))
             {
                 body.push(Statement::Assign(*flag, Expr::boolean(true)));
+            }
+            if let Suite::Entry(init) = &mut suite {
+                init.local_statement(self, index, ops..body.len());
             }
             if self.discarded_function_body() && emitting {
                 *body = Vec::new();
@@ -6192,7 +6271,7 @@ impl<'a> Checker<'a> {
         }
         if let Some(first) = module.rebound_target(self.module, statement)
             && (self.module_scope
-                || crate::modules::value_target(statement).is_some_and(|target| {
+                || crate::modules::write_target(statement).is_some_and(|target| {
                     self.graph.session.explicitly_global(self.module, target)
                 }))
         {
@@ -8450,6 +8529,7 @@ impl<'a> Checker<'a> {
             ast::Expr::Name(name) if self.shadowing_locals.contains(name.id.as_str()) => {
                 self.read_name_slot(expression, name.id.as_str(), self.names[name.id.as_str()])
             }
+            ast::Expr::Name(_) if let Some(value) = self.class_local_value(expression) => value,
             ast::Expr::Call(call) => {
                 let mut result = self.call(call)?;
                 let constructor = matches!(result.kind, ExprKind::Construct { .. });
@@ -8707,32 +8787,7 @@ impl<'a> Checker<'a> {
             return self.shutil_function_value(op, None, expression);
         }
         match binding {
-            Some(Binding::Value(mut definition)) => {
-                let module = &self.graph.modules[definition.module];
-                if definition.module == self.module
-                    && let ast::Expr::Name(name) = expression
-                    && module.implicit_value_name(0) == Some(name.id.as_str())
-                {
-                    // A deferred load sees the namespace at invocation. An eager load before
-                    // the first explicit assignment still sees the value installed on entry.
-                    if self
-                        .graph
-                        .session
-                        .operand_types(self.module)
-                        .reads_deferred_global(expression)
-                    {
-                        return Err(self.unsupported_builtin(name.id.as_str(), expression));
-                    }
-                    if definition.statement != 0
-                        && self.globals.slot(definition, 0).is_none()
-                        && self
-                            .graph
-                            .session
-                            .is_unbound_module_read(self.module, expression)
-                    {
-                        definition.statement = 0;
-                    }
-                }
+            Some(Binding::Value(definition)) => {
                 let value = self.read_module_value(definition, None, expression)?;
 
                 return Ok(value);
@@ -9129,7 +9184,8 @@ impl<'a> Checker<'a> {
             ast::Expr::Name(name)
                 if name.id == "__package__"
                     && !self.names.contains_key("__package__")
-                    && binding.is_none() =>
+                    && binding.is_none()
+                    && self.graph.reads_implicit(self.module, expression) =>
             {
                 match self.graph.module_package(self.module) {
                     Some(package) => (Type::Str, ExprKind::Str(package.to_owned())),
@@ -9157,14 +9213,21 @@ impl<'a> Checker<'a> {
                         ));
                     }
                     if binding.is_none() {
-                        let operands = self.graph.session.operand_types(self.module);
-                        if operands.reads_deferred_global(expression)
-                            || (self.module_scope
-                                && operands.reads_nested_module_binding(expression))
-                        {
-                            return Err(self.unsupported_builtin(name, expression));
+                        if self.graph.needs_global_slot(self.module, expression, name) {
+                            if let Some(write) =
+                                self.graph.session.local_only_store(self.module, name, 0)
+                            {
+                                return Err(self
+                                    .unsupported_global_target(name, &write)
+                                    .classify(Kind::UnsupportedRepresentation));
+                            }
+                            return Err(self.classified_error(
+                                Kind::UnsupportedRepresentation,
+                                expression,
+                                &format!("cannot determine an initial value for global {name:?}. Initialize it with a top-level `{name} = ...` assignment"),
+                            ));
                         }
-                        if name == "__doc__" {
+                        if name == "__doc__" && self.graph.reads_implicit(self.module, expression) {
                             return Ok(Expr::none());
                         }
                         if let Some(value) = annotations::builtin_type(name) {
@@ -11106,6 +11169,9 @@ impl<'a> Checker<'a> {
     }
 
     fn call(&mut self, mut call: &ast::ExprCall) -> Result<Expr, String> {
+        if let Some(value) = self.class_local_call(call)? {
+            return Ok(value);
+        }
         if self.unshadowed_builtin(&call.func, "range") {
             return self.range_value(call);
         }
@@ -11568,6 +11634,13 @@ impl<'a> Checker<'a> {
         if let Some((method, name)) = crate::classes::super_method(call)
             && self.unshadowed_builtin(name, "super")
         {
+            if self.graph.session.class_cell(self.module, name).is_none() {
+                return Err(error(
+                    self.source,
+                    name,
+                    "super() requires the defining method's __class__ cell and first argument",
+                ));
+            }
             if method.attr.as_str() == "__init__" {
                 return self.call_super_initializer(call);
             }

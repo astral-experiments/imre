@@ -1841,9 +1841,8 @@ impl Inference {
             }
             let before = self.revision.get();
             let class_globals = classes.declarations.has_class_values(graph.entry);
-            let helpers = Helpers::new(self.len() + graph.initializers(class_globals).count());
+            let helpers = Helpers::new(self.len() + graph.initializer_helpers(class_globals));
             let globals = ModuleValues::default();
-            let mut available = HashSet::new();
             let mut errors = Vec::new();
             let mut completed_calls = classes.nonreturning_functions.clone();
             let mut conflicting_returns = None;
@@ -1852,8 +1851,7 @@ impl Inference {
                     graph, module, signatures, classes, types, &helpers, &globals,
                 );
                 checker.inference = Some(self);
-                if let Err(diagnostic) = Initialization::lower(checker, &mut available, range, None)
-                {
+                if let Err(diagnostic) = Initialization::lower(checker, range, false) {
                     errors.push((module, diagnostic));
                 }
             }
@@ -1942,7 +1940,7 @@ impl Inference {
                     checker.bind_function_signature(function, signature, |_| {})?;
                     checker.collect_local_definitions(statements)?;
                     let falls_through =
-                        checker.lower_function_block(statements, None, Some(function))?;
+                        checker.lower_suite(statements, None, Suite::Function(function))?;
                     // An outstanding call cannot establish an implicit return, even
                     // when checking subsequent statements reached the end of the body.
                     if matches!(
@@ -2043,7 +2041,7 @@ impl Inference {
                                 ty == Type::None || ty.builtin_scalar_name().is_some()
                             })
                         && checker.calls.is_empty()
-                        && checker.class_reads.borrow().is_empty()
+                        && checker.binding_reads.borrow().is_empty()
                         && graph.session.function_uses_fixed_names(
                             *module,
                             function,

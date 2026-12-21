@@ -38,6 +38,7 @@ mod entry_profile;
 
 mod namedtuple_fields;
 mod ordered_imports;
+pub(crate) use ordered_imports::SourceReads;
 mod os;
 pub(crate) use os::credential_arity;
 mod reachability;
@@ -2395,7 +2396,16 @@ pub(crate) struct SourceModule {
     pub(crate) archive: Option<NativeArchive>,
 }
 
+pub(crate) fn immutable_loader_binding(name: &str) -> String {
+    format!("native modules cannot change {name}")
+}
+
 impl SourceModule {
+    pub(crate) fn fixed_loader_binding(&self, name: &str) -> bool {
+        matches!(name, "__builtins__" | "__name__" | "__spec__")
+            || self.is_package && name == "__path__"
+    }
+
     pub(crate) fn is_program_source(&self) -> bool {
         !self.bundled
             && self.archive.is_none()
@@ -2427,18 +2437,19 @@ impl SearchRoots {
 }
 
 impl SourceModule {
-    /// Consecutive executable statements can borrow their original parsed body.
-    pub(crate) fn executable_statements(&self) -> std::borrow::Cow<'_, [ast::Stmt]> {
-        use std::borrow::Cow;
+    /// Keep declarations interleaved with script locals in the entry frame.
+    /// Even an erased declaration, such as a class alias, binds a name here.
+    fn ordered_script(&self) -> Option<Range<usize>> {
+        let first = *self.executable.first()?;
+        let end = self.parsed.syntax().body.len();
+        (first + self.executable.len() != end).then_some(first..end)
+    }
 
-        let source = &self.parsed.syntax().body;
-        let Some((&first, &last)) = self.executable.first().zip(self.executable.last()) else {
-            return Cow::Borrowed(&[]);
-        };
-        if self.executable.len() == last - first + 1 {
-            Cow::Borrowed(&source[first..=last])
-        } else {
-            Cow::Owned(self.executable.iter().map(|&i| source[i].clone()).collect())
+    /// Code that runs after all declarations have executed.
+    pub(crate) fn script(&self) -> &[ast::Stmt] {
+        match (self.executable.first(), self.ordered_script()) {
+            (Some(&first), None) => &self.parsed.syntax().body[first..],
+            _ => &[],
         }
     }
 
@@ -2471,7 +2482,7 @@ impl SourceModule {
     }
 
     fn local_value(&self, id: ModuleId, statement: &ast::Stmt) -> Option<DefinitionId> {
-        let name = value_name(statement)?;
+        let name = write_target(statement)?.as_name_expr()?.id.as_str();
         let Binding::Value(first) = *self.bindings.get(name)? else {
             return None;
         };
@@ -2688,7 +2699,7 @@ pub(crate) struct SourceGraph {
     pub(crate) modules: Vec<SourceModule>,
     by_name: HashMap<String, ModuleId>,
     pub(crate) entry: ModuleId,
-    ordered_bindings: Option<ordered_imports::Bindings>,
+    ordered_bindings: ordered_imports::Bindings,
     /// The absolute entry spelling used for Python's `__file__`.
     entry_filename: PathBuf,
     /// Split literal prefixes at imports so allocations and package exports are
@@ -2836,6 +2847,19 @@ impl SourceGraph {
 
     pub(crate) fn reachable_only(&self) -> bool {
         self.reachable.is_some()
+    }
+
+    pub(crate) fn check_name_collisions(&self) -> Result<(), Diagnostic> {
+        for (id, module) in self.modules.iter().enumerate() {
+            let skipped = self
+                .reachable
+                .as_ref()
+                .map_or(&[][..], |r| r.skipped[id].as_slice());
+            self.session
+                .check_name_collisions(id, module, skipped)
+                .map_err(|(at, message)| module.diagnostic(&at, &message))?;
+        }
+        Ok(())
     }
 
     pub(crate) fn entry_may_call(&self) -> impl Fn(&DefinitionId) -> bool + '_ {
@@ -3129,6 +3153,16 @@ impl SourceGraph {
         (skipped, overloads)
     }
 
+    pub(crate) fn is_ordered_script(&self, id: ModuleId, range: &Range<usize>) -> bool {
+        id == self.entry && self.modules[id].ordered_script().as_ref() == Some(range)
+    }
+
+    pub(crate) fn initializer_helpers(&self, entry_declarations: bool) -> usize {
+        self.initializers(entry_declarations)
+            .filter(|(id, range)| !self.is_ordered_script(*id, range))
+            .count()
+    }
+
     /// Entry segments preserve globals, platform import checks, and definition-time effects.
     pub(crate) fn initializers(
         &self,
@@ -3141,6 +3175,7 @@ impl SourceGraph {
                 *id != self.entry
                     || !module.snapshots.is_empty()
                     || entry_declarations
+                    || module.ordered_script().is_some()
                     || !module.entry_globals.is_empty()
                     || !module.overloads.is_empty()
                     || !module.rebound_values.is_empty()
@@ -3458,31 +3493,53 @@ impl SourceGraph {
 
     /// Resolves namespace paths while leaving local-value attributes to the expression checker.
     pub(crate) fn resolve(&self, module: ModuleId, expression: &ast::Expr) -> Option<Binding> {
-        if let Some(import) = self.local_static_binding(module, expression) {
-            return self.local_import_value(module, expression, import);
-        }
-        let binding = resolve_binding(&self.modules, module, expression)?;
-        let root = namespace_root(expression);
-        let name = root.as_name_expr()?.id.as_str();
-        // Keep explicit bindings on compiler-generated namespace paths,
-        // whose roots may have no source index.
-        if is_builtin_name(name)
-            && self
-                .name_lookup(module, root, name)
-                .is_some_and(|read| read != NameLookup::Global)
-        {
-            return None;
-        }
-        Some(binding)
+        self.resolve_with(module, expression, |_, _| {})
     }
 
-    fn may_read_module_binding(&self, module: ModuleId, expr: &ast::Expr, name: &str) -> bool {
-        // A class local can fall back to globals. A synthetic operand
-        // without lexical evidence could also depend on the module binding.
-        !matches!(
-            self.name_lookup(module, expr, name),
-            Some(NameLookup::Slot | NameLookup::Builtin)
-        )
+    /// Visit each resolved component, even if the final member is missing.
+    fn resolve_with(
+        &self,
+        module: ModuleId,
+        expression: &ast::Expr,
+        mut read: impl FnMut(Option<(ModuleId, &str)>, Binding),
+    ) -> Option<Binding> {
+        if let Some(import) = self.local_static_binding(module, expression) {
+            let binding = self.local_import_value(module, expression, import)?;
+            read(None, binding);
+            return Some(binding);
+        }
+        let source = &self.modules[module];
+        let root = namespace_root(expression);
+        let name = root.as_name_expr()?.id.as_str();
+        if name == "__class__"
+            && let Some(class) = self.session.class_cell(module, root)
+        {
+            let body = &source.parsed.syntax().body;
+            let statement = body
+                .binary_search_by_key(&class.start(), Ranged::start)
+                .ok()?;
+            let binding = Binding::Definition(DefinitionId { module, statement });
+            read(None, binding);
+            return resolve_members(&self.modules, module, expression, binding, &mut read);
+        }
+        let binding = *source.bindings.get(name)?;
+        let binding = match self.name_lookup(module, root, name) {
+            // Preserve explicit bindings on compiler-generated operands.
+            None | Some(NameLookup::Global) => {
+                read(Some((module, name)), binding);
+                binding
+            }
+            Some(NameLookup::Implicit)
+                if name == "__doc__" && source.implicit_value_name(0).is_some() =>
+            {
+                Binding::Value(DefinitionId {
+                    module,
+                    statement: 0,
+                })
+            }
+            _ => return None,
+        };
+        resolve_members(&self.modules, module, expression, binding, &mut read)
     }
 
     fn is_package_child(&self, parent: ModuleId, name: &str, child: ModuleId) -> bool {
@@ -3493,10 +3550,13 @@ impl SourceGraph {
     fn name_lookup(&self, module: ModuleId, expr: &ast::Expr, name: &str) -> Option<NameLookup> {
         // Importing pkg.name creates a global in pkg even without a lexical store there.
         let source = &self.modules[module];
-        let read = self
-            .session
-            .name_lookup(module, expr, &source.type_guards)?;
-        if read == NameLookup::Builtin
+        let read = self.session.name_lookup(
+            module,
+            expr,
+            &source.type_guards,
+            self.python_optimization() >= 2,
+        )?;
+        if read == NameLookup::Implicit
             && source.is_package
             && let Some(&Binding::Module(child)) = source.bindings.get(name)
             && self.is_package_child(module, name, child)
@@ -3506,10 +3566,30 @@ impl SourceGraph {
         Some(read)
     }
 
+    pub(crate) fn class_local_name<'a>(
+        &self,
+        module: ModuleId,
+        expr: &'a ast::Expr,
+    ) -> Option<&'a str> {
+        let name = expr.as_name_expr()?.id.as_str();
+        (self.name_lookup(module, expr, name) == Some(NameLookup::ClassLocal)).then_some(name)
+    }
+
+    pub(crate) fn reads_implicit(&self, module: ModuleId, expr: &ast::Expr) -> bool {
+        expr.as_name_expr().is_some_and(|n| {
+            self.name_lookup(module, expr, n.id.as_str()) == Some(NameLookup::Implicit)
+        })
+    }
+
+    pub(crate) fn needs_global_slot(&self, module: ModuleId, expr: &ast::Expr, name: &str) -> bool {
+        self.session.needs_module_slot(module, name)
+            && self.name_lookup(module, expr, name) == Some(NameLookup::Global)
+    }
+
     pub(crate) fn reads_builtin(&self, module: ModuleId, expr: &ast::Expr, name: &str) -> bool {
         expr.as_name_expr().is_some_and(|n| n.id == name)
             && is_builtin_name(name)
-            && self.name_lookup(module, expr, name) == Some(NameLookup::Builtin)
+            && self.reads_implicit(module, expr)
     }
 
     pub(crate) fn builtin_function_shadow(
@@ -3617,23 +3697,14 @@ impl SourceGraph {
         if let Some(import) = self.local_static_binding(module, expression) {
             return self.local_import_value(module, expression, import);
         }
-        match expression {
-            ast::Expr::Name(name) => self.modules[module]
-                .type_bindings
-                .get(name.id.as_str())
-                .copied()
-                .or_else(|| self.resolve(module, expression)),
-            ast::Expr::Attribute(attribute) => match self.resolve_type(module, &attribute.value)? {
-                Binding::Module(target) => {
-                    self.modules[module].source_attribute(&self.modules[target], attribute)
-                }
-                Binding::IntrinsicModule(target) => {
-                    stdlib_attribute(&self.modules, module, target, attribute).ok()
-                }
-                _ => None,
-            },
-            _ => None,
-        }
+        let root = namespace_root(expression);
+        let name = root.as_name_expr()?.id.as_str();
+        let binding = self.modules[module]
+            .type_bindings
+            .get(name)
+            .copied()
+            .or_else(|| self.resolve(module, root))?;
+        resolve_members(&self.modules, module, expression, binding, &mut |_, _| {})
     }
 }
 
@@ -3764,27 +3835,33 @@ fn resolve_binding(
     module: ModuleId,
     expression: &ast::Expr,
 ) -> Option<Binding> {
-    match expression {
-        ast::Expr::Name(name) => modules[module].bindings.get(name.id.as_str()).copied(),
-        ast::Expr::Attribute(attribute) => {
-            match resolve_binding(modules, module, &attribute.value)? {
-                Binding::Module(target) => {
-                    modules[module].source_attribute(&modules[target], attribute)
-                }
-                Binding::IntrinsicModule(target) => {
-                    stdlib_attribute(modules, module, target, attribute).ok()
-                }
-                Binding::Definition(_)
-                | Binding::ConditionalValue
-                | Binding::RuntimeClass
-                | Binding::Value(_)
-                | Binding::ImportedValue(_, _)
-                | Binding::TypeAlias(..)
-                | Binding::Intrinsic(_) => None,
-            }
+    let name = namespace_root(expression).as_name_expr()?.id.as_str();
+    let binding = *modules[module].bindings.get(name)?;
+    resolve_members(modules, module, expression, binding, &mut |_, _| {})
+}
+
+fn resolve_members(
+    modules: &[SourceModule],
+    module: ModuleId,
+    expression: &ast::Expr,
+    root: Binding,
+    read: &mut impl FnMut(Option<(ModuleId, &str)>, Binding),
+) -> Option<Binding> {
+    let ast::Expr::Attribute(attr) = expression else {
+        return Some(root);
+    };
+    let (origin, binding) = match resolve_members(modules, module, &attr.value, root, read)? {
+        Binding::Module(target) => (
+            Some((target, attr.attr.as_str())),
+            modules[module].source_attribute(&modules[target], attr)?,
+        ),
+        Binding::IntrinsicModule(target) => {
+            (None, stdlib_attribute(modules, module, target, attr).ok()?)
         }
-        _ => None,
-    }
+        _ => return None,
+    };
+    read(origin, binding);
+    Some(binding)
 }
 
 pub(crate) const LOGGING_CLASSES: &str = "__imre_logging_classes__";
@@ -3944,7 +4021,8 @@ struct Loader<'a> {
     modules: Vec<SourceModule>,
     by_name: HashMap<String, ModuleId>,
     by_path: HashMap<PathBuf, ModuleId>,
-    loading: HashSet<ModuleId>,
+    /// Import site where each active module is currently suspended.
+    loading: HashMap<ModuleId, TextSize>,
     /// Newly discovered definition re-exports whose grouped from-import is still loading children.
     pending_reexports: Vec<(ModuleId, ast::name::Name)>,
     /// A from-import of a still-initializing module observes the value at that point.
@@ -4013,7 +4091,7 @@ impl<'a> Loader<'a> {
             modules: Vec::new(),
             by_name: HashMap::new(),
             by_path: HashMap::new(),
-            loading: HashSet::new(),
+            loading: HashMap::new(),
             pending_reexports: Vec::new(),
             partial_value_imports: HashSet::new(),
             ordered_imports: false,
@@ -4088,7 +4166,7 @@ impl<'a> Loader<'a> {
         let id = self.modules.len();
         self.by_name.insert(name.clone(), id);
         self.by_path.insert(identity, id);
-        self.loading.insert(id);
+        self.loading.insert(id, TextSize::new(0));
         self.modules.push(SourceModule {
             path,
             name,
@@ -4195,13 +4273,6 @@ impl<'a> Loader<'a> {
             }
         }
         self.doctest_program()?;
-        // Folding a late binding (e.g. `from math import floor as round`)
-        // can erase a use that needed to call the builtin during initialization.
-        let validate_import_order = self.ordered_imports
-            || self
-                .modules
-                .iter()
-                .any(|module| module.bindings.keys().any(|name| is_builtin_name(name)));
         let guard_search = self.inputs.missing.len();
         for name in declarations {
             if !self.by_name.contains_key(&name) {
@@ -4235,8 +4306,7 @@ impl<'a> Loader<'a> {
             entry_filename,
             inputs: self.inputs,
             session: self.session,
-            ordered_bindings: validate_import_order
-                .then(|| ordered_imports::Bindings::new(&self.modules, self.ordered_imports)),
+            ordered_bindings: ordered_imports::Bindings::new(&self.modules),
             modules: self.modules,
             by_name: self.by_name,
             entry,
@@ -4266,7 +4336,6 @@ impl<'a> Loader<'a> {
         if self.modules[id].initializer_only || is_entry {
             self.modules[id].unread_imports = self.session.unread_imports(id, suite, is_entry);
         }
-        let global_writes = self.session.nested_global_writes(id, parsed.tokens());
         let mut imports = Vec::new();
         let first_party = self.modules[id].is_program_source();
         let mut declaration = |name: &str| {
@@ -4274,7 +4343,8 @@ impl<'a> Loader<'a> {
                 self.local_declarations.insert(name.to_owned());
             }
         };
-        for stmt in suite {
+        let mut declaration_end = 0;
+        for (at, stmt) in suite.iter().enumerate() {
             match stmt {
                 ast::Stmt::FunctionDef(f) => function_imports(f, &mut imports, &mut declaration),
                 ast::Stmt::ClassDef(c) => {
@@ -4282,8 +4352,10 @@ impl<'a> Loader<'a> {
                         function_imports(f, &mut imports, &mut declaration);
                     }
                 }
-                _ => {}
+                ast::Stmt::Import(_) | ast::Stmt::ImportFrom(_) => {}
+                _ => continue,
             }
+            declaration_end = at + 1;
         }
         if !imports.is_empty() {
             for module_name in imports
@@ -4305,20 +4377,6 @@ impl<'a> Loader<'a> {
             );
             self.modules[id].local_static_imports = imports;
         }
-        // A function defined earlier can read a shadow assigned at the end
-        // of the script. Include that assignment in the ordered initializer.
-        let last_declaration = suite.iter().rposition(|statement| {
-            matches!(
-                statement,
-                ast::Stmt::FunctionDef(_)
-                    | ast::Stmt::ClassDef(_)
-                    | ast::Stmt::Import(_)
-                    | ast::Stmt::ImportFrom(_)
-            ) || is_entry
-                && value_name(statement).is_some_and(|name| {
-                    is_builtin_name(name) && self.session.has_deferred_module_read(id, name)
-                })
-        });
         let mut executable = false;
         let mut segment = 0;
         let mut definition_prefix = false;
@@ -4396,7 +4454,7 @@ impl<'a> Loader<'a> {
                         && self.modules[id].is_program_source()
                         && !decorated
                         && !self.modules[id].overloads.contains(&first.statement)
-                        && !global_writes.contains(name)
+                        && !self.session.needs_mutable_slot(id, name)
                         && (self.modules[id].rebound_values.contains(&first.statement)
                             || self.session.module_function_declarations(id, name))
                     {
@@ -4512,6 +4570,7 @@ impl<'a> Loader<'a> {
                         segment = index;
                     }
                     let pending = self.pending_reexports.len();
+                    self.loading.insert(id, statement.start());
                     let imported = self.import(id, index, statement);
                     self.pending_reexports.truncate(pending);
                     imported.map_err(|error| self.modules[id].error(statement, &error))?;
@@ -4580,14 +4639,31 @@ impl<'a> Loader<'a> {
                             }
                         }
                     }
-                    let entry_global = is_entry
+                    let mut entry_global = is_entry
                         && !executable
-                        && (last_declaration.is_some_and(|last| index <= last)
+                        && (index < declaration_end
                             || matches!(
                                 module_value(statement),
                                 Some(ast::Expr::Call(call)) if resolve_binding(&self.modules, id, &call.func) == Some(Binding::Intrinsic(Intrinsic::RegexCompile))
                             ));
-                    let initializer = branch_initializer(statement).filter(|(name, _, _)| {
+                    let branch = branch_initializer(statement);
+                    if is_entry
+                        && !entry_global
+                        && index >= declaration_end
+                        && let Some(name) = value_name(statement)
+                            .filter(|_| module_value(statement).is_some())
+                            .or_else(|| branch.map(|(name, _, _)| name))
+                        && !self.modules[id].bindings.contains_key(name)
+                        && (self.modules[id].implicit_value_name(0) == Some(name)
+                            || self.session.needs_module_slot(id, name))
+                        && self
+                            .session
+                            .local_only_store(id, name, declaration_end)
+                            .is_none()
+                    {
+                        entry_global = true;
+                    }
+                    let initializer = branch.filter(|(name, _, _)| {
                         entry_global && !self.modules[id].bindings.contains_key(*name)
                     });
                     if let ast::Stmt::If(guard) = statement
@@ -4646,7 +4722,7 @@ impl<'a> Loader<'a> {
                             }),
                             statement,
                         )?;
-                        if global_writes.contains(name) {
+                        if self.session.needs_mutable_slot(id, name) {
                             self.modules[id].rebound_values.insert(index);
                         }
                     }
@@ -4659,11 +4735,13 @@ impl<'a> Loader<'a> {
                 }
             }
         }
-        if is_entry && let Some(last) = last_declaration {
+        if is_entry && declaration_end != 0 {
             let module = &mut self.modules[id];
             // Optional imports and type aliases keep their import-scan rules. Execute
             // their prefix in the same initializer as the intervening declarations.
-            let prefix = module.executable.partition_point(|&index| index < last);
+            let prefix = module
+                .executable
+                .partition_point(|&index| index < declaration_end);
             if prefix != 0 {
                 module
                     .entry_globals
@@ -4680,7 +4758,7 @@ impl<'a> Loader<'a> {
                     module: id,
                     statement: 0,
                 }));
-                if global_writes.contains(name) {
+                if self.session.needs_mutable_slot(id, name) {
                     module.rebound_values.insert(0);
                 }
             }
@@ -4712,29 +4790,21 @@ impl<'a> Loader<'a> {
             module.parsed = self.session.replace_source(id, source)?;
         }
         self.loading.remove(&id);
+        if is_entry
+            && let Some(Range { start, .. }) = self.modules[id].ordered_script()
+            && segment < start
+        {
+            self.initialization.push((id, segment..start));
+            segment = start;
+        }
         self.initialization.push((id, segment..suite.len()));
         Ok(())
     }
 
     /// Record writes to established values, including those inside module-level control flow.
     fn scan_value_writes(&mut self, id: ModuleId, statement: &ast::Stmt) -> Result<(), String> {
-        use ast::statement_visitor::{StatementVisitor, walk_stmt};
-
-        #[derive(Default)]
-        struct Writes<'a>(Vec<&'a ast::Stmt>);
-        impl<'a> StatementVisitor<'a> for Writes<'a> {
-            fn visit_stmt(&mut self, stmt: &'a ast::Stmt) {
-                if value_name(stmt).is_some() {
-                    self.0.push(stmt);
-                } else if !matches!(stmt, ast::Stmt::FunctionDef(_) | ast::Stmt::ClassDef(_)) {
-                    walk_stmt(self, stmt);
-                }
-            }
-        }
-        let mut writes = Writes::default();
-        writes.visit_stmt(statement);
         let module = &mut self.modules[id];
-        for stmt in writes.0 {
+        for stmt in value_writes(std::slice::from_ref(statement)) {
             if let Some(first) = module.local_value(id, stmt) {
                 if self.partial_value_imports.contains(&first) {
                     return Err(module.error(stmt,
@@ -4817,6 +4887,19 @@ impl<'a> Loader<'a> {
         Ok(binding)
     }
 
+    fn may_have_getattr(&self, id: ModuleId) -> bool {
+        let source = &self.modules[id];
+        let at = self
+            .loading
+            .get(&id)
+            .copied()
+            .unwrap_or_else(|| source.parsed.syntax().end());
+        source.bindings.contains_key("__getattr__")
+            || !self
+                .session
+                .import_precedes_stores(id, "__getattr__", at, &source.type_guards)
+    }
+
     fn package_child(
         &mut self,
         parent: ModuleId,
@@ -4824,10 +4907,22 @@ impl<'a> Loader<'a> {
         source_exports: bool,
     ) -> Result<Binding, String> {
         let name = format!("{}.{member}", self.modules[parent].name);
+        if self.may_have_getattr(parent) {
+            return Err(format!(
+                "cannot resolve {name:?} without calling the package's __getattr__"
+            ));
+        }
+        if self.session.initial_module_member(parent, member)
+            == Some(crate::analysis::ModuleMember::Method)
+        {
+            return Err(format!(
+                "{member:?} is a builtin module attribute of {:?}, so this from-import cannot select {name:?}",
+                self.modules[parent].name
+            ));
+        }
         if let Some(&child) = self.by_name.get(&name)
-            && self.loading.contains(&child)
+            && self.loading.contains_key(&child)
             && self.partial_source(child)
-            && !self.modules[parent].bindings.contains_key("__getattr__")
         {
             // A fromlist can find the loading child before its parent publishes it.
             self.ordered_imports = true;
@@ -4895,6 +4990,19 @@ impl<'a> Loader<'a> {
             ast::Stmt::ImportFrom(import) => {
                 if import.is_lazy {
                     return Err("lazy imports are unsupported".into());
+                }
+                if import.level > 0 {
+                    let module = &self.modules[id];
+                    if module.bindings.contains_key("__package__")
+                        || !self.session.import_precedes_stores(
+                            id,
+                            "__package__",
+                            import.start(),
+                            &module.type_guards,
+                        )
+                    {
+                        return Err("relative import may use a rebound __package__".into());
+                    }
                 }
                 let name = self.import_name(id, import)?;
                 if import.names.iter().any(|alias| alias.name.as_str() == "*") {
@@ -5082,7 +5190,7 @@ impl<'a> Loader<'a> {
                 // Only a from-import may read an explicitly ready binding from a loading module.
                 let target = match self.by_name.get(&name).copied() {
                     Some(target)
-                        if self.loading.contains(&target)
+                        if self.loading.contains_key(&target)
                             && (self.modules[target].is_package || self.partial_source(target)) =>
                     {
                         target
@@ -5090,11 +5198,16 @@ impl<'a> Loader<'a> {
                     _ if unread => self.load_source(&name, ImportUse::Initialization)?,
                     _ => self.load_source(&name, ImportUse::Named)?,
                 };
+                if !self.modules[target].is_package && self.may_have_getattr(target) {
+                    return Err(format!(
+                        "from-import checks {name:?} for __path__, which may call the module's __getattr__"
+                    ));
+                }
                 for (member, alias) in import.names.iter().enumerate() {
                     let binding = if let Some(binding) =
                         self.modules[target].export(alias.name.as_str())
                     {
-                        if self.loading.contains(&target) {
+                        if self.loading.contains_key(&target) {
                             let package = self.modules[target].is_package;
                             let available = match binding {
                                 Binding::Definition(def) => {
@@ -5104,7 +5217,7 @@ impl<'a> Loader<'a> {
                                     // an earlier from-import of the loading package.
                                     let published = || {
                                         package
-                                            && !self.loading.contains(&def.module)
+                                            && !self.loading.contains_key(&def.module)
                                             && !self.pending_reexports.iter().any(|(id, name)| {
                                                 *id == target && *name == alias.name.id
                                             })
@@ -5143,7 +5256,7 @@ impl<'a> Loader<'a> {
                             }
                         }
                         if let Binding::Module(child) = binding {
-                            if self.loading.contains(&child) {
+                            if self.loading.contains_key(&child) {
                                 return Err(format!(
                                     "cyclic import through {:?}",
                                     self.modules[child].name
@@ -5156,7 +5269,7 @@ impl<'a> Loader<'a> {
                         binding
                     } else if self.modules[target].is_package {
                         self.package_child(target, alias.name.as_str(), false)?
-                    } else if !self.loading.contains(&target)
+                    } else if !self.loading.contains_key(&target)
                         && self.modules[target].archive.is_none()
                         // A stored binding rejected by export() is deliberately private.
                         && !self.modules[target].bindings.contains_key(alias.name.as_str())
@@ -5170,7 +5283,7 @@ impl<'a> Loader<'a> {
                         ));
                     };
                     if let Binding::Value(def) = binding
-                        && self.loading.contains(&def.module)
+                        && self.loading.contains_key(&def.module)
                     {
                         self.partial_value_imports.insert(def);
                     }
@@ -5530,7 +5643,7 @@ impl<'a> Loader<'a> {
             return Err("the private textwrap implementation is not an importable module".into());
         }
         if let Some(&id) = self.by_name.get(name) {
-            if self.loading.contains(&id) {
+            if self.loading.contains_key(&id) {
                 return Err(format!(
                     "cyclic import through {name:?} (the entry module cannot import itself)"
                 ));
@@ -5677,7 +5790,7 @@ impl<'a> Loader<'a> {
             return Ok(None);
         };
         let id = match self.by_name.get(parent).copied() {
-            Some(id) if self.loading.contains(&id) && self.modules[id].is_package => id,
+            Some(id) if self.loading.contains_key(&id) && self.modules[id].is_package => id,
             _ if unread => self.load_source(parent, ImportUse::Initialization)?,
             _ => self.load_module(parent)?,
         };
@@ -5921,7 +6034,7 @@ impl<'a> Loader<'a> {
         let parent = self.package_parent(name, unread)?;
         // Parent initialization can have loaded this child while exposing re-exports.
         if let Some(&id) = self.by_name.get(name) {
-            if self.loading.contains(&id) {
+            if self.loading.contains_key(&id) {
                 return Err(format!("cyclic import through {name:?}"));
             }
             return Ok(Some(id));
@@ -6103,6 +6216,14 @@ impl<'a> Loader<'a> {
         parent: Option<(ModuleId, &str)>,
     ) -> Result<(), String> {
         if let Some((parent, child)) = parent {
+            if self.session.initial_module_member(parent, child)
+                == Some(crate::analysis::ModuleMember::Data)
+            {
+                return Err(format!(
+                    "{} by importing {name:?}",
+                    immutable_loader_binding(child)
+                ));
+            }
             let binding = Binding::Module(id);
             if let Some(previous) = self.modules[parent].bindings.get(child)
                 && *previous != binding
@@ -6284,6 +6405,26 @@ fn signature_declaration(function: &ast::StmtFunctionDef) -> bool {
             if matches!(&*statement.value, ast::Expr::EllipsisLiteral(_)))
 }
 
+/// Simple assignments, augmented assignments and deletions in this module frame.
+pub(crate) fn value_writes(body: &[ast::Stmt]) -> Vec<&ast::Stmt> {
+    use ast::statement_visitor::{StatementVisitor, walk_stmt};
+
+    #[derive(Default)]
+    struct Writes<'a>(Vec<&'a ast::Stmt>);
+    impl<'a> StatementVisitor<'a> for Writes<'a> {
+        fn visit_stmt(&mut self, stmt: &'a ast::Stmt) {
+            if stmt.is_delete_stmt() || write_target(stmt).is_some_and(ast::Expr::is_name_expr) {
+                self.0.push(stmt);
+            } else if !matches!(stmt, ast::Stmt::FunctionDef(_) | ast::Stmt::ClassDef(_)) {
+                walk_stmt(self, stmt);
+            }
+        }
+    }
+    let mut writes = Writes::default();
+    writes.visit_body(body);
+    writes.0
+}
+
 /// A single named assignment can initialize or replace a module value.
 pub(crate) fn value_name(statement: &ast::Stmt) -> Option<&str> {
     Some(value_target(statement)?.as_name_expr()?.id.as_str())
@@ -6296,6 +6437,14 @@ pub(crate) fn value_target(statement: &ast::Stmt) -> Option<&ast::Expr> {
         }
         ast::Stmt::AnnAssign(assignment) => Some(&assignment.target),
         _ => None,
+    }
+}
+
+/// An augmented store can update a slot that has already been initialized.
+pub(crate) fn write_target(statement: &ast::Stmt) -> Option<&ast::Expr> {
+    match statement {
+        ast::Stmt::AugAssign(a) => Some(&a.target),
+        stmt => value_target(stmt),
     }
 }
 
