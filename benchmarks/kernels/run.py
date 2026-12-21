@@ -131,13 +131,11 @@ def measure_group(
         yield row
 
 
-def measure(commands, case, samples, stdin=b"", expected=None, *, argv=None):
+def measure_app(commands, case, samples, stdin=b"", *, expected, argv=None):
     name, size, rounds = case
     group = ((name,), size, rounds)
     return next(
-        measure_group(
-            commands, group, samples, stdin, expected, argv=argv, timed=expected is None
-        )
+        measure_group(commands, group, samples, stdin, expected, argv=argv, timed=False)
     )
 
 
@@ -174,12 +172,12 @@ def planner(args):
         "imre": [imre],
         "rust": [rust],
     }
-    case = measure(
+    case = measure_app(
         commands,
         ("dependency_planner", size, 1),
         args.samples,
         stdin,
-        app.expected_output(tasks, lookup),
+        expected=app.expected_output(tasks, lookup),
     )
     reference = HERE.parent / "reference/dependency_planner"
     sources = [
@@ -209,9 +207,7 @@ def main():
     )
     parser.add_argument("--clang", default="clang-18")
     parser.add_argument(
-        "--markdown",
-        action="store_true",
-        help="replay Markdown escaping instead of the default kernels",
+        "--markdown", action="store_true", help="select the Markdown escaping replay"
     )
     parser.add_argument(
         "--planner",
@@ -336,7 +332,7 @@ def main():
         report["cases"].append(planner(args))
     if args.applications:
         apps = runpy.run_path(str(HERE / "applications.py"))
-        report["cases"].extend(apps["applications"](args, measure, shared))
+        report["cases"].extend(apps["applications"](args, measure_app, shared))
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with args.output.open("x") as stream:
         json.dump(report, stream, indent=2)

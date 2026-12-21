@@ -468,11 +468,11 @@ REJECTED = {
     "unsupported_stdlib": ({"main.py": "import turtle\n"}, 'unsupported standard-library import "turtle"'),
     "html_unescape": ({"main.py": "from html import unescape\n"}, 'unsupported standard-library import "html.unescape"'),
     "html_qualified_unescape": (
-        {"main.py": "import html as h\nprint(h.unescape('&amp;'))\n"},
+        {"main.py": "import html as h\nh.unescape('&amp;')\n"},
         "unsupported module member `html.unescape`",
     ),
     "html_unescape_value": (
-        {"main.py": "import html as h\nunescape = h.unescape\nprint(unescape('&amp;'))\n"},
+        {"main.py": "import html as h\nunescape = h.unescape\n"},
         "unsupported module member `html.unescape`",
     ),
     "html_parser": ({"main.py": "import html.parser\n"}, 'unsupported standard-library import "html.parser"'),

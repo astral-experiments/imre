@@ -2,7 +2,6 @@
 
 import inspect
 import subprocess
-import sys
 from pathlib import Path
 from unittest.mock import patch
 
@@ -28,14 +27,16 @@ def capture(repo, source, smoke):
 
     def record(text):
         if "\0" in text:
-            raise ValueError("NUL used as replay delimiter occurs in token")
+            raise ValueError("Cannot encode a token containing a NUL character")
         result = escape(text)
         calls.append((text, result))
-        if sys._getframe(1).f_code is renderer.RendererHTML.fence.__code__:
-            fences.append((text, result))
         return result
 
-    render = markdown_it.MarkdownIt("commonmark").render
+    def highlight(text, *_):
+        fences.append((text, escape(text)))
+        return ""  # Let the renderer escape and record the call as usual.
+
+    render = markdown_it.MarkdownIt("commonmark", {"highlight": highlight}).render
     paths = git("ls-tree", "-rz", "--name-only", REVISION).split("\0")
     with patch.object(renderer, "escapeHtml", record):
         for path in paths:

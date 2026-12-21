@@ -156,25 +156,24 @@ def main():
             "Timing goals are inapplicable."
         )
         return
-    goals = (
-        "Arithmetic and single-string scans "
-        "target ≥10× CPython speed. Long prefix comparisons target ≥5×. "
-        "Both target ≤2× Rust time. Applications target ≤1.5× Rust time. "
-        "Million-entry dictionary fills target ≥2× CPython speed. "
-        "Churn, window and mixed mutation target ≥3× CPython speed and ≤1.3× Rust time. "
-        "Sparse edits primarily measure construction. "
-    )
-    if revision := current.get("markdown_revision"):
-        goals = (
-            f"Replaying Markdown from `{revision[:9]}`. For `markdown_all`, escaping and "
-            "joining tokens should reach ≥2× CPython speed and ≤2× Rust time. "
-        )
     print(
-        f"Every workload should be at least as fast as CPython. {goals}"
+        "Every workload should be at least as fast as CPython. "
         "Positive changes mean Imre took longer than on main. A dash means no comparable main run. "
         "Differences may reflect host noise.\n"
     )
-    print(f"### {current.get('execution', 'Kernel execution')}\n")
+    if revision := current.get("markdown_revision"):
+        print(f"### Escaping and joining Markdown tokens from `{revision[:9]}`\n")
+        print("The full replay targets ≥2× CPython speed and ≤2× Rust time.\n")
+    else:
+        print("### Kernel execution including input construction\n")
+        print(
+            "Arithmetic and single-string scans target ≥10× CPython speed. "
+            "Long prefix comparisons target ≥5×. "
+            "Both target ≤2× Rust time. Applications target ≤1.5× Rust time. "
+            "Million-entry dictionary fills target ≥2× CPython speed. "
+            "Churn, window and mixed mutation target ≥3× CPython speed and ≤1.3× Rust time. "
+            "Sparse edits primarily measure construction.\n"
+        )
     table(current, previous, "execution")
     variation(current["cases"])
     print("\n### Whole process including startup, input and output\n")

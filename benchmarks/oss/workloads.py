@@ -1060,13 +1060,13 @@ def prepare(spec, work, cache):
             + variant('A&B "α"', "5'<&lt;>", "2", "-1")
         ) * 4096
         job.stdin = work / "variants.bed"
-        job.stdin.write_text(rows)
+        job.stdin.write_text(rows, encoding="utf-8")
 
-        # Both errors must preserve all output written before the bad record.
         def malformed(label, row, message):
             path = work / label
-            path.write_text(rows + row)
-            return Job(label, job.calls, outputs, stdin=path, status=1, stderr=message)
+            path.write_text(rows + row, encoding="utf-8")
+            # Keep the valid rows' expected stdout when the last row fails.
+            return replace(job, name=label, stdin=path, status=1, stderr=message)
 
         job.checks = (
             malformed("short-row", "chr1\n", "line 8193: 1 fields, expected 26\n"),

@@ -8239,17 +8239,17 @@ impl<'a> Checker<'a> {
     }
 
     fn describe_missing_member(&self, expression: &ast::Expr, failure: Failure) -> Failure {
-        if let ast::Expr::Attribute(attr) = expression
-            && let Some(Binding::Module(id)) = self.resolve(&attr.value)
-            && self.graph.modules[id].bundled
-            && self.resolve(expression).is_none()
-        {
-            failure.map_message(|_| {
+        failure.map_message(|message| {
+            if let ast::Expr::Attribute(attr) = expression
+                && let Some(Binding::Module(id)) = self.resolve(&attr.value)
+                && self.graph.modules[id].bundled
+                && self.resolve(expression).is_none()
+            {
                 unsupported_module_member(&self.graph.modules[id].name, &attr.attr)
-            })
-        } else {
-            failure
-        }
+            } else {
+                message
+            }
+        })
     }
 
     fn unsupported_call(&self, call: &ast::ExprCall) -> Failure {
