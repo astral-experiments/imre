@@ -296,7 +296,7 @@ fn run() -> Result<ExitCode, String> {
     };
     let cache = native
         .as_ref()
-        .filter(|_| !no_cache && !options.reachable_only)
+        .filter(|_| !no_cache && (split || !options.reachable_only))
         .and_then(|native| {
             build_cache::Cache::open(
                 (&source_path, &options),
@@ -308,9 +308,11 @@ fn run() -> Result<ExitCode, String> {
                 &link,
             )
         });
+    // An executable hit would skip checking reachability and rereading the entry
+    // profile. Object lookup happens after both and uses each unit's emitted IR.
     let executable_cache = cache
         .as_ref()
-        .filter(|_| options.extension_paths.is_empty());
+        .filter(|_| !options.reachable_only && options.extension_paths.is_empty());
     if let Some(cache) = &cache {
         if identity(&output)?.starts_with(&cache.root) {
             return Err("output cannot overwrite the executable cache".into());
@@ -459,9 +461,7 @@ fn run() -> Result<ExitCode, String> {
                 options.address_sanitizer,
                 dir.path(),
                 cache.as_ref().filter(|_| {
-                    stage.is_some()
-                        || sources.relink_site_wheel
-                        || !options.extension_paths.is_empty()
+                    stage.is_some() || sources.relink_site_wheel || executable_cache.is_none()
                 }),
                 |name, hit| progress.unit(name, hit),
             )?;

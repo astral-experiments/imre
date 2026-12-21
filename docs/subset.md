@@ -2176,7 +2176,7 @@ arguments to the compiled program.
 `imre build` and `imre run` share a per-user cache with the bundled native
 Linux toolchain and an ordinary runtime archive. Source builds on x86-64
 Debian and Ubuntu can also use the cache with distribution Clang 18 and GNU
-BFD as the system `ld`. Both commands
+BFD as the system `ld`. By default, both commands
 reuse the last executable when its sources, import lookups, build options, compiler,
 runtime, and native link inputs are still current. Program arguments and the output
 path can change between invocations. Imre checks the executable's content
@@ -2207,6 +2207,11 @@ terminal output. `--whole-program` optimizes all modules together and uses a
 separate executable cache. `--no-cache` bypasses cache reads and writes while
 preserving the selected code generation mode. These options also work in
 `IMREFLAGS` and `IMRE_ENCODED_FLAGS`.
+
+With `--reachable-only` or `--entry-profile FILE`, Imre checks and lowers the
+selected code and relinks on every invocation. It reuses module objects with
+identical LLVM IR and skips the executable cache. Combining either option
+with `--whole-program` bypasses both caches.
 
 Custom Clang drivers and raw `-C link-arg` arguments, explicit targets, emitted
 LLVM, sanitizers, ThinLTO, and unsupported toolchains bypass the native object
