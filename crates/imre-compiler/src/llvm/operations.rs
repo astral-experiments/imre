@@ -650,8 +650,8 @@ impl Emitter<'_, '_> {
     }
 
     fn consume_expression(&mut self, expression: &Expr) -> bool {
-        // A discarded scalar literal has no effects. In particular, a function
-        // docstring must not allocate on every call.
+        // Global reads have passed the initialization check by this point.
+        // Like literals (including docstrings), they're safe to discard.
         if matches!(
             expression.kind,
             ExprKind::Int(_)
@@ -660,6 +660,7 @@ impl Emitter<'_, '_> {
                 | ExprKind::Str(_)
                 | ExprKind::Bytes(_)
                 | ExprKind::None
+                | ExprKind::Builtin(Builtin::GlobalGet(_), _)
         ) {
             true
         } else if let ExprKind::Builtin(Builtin::TextWrite, args) = &expression.kind {

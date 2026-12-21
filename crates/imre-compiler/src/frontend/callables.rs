@@ -784,13 +784,13 @@ impl<'a> Checker<'a> {
         })
     }
 
-    /// Callable types contain positional types, not parameter names or defaults.
     pub(super) fn fixed_len(&self, value: &Expr) -> bool {
         !self.graph.mutable_builtin_len
             && (matches!(value.kind, ExprKind::Builtin(Builtin::BuiltinsLen, _))
                 || self.globals.value_origin(value) == Some(ValueSource::BuiltinLen))
     }
 
+    /// Callable types contain positional types, not parameter names or defaults.
     pub(super) fn invoke(&mut self, call: &ast::ExprCall, callable: Expr) -> Result<Expr, String> {
         if self.fixed_len(&callable) {
             // Keep the global read so initializer ordering is checked.

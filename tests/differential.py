@@ -75,11 +75,6 @@ REJECTED = {
     "rebind_type": 'def f() -> None:\n    x: int = 1\n    x = "wrong"\nf()\n',
     "unbound_len": 'def f() -> int:\n    return len("abc")  # ty: ignore[unresolved-reference]\n    len = 1\nprint(f())\n',
     "unbound_capture": 'def outer():\n    def read(): return ord("B")\n    read()\n    ord = len\nouter()\n',
-    "builtin_changes_between_calls": (
-        'def read(): return ord("B")\n'
-        'def size(s: str) -> int: return len(s)\n'
-        'print(read())\nord = size\nprint(read())\n'
-    ),
     "dead_dynamic_code": 'def f() -> None:\n    if False:\n        eval("1 + 2")\nf()\n',
     "unknown_module": 'import missing_imre_test_module\nprint(1)\n',
     "undefined_global": 'def f() -> int:\n    return x\nf()\n',

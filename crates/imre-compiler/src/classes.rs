@@ -542,17 +542,10 @@ fn identity_skip_decorator(graph: &SourceGraph, module: usize, decorator: &ast::
             value
         }
         ast::Expr::Call(probe)
-            if probe
-                .func
-                .as_name_expr()
-                .is_some_and(|name| name.id == "hasattr")
-                && graph.resolve(module, &probe.func).is_none()
+            if graph.reads_builtin(module, &probe.func, "hasattr")
                 && probe.arguments.keywords.is_empty()
                 && let [object @ ast::Expr::Name(_), ast::Expr::StringLiteral(name)] =
                     probe.arguments.args.as_ref()
-                && graph
-                    .session
-                    .is_stdlib_function(module, &probe.func, "builtins", "hasattr")
                 && graph.session.is_stdlib_module(module, object, "os")
                 && graph.resolve(module, object)
                     == Some(Binding::IntrinsicModule(IntrinsicModule::Os))

@@ -13483,6 +13483,14 @@ print(show("x"))
     }
 
     #[test]
+    fn fixed_len_alias_emits_the_same_function_as_a_direct_call() {
+        let source = "def size(s: str):\n    return ord(s)\nord = len\nprint(size('abc'))\n";
+        let direct = function_body(&source.replace("ord(s)", "len(s)"));
+        assert!(direct.contains("@imre_str_len("));
+        assert_eq!(function_body(source), direct);
+    }
+
+    #[test]
     fn integer_list_literals_batch_pairs_and_append_the_odd_element() {
         let body = function_body(
             "def make(value: int) -> list[int]:\n    return [value, value + 1, value - 1]\nprint(len(make(3)))",

@@ -1,9 +1,10 @@
 //! Prove a bare builtin load from Python's lexical bindings, without inferring its type.
 
 use ruff_python_ast::name::Name;
+use ty_python_core::SemanticIndex;
+use ty_python_core::definition::DefinitionKind;
 use ty_python_core::scope::{NodeWithScopeKind, ScopeKind};
 use ty_python_core::symbol::ScopedSymbolId;
-use ty_python_core::{EnclosingSnapshotResult, PlaceExprRef, SemanticIndex};
 
 use super::*;
 
@@ -69,6 +70,73 @@ fn builtin_uses(db: &dyn Db, file: File) -> HashMap<Name, Uses> {
     result
 }
 
+/// Places where an eager read can precede a store without a control-flow
+/// proof. Inside a compound statement the store might be loop-carried,
+/// including through a finally suite.
+#[derive(PartialEq, Eq, salsa::SalsaValue)]
+struct Write {
+    statement: TextSize,
+    before_store: Option<TextRange>,
+    enclosing_if: Option<usize>,
+}
+
+#[salsa::tracked(returns(ref))]
+fn writes(db: &dyn Db, file: File, scope: FileScopeId, name: Name) -> Option<Vec<Write>> {
+    let index = ty_python_core::semantic_index(db, db.program_file(file));
+    let table = index.place_table(scope);
+    let Some(id) = table
+        .symbol_id(name.as_str())
+        .filter(|id| table.symbol(*id).is_bound())
+    else {
+        return Some(Vec::new());
+    };
+    let parsed = ruff_db::parsed::parsed_module(db, db.program_file(file).python_file(db)).load(db);
+    let suite = match index.scope(scope).node() {
+        NodeWithScopeKind::Module => parsed.suite(),
+        NodeWithScopeKind::Class(c) => c.node(&parsed).body.as_slice(),
+        _ => return None,
+    };
+    let mut result = Vec::new();
+    for (_, def, _) in index.use_def_map(scope).definitions_with_usage() {
+        if def.place(db) != id.into() {
+            continue;
+        }
+        let kind = def.kind(db);
+        if matches!(kind, DefinitionKind::AnnotatedAssignment(a) if !a.has_value()) {
+            continue;
+        }
+        let target = kind.target_range(&parsed);
+        let n = suite.partition_point(|s| s.end() <= target.start());
+        let stmt = suite.get(n).filter(|s| s.range().contains_range(target))?;
+        let before_store = match (stmt, kind) {
+            (Stmt::Assign(a), DefinitionKind::Assignment(d))
+                if std::ptr::eq(&*a.value, d.value(&parsed)) =>
+            {
+                Some(a.value.range())
+            }
+            (Stmt::AnnAssign(a), DefinitionKind::AnnotatedAssignment(_))
+                if target == a.target.range() =>
+            {
+                a.value.as_deref().map(Ranged::range)
+            }
+            (Stmt::FunctionDef(f), DefinitionKind::Function(_)) if target == f.name.range() => {
+                Some(stmt.range())
+            }
+            (Stmt::ClassDef(c), DefinitionKind::Class(_)) if target == c.name.range() => {
+                Some(stmt.range())
+            }
+            _ => None,
+        };
+        result.push(Write {
+            statement: stmt.start(),
+            before_store,
+            enclosing_if: matches!(stmt, Stmt::If(g) if g.test.end() <= target.start())
+                .then_some(n),
+        });
+    }
+    (!result.is_empty()).then_some(result)
+}
+
 impl Session {
     /// A dependency on a later global can be excluded only for a definite
     /// local or capture. An unknown forwarded operand might still read it.
@@ -86,11 +154,18 @@ impl Session {
             .symbol_id(name.id.as_str())
             .is_none_or(|id| !matches!(lookup(index, scope, id), Lookup::Slot))
     }
+
     /// Only implicit builtin reads count. An import (even from builtins)
     /// has a reaching definition and must go through ordinary resolution.
     /// The runtime loader rejects wildcard imports before lowering. Named
     /// imports bind regardless of their provider's stubs or inferred type.
-    pub(crate) fn reads_builtin(&self, module: usize, expression: &Expr, spelling: &str) -> bool {
+    pub(crate) fn reads_builtin(
+        &self,
+        module: usize,
+        expression: &Expr,
+        spelling: &str,
+        type_guards: &[usize],
+    ) -> bool {
         let Some(name) = expression
             .as_name_expr()
             .filter(|n| n.id == spelling && is_builtin_name(spelling))
@@ -115,51 +190,31 @@ impl Session {
             return false;
         }
         let index = ty_python_core::semantic_index(&self.db, file);
-        let unbound_here = || {
-            index
-                .try_expression_use_id(name_use.into())
-                .is_some_and(|use_id| {
-                    index
-                        .use_def_map(scope)
-                        .bindings_at_use(use_id)
-                        .all(|b| b.binding.definition().is_none())
-                })
-        };
-        if scope.is_global() {
-            return unbound_here();
-        }
-        let table = index.place_table(scope);
-        let Some(id) = table.symbol_id(name.id.as_str()) else {
+        let Some(id) = index.place_table(scope).symbol_id(name.id.as_str()) else {
             return false;
+        };
+        let precedes_writes = |owner, deferred: bool, guards: &[usize]| {
+            let Some(stores) = writes(&self.db, self.files[module], owner, name.id.clone()) else {
+                return false;
+            };
+            stores.iter().all(|w| {
+                if w.enclosing_if
+                    .is_some_and(|n| guards.binary_search(&n).is_ok())
+                {
+                    return true;
+                }
+                !deferred
+                    && (name_use.end() <= w.statement
+                        || w.before_store
+                            .is_some_and(|r| r.contains_range(name_use.range())))
+            })
         };
         match lookup(index, scope, id) {
             Lookup::Slot => return false,
-            Lookup::ClassLocal if !unbound_here() => return false,
+            Lookup::ClassLocal if !precedes_writes(scope, false, &[]) => return false,
             _ => {}
         }
-        let global = FileScopeId::global();
-        if !index
-            .place_table(global)
-            .symbol_by_name(name.id.as_str())
-            .is_some_and(|s| s.is_bound())
-        {
-            return true;
-        }
-        if deferred(index, scope) {
-            return false;
-        }
-        // In an eager nested scope, use the module bindings at scope entry.
-        match index.enclosing_snapshot(global, PlaceExprRef::Symbol(table.symbol(id)), scope) {
-            EnclosingSnapshotResult::FoundBindings(mut b) => {
-                b.all(|b| b.binding.definition().is_none())
-            }
-            // A loop header can reach an eager scope even though its first
-            // written binding is later in the loop. Ty sometimes records
-            // just the narrowing constraint there, which can't prove absence.
-            EnclosingSnapshotResult::FoundConstraint(_)
-            | EnclosingSnapshotResult::NoLongerInEagerContext => false,
-            EnclosingSnapshotResult::NotFound => true,
-        }
+        precedes_writes(FileScopeId::global(), deferred(index, scope), type_guards)
     }
 
     /// Determine if an entry assignment needs storage visible to later calls.
@@ -180,7 +235,7 @@ mod tests {
             session.parsed(session.files[module]).suite(),
             |e| {
                 if matches!(e, Expr::Name(n) if n.id == "ord" && n.ctx.is_load()) {
-                    reads.push((e.start(), session.reads_builtin(module, e, "ord")));
+                    reads.push((e.start(), session.reads_builtin(module, e, "ord", &[])));
                 }
                 false
             },
@@ -251,7 +306,7 @@ mod tests {
             .unwrap()
             .clone();
         name.id = "ord".into();
-        assert!(!session.reads_builtin(0, &Expr::Name(name), "ord"));
+        assert!(!session.reads_builtin(0, &Expr::Name(name), "ord", &[]));
         session.write_file("/project/m.pyi", "").unwrap();
         session
             .write_file("/project/m.py", "from dependency import ord\nord\n")

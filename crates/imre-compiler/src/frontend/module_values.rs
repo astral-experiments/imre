@@ -652,7 +652,6 @@ impl Checker<'_> {
         // A native frozenset predicate captures only its already-initialized immutable set.
         let frozen_predicate = matches!(&value.kind, ExprKind::Callable { receiver: Some(set), .. }
             if set.ty == Type::FrozenStrings);
-        // An unpatched builtin len can't call back into a partially initialized module.
         let fixed_len = rebound.is_none() && self.fixed_len(&value);
         let saved = self
             .globals
@@ -1208,10 +1207,23 @@ impl ModuleValues {
                         "module initialization references a function before it is available",
                     ));
                 }
-                if reads.iter().any(|&slot| slot >= checkpoint.initialized) {
+                if let Some(slot) = reads
+                    .into_iter()
+                    .filter(|&i| i >= checkpoint.initialized)
+                    .min()
+                {
+                    let value = self
+                        .definitions
+                        .borrow()
+                        .iter()
+                        .find(|(_, s)| s.index == slot)
+                        .and_then(|(&(id, _), _)| graph.modules[id.module].value_name_at(id))
+                        .map_or_else(|| "a value".into(), |name| format!("{name:?}"));
                     return Err(module.error(
                         &module.parsed.syntax().body[checkpoint.statement],
-                        "module initialization may read a value before it is initialized",
+                        &format!(
+                            "this statement may read {value} before its module assignment runs"
+                        ),
                     ));
                 }
             }

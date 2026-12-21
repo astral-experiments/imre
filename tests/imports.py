@@ -609,6 +609,14 @@ REJECTED = {
             'class A:\n    value = read()\nimport math\nprint(A.value)\n'
         ),
     }, "import before its binding is available"),
+    "intrinsic_changes_between_calls": ({
+        "main.py": "import scores\nprint(scores.First.value, scores.read())\n",
+        "scores.py": (
+            "def read() -> int: return round(1.8)\n"
+            "class First:\n    value = read()\n"
+            "from math import floor as round\n"
+        ),
+    }, "import before its binding is available"),
     "computed_entry_prefix": ({"main.py": "label = str(7)\nimport sys\n"}, "imports must precede"),
     "entry_import_overwrite": ({"main.py": "sys = 3\nimport sys\n"}, "cannot be rebound"),
     "late_future": ({"main.py": "name = 'hi'\nfrom __future__ import division\n"}, "beginning of the file"),
@@ -654,6 +662,16 @@ REJECTED = {
     "child_overwrites_definition": ({"main.py": "import package.child\n", "package/__init__.py": "def child() -> int:\n    return 1\n", "package/child.py": HELPER}, "overwrite"),
     "entry_self_import": ({"main.py": "import main\n"}, "entry module"),
     "reserved_alias": ({"main.py": "from helper import f as int\n", "helper.py": HELPER}, "reserved"),
+    "builtin_changes_between_calls": ({
+        "helper.py": "def size(s: str) -> int: return len(s)\n",
+        "main.py": (
+            "from helper import size\n"
+            "def read() -> int: return ord('B')\n"
+            "print(read())\n"
+            "ord = size\n"
+            "print(read())\n"
+        ),
+    }, 'may read "ord" before its module assignment runs'),
     "normalized_reserved_alias": ({"main.py": "from helper import f as ℕone\n", "helper.py": HELPER}, "reserved"),
     "stdlib_shadow": ({"main.py": "import sys\n", "sys.py": HELPER}, "standard-library"),
     "operator_provider_shadow": ({

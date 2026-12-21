@@ -2,12 +2,16 @@
 use super::*;
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 
-pub(super) struct Bindings(Vec<HashMap<String, usize>>);
+pub(super) struct Bindings {
+    imports: Vec<HashMap<String, usize>>,
+    all_names: bool,
+}
 
 impl Bindings {
-    pub(super) fn new(modules: &[SourceModule]) -> Self {
-        Self(
-            modules
+    pub(super) fn new(modules: &[SourceModule], all_names: bool) -> Self {
+        Self {
+            all_names,
+            imports: modules
                 .iter()
                 .map(|module| {
                     let mut names = HashMap::new();
@@ -32,7 +36,7 @@ impl Bindings {
                     names
                 })
                 .collect(),
-        )
+        }
     }
 }
 
@@ -71,44 +75,47 @@ struct Reads<'a> {
 }
 
 impl Reads<'_> {
-    fn name(&mut self, module: ModuleId, name: &str) {
-        if let Some(&statement) = self.bindings.0[module].get(name) {
-            self.out.insert(DefinitionId { module, statement });
+    fn name(&mut self, module: ModuleId, name: &str, expr: &ast::Expr) {
+        if !self.bindings.all_names && !BUILTIN_FUNCTIONS.contains(&name) {
+            return;
         }
-        match self.graph.modules[module].bindings.get(name) {
-            Some(Binding::Definition(def)) => {
-                self.out.insert(*def);
-            }
+        let import = self.bindings.imports[module]
+            .get(name)
+            .map(|&statement| DefinitionId { module, statement });
+        let definition = match self.graph.modules[module].bindings.get(name) {
+            Some(Binding::Definition(def)) => Some(*def),
             Some(Binding::Module(child))
-                if !self.bindings.0[module].contains_key(name)
-                    && self.graph.is_package_child(module, name, *child) =>
+                if import.is_none() && self.graph.is_package_child(module, name, *child) =>
             {
                 // A qualified package.child lookup requires publication on the parent.
                 // A local alias obtained from the sys.modules fallback has no such requirement.
-                self.out.insert(DefinitionId {
+                Some(DefinitionId {
                     module: *child,
                     statement: self.graph.modules[*child].parsed.syntax().body.len(),
-                });
+                })
             }
-            _ => {}
+            _ if import.is_none() => return,
+            _ => None,
+        };
+        // Qualified reads already resolved their namespace. A bare name
+        // can reach a local, a closure cell, or a builtin instead.
+        if expr.is_name_expr() && !self.graph.may_read_module_binding(module, expr, name) {
+            return;
         }
+        self.out.extend(import);
+        self.out.extend(definition);
     }
 }
 
 impl<'ast> Visitor<'ast> for Reads<'_> {
     fn visit_expr(&mut self, expr: &'ast ast::Expr) {
         match expr {
-            ast::Expr::Name(name)
-                if name.ctx == ast::ExprContext::Load
-                    && self
-                        .graph
-                        .may_read_module_binding(self.owner, expr, name.id.as_str()) =>
-            {
-                self.name(self.owner, name.id.as_str())
+            ast::Expr::Name(name) if name.ctx == ast::ExprContext::Load => {
+                self.name(self.owner, name.id.as_str(), expr)
             }
             ast::Expr::Attribute(attr) if attr.ctx == ast::ExprContext::Load => {
                 if let Some(Binding::Module(target)) = self.graph.resolve(self.owner, &attr.value) {
-                    self.name(target, attr.attr.as_str());
+                    self.name(target, attr.attr.as_str(), expr);
                 }
             }
             _ => {}

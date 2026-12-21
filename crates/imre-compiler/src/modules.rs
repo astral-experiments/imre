@@ -3463,16 +3463,16 @@ impl SourceGraph {
         }
         let binding = resolve_binding(&self.modules, module, expression)?;
         let root = namespace_root(expression);
-        self.may_read_module_binding(module, root, root.as_name_expr()?.id.as_str())
-            .then_some(binding)
+        let name = root.as_name_expr()?.id.as_str();
+        if BUILTIN_FUNCTIONS.contains(&name) && !self.may_read_module_binding(module, root, name) {
+            return None;
+        }
+        Some(binding)
     }
 
     fn may_read_module_binding(&self, module: ModuleId, expr: &ast::Expr, name: &str) -> bool {
-        if BUILTIN_FUNCTIONS.contains(&name) && self.reads_builtin(module, expr, name) {
-            // An eager read before the assignment or import still reaches the builtin.
-            return false;
-        }
-        self.session.may_read_module_binding(module, expr)
+        !self.reads_builtin(module, expr, name)
+            && self.session.may_read_module_binding(module, expr)
     }
 
     fn is_package_child(&self, parent: ModuleId, name: &str, child: ModuleId) -> bool {
@@ -3489,7 +3489,8 @@ impl SourceGraph {
         {
             return false;
         }
-        self.session.reads_builtin(module, expr, name)
+        self.session
+            .reads_builtin(module, expr, name, &source.type_guards)
     }
 
     pub(crate) fn builtin_function_shadow(
@@ -4175,6 +4176,15 @@ impl<'a> Loader<'a> {
             }
         }
         self.doctest_program()?;
+        // Folding a late binding (e.g. `from math import floor as round`)
+        // can erase a use that needed to call the builtin during initialization.
+        let validate_import_order = self.ordered_imports
+            || self.modules.iter().any(|module| {
+                module
+                    .bindings
+                    .keys()
+                    .any(|name| BUILTIN_FUNCTIONS.contains(&name.as_str()))
+            });
         let guard_search = self.inputs.missing.len();
         for name in declarations {
             if !self.by_name.contains_key(&name) {
@@ -4208,9 +4218,8 @@ impl<'a> Loader<'a> {
             entry_filename,
             inputs: self.inputs,
             session: self.session,
-            ordered_bindings: self
-                .ordered_imports
-                .then(|| ordered_imports::Bindings::new(&self.modules)),
+            ordered_bindings: validate_import_order
+                .then(|| ordered_imports::Bindings::new(&self.modules, self.ordered_imports)),
             modules: self.modules,
             by_name: self.by_name,
             entry,
@@ -4638,7 +4647,7 @@ impl<'a> Loader<'a> {
             let module = &mut self.modules[id];
             // Optional imports and type aliases keep their import-scan rules. Execute
             // their prefix in the same initializer as the intervening declarations.
-            let prefix = module.executable.partition_point(|&index| index <= last);
+            let prefix = module.executable.partition_point(|&index| index < last);
             if prefix != 0 {
                 module
                     .entry_globals
@@ -6078,9 +6087,6 @@ impl<'a> Loader<'a> {
         parent: Option<(ModuleId, &str)>,
     ) -> Result<(), String> {
         if let Some((parent, child)) = parent {
-            // An earlier read in the parent could still reach the builtin. Require
-            // proof of publication before treating a bare name as this module.
-            self.ordered_imports |= BUILTIN_FUNCTIONS.contains(&child);
             let binding = Binding::Module(id);
             if let Some(previous) = self.modules[parent].bindings.get(child)
                 && *previous != binding
