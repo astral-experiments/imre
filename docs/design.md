@@ -63,11 +63,20 @@ containing comma-separated numbers can be parsed from its span. A
 missing column still raises at the subscript, and a bad number still
 raises at the conversion.
 
+If the input is first trimmed with a literal ASCII character, the
+scanner can work on the shorter span while recording offsets in the
+original string. The runtime specializes the same scanner for ordinary
+splits with a constant zero offset. Programs that use both forms
+link two scanner bodies. Ordinary splits retain their original native
+call signature and make no decisions about trimming.
+
 In `",".join(str(n) for n in values)`, the
 [join analysis](../crates/imre-compiler/src/frontend/decimal_join.rs)
 checks the resolved conversion and its argument. For an unfiltered
 comprehension over an exact integer list or a range with a known nonzero
-step, the runtime can append digits straight to the result string.
+step, the runtime can append digits without a list of formatted strings.
+For separators longer than one byte it finishes all conversions before
+allocating space for the repeated separator.
 The separator and input are still evaluated once, in that order.
 Failure on a late integer must preserve Python's digit-limit error and
 must leave the failing row unprinted. The conversion retains its source

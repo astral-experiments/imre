@@ -1083,7 +1083,16 @@ async def invalid(values: list[int]) -> int:
                 "def row(s: str, chars: str) -> list[int]:\n    fields = s.{trim}.split('|')\n    return [int(n) for n in fields[0].{trim}.split(',')]\n"
             );
             let llvm = compile(&source, &CompileOptions::default()).unwrap();
-            assert!(llvm.contains("call void @imre_str_split_spans("), "{trim}");
+            assert_eq!(
+                llvm.contains("call void @imre_str_split_spans("),
+                fused,
+                "{trim}"
+            );
+            assert_eq!(
+                llvm.contains("call void @imre_str_field_spans("),
+                !fused,
+                "{trim}"
+            );
             assert_eq!(llvm.contains("call ptr @imre_str_strip("), !fused, "{trim}");
         }
         let source = "def same(s: str, other: str) -> bool:\n    fields = s.strip(':').split('|')\n    return fields[0] is other\n";

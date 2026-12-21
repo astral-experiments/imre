@@ -161,6 +161,6 @@ print(probe("a|b", {"a"}))"#;
         let escaped = "fields = 'a b'.split(' ')\ncopy = fields\ncopy.append('c')\nprint(len({'c'}.intersection(fields)) == 0)\n";
         assert!(!compile(escaped).contains("call i32 @imre_set_split_disjoint"));
         let repeated = "fields = '1000 2000'.split(' ')\nprint(int(fields[0]))\nprint(fields[1] is fields[1])\n";
-        assert!(!compile(repeated).contains("call void @imre_str_split_spans"));
+        assert!(!compile(repeated).contains("call void @imre_str_field_spans"));
     }
 }

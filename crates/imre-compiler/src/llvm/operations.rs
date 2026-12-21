@@ -602,10 +602,18 @@ impl Emitter<'_, '_> {
         ) = &expression.kind
         {
             let value = self.expr(&args[0]);
-            self.line(format!(
-                "call void @imre_str_split_spans(ptr {}, ptr %text_fields{slot}, i32 {fields}, i32 {}, i1 {count_all}, i32 {})",
-                value.operand, byte.map_or(-1, i32::from), strip.map_or(-1, i32::from)
-            ));
+            let operands = format!(
+                "ptr {}, ptr %text_fields{slot}, i32 {fields}, i32 {}, i1 {count_all}",
+                value.operand,
+                byte.map_or(-1, i32::from)
+            );
+            self.line(match strip {
+                Some(trim) => format!(
+                    "call void @imre_str_split_spans({operands}, i32 {})",
+                    i32::from(*trim)
+                ),
+                None => format!("call void @imre_str_field_spans({operands})"),
+            });
             self.store(slot, &value);
             return None;
         }

@@ -1530,6 +1530,22 @@ fn field_boundaries(bytes: &[u8], sep: u8, mut visit: impl FnMut(usize) -> bool)
 /// by `fields` pairs of offsets and lengths. The separator is ASCII or -1
 /// for whitespace splitting.
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn imre_str_field_spans(
+    value: *const Str,
+    output: *mut usize,
+    fields: u32,
+    separator: i32,
+    count_all: bool,
+) {
+    // SAFETY: the caller supplies the whole rooted string and span table.
+    unsafe { scan_spans(&*value, 0, output, fields, separator, count_all) }
+}
+
+/// Split after trimming a literal ASCII character. Offsets still refer to value.
+///
+/// # Safety
+/// The source and output must satisfy the same contract as imre_str_field_spans.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn imre_str_split_spans(
     value: *const Str,
     output: *mut usize,
@@ -1542,6 +1558,22 @@ pub unsafe extern "C" fn imre_str_split_spans(
     let owner = unsafe { &*value };
     let source = crate::strip_split_source(owner, strip);
     let base = source.as_ptr() as usize - owner.as_ptr() as usize;
+    // SAFETY: source is a substring of owner and output is the caller's span table.
+    unsafe { scan_spans(source, base, output, fields, separator, count_all) }
+}
+
+/// # Safety
+/// Output has room for a count and fields pairs. Source starts at base in its owner.
+// Specialize offsets so ordinary splits pay nothing for trimming.
+#[inline(always)]
+unsafe fn scan_spans(
+    source: &str,
+    base: usize,
+    output: *mut usize,
+    fields: u32,
+    separator: i32,
+    count_all: bool,
+) {
     let mut count = 0;
     let mut visit = |start, len| {
         if count < fields as usize {
@@ -2012,7 +2044,7 @@ mod tests {
             for full in [false, true] {
                 let mut spans = [0; 7];
                 // SAFETY: text is live and spans holds the count and three pairs.
-                unsafe { imre_str_split_spans(&text, spans.as_mut_ptr(), 3, 124, full, -1) };
+                unsafe { imre_str_field_spans(&text, spans.as_mut_ptr(), 3, 124, full) };
                 assert_eq!(spans[0] >> 1, if full { 6 } else { 4 });
                 assert_eq!(spans[1..], [0, padding, padding + 1, 0, padding + 2, 2]);
             }

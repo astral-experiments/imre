@@ -12083,6 +12083,7 @@ declare ptr @imre_int_hex_part_into(i64, i32, i32, ptr, ptr)
 declare ptr @imre_str_split_whitespace(ptr)
 declare void @imre_row_prepare(ptr, i64, ptr, i32, i1)
 declare i32 @imre_row_part(ptr, i64, ptr)
+declare void @imre_str_field_spans(ptr, ptr, i32, i32, i1)
 declare void @imre_str_split_spans(ptr, ptr, i32, i32, i1, i32)
 declare ptr @imre_str_field_at(ptr, ptr, i32)
 declare i32 @imre_str_field_eq(ptr, ptr, i32, ptr)
@@ -13543,17 +13544,14 @@ print(show("x"))
         let body = function_body(
             "def field(s: str) -> str:\n    fields = s.split()\n    if len(fields) != 2:\n        raise ValueError('two fields required')\n    return fields[1]\n",
         );
-        assert!(body.contains("@imre_str_split_spans("), "{body}");
+        assert!(body.contains("@imre_str_field_spans("), "{body}");
         assert!(body.contains("@imre_str_field_at("), "{body}");
         assert!(!body.contains("@imre_str_split_whitespace("), "{body}");
 
         let body = function_body(
             "def guarded(s: str) -> bool:\n    fields = s.split('|')\n    if len(fields) > 10:\n        return fields[10] == '*'\n    return False\n",
         );
-        assert!(
-            body.contains("i32 11, i32 124, i1 false, i32 -1)"),
-            "{body}"
-        );
+        assert!(body.contains("i32 11, i32 124, i1 false)"), "{body}");
         assert!(body.contains("@imre_str_field_eq("), "{body}");
         assert!(!body.contains("@imre_str_field_at("), "{body}");
         assert!(!body.contains("@imre_str_split("), "{body}");
@@ -13561,7 +13559,7 @@ print(show("x"))
         let body = function_body(
             "def exact(s: str) -> int:\n    fields = s.split('|')\n    if '*' != fields[0]:\n        return len(fields)\n    return 0\n",
         );
-        assert!(body.contains("i32 1, i32 124, i1 true, i32 -1)"), "{body}");
+        assert!(body.contains("i32 1, i32 124, i1 true)"), "{body}");
         assert!(body.contains("@imre_str_field_eq("), "{body}");
 
         for source in [
@@ -13573,7 +13571,7 @@ print(show("x"))
             "def looped(s: str, n: int) -> str:\n    fields = s.split()\n    first = ''\n    for i in range(n):\n        first = fields[0]\n    return first\n",
         ] {
             let body = function_body(source);
-            assert!(!body.contains("@imre_str_split_spans("), "{body}");
+            assert!(!body.contains("@imre_str_field_spans("), "{body}");
         }
     }
 
