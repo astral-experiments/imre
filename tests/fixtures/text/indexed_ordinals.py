@@ -205,8 +205,9 @@ compare_prefix("", "x", 1)
 
 def ordered(left: str, middle: str, right: str) -> None:
     hits: list[int] = []
+    n = min(len(left), len(middle))
     try:
-        for i in range(len(left)):
+        for i in range(n):
             if left[i] > middle[i]:
                 continue
             if "é" <= middle[i] <= right[i] > left[i]:
@@ -232,3 +233,31 @@ def replace_right(left: str, right: str) -> None:
 
 
 replace_right("aé界", "aé界")
+
+
+def stale_bounds(left: str, right: str, shorten_left: bool) -> None:
+    i = -1
+    n = min(len(left), len(right))
+    try:
+        if shorten_left:
+            left = left[:-1]
+        else:
+            right = right[:-1]
+        for i in range(n):
+            if left[i] != right[i]:
+                break
+    except IndexError:
+        print("shorter string", i)
+
+    n = min(len(left), len(right))
+    n += 1
+    try:
+        for i in range(n):
+            if left[i] != right[i]:
+                break
+    except IndexError:
+        print("longer range", i)
+
+
+stale_bounds("é界🦊", "é界🦊", True)
+stale_bounds("é界🦊", "é界🦊", False)

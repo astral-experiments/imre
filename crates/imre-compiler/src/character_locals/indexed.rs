@@ -85,27 +85,53 @@ fn length_of(bound: &Expr) -> Option<usize> {
 /// parameter or dominating assignment with no intervening clears or moves.
 pub(super) fn specialize(function: &mut Function) {
     let mut rooted = vec![false; function.locals.len()];
+    let mut last_write = vec![0; function.locals.len()];
+    // (n, s) maps to the statement that proved n <= len(s).
+    let mut bounds = BTreeMap::new();
     for &param in &function.params {
         rooted[param] = true;
     }
-    for stmt in &mut function.body {
+    for (index, stmt) in function.body.iter_mut().enumerate() {
         let body = std::slice::from_mut(stmt);
         ir::walk_writes(body, |slot, value| {
+            last_write[slot] = index;
             if value.is_none() {
                 rooted[slot] = false;
             }
         });
+        let in_bounds = |n: usize, s: usize| {
+            bounds
+                .get(&(n, s))
+                .is_some_and(|&proof| last_write[n].max(last_write[s]) <= proof)
+        };
         ir::rewrite_statements(body, &mut |stmt| {
-            specialize_loop(stmt, &mut function.locals, &rooted);
+            specialize_loop(stmt, &mut function.locals, &rooted, in_bounds);
         });
-        if let Statement::Assign(slot, _) = stmt {
+        if let Statement::Assign(slot, value) = stmt {
             rooted[*slot] = true;
+            // Restrict min to plain lengths. An arbitrary argument could
+            // rebind a string whose length an earlier argument captured.
+            if let Some(s) = length_of(value) {
+                bounds.insert((*slot, s), index);
+            } else if let ExprKind::Builtin(Builtin::IntExtremum { minimum: true }, args) =
+                &value.kind
+                && args.iter().all(|arg| length_of(arg).is_some())
+            {
+                for s in args.iter().filter_map(length_of) {
+                    bounds.insert((*slot, s), index);
+                }
+            }
         }
     }
 }
 
 /// Keep the original range, including its visible target, break, continue and else.
-fn specialize_loop(statement: &mut Statement, locals: &mut Vec<Type>, rooted: &[bool]) {
+fn specialize_loop(
+    statement: &mut Statement,
+    locals: &mut Vec<Type>,
+    rooted: &[bool],
+    in_bounds: impl Fn(usize, usize) -> bool,
+) {
     let Statement::For {
         target, args, body, ..
     } = statement
@@ -190,7 +216,8 @@ fn specialize_loop(statement: &mut Statement, locals: &mut Vec<Type>, rooted: &[
         let ready = iterator + 2;
         let read = |get: Expr| {
             let scalar = Expr::local(code, Type::Int);
-            if exact == Some(text) {
+            if exact == Some(text) || matches!(bound.kind, ExprKind::Local(n) if in_bounds(n, text))
+            {
                 return scalar;
             }
             // A longer range may skip the read or break first. On exhaustion
@@ -222,22 +249,20 @@ fn specialize_loop(statement: &mut Statement, locals: &mut Vec<Type>, rooted: &[
         }
     });
     body.splice(0..0, advance);
-    // Restart after a full scan can decode the entire string. Skip setup
-    // for empty ranges, testing string truth to avoid repeating len().
-    let nonempty = Expr {
-        ty: Type::Bool,
-        kind: match exact {
-            Some(text) => ExprKind::Builtin(Builtin::Bool, vec![Expr::local(text, Type::Str)]),
-            None => ExprKind::Compare(vec![bound.clone(), Expr::integer(0)], vec![CmpOp::Gt]),
-        },
-    };
-    *statement = Statement::Scope {
-        body: vec![
-            Statement::If(nonempty, setup, vec![]),
-            std::mem::replace(statement, Statement::Clear(clear[0])),
-        ],
-        clear,
-    };
+    // Restart after a full scan can decode the entire string. Guard setup
+    // if a cursor's source can be nonempty when the range is empty.
+    if sources.keys().any(|&s| Some(s) != exact) {
+        let nonempty = Expr {
+            ty: Type::Bool,
+            kind: match exact {
+                Some(s) => ExprKind::Builtin(Builtin::Bool, vec![Expr::local(s, Type::Str)]),
+                None => ExprKind::Compare(vec![bound.clone(), Expr::integer(0)], vec![CmpOp::Gt]),
+            },
+        };
+        setup = vec![Statement::If(nonempty, setup, vec![])];
+    }
+    setup.push(std::mem::replace(statement, Statement::Clear(clear[0])));
+    *statement = Statement::Scope { body: setup, clear };
 }
 
 #[cfg(test)]
@@ -268,7 +293,7 @@ mod tests {
 
     #[test]
     fn paired_reads_stream_once_per_source_only_when_unconditional() {
-        for (test, pulls) in [
+        for (test, cursors) in [
             ("a[i] != b[i]", 2),
             ("b[i] <= a[i]", 2),
             ("a[i] != a[i]", 1),
@@ -276,14 +301,17 @@ mod tests {
             ("'x' == a[i] == b[i]", 0),
         ] {
             let source = format!(
-                "def scan(a: str, b: str, flag: bool) -> int:\n    for i in range(len(a)):\n        if {test}:\n            return i\n    return -1\n"
+                "def scan(a: str, b: str, flag: bool) -> int:\n    n = min(len(a), len(b))\n    for i in range(n):\n        if {test}:\n            return i\n    return -1\n"
             );
             let llvm = compile(&source, &CompileOptions::default()).unwrap();
             assert_eq!(
-                llvm.matches("call i64 @next_utf8_value(").count(),
-                pulls,
+                llvm.matches("call ptr @imre_str_bounds(").count(),
+                cursors,
                 "{test}"
             );
+            if cursors > 0 {
+                assert!(!llvm.contains("call ptr @imre_str_get("), "{test}");
+            }
         }
     }
 
