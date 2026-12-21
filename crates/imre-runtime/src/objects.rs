@@ -1538,7 +1538,7 @@ pub unsafe extern "C" fn imre_str_field_spans(
     count_all: bool,
 ) {
     // SAFETY: the caller supplies the whole rooted string and span table.
-    unsafe { scan_spans(&*value, 0, output, fields, separator, count_all) }
+    unsafe { scan_spans(&*value, |i| i, output, fields, separator, count_all) }
 }
 
 /// Split after trimming a literal ASCII character. Offsets still refer to value.
@@ -1559,16 +1559,16 @@ pub unsafe extern "C" fn imre_str_split_spans(
     let source = crate::strip_split_source(owner, strip);
     let base = source.as_ptr() as usize - owner.as_ptr() as usize;
     // SAFETY: source is a substring of owner and output is the caller's span table.
-    unsafe { scan_spans(source, base, output, fields, separator, count_all) }
+    unsafe { scan_spans(source, |i| base + i, output, fields, separator, count_all) }
 }
 
 /// # Safety
-/// Output has room for a count and fields pairs. Source starts at base in its owner.
-// Specialize offsets so ordinary splits pay nothing for trimming.
+/// Output has room for a count and fields pairs. offset maps into the rooted owner.
+// A generic offset keeps base out of the field_boundaries closure for ordinary splits.
 #[inline(always)]
 unsafe fn scan_spans(
     source: &str,
-    base: usize,
+    offset: impl Fn(usize) -> usize,
     output: *mut usize,
     fields: u32,
     separator: i32,
@@ -1579,7 +1579,7 @@ unsafe fn scan_spans(
         if count < fields as usize {
             // SAFETY: the caller provides two words for each requested span.
             unsafe {
-                output.add(1 + 2 * count).write(base + start);
+                output.add(1 + 2 * count).write(offset(start));
                 output.add(2 + 2 * count).write(len);
             }
         }
