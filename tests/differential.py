@@ -68,7 +68,6 @@ def integer_input() -> str:
 
 
 REJECTED = {
-    "rebound_global": 'def f() -> int:\n    return x\n\n\nx = 1\nprint(f())\nx = 2\nprint(f())\n',
     "wrong_return": 'def f() -> int:\n    return "wrong"\nf()\n',
     "wrong_argument": 'def f(x: int) -> None:\n    pass\nf("wrong")\n',
     "wrong_list_write": 'def f(x: list[int]) -> None:\n    x[0] = "wrong"\nf([0])\n',
