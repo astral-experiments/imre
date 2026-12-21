@@ -3454,7 +3454,13 @@ impl<'s> Checker<'s> {
         if !emit {
             return Ok((Vec::new(), falls));
         }
-        Ok((input.loop_suite(orelse, before_iteration), falls))
+        let mut output = input.loop_suite(orelse, before_iteration);
+        if !self.graph.plain_native
+            && let [scope] = output.as_mut_slice()
+        {
+            self.fuse_dictionary_reads(scope);
+        }
+        Ok((output, falls))
     }
 
     /// A statically empty tuple can adopt its consumer's element layout because

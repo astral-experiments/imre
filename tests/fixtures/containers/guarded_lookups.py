@@ -68,6 +68,28 @@ def effects(key: str) -> None:
         print(value)
 
 
+def iteration(width: int) -> None:
+    values = {"a": "雪" * width, "b": "😀" * width}
+    other = {"b": "second map"}
+    saved: list[str] = []
+    for key in values:
+        saved.append(values[key])
+        print(key, values[key])
+
+    alias = values
+    for key in values:
+        alias[key] = "updated " + key
+        print(values[key])
+    for key in values:
+        key = "b"
+        print(values[key])
+    for key in values:
+        print(values[key])
+        values = other  # The iterator still pulls keys from the original map.
+    alias.clear()
+    print(saved)
+
+
 take_rows()
 take_text({1 << 80: "雪" * 25}, 1 << 80)
 take_text({}, 0)
@@ -78,6 +100,7 @@ add(totals, "a", float("nan"), 2.5)
 add(totals, "c", float("inf"), float("-inf"))
 print(list(totals))
 effects("first")
+iteration(16)
 
 groups: defaultdict[str, list[int]] = defaultdict(list)
 lookup_group(groups, "missing")

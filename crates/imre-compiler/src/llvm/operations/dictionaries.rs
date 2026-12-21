@@ -15,9 +15,7 @@ impl GuardedEntry {
     }
 
     fn reads(&self, read: &Expr) -> bool {
-        read.ty == self.item
-            && matches!(&read.kind, ExprKind::Builtin(Builtin::DictGet, args)
-                if matches!(args.as_slice(), [table, key] if self.matches(table, key)))
+        read.ty == self.item && read.subscripted_dict_locals() == Some((self.table, self.key))
     }
 }
 
@@ -33,7 +31,7 @@ impl Emitter<'_, '_> {
         let slot = local(key)?;
         // These keys have infallible hash and equality. A borrowed line
         // span does not carry the string handle needed for a lookup.
-        (matches!(key.ty, Type::Str | Type::Int | Type::Bytes | Type::Bool)
+        (matches!(key.ty, Type::Str | Type::Int | Type::Bytes)
             && key.ty == key_type
             && !self.line_slots[slot])
             .then_some(GuardedEntry {

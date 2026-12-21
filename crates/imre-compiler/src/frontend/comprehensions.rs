@@ -675,8 +675,9 @@ impl Checker<'_> {
         if !self.graph.plain_native
             && exports.is_empty()
             && matches!(display.output, Output::List(_))
+            && let [_, scope] = prefix.as_mut_slice()
         {
-            self.fuse_dictionary_pairs(&mut prefix);
+            self.fuse_dictionary_reads(scope);
         }
         if matches!(collector, Collector::IntegerSum) && exports.is_empty() {
             slices::fuse(&mut prefix);
@@ -766,55 +767,6 @@ impl Checker<'_> {
                 vec![text.clone()],
             ),
         })
-    }
-
-    /// Pull both fields of `(k, d[k])` from an exact local dict. Match the
-    /// entire loop to exclude intervening effects and keep the fresh tuple.
-    fn fuse_dictionary_pairs(&mut self, prefix: &mut [Statement]) {
-        if let [_, Statement::Scope { body, .. }] = prefix
-            && let [
-                Statement::Assign(cursor, input),
-                Statement::While(_, steps, _),
-            ] = body.as_mut_slice()
-            && let ExprKind::Builtin(Builtin::DictIter(items), args) = &mut input.kind
-            && !*items
-            && let [dict] = args.as_slice()
-            && let ExprKind::Local(source) = dict.kind
-            && let [
-                Statement::IterNext {
-                    iterator,
-                    key,
-                    value,
-                    ready,
-                    ..
-                },
-                Statement::If(test, yes, no),
-                Statement::Assign(target, pulled),
-                Statement::Clear(cleared),
-                Statement::Expr(append),
-            ] = steps.as_mut_slice()
-            && iterator == cursor
-            && value.is_none()
-            && matches!(test.kind, ExprKind::Local(i) if i == *ready)
-            && yes.is_empty()
-            && matches!(no.as_slice(), [Statement::Exhaust])
-            && matches!(pulled.kind, ExprKind::Local(i) if i == *key && i == *cleared)
-            && let ExprKind::Builtin(Builtin::Append, args) = &mut append.kind
-            && let [_, pair] = args.as_mut_slice()
-            && let ExprKind::Tuple(row) = &mut pair.kind
-            && let [first, lookup] = row.as_mut_slice()
-            && matches!(first.kind, ExprKind::Local(i) if i == *target)
-            && let ExprKind::Builtin(Builtin::DictGet, args) = &lookup.kind
-            && let [table, index] = args.as_slice()
-            && matches!(table.kind, ExprKind::Local(i) if i == source)
-            && matches!(index.kind, ExprKind::Local(i) if i == *target)
-            && dict.ty == self.types.dict(Type::Str, lookup.ty)
-        {
-            let slot = self.hidden(lookup.ty);
-            *items = true;
-            *value = Some(slot);
-            *lookup = self.local(slot);
-        }
     }
 
     /// The fused gather reads the same mapping as the accepted character lookup.

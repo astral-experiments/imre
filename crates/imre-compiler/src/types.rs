@@ -2032,6 +2032,15 @@ impl Types {
         }
     }
 
+    pub(crate) fn plain_dict(&self, ty: Type) -> Option<(Type, Type)> {
+        if let Type::Dict(id) = ty
+            && let Shape::Dict(key, value) = self.0.borrow().shapes[id]
+        {
+            return Some((key, value));
+        }
+        None
+    }
+
     pub(crate) fn mapping(&self, ty: Type) -> Option<(Type, Type)> {
         let Type::Dict(id) = ty else {
             return None;

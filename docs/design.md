@@ -43,6 +43,13 @@ cannot raise or mutate the dictionary. For example, if Python inserts
 `0.0` before evaluating `d[key] += 1.0 / n`, that entry must still be
 present if the division fails. Imre keeps those operations separate.
 
+In `for key in d: print(d[key])`, the iterator has already located
+the entry. For a plain dictionary with string keys, Imre can ask the
+iterator for an owned value alongside the key and skip the subscript.
+It checks the entire loop body. Even a write *after* the last read could
+rebind `d` for the next iteration. If an alias can write to the dictionary
+or a call has unknown effects, the loop keeps its ordinary native lookups.
+
 By default Imre specializes its IR even at `--opt-level 0`. For differential
 testing, `--plain-native` skips optional Imre specializations while keeping
 native lowering. The LLVM optimization level is independent.

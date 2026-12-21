@@ -693,6 +693,16 @@ pub(crate) struct Expr {
 }
 
 impl Expr {
+    pub(crate) fn subscripted_dict_locals(&self) -> Option<(usize, usize)> {
+        if let ExprKind::Builtin(Builtin::DictGet, args) = &self.kind
+            && let [dict, key] = args.as_slice()
+            && let (ExprKind::Local(d), ExprKind::Local(k)) = (&dict.kind, &key.kind)
+        {
+            return Some((*d, *k));
+        }
+        None
+    }
+
     pub(crate) fn spread_operand(&self) -> Option<&Self> {
         match &self.kind {
             ExprKind::Builtin(Builtin::ListSpread, operands) => Some(&operands[0]),
