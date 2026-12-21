@@ -3369,12 +3369,14 @@ impl<'s> Checker<'s> {
         };
         let item = self.local(input.value);
         let argument = if self.types.is_len_argument(*parameter) {
-            if self.fixed_len(&callback)
+            if let Some(binding) = self.fixed_len(&callback)
                 && let Some(op) = sys::native_len(item.ty)
             {
-                input
-                    .evaluate
-                    .insert(evaluation_index, Statement::Expr(callback));
+                if let callables::FixedLen::Global = binding {
+                    input
+                        .evaluate
+                        .insert(evaluation_index, Statement::Expr(callback));
+                }
                 let result = Expr {
                     ty: Type::Int,
                     kind: ExprKind::Builtin(op, vec![item]),

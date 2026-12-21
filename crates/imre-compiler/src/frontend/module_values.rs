@@ -652,7 +652,7 @@ impl Checker<'_> {
         // A native frozenset predicate captures only its already-initialized immutable set.
         let frozen_predicate = matches!(&value.kind, ExprKind::Callable { receiver: Some(set), .. }
             if set.ty == Type::FrozenStrings);
-        let fixed_len = rebound.is_none() && self.fixed_len(&value);
+        let fixed_len = rebound.is_none() && self.fixed_len(&value).is_some();
         let saved = self
             .globals
             .saved_function(&value)

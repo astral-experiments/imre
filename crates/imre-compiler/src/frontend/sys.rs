@@ -14,6 +14,7 @@ pub(super) fn displayable(ty: Type) -> bool {
             | Type::ObjectValue
     )
 }
+
 pub(super) fn native_len(ty: Type) -> Option<Builtin> {
     match ty {
         Type::Context => Some(Builtin::ContextVar(ir::ContextOperation::Len)),

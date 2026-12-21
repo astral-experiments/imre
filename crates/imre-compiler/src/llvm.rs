@@ -13492,13 +13492,14 @@ print(show("x"))
 
     #[test]
     fn fixed_len_callback_reads_the_item_length_directly() {
-        for callback in ["len", "ord"] {
-            let body = function_body(&format!(
+        let body = |callback| {
+            function_body(&format!(
                 "def total(items: list[str]):\n    return sum(map({callback}, items))\nord = len\nprint(total(['é']))"
-            ));
-            assert!(body.contains("call i64 @imre_str_len("));
-            assert!(!body.contains("call i64 %"));
-        }
+            ))
+        };
+        let direct = body("len");
+        assert!(direct.contains("call i64 @imre_str_len("));
+        assert_eq!(direct, body("ord"));
     }
 
     #[test]
