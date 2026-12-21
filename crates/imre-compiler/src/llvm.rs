@@ -4650,8 +4650,10 @@ impl Emitter<'_, '_> {
         if let Some(v) = self.at_builtin_origin(builtin, |e| e.line_builtin(builtin, expressions)) {
             return v;
         }
-        if matches!(builtin, Builtin::Int(_) | Builtin::SetContains)
-            && let Some(v) = self.borrowed_field(builtin, expressions)
+        if matches!(
+            builtin,
+            Builtin::Int(_) | Builtin::SetContains | Builtin::SplitIntList { .. }
+        ) && let Some(v) = self.borrowed_field(builtin, expressions)
         {
             return v;
         }
@@ -13548,7 +13550,10 @@ print(show("x"))
         let body = function_body(
             "def guarded(s: str) -> bool:\n    fields = s.split('|')\n    if len(fields) > 10:\n        return fields[10] == '*'\n    return False\n",
         );
-        assert!(body.contains("i32 11, i32 124, i1 false)"), "{body}");
+        assert!(
+            body.contains("i32 11, i32 124, i1 false, i32 -1)"),
+            "{body}"
+        );
         assert!(body.contains("@imre_str_field_eq("), "{body}");
         assert!(!body.contains("@imre_str_field_at("), "{body}");
         assert!(!body.contains("@imre_str_split("), "{body}");
@@ -13556,7 +13561,7 @@ print(show("x"))
         let body = function_body(
             "def exact(s: str) -> int:\n    fields = s.split('|')\n    if '*' != fields[0]:\n        return len(fields)\n    return 0\n",
         );
-        assert!(body.contains("i32 1, i32 124, i1 true)"), "{body}");
+        assert!(body.contains("i32 1, i32 124, i1 true, i32 -1)"), "{body}");
         assert!(body.contains("@imre_str_field_eq("), "{body}");
 
         for source in [
