@@ -126,6 +126,7 @@ mod readiness;
 mod record_inputs;
 mod records;
 mod regex;
+mod row_joins;
 mod sequences;
 mod shutil;
 mod sign_parameters;
@@ -5192,7 +5193,7 @@ impl<'a> Checker<'a> {
             }
         }
 
-        if let Some(input) = self.pipeline_input(expression, None, split_needle)? {
+        if let Some(input) = self.pipeline_input(expression, None, split_needle, None)? {
             return Ok(input);
         }
         if let ast::Expr::Call(call) = expression
@@ -8345,10 +8346,48 @@ impl<'a> Checker<'a> {
         self.fixed_expr(expression)
     }
 
-    fn can_mix_list_items(&self, left: Type, right: Type) -> bool {
-        !self.module_scope
-            && matches!(left, Type::Int | Type::Str)
-            && matches!(right, Type::Int | Type::Str)
+    fn inferred_list(&mut self, list: &ast::ExprList, allow_mixed: bool) -> Result<Expr, String> {
+        if list
+            .elts
+            .iter()
+            .any(|value| matches!(value, ast::Expr::Starred(_)))
+        {
+            return self.expanded_sequence(&list.elts, None, false, list);
+        }
+        let mut values = Vec::new();
+        let mut element = Type::Int;
+        let mut mixed = false;
+        for value in &list.elts {
+            let item = Self::inferred_stream(self.expr(value)?);
+            if values.is_empty() {
+                element = item.ty;
+            }
+            if allow_mixed
+                && matches!(element, Type::Int | Type::Str)
+                && matches!(item.ty, Type::Int | Type::Str)
+            {
+                mixed |= item.ty != element;
+            } else if element != item.ty && element != Type::Unrepresented {
+                // Retain mixed element evidence when the list is later consumed
+                // through a binding, just as for an inferred append.
+                self.defer_layout_error(list);
+                element = Type::ObjectValue;
+                mixed = false;
+            }
+            values.push(item);
+        }
+        if mixed {
+            element = self.types.string_or_int();
+            values = values
+                .into_iter()
+                .zip(&list.elts)
+                .map(|(item, at)| self.coerce(item, element, at))
+                .collect::<StdResult<_, _>>()?;
+        }
+        Ok(Expr {
+            ty: self.types.list(element),
+            kind: ExprKind::List(values),
+        })
     }
 
     fn fixed_expr(&mut self, expression: &ast::Expr) -> Result<Expr, String> {
@@ -9137,45 +9176,7 @@ impl<'a> Checker<'a> {
                 };
                 return self.read_name_slot(expression, name.id.as_str(), slot);
             }
-            ast::Expr::List(list) => {
-                if list
-                    .elts
-                    .iter()
-                    .any(|value| matches!(value, ast::Expr::Starred(_)))
-                {
-                    return self.expanded_sequence(&list.elts, None, false, list);
-                }
-                let mut values = Vec::new();
-                let mut element = Type::Int;
-                let mut mixed = false;
-                for value in &list.elts {
-                    let item = Self::inferred_stream(self.expr(value)?);
-                    if values.is_empty() {
-                        element = item.ty;
-                    }
-                    if self.can_mix_list_items(element, item.ty) {
-                        mixed |= item.ty != element;
-                    } else if element != item.ty && element != Type::Unrepresented {
-                        // Retain mixed element evidence when the list is later consumed
-                        // through a binding, just as for an inferred append.
-                        self.defer_layout_error(list);
-                        element = Type::ObjectValue;
-                        mixed = false;
-                    }
-                    values.push(item);
-                }
-                if mixed {
-                    // Local storage can infer this closed layout. Module globals and
-                    // lists with a declared element type retain their storage contract.
-                    element = self.types.string_or_int();
-                    values = values
-                        .into_iter()
-                        .zip(&list.elts)
-                        .map(|(item, at)| self.coerce(item, element, at))
-                        .collect::<StdResult<_, _>>()?;
-                }
-                (self.types.list(element), ExprKind::List(values))
-            }
+            ast::Expr::List(list) => return self.inferred_list(list, !self.module_scope),
             ast::Expr::Dict(dict) => {
                 if dict
                     .items

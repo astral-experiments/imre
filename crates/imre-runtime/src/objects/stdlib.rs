@@ -1,6 +1,7 @@
 //! Scalar sorting, callback-based sorting, and UTF-8 builders.
 
 pub(super) mod comparator;
+mod join_ints;
 
 use crate::StrOwner;
 use std::cmp::Ordering;
@@ -744,8 +745,7 @@ pub unsafe extern "C" fn imre_str_join(separator: *const Str, values: *const Obj
                 .iter()
                 .map(|&word| (&*(word as *const Str)).as_str());
             let Some(result) = join_native_parts(separator, parts.len(), parts) else {
-                super::exceptions::sequence_allocation_failed();
-                return std::ptr::null();
+                return Error::memory_error().returning(std::ptr::null());
             };
             super::finish(own_joined(result).map(StrOwner::into_raw), std::ptr::null())
         })
@@ -989,7 +989,7 @@ fn replace_matches(
             .and_then(|extra| retained.checked_add(extra))
             .ok_or_else(Error::memory_error)?
     };
-    let mut result = Str::try_with_capacity(len).map_err(|_| Error::memory_error())?;
+    let mut result = crate::try_str_buffer(len).ok_or_else(Error::memory_error)?;
     // SAFETY: Fill the fresh allocation in order with complete UTF-8 fragments.
     // A full inline string overwrites its length tag with its final UTF-8 byte.
     let mut remaining = &mut (unsafe { result.spare_capacity_mut() })[..len];

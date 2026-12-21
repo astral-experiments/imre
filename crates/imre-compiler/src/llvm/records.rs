@@ -280,14 +280,12 @@ fn field_metadata<'a>(
 
 impl Emitter<'_, '_> {
     /// Formatting borrows the exact typed root and returns a single owned string.
-    pub(super) fn value_repr(&mut self, value: &Value) -> Value {
+    pub(super) fn value_text(&mut self, function: &str, value: &Value) -> Value {
         let word = self.word(value);
-        let operand = self.instruction(format!(
-            "call ptr @imre_value_repr(i64 {word}, i32 {})",
+        let operand = self.checked_pointer(format!(
+            "call ptr @{function}(i64 {word}, i32 {})",
             representation_kind(value.ty, &self.module.types)
         ));
-        let failed = self.instruction(format!("icmp eq ptr {operand}, null"));
-        self.check_failed(&failed);
         self.owned(Value {
             ty: Type::Str,
             operand,

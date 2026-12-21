@@ -1010,7 +1010,16 @@ In an enumerated split loop, a guard such as `"TODO" in line` or
 `line.find("TODO") >= 0` can skip materializing nonmatching fields.
 An explicit search offset or a dynamic needle keeps the ordinary search.
 
-`separator.join(source)` accepts a supported immediate iterable yielding exact strings. The separator evaluates first and remains owned while the source evaluates and is consumed; rebinding its original variable does not change it. Empty input returns an empty string. `text.replace(old, new)` replaces all nonoverlapping occurrences using exact string arguments. An empty `old` inserts `new` at Unicode scalar boundaries, including both ends. The optional integer replacement count can be passed positionally or as `count=`. During explicit checking, a string literal’s `replace` method diagnoses a literal or container display with a fixed non-string class in either string argument. Executables raise a catchable `TypeError` when the call runs. `join` takes its iterable positionally.
+`separator.join(source)` evaluates the separator once, then consumes its
+single positional argument, a supported immediate iterable of exact strings.
+With no items it returns `""`. With one item it returns the original string.
+
+A list literal can mix strings and integers in
+`"\t".join(str(x) for x in [chrom, start, end])` or
+`"\t".join(map(str, [chrom, start, end]))`. All fields are evaluated
+before the first conversion. Both forms also accept an existing `list[int]`.
+
+`text.replace(old, new)` replaces all nonoverlapping occurrences using exact string arguments. An empty `old` inserts `new` at Unicode scalar boundaries, including both ends. The optional integer replacement count can be passed positionally or as `count=`. During explicit checking, a string literal’s `replace` method diagnoses a literal or container display with a fixed non-string class in either string argument. Executables raise a catchable `TypeError` when the call runs.
 
 ## First-party module graphs
 

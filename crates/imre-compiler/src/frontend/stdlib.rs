@@ -3,27 +3,6 @@
 use super::*;
 use crate::ir::SortKeys;
 
-/// Only elide a slice immediately consumed by decimal formatting. The
-/// separator, source and bounds must still evaluate once, in that order.
-fn decimal_join(separator: Expr, bytes: Expr, bound: Type) -> Expr {
-    let unit_step = |step: &Expr| {
-        crate::ir::omitted(step)
-            || matches!(&step.kind, ExprKind::Present(n) if n.tagged_integer_literal() == Some(1))
-    };
-    let args = match bytes.kind {
-        ExprKind::Builtin(Builtin::Slice, mut parts) if unit_step(&parts[3]) => {
-            parts.pop();
-            parts.insert(0, separator);
-            parts
-        }
-        _ => vec![separator, bytes, Expr::absent(bound), Expr::absent(bound)],
-    };
-    Expr {
-        ty: Type::Str,
-        kind: ExprKind::Builtin(Builtin::JoinDecimalBytes, args),
-    }
-}
-
 /// A private comprehension over range(len(...)) appending an invariant
 /// string can use checked sequence repetition. Keep the length expression
 /// first and require a bound local: even a zero-length repeat reads it.
@@ -955,23 +934,19 @@ impl Checker<'_> {
                 iterable,
                 items: false,
             }
-        } else if !self.graph.plain_native
-            && style == JoinStyle::Plain
-            && let ast::Expr::Generator(generator) = source
-        {
-            let mut bytes = None;
-            let input = self.generator_input(generator, Some(Type::Str), None, Some(&mut bytes))?;
-            if let Some(bytes) = bytes {
-                return Ok(decimal_join(
-                    receiver,
-                    bytes,
-                    self.types.optional(Type::Int),
-                ));
+        } else if style == JoinStyle::Plain {
+            let mut join = row_joins::RowJoin {
+                separator: &receiver,
+                call,
+                result: None,
+            };
+            let input = self.expansion_source(source, Some(Type::Str), Some(&mut join))?;
+            if let Some(result) = join.result {
+                return Ok(result);
             }
-            self.hint_empty_iteration(&input, Some(Type::Str));
-            Iteration::Prepared(input)
+            input.into_iteration(self, source)?
         } else {
-            self.expansion_input(source, (style == JoinStyle::Plain).then_some(Type::Str))?
+            self.expansion_input(source, None)?
         };
         if style == JoinStyle::WindowsCommand
             && let Iteration::Container { iterable, .. } = &input
@@ -1768,6 +1743,7 @@ mod tests {
             ("str(b) for b in data", false, true),
             ("str(b) for b in data", true, false),
             ("str(b) for b in data[::-1]", false, true),
+            ("map(str, data[i:-1])", false, false),
             ("str(b + 1) for b in data", false, false),
             ("str(b) for b in data if b", false, false),
             ("str(i) for b in data", false, false),
@@ -1791,14 +1767,16 @@ mod tests {
     #[test]
     fn decimal_join_borrows_only_contiguous_slices() {
         for ty in ["bytes", "bytearray"] {
-            for (bounds, copied) in [
-                ("i:-1", false),
-                (":i:1", false),
-                ("::i", true),
-                ("::-1", true),
+            for (item, bounds, copied) in [
+                ("str(b)", "i:-1", false),
+                ("f'{b}'", "i:-1", false),
+                ("str(cast(int, b))", "i:-1", false),
+                ("str(b)", ":i:1", false),
+                ("str(b)", "::i", true),
+                ("str(b)", "::-1", true),
             ] {
                 let src = format!(
-                    "def render(data: {ty}, i: int) -> str:\n    return ', '.join(str(b) for b in data[{bounds}])\n"
+                    "from typing import cast\n\ndef render(data: {ty}, i: int) -> str:\n    return ', '.join({item} for b in data[{bounds}])\n"
                 );
                 let llvm = crate::compile(&src, &Default::default()).unwrap();
                 assert!(llvm.contains(&format!("call ptr @imre_join_decimal_{ty}_slice(")));

@@ -140,7 +140,7 @@ impl Checker<'_> {
                     }
                 } else {
                     let pair = shape.map(|(k, v)| self.types.tuple(vec![k, v]));
-                    match self.expansion_source(source, pair)? {
+                    match self.expansion_source(source, pair, None)? {
                         ExpansionSource::Value(value)
                         | ExpansionSource::Iteration(Iteration::Container {
                             iterable: value,
@@ -651,7 +651,7 @@ impl Checker<'_> {
         {
             ExpansionSource::Value(self.expr_expected_from(source, ty, Some(declaration))?)
         } else {
-            self.expansion_source(source, hint)
+            self.expansion_source(source, hint, None)
                 .map_err(|e| match source {
                     ast::Expr::Generator(it) => e.expected_from(declaration, it.elt.range()),
                     ast::Expr::ListComp(it) => e.expected_from(declaration, it.elt.range()),
@@ -818,7 +818,7 @@ impl Checker<'_> {
         expression: &ast::Expr,
         element: Option<Type>,
     ) -> Result<Iteration, String> {
-        self.expansion_source(expression, element)?
+        self.expansion_source(expression, element, None)?
             .into_iteration(self, expression)
     }
 
@@ -826,8 +826,9 @@ impl Checker<'_> {
         &mut self,
         expression: &ast::Expr,
         element: Option<Type>,
+        join: Option<&mut row_joins::RowJoin<'_>>,
     ) -> Result<ExpansionSource, String> {
-        if let Some(input) = self.pipeline_input(expression, element, None)? {
+        if let Some(input) = self.pipeline_input(expression, element, None, join)? {
             if let Iteration::Prepared(prepared) = &input {
                 self.hint_empty_iteration(prepared, element);
             }
