@@ -225,8 +225,8 @@ ordered(limits, limits, "\0\ue000\U0010ffff")
 
 
 def stale_lengths(left: str, right: str) -> None:
-    # Trim left during min() and right afterward. Both saved lengths can be stale.
-    n = min(len(left), len(right), len(left := left.rstrip()) + 1)
+    n = min(len(left), len(right))
+    left = left.rstrip()
     try:
         right = right.rstrip()
         for i in range(n):
