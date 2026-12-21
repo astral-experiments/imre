@@ -1,6 +1,23 @@
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::hint::black_box;
 use std::time::Instant;
+
+thread_local! {
+    static TOTAL: Cell<u64> = const { Cell::new(0) };
+}
+
+fn account(delta: u64) {
+    TOTAL.set(TOTAL.get() + delta);
+}
+
+fn global_counter(seed: usize, rounds: usize) -> u64 {
+    TOTAL.set(seed as u64);
+    for i in 0..rounds {
+        account((i % 7) as u64);
+    }
+    TOTAL.get()
+}
 
 fn long_keys(width: usize, rounds: usize) -> u64 {
     let prefix = "x".repeat(width - 1);
@@ -221,6 +238,7 @@ fn main() {
         "window" => window(size, rounds),
         "churn" => churn(size, rounds),
         "mixed_mutation" => mixed_mutation(size, rounds),
+        "global_counter" => global_counter(size, rounds),
         "sparse_edits" => sparse_edits(size, rounds),
         "histogram" => histogram(size, rounds),
         "indexed" | "indexed_len" => indexed(size, rounds),

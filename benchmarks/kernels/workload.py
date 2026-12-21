@@ -1,6 +1,21 @@
 import sys
 import time
 
+running_total = 0
+
+
+def account(delta: int) -> None:
+    global running_total
+    running_total += delta
+
+
+def global_counter(seed: int, rounds: int) -> int:
+    global running_total
+    running_total = seed
+    for i in range(rounds):
+        account(i % 7)
+    return running_total
+
 
 def long_keys(width: int, rounds: int) -> int:
     prefix = "x" * (width - 1)
@@ -306,6 +321,8 @@ elif name == "churn":
     result = churn(size, rounds)
 elif name == "mixed_mutation":
     result = mixed_mutation(size, rounds)
+elif name == "global_counter":
+    result = global_counter(size, rounds)
 elif name == "sparse_edits":
     result = sparse_edits(size, rounds)
 elif name == "histogram":
