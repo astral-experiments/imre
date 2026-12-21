@@ -103,7 +103,7 @@ def checksum(text):
 print(checksum("12345"))
 ```
 
-For this call, Imre infers `checksum(str) -> int`. A function with a native signature needs a concrete type for each parameter and its result. If the compiler cannot infer the signature of an unused function, annotate it or pass `--reachable-only` to omit it.
+For this call, Imre infers `checksum(str) -> int`. A function with a native signature needs a concrete type for each parameter and its result. If `imre check` cannot infer the signature of an unused function, annotate it or use `imre check --reachable-only` to check what the default build needs.
 
 An unannotated function needs one compatible signature across its calls.
 Calling `def show(x): return x` with both an integer and a string does not
@@ -1077,7 +1077,7 @@ To load a child module explicitly, use `import plugins.ext`. Imre
 rejects `from plugins import ext` if resolving the import might call
 `plugins.__getattr__`.
 
-An optional `if __name__ == "__main__":` guard without an `else` is supported. Every loaded module is type-checked and lowered for validation, including unused functions and inactive guards. The fixed `__name__` string is `"__main__"` in the entry and the qualified module name in imported code.
+An optional `if __name__ == "__main__":` guard without an `else` is supported. `imre check` validates even unused functions and inactive guards in loaded modules by default. The fixed `__name__` string is `"__main__"` in the entry and the qualified module name in imported code.
 
 Static imports search the module root and configured extension paths for `.py` files, regular packages with `__init__.py`, and namespace package directories. A regular package or module takes precedence over namespace portions. Wildcards, dynamic or function-local imports, import cycles, dependencies outside the module root and explicit extension paths, and general standard-library imports or shadowing are rejected. The compiler recognizes sealed bindings for `itertools.groupby`, `enum.StrEnum`, `enum.auto`, `typing.Literal`, `typing.assert_never`, `typing.TextIO`, `typing.BinaryIO`, `typing.Union`, `typing.Callable`, `typing.Self`, `collections.abc.Callable`, `dataclasses.dataclass`, `dataclasses.field`, `pathlib.Path`, `tempfile.TemporaryDirectory`, `subprocess.run`, `subprocess.CompletedProcess`, `subprocess.SubprocessError`, `subprocess.CalledProcessError`, `subprocess.TimeoutExpired`, `os.environ` for `copy()`, `sys.argv`, `io.UnsupportedOperation`, `urllib.parse.unquote`, `imre.json.decode`/`encode`, and `imre.toml.decode`; these do not execute standard-library Python code. Their import aliases and first-party re-exports preserve identity. A package can re-export definitions from its children. A child may import literal exports already initialized by its parent, but cannot read later exports or the unfinished parent's definitions. Symlinks cannot escape the module root or give one source file multiple module identities. The source-string library APIs accept sealed bindings but remain isolated from filesystem imports, which use the path-based APIs.
 
@@ -2185,7 +2185,7 @@ Before creating file writers or initializing standard output, the runtime ignore
 
 `imre build` and `imre run` remove unreachable code and data at every optimization level.
 Imre passes `-dead_strip` to the macOS linker and `--gc-sections` to the Linux linker.
-Use `--no-gc-sections` to keep unused code. On Linux, Imre also enables full RELRO so the
+To inspect an unused function in a linked executable, pass both `--all-definitions` to compile it and `--no-gc-sections` to keep its section. On Linux, Imre also enables full RELRO so the
 loader can make the global offset table read-only after resolving dynamic symbols at startup.
 Select `-C relro-level=partial` for lazy binding or `-C relro-level=off` to disable RELRO.
 
@@ -2253,10 +2253,13 @@ separate executable cache. `--no-cache` bypasses cache reads and writes while
 preserving the selected code generation mode. These options also work in
 `IMREFLAGS` and `IMRE_ENCODED_FLAGS`.
 
-With `--reachable-only` or `--entry-profile FILE`, Imre checks and lowers the
-selected code and relinks on every invocation. It reuses module objects with
-identical LLVM IR and skips the executable cache. Combining either option
-with `--whole-program` bypasses both caches.
+Default builds and `--all-definitions` builds cache executables separately.
+A cached executable is reused only while source files and import resolution
+are unchanged, including in modules with skipped definitions.
+
+With `--entry-profile FILE`, Imre rereads the profile, checks the selected
+code and relinks every time. It can still reuse unchanged module objects
+unless you also pass `--whole-program`.
 
 Custom Clang drivers and raw `-C link-arg` arguments, explicit targets, emitted
 LLVM, sanitizers, ThinLTO, and unsupported toolchains bypass the native object
@@ -2317,9 +2320,25 @@ Pass a system-allocator archive when supplying a custom runtime to `--sanitize`.
 The [test guide](../tests/README.md) lists the toolchain and commands for
 comparing compiled programs with CPython.
 
+### Which definitions get checked
+
+| Command | Default | Override |
+| --- | --- | --- |
+| `imre build`, `imre run` | Definitions reachable from the entry point and module initialization | `--all-definitions` |
+| `imre check` (including `--watch`) | All definitions in loaded modules | `--reachable-only` |
+
+An unused helper may contain an unsupported call. If your program starts
+calling the helper, the build fails at that call. Imports must resolve,
+and each reachable call needs a native implementation. Decorators, default
+arguments and class bodies can run code during import and are still checked.
+Imre can omit storage for unreferenced first-party module literals when
+their keys are statically hashable and their annotations contain only static types.
+
 ### Closed entry profiles
 
-`--reachable-only` checks and compiles definitions used by the entrypoint. Imre can skip calls in unused functions. Imports must resolve and each selected call needs a native implementation. Unreferenced first-party module values built solely from builtin literals may omit their storage if their keys are statically hashable and their annotations contain only static types. Other first-party initializers and modules with observable import effects remain subject to normal checks; unknown exports are rejected. `--entry-profile FILE` also selects particular branch bodies in named functions. The JSON file maps each qualified function name to the condition and value it requires.
+Use `--entry-profile FILE` to select particular branches in reachable
+functions. The JSON file maps each qualified function name to the condition
+and value it requires. Combining a profile with `--all-definitions` is an error.
 
 ```json
 {"tools.report.run": {"mode": "Mode.markdown", "args.debug": "False"}}

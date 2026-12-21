@@ -1244,7 +1244,7 @@ impl Checker<'_> {
             return Ok(Builtin::Repr);
         }
         let methods = self
-            .field_repr_methods(ty)
+            .field_repr_methods(ty, at)?
             .ok_or_else(|| error(self.source, at, diagnostic))?;
         self.calls.extend(&methods);
         Ok(Builtin::ReprWithMethods(methods))

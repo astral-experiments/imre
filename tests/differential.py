@@ -260,6 +260,8 @@ def main() -> None:
             passed += 1
             for mode, flags in comparisons.items():
                 binary = temporary / f"{name}-{mode}"
+                if name == "dead_dynamic_code":
+                    flags = [*flags, "--all-definitions"]
                 refused = build(path, binary, flags)
                 assert refused.returncode == 1 and not binary.exists(), (name, mode, refused)
                 assert refused.stderr == checked.stderr and not refused.stdout, (name, mode, refused, checked)
@@ -268,6 +270,7 @@ def main() -> None:
             (path.stem, path.read_text(), integer_input() if path.stem == "integer_matrix" else "", None, modes)
             for path in sorted((ROOT / "programs").glob("*.py"))
         ]
+        cases.append(("pruned_dynamic_code", REJECTED["dead_dynamic_code"], "", None, modes))
         # A literal wider than the stack formatter can handle.
         fields = repr(["chr1", *range(64)])
         source = (

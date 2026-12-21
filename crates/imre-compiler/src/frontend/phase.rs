@@ -6,14 +6,14 @@ use std::path::{Path, PathBuf};
 
 use ruff_text_size::{Ranged, TextRange};
 
-use crate::modules::{DefinitionId, ModuleId, SourceGraph};
+use crate::modules::{DefinitionId, MethodId, ModuleId, SourceGraph};
 
 pub(crate) type Result<T, M = String> = std::result::Result<T, Failure<M>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
     Ordinary,
-    MissingFormatter(DefinitionId),
+    MissingMethod(MethodId),
     UnsupportedRepresentation,
     ExactType,
     DeclaredArgument,

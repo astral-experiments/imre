@@ -561,16 +561,7 @@ impl Checker<'_> {
             return Ok(self.evaluated_receiver(Some(receiver), error));
         };
         let value = self.expr(width)?;
-        // An indirect descriptor call has no syntactic receiver to root a Python __index__.
-        if self.graph.reachable_only()
-            && !matches!(value.ty, Type::Int | Type::Bool | Type::IntEnum(_))
-            && !matches!(call.func.as_ref(), ast::Expr::Attribute(attr) if attr.attr.as_str() == "zfill")
-        {
-            return Err(self.unsupported_builtin("indirect str.zfill width", width));
-        }
-        let size = self
-            .index_word(value, width, false)
-            .map_err(|_| self.unsupported_builtin("str.zfill width", width))?;
+        let size = self.index_word(value, width, false)?;
         self.graph.checked_argument_type(self.module, width.range());
         Ok(Expr {
             ty: Type::Str,

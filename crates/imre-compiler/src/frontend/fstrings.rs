@@ -165,7 +165,7 @@ impl Checker<'_> {
                 return Ok(Builtin::FormatField(Default::default()));
             }
             if self.inherits_object_format(value)
-                && let Some(methods) = self.field_repr_methods(value)
+                && let Some(methods) = self.field_repr_methods(value, field)?
             {
                 self.calls.extend(&methods);
                 return Ok(Builtin::FormatField(ir::FieldFormat {
@@ -187,7 +187,11 @@ impl Checker<'_> {
 
     /// The native str service calls repr on members. Each possible override must
     /// have its actual checked body in the concrete record's display descriptor.
-    pub(super) fn field_repr_methods(&self, root: Type) -> Option<Box<[usize]>> {
+    pub(super) fn field_repr_methods(
+        &self,
+        root: Type,
+        at: &impl Ranged,
+    ) -> Result<Option<Box<[usize]>>, String> {
         let mut pending = vec![root];
         let mut seen = HashSet::new();
         let mut methods = Vec::new();
@@ -197,32 +201,39 @@ impl Checker<'_> {
             }
             if let Type::Class(id) = ty {
                 for layout in self.classes.declarations.concrete_layouts(id) {
-                    if self.types.is_value_struct(Type::Class(layout)) {
-                        return None;
-                    }
-                    let (owner, definition) = self.classes.repr_override(layout)?;
-                    let method = self.classes.methods[layout].get("__repr__")?;
-                    let context = method.method?;
-                    let class = &self.classes.declarations.definitions[context.class];
-                    if method.asynchronous
-                        || context.kind(self.classes.declarations)
-                            != crate::classes::MethodKind::Instance
-                        || class.method_origins[context.index] != owner
-                        || class.methods[context.index].range() != definition.range()
-                    {
-                        return None;
-                    }
-                    methods.push(method.id);
+                    self.require_protocol(layout, "__repr__", at)?;
+                    let Some(method) = self.field_repr_method(layout) else {
+                        return Ok(None);
+                    };
+                    methods.push(method);
                 }
             } else if self.inherits_object_format(ty) || matches!(ty, Type::Optional(_)) {
                 pending.extend(self.types.children(ty));
             } else if !ty.is_format_scalar() && !matches!(ty, Type::StrLiteral(_)) {
-                return None;
+                return Ok(None);
             }
         }
         methods.sort_unstable();
         methods.dedup();
-        Some(methods.into_boxed_slice())
+        Ok(Some(methods.into_boxed_slice()))
+    }
+
+    fn field_repr_method(&self, layout: usize) -> Option<usize> {
+        if self.types.is_value_struct(Type::Class(layout)) {
+            return None;
+        }
+        let (owner, definition) = self.classes.repr_override(layout)?;
+        let method = self.classes.methods[layout].get("__repr__")?;
+        let context = method.method?;
+        let class = &self.classes.declarations.definitions[context.class];
+        if method.asynchronous
+            || context.kind(self.classes.declarations) != crate::classes::MethodKind::Instance
+            || class.method_origins[context.index] != owner
+            || class.methods[context.index].range() != definition.range()
+        {
+            return None;
+        }
+        Some(method.id)
     }
 
     fn field_conversion(

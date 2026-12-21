@@ -920,14 +920,21 @@ fn collect_class<'syntax>(
                         && method.name.as_str() == "__repr__" => {}
             ast::Stmt::FunctionDef(method) => {
                 let abstract_method = marked_abstract(method);
-                if !abstract_method && !graph.includes_method(definition.module, method) {
-                    abstract_methods.remove(method.name.as_str());
+                let name = method.name.as_str();
+                let omitted = !abstract_method && !graph.includes_method(definition.module, method);
+                // A special method can affect operations that never spell out its name.
+                // Validate the slot on live source classes even if its body is unused.
+                if omitted
+                    && (!ruff_python_ast::helpers::is_dunder(name)
+                        || module.bundled
+                        || graph.initialization_only(definition))
+                {
+                    abstract_methods.remove(name);
                     continue;
                 }
                 if method.type_params.is_some() {
                     return Err(module.diagnostic(method, "method type parameters are unsupported"));
                 }
-                let name = method.name.as_str();
                 if base.is_some_and(|(_, base)| base.fields.iter().any(|field| field.name == name))
                 {
                     return Err(module
@@ -1001,8 +1008,13 @@ fn collect_class<'syntax>(
                     && !(mapping && name == "__contains__")
                     && !(name == "__post_init__" && dataclass.is_some())
                 {
-                    return Err(module
-                        .diagnostic(method, "unsupported special method on a fixed-layout class"));
+                    return Err(module.diagnostic(
+                        method,
+                        &format!("unsupported special method on a fixed-layout class ({name})"),
+                    ));
+                }
+                if omitted {
+                    continue;
                 }
                 let kind = if abstract_method {
                     MethodKind::Instance
