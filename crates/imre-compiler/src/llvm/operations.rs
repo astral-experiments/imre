@@ -369,9 +369,6 @@ impl Emitter<'_, '_> {
             }
             Builtin::Append | Builtin::SetAdd => self.insert(op, args),
             Builtin::FormatJoin => self.concat(args.iter().collect()),
-            Builtin::JoinFixedRow(sites) => {
-                self.at_builtin_origin(op, |e| e.join_fixed_row(args, sites))
-            }
             _ => self.builtin(op, args, returns),
         }
     }

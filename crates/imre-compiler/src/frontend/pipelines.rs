@@ -2743,12 +2743,15 @@ impl<'s> Checker<'s> {
         let lists = zip_sum
             .as_ref()
             .and_then(|_| zip_sums::lists(self, generator));
-        let first = if join.is_some() {
-            self.row_input(plan.outer)?
-        } else {
-            self.expansion_input(plan.outer, None)?
-        };
-        let row = join.as_ref().and_then(|_| self.join_candidate(&first));
+        let first = self.pull_source(plan.outer, None, Consumption::Normal, join.is_some())?;
+        let direct_join = join.and_then(|join| match plan.clauses {
+            [clause] if clause.ifs.is_empty() => Some((
+                join,
+                clause.target.as_name_expr()?,
+                self.join_candidate(&first),
+            )),
+            _ => None,
+        });
         let mut first = self.prepare_iteration(first, generator, false)?;
         let first_private = self.locals.len();
         let scope = self.enter_comprehension(plan.collect_target_names::<Vec<_>>());
@@ -2772,10 +2775,7 @@ impl<'s> Checker<'s> {
         // The nested scopes finish inside out. Resume PCs are numbered in source order.
         pulls.reverse();
         let value = self.hidden(yielded.ty);
-        if let Some(join) = join
-            && let [clause] = plan.clauses
-            && clause.ifs.is_empty()
-            && let Some(name) = clause.target.as_name_expr()
+        if let Some((join, name, row)) = direct_join
             && let Some(&target) = self.names.get(name.id.as_str())
         {
             join.check(self, row, target, &mut yielded, Some(&generator.elt));
@@ -2942,14 +2942,24 @@ impl<'s> Checker<'s> {
         catch_stop_iteration(self.types, body, vec![converted])
     }
 
-    /// A direct map/filter chain propagates the original StopIteration to
-    /// next() without a default. Iteration inside a generator still consumes it.
-    fn callback_source(
+    fn pull_source(
         &mut self,
         source: &ast::Expr,
         element: Option<Type>,
         consumption: Consumption,
+        joining: bool,
     ) -> Result<Iteration, String> {
+        // A literal consumed by a join doesn't escape to module storage.
+        // Infer its element layout as we would for a function-local list.
+        if joining
+            && self.module_scope
+            && let ast::Expr::List(list) = source
+        {
+            let value = self.inferred_list(list, true)?;
+            return self.iteration_value(value, false, source);
+        }
+        // A direct map/filter chain propagates the original StopIteration to
+        // next() without a default. Iteration inside a generator consumes it.
         if consumption == Consumption::RequiredNext
             && let ast::Expr::Call(call) = source
             && let Some(pipeline) = self.bound_callback_pipeline(call)
@@ -3010,11 +3020,7 @@ impl<'s> Checker<'s> {
             self.reject_builtin_keywords(call)?;
             (
                 Callback::Builtin(converter),
-                if join.is_some() {
-                    self.row_input(source)?
-                } else {
-                    self.callback_source(source, None, consumption)?
-                },
+                self.pull_source(source, None, consumption, join.is_some())?,
             )
         } else {
             let [operand, source] = call.arguments.args.as_ref() else {
@@ -3084,7 +3090,7 @@ impl<'s> Checker<'s> {
                 let value = self.expr_expected_from(source, ty, Some(declaration))?;
                 self.iteration_value(value, false, source)?
             } else {
-                self.callback_source(source, input_hint, consumption)
+                self.pull_source(source, input_hint, consumption, false)
                     .map_err(|failure| {
                         // A layout hint for a fresh literal cannot impose the
                         // parameter contract of an inferred or unpulled callback.

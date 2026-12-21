@@ -8,10 +8,29 @@ pub(super) struct RowJoin<'a> {
     pub result: Option<Expr>,
 }
 
-pub(super) enum Candidate {
+pub(super) enum JoinSource {
     Bytes(Expr),
     Ints(Expr),
-    Mixed(Vec<Expr>),
+    Fixed(Vec<Expr>),
+}
+
+fn fixed_fields(items: &[Expr]) -> Option<Vec<Expr>> {
+    let mut fields = Vec::with_capacity(items.len());
+    for item in items {
+        let ExprKind::Builtin(Builtin::UnionInject, args) = &item.kind else {
+            return None;
+        };
+        let [field] = args.as_slice() else {
+            return None;
+        };
+        if !matches!(field.ty, Type::Str | Type::Int) {
+            return None;
+        }
+        fields.push(field.clone());
+    }
+    // Nonempty decimal digits prevent concat from returning a sole
+    // nonempty string input by identity.
+    fields.iter().any(|f| f.ty == Type::Int).then_some(fields)
 }
 
 /// Only elide a slice immediately consumed by decimal formatting. The
@@ -36,58 +55,9 @@ fn decimal_join(separator: Expr, bytes: Expr, bound: Type) -> Expr {
 }
 
 impl Checker<'_> {
-    /// Scalar lowering erases casts and lone f-string fields. Preserve the
-    /// span of the operation inside them that actually formats the integer.
-    fn row_conversion_origin(&mut self, mut expr: &ast::Expr) -> ir::FixedOrigin {
-        let mut range = expr.range();
-        let mut origin = loop {
-            match expr {
-                ast::Expr::Call(call) => {
-                    if self.resolve(&call.func) == Some(Binding::Intrinsic(Intrinsic::Cast))
-                        && let [_, value] = call.arguments.args.as_ref()
-                    {
-                        expr = value;
-                    } else if self.unshadowed_builtin(&call.func, "str") {
-                        break self.call_origin(call);
-                    } else {
-                        break self.fixed_origin(range, None);
-                    }
-                }
-                ast::Expr::FString(f) => {
-                    let Some(field) = f
-                        .value
-                        .elements()
-                        .find_map(|element| element.as_interpolation())
-                    else {
-                        break self.fixed_origin(range, None);
-                    };
-                    range = field.range();
-                    expr = &field.expression;
-                }
-                _ => break self.fixed_origin(range, None),
-            }
-        };
-        origin.frame = Arc::new(ir::FixedFrame {
-            filename: origin.frame.filename.clone(),
-            function: ast::name::Name::new_static("<genexpr>"),
-        });
-        origin
-    }
-
-    pub(super) fn row_input(&mut self, source: &ast::Expr) -> Result<Iteration, String> {
-        // This literal doesn't escape to module storage. Infer its element
-        // layout as we would for a function-local list.
-        if self.module_scope
-            && let ast::Expr::List(list) = source
-        {
-            let value = self.inferred_list(list, true)?;
-            self.iteration_value(value, false, source)
-        } else {
-            self.expansion_input(source, None)
-        }
-    }
-
-    pub(super) fn join_candidate(&self, input: &Iteration) -> Option<Candidate> {
+    /// Iteration preparation takes ownership of the source. Only save an
+    /// alternative for those layouts the renderer can consume directly.
+    pub(super) fn join_candidate(&self, input: &Iteration) -> Option<JoinSource> {
         if self.graph.plain_native {
             return None;
         }
@@ -99,48 +69,58 @@ impl Checker<'_> {
             return None;
         };
         match iterable.ty {
-            Type::Bytes | Type::ByteArray => Some(Candidate::Bytes(iterable.clone())),
-            Type::ListInt => Some(Candidate::Ints(iterable.clone())),
-            _ => {
-                let ExprKind::List(items) = &iterable.kind else {
-                    return None;
-                };
-                if !(2..=ir::STACK_USE_GUIDELINE).contains(&items.len())
-                    || self.types.element(iterable.ty) != Some(self.types.string_or_int())
-                {
-                    return None;
-                }
-                let mut fields = Vec::with_capacity(items.len());
-                for item in items {
-                    let ExprKind::Builtin(Builtin::UnionInject, args) = &item.kind else {
-                        return None;
-                    };
-                    let [field] = args.as_slice() else {
-                        return None;
-                    };
-                    if !matches!(field.ty, Type::Str | Type::Int) {
-                        return None;
-                    }
-                    fields.push(field.clone());
-                }
-                // Nonempty decimal digits prevent concat from returning a
-                // sole nonempty string input by identity.
-                fields
-                    .iter()
-                    .any(|f| f.ty == Type::Int)
-                    .then_some(Candidate::Mixed(fields))
+            Type::Bytes | Type::ByteArray => Some(JoinSource::Bytes(iterable.clone())),
+            Type::ListInt => Some(JoinSource::Ints(iterable.clone())),
+            _ if let ExprKind::List(items) = &iterable.kind
+                && (2..=ir::STACK_USE_GUIDELINE).contains(&items.len())
+                && self.types.element(iterable.ty) == Some(self.types.string_or_int()) =>
+            {
+                fixed_fields(items).map(JoinSource::Fixed)
             }
+            _ => None,
         }
+    }
+
+    /// Scalar lowering erases casts and lone f-string fields. Preserve the
+    /// span of the operation inside them that actually formats the integer.
+    fn row_conversion_origin(&mut self, mut expr: &ast::Expr) -> ir::FixedOrigin {
+        let mut range = expr.range();
+        let mut origin = loop {
+            if let ast::Expr::FString(f) = expr
+                && let Some(field) = f.value.elements().find_map(|e| e.as_interpolation())
+            {
+                range = field.range();
+                expr = &field.expression;
+                continue;
+            }
+            if let ast::Expr::Call(call) = expr {
+                if self.resolve(&call.func) == Some(Binding::Intrinsic(Intrinsic::Cast))
+                    && let [_, value] = call.arguments.args.as_ref()
+                {
+                    expr = value;
+                    continue;
+                }
+                if self.unshadowed_builtin(&call.func, "str") {
+                    break self.call_origin(call);
+                }
+            }
+            break self.fixed_origin(range, None);
+        };
+        origin.frame = Arc::new(ir::FixedFrame {
+            filename: origin.frame.filename.clone(),
+            function: ast::name::Name::new_static("<genexpr>"),
+        });
+        origin
     }
 }
 
 impl RowJoin<'_> {
-    /// Recognize conversion of the private item *after* checking the yield
-    /// in its own scope. Its spelling and the target's name don't matter.
+    /// This is a private item, so a checked str(item) cannot call back
+    /// into Python between pulls. Its spelling and target name don't matter.
     pub(super) fn check(
         &mut self,
         checker: &mut Checker<'_>,
-        row: Option<Candidate>,
+        source: Option<JoinSource>,
         target: usize,
         yielded: &mut Expr,
         genexpr: Option<&ast::Expr>,
@@ -154,7 +134,7 @@ impl RowJoin<'_> {
         {
             return;
         }
-        if let Some(Candidate::Bytes(bytes)) = row {
+        if let Some(JoinSource::Bytes(bytes)) = source {
             if genexpr.is_some() {
                 self.result = Some(decimal_join(
                     self.separator.clone(),
@@ -168,31 +148,26 @@ impl RowJoin<'_> {
             join: checker.call_origin(self.call),
             conversion: genexpr.map(|expr| checker.row_conversion_origin(expr)),
         });
-        let mut scope = calls::ArgumentScope::default();
-        let (op, args) = match row {
-            Some(Candidate::Ints(list)) => {
-                let args = if genexpr.is_some() {
-                    vec![
-                        scope.hold(checker, self.separator.clone()),
-                        scope.hold(checker, list),
-                    ]
-                } else {
-                    vec![self.separator.clone(), list]
-                };
-                (Builtin::JoinInts(origins), args)
-            }
-            Some(Candidate::Mixed(fields)) => {
-                let mut args = vec![scope.hold(checker, self.separator.clone())];
-                // All list elements finish evaluating before the first pull.
-                args.extend(fields.into_iter().map(|field| scope.hold(checker, field)));
-                (Builtin::JoinFixedRow(origins), args)
-            }
+        let (op, fields) = match source {
+            Some(JoinSource::Ints(list)) => (Builtin::JoinInts(origins), vec![list]),
+            Some(JoinSource::Fixed(fields)) => (Builtin::JoinFixedRow(origins), fields),
             _ => {
                 // Keep the same digit-limit traceback on the ordinary path.
                 *op = Builtin::JoinFieldText(origins);
                 return;
             }
         };
+        let mut scope = calls::ArgumentScope::default();
+        let args = std::iter::once(self.separator.clone())
+            .chain(fields)
+            .map(|arg| {
+                if genexpr.is_some() {
+                    scope.hold(checker, arg)
+                } else {
+                    arg
+                }
+            })
+            .collect();
         let mut result = Expr {
             ty: Type::Str,
             kind: ExprKind::Builtin(op, args),
@@ -251,6 +226,16 @@ mod tests {
                     );
                     assert_eq!(ir.contains("call ptr @imre_str_join("), plain, "{items}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn an_adapter_must_run_its_own_pulls() {
+        for source in ["reversed(data)", "filter(None, data)"] {
+            for items in inputs(source) {
+                let ir = body(&items, false);
+                assert!(ir.contains("call ptr @imre_str_join("), "{items}");
             }
         }
     }

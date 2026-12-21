@@ -3252,8 +3252,8 @@ impl Emitter<'_, '_> {
             && !matches!(right.kind, ExprKind::Str(_))
             && !matches!(left.kind, ExprKind::Builtin(Builtin::StringGet, _))
             && !matches!(right.kind, ExprKind::Builtin(Builtin::StringGet, _))
-            && integer_part(left).is_none()
-            && integer_part(right).is_none()
+            && integer_string_argument(left).is_none()
+            && integer_string_argument(right).is_none()
         {
             let left = self.operand(left);
             let right = self.operand(right);
@@ -3363,62 +3363,69 @@ impl Emitter<'_, '_> {
                 self.release_operand(&at);
                 continue;
             }
-            self.scalar_part(expression, &part, &mut owners);
+            if let Some((format, integer)) = integer_string_argument(expression) {
+                let integer = self.operand(integer);
+                owners.extend(self.write_integer_part(&integer.value, format, &part));
+                self.release_operand(&integer);
+                continue;
+            }
+            let (data, length) = if let ExprKind::Str(value) = &expression.kind {
+                if !self.concat_needs_literal_handle(value) {
+                    let name = self.byte_array(value.as_bytes().to_vec());
+                    (format!("@{name}"), value.len().to_string())
+                } else {
+                    let id = self.intern_literal(value.as_bytes(), Type::Str);
+                    let root = self.output.literal_ref(id);
+                    (
+                        self.instruction(format!("load ptr, ptr @{root}")),
+                        "-1".into(),
+                    )
+                }
+            } else {
+                let operand = self.operand(expression);
+                let data = operand.value.operand.clone();
+                owners.push(operand);
+                (data, "-1".to_owned())
+            };
+            self.store_string_part(&part, &data, &length);
         }
         (scratch, count, owners)
     }
 
-    fn scalar_part(&mut self, expression: &Expr, part: &str, owners: &mut Vec<Operand>) {
-        if let Some((format, integer)) = integer_part(expression) {
-            let integer = self.operand(integer);
-            let buffer = self.entry_alloca("[40 x i8]");
-            let (style, flags) = if let Builtin::HexFormat { width, .. } = format {
-                ("hex", format!("i32 {width}, i32 {}, ", format.hex_flags()))
-            } else {
-                ("str", String::new())
-            };
-            let owner = self.instruction(format!(
-                "call ptr @imre_int_{style}_part_into(i64 {}, {flags}ptr {buffer}, ptr {part})",
-                integer.value.operand
-            ));
-            self.release_operand(&integer);
-            if !integer.value.small_integer {
-                // Borrowed digits use null. The boxed conversion reports an error
-                // with address one, which can never be an aligned string owner.
-                let failed =
-                    self.instruction(format!("icmp eq ptr {owner}, inttoptr (i64 1 to ptr)"));
-                self.check_failed(&failed);
-                let value = self.owned(Value {
-                    ty: Type::Str,
-                    operand: owner,
-                    small_integer: false,
-                });
-                owners.push(Operand {
-                    value,
-                    ownership: Ownership::Owned,
-                });
-            }
-            return;
-        }
-        let (data, length) = if let ExprKind::Str(value) = &expression.kind {
-            if !self.concat_needs_literal_handle(value) {
-                let name = self.byte_array(value.as_bytes().to_vec());
-                (format!("@{name}"), value.len().to_string())
-            } else {
-                let id = self.intern_literal(value.as_bytes(), Type::Str);
-                let root = self.output.literal_ref(id);
-                (
-                    self.instruction(format!("load ptr, ptr @{root}")),
-                    "-1".into(),
-                )
-            }
+    fn write_integer_part(
+        &mut self,
+        integer: &Value,
+        format: &Builtin,
+        part: &str,
+    ) -> Option<Operand> {
+        let buffer = self.entry_alloca("[40 x i8]");
+        let (style, flags) = if let Builtin::HexFormat { width, .. } = format {
+            ("hex", format!("i32 {width}, i32 {}, ", format.hex_flags()))
         } else {
-            let operand = self.operand(expression);
-            let data = operand.value.operand.clone();
-            owners.push(operand);
-            (data, "-1".to_owned())
+            ("str", String::new())
         };
-        self.store_string_part(part, &data, &length);
+        let owner = self.instruction(format!(
+            "call ptr @imre_int_{style}_part_into(i64 {}, {flags}ptr {buffer}, ptr {part})",
+            integer.operand
+        ));
+        if integer.small_integer {
+            return None;
+        }
+        self.check_integer_conversion(&owner);
+        Some(Operand {
+            value: self.owned(Value {
+                ty: Type::Str,
+                operand: owner,
+                small_integer: false,
+            }),
+            ownership: Ownership::Owned,
+        })
+    }
+
+    /// Address one denotes a conversion error. Null is valid for borrowed digits.
+    fn check_integer_conversion(&mut self, result: &str) {
+        let failed = self.instruction(format!("icmp eq ptr {result}, inttoptr (i64 1 to ptr)"));
+        self.check_failed(&failed);
     }
 
     /// A bounded index into an immutable ASCII literal names one UTF-8 byte.
@@ -3458,6 +3465,7 @@ impl Emitter<'_, '_> {
     }
 
     /// Writes the shared raw-span/owned-handle descriptor consumed by builders.
+    /// Length −1 denotes a string handle. Other lengths describe raw UTF-8 spans.
     fn store_string_part(&mut self, part: &str, data: &str, length: &str) {
         let data_slot = self.instruction(format!(
             "getelementptr inbounds {{ ptr, i64 }}, ptr {part}, i64 0, i32 0"
@@ -4919,7 +4927,6 @@ impl Emitter<'_, '_> {
             Builtin::SplitRowPart(_)
             | Builtin::SplitRowSource { .. }
             | Builtin::SplitTextGap(..)
-            | Builtin::JoinFixedRow(_)
             | Builtin::FormatJoin => {
                 unreachable!("the checked body emits string joins")
             }
@@ -7008,6 +7015,7 @@ impl Emitter<'_, '_> {
                     &args[3].value,
                 ],
             ),
+            Builtin::JoinFixedRow(sites) => self.join_fixed_row(&args, sites),
             Builtin::JoinInts(sites) => self.join_ints(&args[0].value, &args[1].value, sites),
             Builtin::BytesSplit => {
                 let separator = self.optional_object_pointer(&args[1].value);
@@ -11003,10 +11011,7 @@ fn concat_leaves<'e>(emitter: &Emitter<'_, '_>, expression: &'e Expr) -> Vec<&'e
 }
 
 /// Small integers with these formats always fit the 40-byte conversion scratch.
-fn integer_part(expression: &Expr) -> Option<(&Builtin, &Expr)> {
-    if expression.ty == Type::Int {
-        return Some((&Builtin::Str, expression));
-    }
+fn integer_string_argument(expression: &Expr) -> Option<(&Builtin, &Expr)> {
     if let ExprKind::Builtin(op, args) = &expression.kind
         && matches!(op, Builtin::Str | Builtin::HexFormat { width: 0..=40, .. })
         && let [value] = args.as_slice()
