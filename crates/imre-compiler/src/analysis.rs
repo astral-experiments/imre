@@ -42,6 +42,18 @@ use ty_python_semantic::{
 use ty_site_packages::PythonVersionWithSource;
 
 #[salsa::input(singleton)]
+struct ProgramConfig {
+    settings: ProgramSettings,
+}
+
+// Reuse the resolver environment and file identity across expression lookups.
+// Source edits invalidate the parsed module and semantic index separately.
+#[salsa::tracked(returns(copy))]
+fn program_file(db: &dyn Db, file: File) -> ProgramFile<'_> {
+    Program::from_settings(db, ProgramConfig::get(db).settings(db)).program_file(db, file)
+}
+
+#[salsa::input(singleton)]
 struct DiagnosticRules {
     rules: Arc<RuleSelection>,
     profile_exclusions: Arc<HashMap<String, Vec<TextRange>>>,
@@ -62,7 +74,6 @@ struct Database {
     files: Files,
     system: InMemorySystem,
     vendored: VendoredFileSystem,
-    settings: ProgramSettings,
     analysis: Arc<AnalysisSettings>,
 }
 
@@ -1029,13 +1040,13 @@ impl Session {
             files: Files::default(),
             system,
             vendored,
-            settings,
             analysis: Arc::new(AnalysisSettings {
                 respect_type_ignore_comments: false,
                 ..AnalysisSettings::default()
             }),
         };
-        db.settings.search_paths.try_register_static_roots(&db);
+        settings.search_paths.try_register_static_roots(&db);
+        ProgramConfig::new(&db, settings);
         // Lowering queries types with lints disabled. Tracking the rules invalidates
         // these cached queries when the full check enables diagnostics.
         DiagnosticRules::new(&db, Arc::default(), Arc::default());
@@ -4758,11 +4769,11 @@ impl Db for Database {
     }
 
     fn program_file(&self, file: File) -> ProgramFile<'_> {
-        Program::from_settings(self, &self.settings).program_file(self, file)
+        program_file(self, file)
     }
 
     fn python_version_with_source(&self, _file: File) -> &PythonVersionWithSource {
-        &self.settings.python_version
+        &ProgramConfig::get(self).settings(self).python_version
     }
 
     fn rule_selection(&self, _file: File) -> &RuleSelection {
