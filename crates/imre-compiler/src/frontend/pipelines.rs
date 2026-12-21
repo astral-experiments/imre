@@ -6,6 +6,7 @@ use imre_ast::comprehension::{Output, Plan};
 use ruff_python_ast::UnaryOp;
 
 use super::comprehensions::{ClauseLowering, filter_suite};
+use super::row_joins::RowJoin;
 use super::*;
 
 use crate::modules::Adapter;
@@ -999,6 +1000,7 @@ impl<'s> Checker<'s> {
         expression: &ast::Expr,
         element: Option<Type>,
         split_needle: Option<&str>,
+        join: Option<&mut RowJoin<'_>>,
     ) -> Result<Option<Iteration>, String> {
         if expression.is_name_expr()
             && let Some(input) = self.named_generators.take(expression)
@@ -1010,7 +1012,7 @@ impl<'s> Checker<'s> {
         }
         if let ast::Expr::Generator(generator) = expression {
             return Ok(Some(Iteration::Prepared(
-                self.generator_input(generator, element, None, None)?,
+                self.generator_input(generator, element, None, join)?,
             )));
         }
         let ast::Expr::Call(call) = expression else {
@@ -1026,6 +1028,7 @@ impl<'s> Checker<'s> {
                     element,
                     CallbackPipeline::Adapter(op),
                     Consumption::Normal,
+                    None,
                 )?,
             };
             return Ok(Some(Iteration::Prepared(input)));
@@ -1151,7 +1154,7 @@ impl<'s> Checker<'s> {
                 input
             }
             "map" | "filter" if let Some(pipeline) = self.bound_callback_pipeline(call) => {
-                self.callback_input(call, element, pipeline, Consumption::Normal)?
+                self.callback_input(call, element, pipeline, Consumption::Normal, join)?
             }
             "enumerate" => {
                 if !call.arguments.keywords.is_empty()
@@ -2726,7 +2729,7 @@ impl<'s> Checker<'s> {
         generator: &ast::ExprGenerator,
         element: Option<Type>,
         zip_sum: Option<&mut Option<zip_sums::Sum>>,
-        decimal_bytes: Option<&mut Option<Expr>>,
+        join: Option<&mut RowJoin<'_>>,
     ) -> Result<Prepared, String> {
         let plan = Plan::generator(generator);
         // A synchronous consumer cannot resume an asynchronous generator.
@@ -2740,18 +2743,12 @@ impl<'s> Checker<'s> {
         let lists = zip_sum
             .as_ref()
             .and_then(|_| zip_sums::lists(self, generator));
-        let first = self.expansion_input(plan.outer, None)?;
-        let bytes = match &first {
-            Iteration::Container {
-                iterable,
-                items: false,
-            } if decimal_bytes.is_some()
-                && matches!(iterable.ty, Type::Bytes | Type::ByteArray) =>
-            {
-                Some(iterable.clone())
-            }
-            _ => None,
+        let first = if join.is_some() {
+            self.row_input(plan.outer)?
+        } else {
+            self.expansion_input(plan.outer, None)?
         };
+        let row = join.as_ref().and_then(|_| self.join_candidate(&first));
         let mut first = self.prepare_iteration(first, generator, false)?;
         let first_private = self.locals.len();
         let scope = self.enter_comprehension(plan.collect_target_names::<Vec<_>>());
@@ -2770,22 +2767,18 @@ impl<'s> Checker<'s> {
                 None => scope.checker.expr(item),
             }
         });
-        let yielded = yielded?;
+        let mut yielded = yielded?;
         let mut pulls = clauses.pulls;
         // The nested scopes finish inside out. Resume PCs are numbered in source order.
         pulls.reverse();
         let value = self.hidden(yielded.ty);
-        // Only a direct, checked conversion of the private loop target can
-        // omit the per-item calls. The outer expression still runs once.
-        if let (Some(out), Some(bytes)) = (decimal_bytes, bytes)
+        if let Some(join) = join
             && let [clause] = plan.clauses
             && clause.ifs.is_empty()
             && let Some(name) = clause.target.as_name_expr()
-            && let ExprKind::Builtin(Builtin::Str, args) = &yielded.kind
-            && matches!(args.as_slice(), [arg] if arg.ty == Type::Int
-                && matches!(arg.kind, ExprKind::Local(i) if self.names.get(name.id.as_str()) == Some(&i)))
+            && let Some(&target) = self.names.get(name.id.as_str())
         {
-            *out = Some(bytes);
+            join.check(self, row, target, &mut yielded, Some(&generator.elt));
         }
         if let (Some(out), Some((lists, targets))) = (zip_sum, lists)
             && yielded.ty == Type::Int
@@ -2961,7 +2954,7 @@ impl<'s> Checker<'s> {
             && let ast::Expr::Call(call) = source
             && let Some(pipeline) = self.bound_callback_pipeline(call)
         {
-            let input = self.callback_input(call, element, pipeline, consumption)?;
+            let input = self.callback_input(call, element, pipeline, consumption, None)?;
             self.hint_empty_iteration(&input, element);
             return Ok(Iteration::Prepared(input));
         }
@@ -2989,6 +2982,7 @@ impl<'s> Checker<'s> {
         element: Option<Type>,
         pipeline: CallbackPipeline<'_>,
         consumption: Consumption,
+        join: Option<&mut RowJoin<'_>>,
     ) -> Result<Prepared, String> {
         let filter = matches!(
             pipeline,
@@ -3008,6 +3002,7 @@ impl<'s> Checker<'s> {
             Builtin(&'e ast::ExprName),
             Written(ItemCallback<'e, 's>),
         }
+        let join = join.filter(|_| matches!(&pipeline, CallbackPipeline::MapBuiltin { converter, .. } if converter.id == "str"));
         let (callback, source) = if let CallbackPipeline::MapBuiltin {
             converter, source, ..
         } = pipeline
@@ -3015,7 +3010,11 @@ impl<'s> Checker<'s> {
             self.reject_builtin_keywords(call)?;
             (
                 Callback::Builtin(converter),
-                self.callback_source(source, None, consumption)?,
+                if join.is_some() {
+                    self.row_input(source)?
+                } else {
+                    self.callback_source(source, None, consumption)?
+                },
             )
         } else {
             let [operand, source] = call.arguments.args.as_ref() else {
@@ -3102,12 +3101,13 @@ impl<'s> Checker<'s> {
             };
             (Callback::Written(callback), source)
         };
+        let row = join.as_ref().and_then(|_| self.join_candidate(&source));
         let mut input = self.prepare_iteration(source, call, false)?;
         let input_type = self.locals[input.value];
         let (operation, truth_filter) = match callback {
             Callback::Builtin(name) => {
                 let item = self.local(input.value);
-                let operation = match name.id.as_str() {
+                let mut operation = match name.id.as_str() {
                     "tuple" => self.iterable_tuple(&item).ok_or_else(|| {
                         error(
                             self.source,
@@ -3128,7 +3128,7 @@ impl<'s> Checker<'s> {
                             | Type::Float
                             | Type::None
                             | Type::Bytes
-                    ) =>
+                    ) || join.is_some() && item.ty == self.types.string_or_int() =>
                     {
                         self.checked_string(item, call)?
                     }
@@ -3140,6 +3140,9 @@ impl<'s> Checker<'s> {
                         ));
                     }
                 };
+                if let Some(join) = join {
+                    join.check(self, row, input.value, &mut operation, None);
+                }
                 (operation, false)
             }
             Callback::Written(ItemCallback::Lambda(lambda)) if filter => (

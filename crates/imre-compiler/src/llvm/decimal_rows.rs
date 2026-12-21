@@ -1,7 +1,45 @@
-//! Render a decimal join into a private collector without materializing the row.
-use super::{Builtin, Emitter, Expr, ExprKind, Type, concat_leaves};
+//! Lower decimal joins without materializing a sequence of formatted strings.
+use super::{Arc, Builtin, Emitter, Expr, ExprKind, Type, Value, concat_leaves};
+use crate::ir;
 
 impl Emitter<'_, '_> {
+    pub(super) fn join_ints(
+        &mut self,
+        separator: &Value,
+        list: &Value,
+        sites: &Arc<ir::JoinOrigins>,
+    ) -> Value {
+        let result = self.checked_pointer(format!(
+            "call ptr @imre_str_join_ints(ptr {}, ptr {})",
+            separator.operand, list.operand
+        ));
+        let failed = self.instruction(format!("icmp eq ptr {result}, inttoptr (i64 1 to ptr)"));
+        self.at_join_item(sites, |e| e.check_failed(&failed));
+        self.owned(Value {
+            ty: Type::Str,
+            operand: result,
+            small_integer: false,
+        })
+    }
+
+    pub(super) fn join_fixed_row(&mut self, args: &[Expr], sites: &Arc<ir::JoinOrigins>) -> Value {
+        let (separator, fields) = args.split_first().expect("checked row separator");
+        let count = 2 * fields.len() - 1;
+        let scratch = self.entry_alloca(format!("[{count} x {{ ptr, i64 }}]"));
+        let mut owners = Vec::new();
+        for (i, field) in fields.iter().enumerate() {
+            self.check_interrupt();
+            if i != 0 {
+                let part = self.part_slot(&scratch, 2 * i - 1);
+                self.scalar_part(separator, &part, &mut owners);
+            }
+            let part = self.part_slot(&scratch, 2 * i);
+            self.at_join_item(sites, |e| e.scalar_part(field, &part, &mut owners));
+        }
+        self.check_interrupt(); // Exhaustion is also an iterator pull.
+        self.finish_concat(scratch, count, owners)
+    }
+
     pub(super) fn append_decimal_row(&mut self, collector: &Expr, row: &Expr) -> bool {
         let parts = concat_leaves(self, row);
         let empty = Expr {

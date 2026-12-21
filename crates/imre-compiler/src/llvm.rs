@@ -4,6 +4,7 @@ use ruff_python_ast::CmpOp;
 use ruff_python_ast::UnaryOp;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
+use std::sync::Arc;
 
 use crate::borrows::{self, FunctionBorrows};
 use crate::contracts::{
@@ -749,6 +750,7 @@ struct CallSite<'a> {
 /// Source to attach only when an already-evaluated checked operation fails.
 enum CheckedFaultOrigin {
     Single(ir::FixedOrigin),
+    JoinItem(Arc<ir::JoinOrigins>),
     SplitField(ir::SplitFieldOrigins),
     CopySource {
         site: ir::FixedOrigin,
@@ -1172,6 +1174,10 @@ impl Emitter<'_, '_> {
 
     fn at_builtin_origin<R>(&mut self, builtin: &Builtin, emit: impl FnOnce(&mut Self) -> R) -> R {
         let origin = match builtin {
+            Builtin::JoinFixedRow(sites) | Builtin::JoinInts(sites) => {
+                Some(CheckedFaultOrigin::Single(sites.join.clone()))
+            }
+            Builtin::JoinFieldText(sites) => Some(CheckedFaultOrigin::JoinItem(Arc::clone(sites))),
             Builtin::Process(_, site) => site.clone().map(CheckedFaultOrigin::Single),
             Builtin::Int(origin)
             | Builtin::Float(origin)
@@ -1192,10 +1198,26 @@ impl Emitter<'_, '_> {
             }
             _ => None,
         };
+        self.at_fault_origin(origin, emit)
+    }
+
+    fn at_fault_origin<R>(
+        &mut self,
+        origin: Option<CheckedFaultOrigin>,
+        emit: impl FnOnce(&mut Self) -> R,
+    ) -> R {
         let parent = std::mem::replace(&mut self.fault_origin, origin);
         let value = emit(self);
         self.fault_origin = parent;
         value
+    }
+
+    fn at_join_item<R>(
+        &mut self,
+        sites: &Arc<ir::JoinOrigins>,
+        emit: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        self.at_fault_origin(Some(CheckedFaultOrigin::JoinItem(Arc::clone(sites))), emit)
     }
 
     fn attach_pending_frame(&mut self, origin: &ir::FixedOrigin) {
@@ -1245,6 +1267,12 @@ impl Emitter<'_, '_> {
         } else if let Some(site) = &active {
             match site {
                 CheckedFaultOrigin::Single(origin) => self.attach_pending_frame(origin),
+                CheckedFaultOrigin::JoinItem(sites) => {
+                    if let Some(conversion) = &sites.conversion {
+                        self.attach_pending_frame(conversion);
+                    }
+                    self.attach_pending_frame(&sites.join);
+                }
                 CheckedFaultOrigin::SplitField(origins) => self.attach_split_field_frame(origins),
                 CheckedFaultOrigin::CopySource { site, list, index } => {
                     // A failed copy leaves the list unchanged. Only on this
@@ -3224,8 +3252,8 @@ impl Emitter<'_, '_> {
             && !matches!(right.kind, ExprKind::Str(_))
             && !matches!(left.kind, ExprKind::Builtin(Builtin::StringGet, _))
             && !matches!(right.kind, ExprKind::Builtin(Builtin::StringGet, _))
-            && integer_string_argument(left).is_none()
-            && integer_string_argument(right).is_none()
+            && integer_part(left).is_none()
+            && integer_part(right).is_none()
         {
             let left = self.operand(left);
             let right = self.operand(right);
@@ -3236,6 +3264,10 @@ impl Emitter<'_, '_> {
         }
 
         let (scratch, count, owners) = self.concat_parts(expressions);
+        self.finish_concat(scratch, count, owners)
+    }
+
+    fn finish_concat(&mut self, scratch: String, count: usize, owners: Vec<Operand>) -> Value {
         let value = Value {
             ty: Type::Str,
             operand: self.checked_pointer(format!(
@@ -3248,6 +3280,12 @@ impl Emitter<'_, '_> {
             self.release_operand(owner);
         }
         value
+    }
+
+    fn part_slot(&mut self, scratch: &str, index: usize) -> String {
+        self.instruction(format!(
+            "getelementptr inbounds {{ ptr, i64 }}, ptr {scratch}, i64 {index}"
+        ))
     }
 
     /// Evaluates and roots ordered leaves before their consumer runs. Returned
@@ -3266,9 +3304,7 @@ impl Emitter<'_, '_> {
         let scratch = self.entry_alloca(format!("[{count} x {{ ptr, i64 }}]"));
         let mut owners = Vec::new();
         for (index, group) in groups.into_iter().enumerate() {
-            let part = self.instruction(format!(
-                "getelementptr inbounds {{ ptr, i64 }}, ptr {scratch}, i64 {index}"
-            ));
+            let part = self.part_slot(&scratch, index);
             if group.len() > 1 {
                 let buffer = self.entry_alloca(format!("[{} x i8]", group.len()));
                 for (offset, expression) in group.iter().enumerate() {
@@ -3327,58 +3363,62 @@ impl Emitter<'_, '_> {
                 self.release_operand(&at);
                 continue;
             }
-            if let Some((format, integer)) = integer_string_argument(expression) {
-                let integer = self.operand(integer);
-                let buffer = self.entry_alloca("[40 x i8]");
-                let (style, flags) = if let Builtin::HexFormat { width, .. } = format {
-                    ("hex", format!("i32 {width}, i32 {}, ", format.hex_flags()))
-                } else {
-                    ("str", String::new())
-                };
-                let owner = self.instruction(format!(
-                    "call ptr @imre_int_{style}_part_into(i64 {}, {flags}ptr {buffer}, ptr {part})",
-                    integer.value.operand
-                ));
-                self.release_operand(&integer);
-                if !integer.value.small_integer {
-                    // Borrowed digits use null. The boxed conversion reports an error
-                    // with address one, which can never be an aligned string owner.
-                    let failed =
-                        self.instruction(format!("icmp eq ptr {owner}, inttoptr (i64 1 to ptr)"));
-                    self.check_failed(&failed);
-                    let value = self.owned(Value {
-                        ty: Type::Str,
-                        operand: owner,
-                        small_integer: false,
-                    });
-                    owners.push(Operand {
-                        value,
-                        ownership: Ownership::Owned,
-                    });
-                }
-                continue;
-            }
-            let (data, length) = if let ExprKind::Str(value) = &expression.kind {
-                if !self.concat_needs_literal_handle(value) {
-                    let name = self.byte_array(value.as_bytes().to_vec());
-                    (format!("@{name}"), value.len().to_string())
-                } else {
-                    let id = self.intern_literal(value.as_bytes(), Type::Str);
-                    let root = self.output.literal_ref(id);
-                    (
-                        self.instruction(format!("load ptr, ptr @{root}")),
-                        "-1".into(),
-                    )
-                }
-            } else {
-                let operand = self.operand(expression);
-                let data = operand.value.operand.clone();
-                owners.push(operand);
-                (data, "-1".to_owned())
-            };
-            self.store_string_part(&part, &data, &length);
+            self.scalar_part(expression, &part, &mut owners);
         }
         (scratch, count, owners)
+    }
+
+    fn scalar_part(&mut self, expression: &Expr, part: &str, owners: &mut Vec<Operand>) {
+        if let Some((format, integer)) = integer_part(expression) {
+            let integer = self.operand(integer);
+            let buffer = self.entry_alloca("[40 x i8]");
+            let (style, flags) = if let Builtin::HexFormat { width, .. } = format {
+                ("hex", format!("i32 {width}, i32 {}, ", format.hex_flags()))
+            } else {
+                ("str", String::new())
+            };
+            let owner = self.instruction(format!(
+                "call ptr @imre_int_{style}_part_into(i64 {}, {flags}ptr {buffer}, ptr {part})",
+                integer.value.operand
+            ));
+            self.release_operand(&integer);
+            if !integer.value.small_integer {
+                // Borrowed digits use null. The boxed conversion reports an error
+                // with address one, which can never be an aligned string owner.
+                let failed =
+                    self.instruction(format!("icmp eq ptr {owner}, inttoptr (i64 1 to ptr)"));
+                self.check_failed(&failed);
+                let value = self.owned(Value {
+                    ty: Type::Str,
+                    operand: owner,
+                    small_integer: false,
+                });
+                owners.push(Operand {
+                    value,
+                    ownership: Ownership::Owned,
+                });
+            }
+            return;
+        }
+        let (data, length) = if let ExprKind::Str(value) = &expression.kind {
+            if !self.concat_needs_literal_handle(value) {
+                let name = self.byte_array(value.as_bytes().to_vec());
+                (format!("@{name}"), value.len().to_string())
+            } else {
+                let id = self.intern_literal(value.as_bytes(), Type::Str);
+                let root = self.output.literal_ref(id);
+                (
+                    self.instruction(format!("load ptr, ptr @{root}")),
+                    "-1".into(),
+                )
+            }
+        } else {
+            let operand = self.operand(expression);
+            let data = operand.value.operand.clone();
+            owners.push(operand);
+            (data, "-1".to_owned())
+        };
+        self.store_string_part(part, &data, &length);
     }
 
     /// A bounded index into an immutable ASCII literal names one UTF-8 byte.
@@ -4861,7 +4901,9 @@ impl Emitter<'_, '_> {
         probe_fields: Vec<Value>,
     ) -> Value {
         let result = match builtin {
-            Builtin::Repr | Builtin::ReprWithMethods(_) => self.value_repr(&args[0].value),
+            Builtin::Repr | Builtin::ReprWithMethods(_) => {
+                self.value_text("imre_value_repr", &args[0].value)
+            }
             Builtin::Unrepresented => {
                 unreachable!("unrepresented source operand in executable IR")
             }
@@ -4877,6 +4919,7 @@ impl Emitter<'_, '_> {
             Builtin::SplitRowPart(_)
             | Builtin::SplitRowSource { .. }
             | Builtin::SplitTextGap(..)
+            | Builtin::JoinFixedRow(_)
             | Builtin::FormatJoin => {
                 unreachable!("the checked body emits string joins")
             }
@@ -6965,6 +7008,7 @@ impl Emitter<'_, '_> {
                     &args[3].value,
                 ],
             ),
+            Builtin::JoinInts(sites) => self.join_ints(&args[0].value, &args[1].value, sites),
             Builtin::BytesSplit => {
                 let separator = self.optional_object_pointer(&args[1].value);
                 Value {
@@ -7844,7 +7888,7 @@ impl Emitter<'_, '_> {
             Builtin::DecimalIntegerText => {
                 self.call("imre_decimal_int_text", Type::Str, &[&args[0].value])
             }
-            Builtin::Str => match args[0].value.ty {
+            Builtin::JoinFieldText(_) | Builtin::Str => match args[0].value.ty {
                 Type::JsonRoot | Type::JsonObject | Type::JsonValue => {
                     self.call("imre_json_text", Type::Str, &[&args[0].value])
                 }
@@ -7880,7 +7924,10 @@ impl Emitter<'_, '_> {
                 | Type::NamedException(_) => {
                     self.call("imre_exception_message", Type::Str, &[&args[0].value])
                 }
-                Type::Class(_) => self.value_repr(&args[0].value),
+                Type::Class(_) => self.value_text("imre_value_repr", &args[0].value),
+                Type::Union(_) | Type::Optional(_) => {
+                    self.value_text("imre_scalar_str", &args[0].value)
+                }
                 _ => unreachable!("scalar string conversion was checked"),
             },
             Builtin::Int(_) => match args[0].value.ty {
@@ -10956,7 +11003,10 @@ fn concat_leaves<'e>(emitter: &Emitter<'_, '_>, expression: &'e Expr) -> Vec<&'e
 }
 
 /// Small integers with these formats always fit the 40-byte conversion scratch.
-fn integer_string_argument(expression: &Expr) -> Option<(&Builtin, &Expr)> {
+fn integer_part(expression: &Expr) -> Option<(&Builtin, &Expr)> {
+    if expression.ty == Type::Int {
+        return Some((&Builtin::Str, expression));
+    }
     if let ExprKind::Builtin(op, args) = &expression.kind
         && matches!(op, Builtin::Str | Builtin::HexFormat { width: 0..=40, .. })
         && let [value] = args.as_slice()
@@ -11892,6 +11942,7 @@ declare i32 @imre_builtin_issubclass(ptr, ptr) nounwind
 declare i32 @imre_sequence_equal(ptr, ptr) nounwind
 declare i32 @imre_tuple_compare(ptr, ptr) nounwind
 declare ptr @imre_value_repr(i64, i32)
+declare ptr @imre_scalar_str(i64, i32)
 declare ptr @imre_object_base_repr(ptr, ptr, i64)
 declare ptr @imre_record_default_repr(ptr)
 declare void @imre_object_retain(ptr)
@@ -12136,6 +12187,7 @@ declare ptr @imre_heap_select(ptr, i32, i64, i32)
 declare ptr @imre_heap_merge(ptr, i64, i32, i32)
 declare void @imre_sort_keys_by_comparator(ptr, i32, ptr, i32, ptr, ptr, i32, i32, i32)
 declare ptr @imre_str_join(ptr, ptr)
+declare ptr @imre_str_join_ints(ptr, ptr)
 declare ptr @imre_join_buffer_new(ptr)
 declare i32 @imre_join_buffer_append_decimal(ptr, ptr, ptr, ptr, i1 zeroext, i64, i64, ptr)
 declare i32 @imre_join_buffer_append(ptr, ptr)

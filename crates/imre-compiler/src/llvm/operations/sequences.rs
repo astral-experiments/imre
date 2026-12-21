@@ -1,11 +1,10 @@
 //! Evaluate display operands before packing a small prefix, then consume each starred
 //! or streamed operand before evaluating the following expression.
+use crate::ir::STACK_USE_GUIDELINE;
 use crate::llvm::{
     Emitter, Expr, LIST_APPEND_PAIR, Operand, Ownership, Type, Value, representation_kind,
     structs::PackedRow,
 };
-
-const STACK_USE_GUIDELINE: usize = 30;
 
 enum Element {
     Value(Operand),

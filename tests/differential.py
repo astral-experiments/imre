@@ -17,6 +17,7 @@ SPECIALIZATIONS = (
     "primitives/masked_arithmetic.py",
     "expressions/slice_boundaries.py",
     "text/indexed_ordinals.py",
+    "text/field_joins.py",
     "iterator_pipelines/split_matches.py",
     "iterator_pipelines/ownership.py",
     "containers/dictionaries.py",
@@ -64,6 +65,7 @@ REJECTED = {
     "wrong_return": 'def f() -> int:\n    return "wrong"\nf()\n',
     "wrong_argument": 'def f(x: int) -> None:\n    pass\nf("wrong")\n',
     "wrong_list_write": 'def f(x: list[int]) -> None:\n    x[0] = "wrong"\nf([0])\n',
+    "str_is_the_field": 'print("|".join(str(str) for str in [1, 2]))\n',
     "wrong_alias_write": 'def f(x: list[int]) -> None:\n    y = x\n    y.append("wrong")\nf([0])\n',
     "bool_is_not_exact_int": 'def f(x: list[int]) -> None:\n    x.append(True)\nf([0])\n',
     "ignored_error": 'def f() -> int:\n    return "wrong"  # type: ignore\nf()\n',
@@ -140,6 +142,19 @@ TRACEBACK_ERRORS = {
     ),
 }
 
+# Adding three bases crosses the decimal digit limit. Only the generator
+# should report a str(x) frame in addition to the enclosing join.
+for layout, fields in (("list", "coords"), ("display", '["chr1", coords[0], coords[1], "."]')):
+    for form, items in (("gen", f"str(x) for x in {fields}"), ("map", f"map(str, {fields})")):
+        source = (
+            "def row(coords: list[int]):\n"
+            f"    return '\\t'.join({items})\n"
+            "start = int('9' * 4300)\n"
+            "print(row([1, start]))\n"
+            "print(row([start, start + 3]))\n"
+        )
+        TRACEBACK_ERRORS[f"{layout}_{form}_digit_limit"] = source, "ValueError"
+
 ERRORS = {
     **TRACEBACK_ERRORS,
     "division_zero": ("print(1 // 0)\n", "ZeroDivisionError"),
@@ -209,6 +224,13 @@ def main() -> None:
             (path.stem, path.read_text(), integer_input() if path.stem == "integer_matrix" else "", None, modes)
             for path in sorted((ROOT / "programs").glob("*.py"))
         ]
+        # A literal wider than the stack formatter can handle.
+        fields = repr(["chr1", *range(64)])
+        source = (
+            f"print('|'.join(str(x) for x in {fields}))\n"
+            f"print('|'.join(map(str, {fields})))\n"
+        )
+        cases.append(("wide_row", source, "", None, modes))
         # A private stdin line may borrow the incremental decoder's buffer.
         # Split a UTF-8 character at the chunk boundary and omit the last LF.
         cases.append((

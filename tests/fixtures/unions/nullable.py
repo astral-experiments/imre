@@ -55,3 +55,11 @@ def read(source: Source, flag: bool) -> str:
 
 
 print(read(Source(), True), read(Words(), True), read(Words(), False))
+
+
+def display(value: str | bytes | None) -> str:
+    return str(value)
+
+
+owned = "".join(["separate", " allocation"])
+print(display(owned) is owned, display(b"'\xff"), display(None))
