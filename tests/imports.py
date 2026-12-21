@@ -493,6 +493,15 @@ REJECTED = {
         **PLUGIN_FILES,
         "main.py": "from plugins import ext\n",
     }, "cannot resolve \"plugins.ext\" without calling the package's __getattr__"),
+    "from_import_checks_module_path": ({
+        "plugin.py": (
+            "version = 3\n"
+            "def __getattr__(name: str) -> int:\n"
+            "    print('missing', name)\n"
+            "    return 0\n"
+        ),
+        "main.py": "from plugin import version\nprint(version)\n",
+    }, "from-import checks \"plugin\" for __path__, which may call the module's __getattr__"),
     "builtin_attribute_hides_child": ({
         "pkg/__init__.py": "",
         "pkg/__repr__.py": "print('loaded formatter')\n",

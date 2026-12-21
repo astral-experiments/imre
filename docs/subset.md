@@ -875,7 +875,11 @@ a second iteration.
 An entry script can initialize a global with one assignment in each arm
 of an `if`/`else`. Both values must fit one native type. To update a
 module-level counter inside a function, declare it `global` before
-using `+=`. A local variable of the same name leaves the counter alone.
+using `+=`.
+
+A function local may have the same name as a module variable. Imre
+can still reject that local if another function uses `global` to write
+to the module variable.
 
 An `enumerate` index initialized to `None` stays `None` on empty input.
 A helper that always exits via `sys.exit` can terminate an exception
@@ -1067,8 +1071,8 @@ to `__package__`. Changing a package's search path (`__path__`) or a
 module's `__builtins__` is unsupported.
 
 To load a child module explicitly, use `import plugins.ext`. Imre
-rejects `from plugins import ext` if that lookup might call the package's
-`__getattr__`.
+rejects `from plugins import ext` if resolving the import might call
+`plugins.__getattr__`.
 
 An optional `if __name__ == "__main__":` guard without an `else` is supported. Every loaded module is type-checked and lowered for validation, including unused functions and inactive guards. The fixed `__name__` string is `"__main__"` in the entry and the qualified module name in imported code.
 
