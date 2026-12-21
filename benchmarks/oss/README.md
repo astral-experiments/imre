@@ -49,6 +49,7 @@ revision and toolchain, and check the input pins and CPU.
 | uv trampoline versions | Run the [version check](https://github.com/astral-sh/uv/blob/0c1b869685cb586f0eca1fcaeb91721732fe9c4f/.github/workflows/test-windows-trampolines.yml#L37) on both workspaces’ lockfiles. Both pin `windows` 0.61.3. Substituting the trampoline lockfile from uv 0.6.0 (0.59.0) must report the mismatch on stderr and exit 1. |
 | uv lockfile changes | Run the [fork PR check](https://github.com/astral-sh/uv/blob/0c1b869685cb586f0eca1fcaeb91721732fe9c4f/.github/workflows/ci.yml#L170) on a local Git history of three upstream `Cargo.lock` snapshots. Accept [#23527](https://github.com/astral-sh/uv/pull/23527), which reuses `indexmap`, and an empty diff. Reject the `reflink-copy` upgrade in [#23754](https://github.com/astral-sh/uv/pull/23754) with the package diagnostic on stdout and exit 1. |
 | BEDTools genome coverage test | The upstream generator writes a million SAM records to a file. |
+| UCSC Virtual Geneticist | Run [`vgVariantToBed.py`](https://github.com/ucscGenomeBrowser/kent/blob/2b109d3fbe51afb2c24790f77e2e21986d360151/src/hg/makeDb/scripts/vgVariant/vgVariantToBed.py) unchanged on two synthetic records repeated 4,096 times. Verify every BED row, including its HTML mouseover, and the summary on stderr. A short row or invalid count must preserve earlier output, report the line number and exit with status 1. |
 | ESPnet transcript cleanup | Prepare a proxy for TED-LIUM from 2,542 public TED transcripts. Split suffixes and sentence boundaries into 265,628 lines without timing metadata. |
 | vg FASTQ generation | Extract the 20,000 sequence lines from vg's simulated FASTQ fixture and format them with names and quality scores. |
 | systemd ACPI registry update | Process the two vendor CSV files from the systemd tree. |
@@ -369,10 +370,10 @@ set its `workload` name in `survey.toml` and add the corresponding job
 in `workloads.toml` with reviewed inputs and output checks. The runner
 reuses the original source pin for the timed job.
 
-Both modes accept 18/30 survey scripts. The catalog runs 111 timed jobs
-covering 84 standalone scripts and two modules imported by local drivers.
+Both modes accept 18/30 survey scripts. The catalog runs 112 timed jobs
+covering 85 standalone scripts and two modules imported by local drivers.
 Of the standalone scripts, 18 come from the survey, 25 from the independent
-sample, 27 from the challenge and 14 appear only in the catalog.
+sample, 27 from the challenge and 15 appear only in the catalog.
 
 ## Milestone 17 challenge
 

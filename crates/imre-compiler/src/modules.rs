@@ -113,6 +113,7 @@ fn sealed_package_child(name: &str) -> bool {
 /// Python implementations available to the closed native source graph.
 pub(crate) fn bundled_runtime_source(name: &str) -> Option<(&'static str, &'static str)> {
     match name {
+        "html" => bundled_source!("html/__init__.py"),
         "http" => bundled_source!("http/__init__.py"),
         // CPython 3.14.5 grammar tables are compiled like other native source modules.
         "keyword" => bundled_source!("keyword.py"),
@@ -5664,7 +5665,11 @@ impl<'a> Loader<'a> {
 
     /// A declaration supplied by ty can describe a third-party module whose executable
     /// is on a checked search root. Other sealed names keep their normal precedence.
-    fn checked_import_declaration(&mut self, first: &str) -> Result<Option<String>, String> {
+    fn checked_import_declaration(
+        &mut self,
+        first: &str,
+        name: &str,
+    ) -> Result<Option<String>, String> {
         let declaration = if INTRINSIC_MODULES.contains(&first) {
             None
         } else {
@@ -5692,8 +5697,9 @@ impl<'a> Loader<'a> {
                 return Ok(declaration);
             }
         }
+        let unsupported = if bundled_package(first) { name } else { first };
         Err(format!(
-            "unsupported standard-library import {first:?} (local shadowing is disabled)"
+            "unsupported standard-library import {unsupported:?} (local shadowing is disabled)"
         ))
     }
 
@@ -5877,7 +5883,7 @@ impl<'a> Loader<'a> {
         let declaration = if selected.is_some() {
             None
         } else {
-            self.checked_import_declaration(first)?
+            self.checked_import_declaration(first, name)?
         };
         let parent = self.package_parent(name, unread)?;
         // Parent initialization can have loaded this child while exposing re-exports.

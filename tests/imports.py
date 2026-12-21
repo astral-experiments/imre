@@ -466,6 +466,8 @@ REJECTED = {
     "private_textwrap_module": ({"main.py": "import __imre_textwrap_wrapper__\n"}, "private textwrap implementation"),
     "private_textwrap_helper": ({"main.py": "from textwrap import _chunk_text\n"}, "unsupported sealed standard-library export textwrap._chunk_text"),
     "unsupported_stdlib": ({"main.py": "import turtle\n"}, 'unsupported standard-library import "turtle"'),
+    "html_unescape": ({"main.py": "from html import unescape\n"}, 'unsupported standard-library import "html.unescape"'),
+    "html_parser": ({"main.py": "import html.parser\n"}, 'unsupported standard-library import "html.parser"'),
     "missing": ({"main.py": "import missing_dependency\n"}, "cannot resolve first-party"),
     "dynamic": ({"main.py": '__import__("helper")\n', "helper.py": HELPER}, "__import__ has no fixed native implementation"),
     "unused_import_builtin_keeps_checked_import": ({

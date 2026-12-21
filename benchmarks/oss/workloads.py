@@ -1045,6 +1045,37 @@ def prepare(spec, work, cache):
             )
             * 4096
         )
+    elif name == "ucsc-variants":
+
+        def variant(gene, mutation_id, pathogenic, loss_of_function):
+            counts = [pathogenic] + ["0"] * 10 + [loss_of_function, ""]
+            return (
+                f"chr1\t42\t43\tA>G\t3\t.\t42\t43\t0\t{gene}\t{mutation_id}\t1-43-A-G\t"
+                + "\t".join(counts)
+                + "\told summary\n"
+            )
+
+        rows = (
+            variant("GENE1", "rs42", "0", "1")
+            + variant('A&B "α"', "5'<&lt;>", "2", "-1")
+        ) * 4096
+        job.stdin = work / "variants.bed"
+        job.stdin.write_text(rows)
+
+        # Both errors must preserve all output written before the bad record.
+        def malformed(label, row, message):
+            path = work / label
+            path.write_text(rows + row)
+            return Job(label, job.calls, outputs, stdin=path, status=1, stderr=message)
+
+        job.checks = (
+            malformed("short-row", "chr1\n", "line 8193: 1 fields, expected 26\n"),
+            malformed(
+                "invalid-count",
+                variant("GENE2", "rs43", "?", "0"),
+                "line 8193: field 13 is not a count: ?\n",
+            ),
+        )
     elif name == "wireshark-ignore":
         job.stdin = work / "paths"
         job.stdin.write_text(
