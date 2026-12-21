@@ -3366,7 +3366,7 @@ impl<'a> Checker<'a> {
             } else {
                 // A function local may reuse the spelling. Refuse unsupported
                 // targets if they could be writing through a global statement.
-                !local && self.graph.session.has_nested_write(self.module, name)
+                !local && self.graph.session.needs_mutable_slot(self.module, name)
             }
         } else {
             binding.is_some()

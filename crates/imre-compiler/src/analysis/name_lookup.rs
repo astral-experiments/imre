@@ -264,7 +264,9 @@ impl Session {
         at: TextSize,
         type_guards: &[usize],
     ) -> bool {
-        !self.has_nested_write(module, name)
+        module_uses(&self.db, self.files[module])
+            .get(name)
+            .is_none_or(|u| !u.nested_write)
             && precedes_stores(
                 TextRange::empty(at),
                 writes(

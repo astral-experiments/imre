@@ -898,6 +898,15 @@ ACCEPTED = {
         "main.py": "import pkg\nprint(pkg.bridge.label)\n",
     },
     "explicit_child_with_package_hook": {**PLUGIN_FILES, "main.py": "import plugins.ext\n"},
+    "explicit_child_overrides_builtin_attribute": {
+        "pkg/__init__.py": "",
+        "pkg/__subclasshook__.py": "protocol = 'Reader'\n",
+        "main.py": (
+            "import pkg.__subclasshook__\n"
+            "from pkg import __subclasshook__ as child\n"
+            "print(pkg.__subclasshook__.protocol, child.__name__)\n"
+        ),
+    },
     "class_method_hides_import": {
         "helper.py": "def ord(s: str) -> int: return len(s.encode())\n",
         "main.py": (
@@ -920,10 +929,13 @@ ACCEPTED = {
             "__doc__ = DESCRIPTION\n"
         ),
         "main.py": (
+            '"""Job runner."""\n'
             "import jobs\n"
             "def main():\n    jobs.describe()\n    print(__package__)\n"
             "__package__ = 'runner'\n"
             "main()\n"
+            "titles = [(__doc__ := title) for title in ('Draft', 'Release')]\n"
+            "print(titles, __doc__)\n"
         ),
     },
     "imported_encoding": {"main.py": IMPORT, "helper.py": "# coding: latin1\n" + HELPER},

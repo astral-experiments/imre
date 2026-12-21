@@ -501,7 +501,7 @@ pub(super) struct Uses {
     pub(super) implicit: bool,
     pub(super) shadowed: bool,
     pub(super) nested_write: bool,
-    deferred_module_read: bool,
+    needs_slot: bool,
 }
 
 /// Find names with initial values and globals that must survive the entry script's frame.
@@ -516,6 +516,8 @@ pub(super) fn module_uses(db: &dyn Db, file: File) -> HashMap<Name, Uses> {
         // A generator local to the script is consumed in its entry frame.
         // Only a separately lowered body needs longer-lived storage.
         let separate_body = separate_frame(index, scope);
+        // An explicit global in a class body also writes outside the script's frame.
+        let separate_writer = separate_body || index.scope(scope).kind().is_class();
         for symbol in table.symbols() {
             let implicit = is_builtin_name(symbol.name())
                 || matches!(symbol.name().as_str(), "__package__" | "__doc__");
@@ -534,7 +536,7 @@ pub(super) fn module_uses(db: &dyn Db, file: File) -> HashMap<Name, Uses> {
             uses.implicit = implicit;
             uses.shadowed |= symbol.is_bound() || symbol.is_declared();
             uses.nested_write |= nested_write;
-            uses.deferred_module_read |= module_read;
+            uses.needs_slot |= module_read || nested_write && separate_writer;
         }
     }
     result
@@ -608,13 +610,13 @@ impl Session {
     pub(crate) fn needs_module_slot(&self, module: usize, name: &str) -> bool {
         module_uses(&self.db, self.files[module])
             .get(name)
-            .is_some_and(|u| u.deferred_module_read || u.nested_write)
+            .is_some_and(|u| u.needs_slot)
     }
 
-    pub(crate) fn has_nested_write(&self, module: usize, name: &str) -> bool {
+    pub(crate) fn needs_mutable_slot(&self, module: usize, name: &str) -> bool {
         module_uses(&self.db, self.files[module])
             .get(name)
-            .is_some_and(|u| u.nested_write)
+            .is_some_and(|u| u.needs_slot && u.nested_write)
     }
 }
 

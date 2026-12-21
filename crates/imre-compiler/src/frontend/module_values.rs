@@ -1112,7 +1112,8 @@ impl ModuleBlock {
             }
             ast::Stmt::ImportFrom(import) if crate::modules::errno_import(statement).is_some() => {
                 body.extend(import.names.iter().map(|alias| {
-                    checker.graph
+                    checker
+                        .graph
                         .checked_builtin_import(checker.module, alias.range());
                     checker.check_errno_import(alias.name.as_str())
                 }));
@@ -1147,7 +1148,8 @@ impl ModuleBlock {
             match checker.initialize_global(statement, definition, emit.then_some(body)) {
                 Ok(()) => {}
                 Err(wait @ Failure::Pending { .. }) => {
-                    checker.globals
+                    checker
+                        .globals
                         .waiting
                         .borrow_mut()
                         .insert(definition, wait.clone());
@@ -1271,7 +1273,6 @@ impl Initialization {
         }))
     }
 }
-
 
 impl ModuleValues {
     /// Rejects early direct and transitive reads, including hidden comprehensions.

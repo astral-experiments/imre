@@ -4455,7 +4455,7 @@ impl<'a> Loader<'a> {
                         && self.modules[id].is_program_source()
                         && !decorated
                         && !self.modules[id].overloads.contains(&first.statement)
-                        && !self.session.has_nested_write(id, name)
+                        && !self.session.needs_mutable_slot(id, name)
                         && (self.modules[id].rebound_values.contains(&first.statement)
                             || self.session.module_function_declarations(id, name))
                     {
@@ -4723,7 +4723,7 @@ impl<'a> Loader<'a> {
                             }),
                             statement,
                         )?;
-                        if self.session.has_nested_write(id, name) {
+                        if self.session.needs_mutable_slot(id, name) {
                             self.modules[id].rebound_values.insert(index);
                         }
                     }
@@ -4759,7 +4759,7 @@ impl<'a> Loader<'a> {
                     module: id,
                     statement: 0,
                 }));
-                if self.session.has_nested_write(id, name) {
+                if self.session.needs_mutable_slot(id, name) {
                     module.rebound_values.insert(0);
                 }
             }

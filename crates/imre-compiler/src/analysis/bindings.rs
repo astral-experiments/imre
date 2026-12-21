@@ -120,9 +120,12 @@ impl Session {
             let Some(id) = index.place_table(scope).symbol_id(name) else {
                 continue;
             };
-            let method = name_lookup::stores_to(db, index, scope, id).any(|kind|
-                matches!(kind, DefinitionKind::Function(f) if f.node(&parsed).decorator_list.is_empty())
-            );
+            let method = name_lookup::stores_to(db, index, scope, id).any(|kind| {
+                let DefinitionKind::Function(f) = kind else { return false };
+                f.node(&parsed).decorator_list.iter().all(|d| {
+                    matches!(&d.expression, Expr::Name(n) if matches!(n.id.as_str(), "classmethod" | "staticmethod"))
+                })
+            });
             return Some(if method {
                 ModuleMember::Method
             } else {
