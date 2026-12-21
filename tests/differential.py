@@ -132,6 +132,15 @@ TRACEBACK_ERRORS = {
         "row = ['1', 'bad']\nprint(','.join(str(int(s)) for s in row))\n",
         "ValueError",
     ),
+    "joined_digit_limit": (
+        "def write(values: list[int]):\n"
+        "    print(','.join(str(n) for n in values))\n"
+        "write([0, 10**4300])\n"
+        # Still compare the entire output and traceback if the host allows
+        # more than 4300 digits and the conversion succeeds.
+        "raise ValueError('all numbers formatted')\n",
+        "ValueError",
+    ),
     "recursive": ('def f(x: int) -> int:\n    return f(x)\nf(1)\n', "RecursionError"),
     "bounds": ("x = [1]\nprint(x[1])\n", "IndexError"),
     "copy_bounds": (
