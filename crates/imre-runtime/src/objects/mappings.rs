@@ -874,10 +874,21 @@ impl<K: ScalarKey, V: Copy> Table<K, V> {
                 false,
             ));
         }
-        self.store_hashed::<REPLACE>(&key, value)
+        self.store_hashed(&key, value, |slot, value| {
+            if REPLACE {
+                *slot = value;
+            }
+        })
     }
 
-    fn store_hashed<const REPLACE: bool>(&mut self, key: &K, value: V) -> Result<(V, bool), Error> {
+    /// On a hit, modify the value in its original insertion position and
+    /// return the old value. On a miss, insert and return `value`.
+    fn store_hashed(
+        &mut self,
+        key: &K,
+        value: V,
+        modify: impl FnOnce(&mut V, V),
+    ) -> Result<(V, bool), Error> {
         let hash = key.try_hash().map_err(TableKeyError::into_error)?;
         // Probe once when neither array needs to grow. HashTable::entry can
         // allocate, so a full table still uses the fallible insertion path.
@@ -915,9 +926,7 @@ impl<K: ScalarKey, V: Copy> Table<K, V> {
         };
         let slot = &mut self.entries[position].as_mut().unwrap().value;
         let old = *slot;
-        if REPLACE {
-            *slot = value;
-        }
+        modify(slot, value);
         Ok((old, false))
     }
 

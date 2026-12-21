@@ -30,6 +30,26 @@ proofs fail, the compiler can still emit checked arithmetic or retain a
 reference. For example, a value read from a list must stay alive across a
 callback that might remove it.
 
+For `if key in d: value = d[key]`, the
+[dictionary lowering](../crates/imre-compiler/src/llvm/operations/dictionaries.rs)
+can use one lookup for both the branch and the assignment. The dictionary
+and key must be bound locals, and comparing keys must not call user code or
+raise. A hit retains the value, so it survives even if the next statement
+deletes the entry. A miss leaves the dictionary and the destination alone.
+
+A missing-key check followed by a float increment can also share one
+lookup. This requires a separate proof that the default and increment
+cannot raise or mutate the dictionary. For example, if Python inserts
+`0.0` before evaluating `d[key] += 1.0 / n`, that entry must still be
+present if the division fails. Imre keeps those operations separate.
+
+In `for key in d: print(d[key])`, the iterator has already located
+the entry. For a plain dictionary with string keys, Imre can ask the
+iterator for an owned value alongside the key and skip the subscript.
+It checks the entire loop body. Even a write *after* the last read could
+rebind `d` for the next iteration. If an alias can write to the dictionary
+or a call has unknown effects, the loop keeps its ordinary native lookups.
+
 By default Imre specializes its IR even at `--opt-level 0`. For differential
 testing, `--plain-native` skips optional Imre specializations while keeping
 native lowering. The LLVM optimization level is independent.

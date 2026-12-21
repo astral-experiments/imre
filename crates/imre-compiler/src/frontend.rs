@@ -57,6 +57,7 @@ mod dataclass_values;
 mod defaultdict;
 mod defaultdict_factory;
 mod deque;
+mod dictionary_iteration;
 mod dispatch;
 mod doctest;
 mod documents;
