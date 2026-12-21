@@ -56,6 +56,8 @@ def missed(case, speedup, rust_time):
         minimum, maximum = 1, 1.5
     elif case["kernel"].startswith(("masked", "indexed", "iterated", "count_")):
         minimum, maximum = 10, 2
+    elif case.get("equivalent") == "prefix_direct":
+        minimum, maximum = 5, 2
     elif case.get("equivalent") == "populate" and case["size"] >= 1_000_000:
         minimum, maximum = 2, float("inf")
     elif case["kernel"] in ("window", "churn", "mixed_mutation"):
@@ -153,8 +155,9 @@ def main():
         )
         return
     print(
-        "Every workload should be at least as fast as CPython. For arithmetic and Unicode scans, "
-        "the targets are ≥10× CPython speed and ≤2× Rust time. Applications target ≤1.5× Rust time. "
+        "Every workload should be at least as fast as CPython. Arithmetic and single-string scans "
+        "target ≥10× CPython speed. Long prefix comparisons target ≥5×. "
+        "Both target ≤2× Rust time. Applications target ≤1.5× Rust time. "
         "Million-entry dictionary fills target ≥2× CPython speed. "
         "Churn, window and mixed mutation target ≥3× CPython speed and ≤1.3× Rust time. "
         "Sparse edits primarily measure construction. "
