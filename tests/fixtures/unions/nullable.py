@@ -22,6 +22,8 @@ def fallback(value: str | None) -> str | bytes:
 
 
 def inspect(value: str | bytes | None) -> None:
+    rendered = str(value)
+    print(rendered, isinstance(value, str) and rendered is value)
     print(bool(value))
     print(isinstance(value, str))
     print(isinstance(value, bytes))
@@ -33,6 +35,7 @@ for value in cases:
     inspect(copied(value))
 inspect("")
 inspect("text")
+inspect(text(cases[-1]))
 inspect(selected(True))
 inspect(selected(False))
 print(text(fallback(None)))
@@ -55,11 +58,3 @@ def read(source: Source, flag: bool) -> str:
 
 
 print(read(Source(), True), read(Words(), True), read(Words(), False))
-
-
-def display(value: str | bytes | None) -> str:
-    return str(value)
-
-
-owned = "".join(["separate", " allocation"])
-print(display(owned) is owned, display(b"'\xff"), display(None))

@@ -1016,7 +1016,7 @@ while producing the strings does not change the separator used for that call.
 Empty input returns `""`. If the iterable yields one string, the result is
 that same object.
 
-To mix strings and integers, list the fields directly in the call, as in
+A list literal can mix strings and integers in
 `"\t".join(str(x) for x in [chrom, start, end])` or
 `"\t".join(map(str, [chrom, start, end]))`. All fields are evaluated
 before the first conversion. Both forms also accept an existing `list[int]`.
