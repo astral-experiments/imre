@@ -112,6 +112,7 @@ pub unsafe extern "C" fn imre_iterable_tuple(mode: u32, word: usize) -> *const u
     }
 }
 
+#[derive(Clone)]
 pub(in crate::objects) struct Progression {
     current: RefCell<Int>,
     step: Int,
@@ -261,6 +262,8 @@ pub unsafe extern "C" fn imre_progression(start: usize, stop: usize, step: usize
     }
 }
 
+/// Uses the same failure markers as the integer-list join.
+///
 /// # Safety
 /// The caller roots an exact string and three canonical integer arguments.
 #[unsafe(no_mangle)]
@@ -270,14 +273,33 @@ pub unsafe extern "C" fn imre_str_join_int_range(
     stop: usize,
     step: usize,
 ) -> *const Str {
-    // SAFETY: acquire the range operands and borrow the immutable separator.
-    let result = unsafe {
-        Progression::new(
-            (*Int::borrow(start)).clone(),
-            (*Int::borrow(stop)).clone(),
-            (*Int::borrow(step)).clone(),
+    // SAFETY: the separator and the integer operands stay rooted for this call.
+    let (separator, range) = unsafe {
+        (
+            &*separator,
+            Progression::new(
+                (*Int::borrow(start)).clone(),
+                (*Int::borrow(stop)).clone(),
+                (*Int::borrow(step)).clone(),
+            ),
         )
-        .and_then(|range| stdlib::join_ints(&*separator, std::iter::from_fn(|| range.next_int())))
     };
-    crate::finish(result.map(StrOwner::into_raw), std::ptr::null())
+    match range {
+        // Cloning the closure copies the cursor, so rendering can replay it.
+        Ok(range) => stdlib::join_decimal(separator, std::iter::from_fn(move || range.next_int())),
+        Err(error) => error.returning(std::ptr::null()),
+    }
+}
+
+#[test]
+fn decimal_join_replays_a_descending_range_across_the_tagged_boundary() {
+    let n = crate::MAX_SMALL;
+    let [start, stop, step] = [n + 1, n - 1, -1].map(|v| Int::new(v.into()));
+    let separator = Str::new("雪\0");
+    // SAFETY: all four owners remain live through the call.
+    let raw = unsafe { imre_str_join_int_range(&separator, start.0, stop.0, step.0) };
+    assert!(raw.addr() > 1);
+    // SAFETY: success transfers one string owner.
+    let result = unsafe { StrOwner::from_raw(raw) };
+    assert_eq!(result.as_str(), format!("{}雪\0{n}", n + 1));
 }

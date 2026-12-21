@@ -501,8 +501,9 @@ impl Builtin {
             | Self::DecodeLatin1
             | Self::FloatDivmod
             | Self::JoinDecimalBytes
-            | Self::JoinIntList(_)
+            | Self::JoinInts(_)
             | Self::JoinIntRange(_)
+            | Self::JoinFixedRow(_)
             | Self::BytesHex
             | Self::BytesInterpolate
             | Self::UrlsafeB64encode
@@ -959,6 +960,7 @@ impl Builtin {
         let signature = |params: &[Type], returns| {
             result == returns && args.iter().map(|arg| arg.ty).eq(params.iter().copied())
         };
+        let text = |ty: Type| matches!(ty, Type::Str | Type::StrLiteral(_));
         let bounds = |min, max| min <= max && min >= -(1_i64 << 62) && max < (1_i64 << 62);
         let index = |value: &Expr| match &value.kind {
             ExprKind::Local(_) => true,
@@ -966,6 +968,16 @@ impl Builtin {
             _ => false,
         };
         let valid = match self {
+            Self::JoinInts(_) => matches!(args, [sep, list]
+                if text(sep.ty) && list.ty == Type::ListInt && result == Type::Str),
+            Self::JoinFixedRow(_) => matches!(args, [sep, fields @ ..]
+                if text(sep.ty) && result == Type::Str
+                && (2..=crate::ir::STACK_USE_GUIDELINE).contains(&fields.len())
+                && fields.iter().any(|f| f.ty == Type::Int)
+                && fields.iter().all(|f| text(f.ty) || f.ty == Type::Int)),
+            Self::JoinIntRange(_) => matches!(args, [sep, start, stop, step]
+                if text(sep.ty) && result == Type::Str
+                && start.ty == Type::Int && stop.ty == Type::Int && step.ty == Type::Int),
             Self::SortedIntSet => matches!(args, [source]
                 if types.set_element(source.ty) == Some(Type::Int) && result == Type::ListInt),
             Self::SetUpdate => matches!(args, [receiver, source]
@@ -1618,6 +1630,7 @@ pub(crate) fn runtime_call_may_raise(name: &str) -> bool {
                 | "imre_str_join_int_range"
                 | "imre_join_decimal_bytes_slice"
                 | "imre_join_decimal_bytearray_slice"
+                | "imre_scalar_str"
                 | "imre_join_buffer_new"
                 | "imre_join_buffer_finish"
                 | "imre_str_replace"

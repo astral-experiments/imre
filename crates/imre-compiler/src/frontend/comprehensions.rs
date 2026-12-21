@@ -178,7 +178,7 @@ pub(super) trait EagerDisplay: ClauseLowering<Body = Vec<Statement>> {
         input: Self::Input,
         collector: Collector,
         mut destination: Option<(usize, &mut Vec<Statement>)>,
-        mut replaces_loop: impl FnMut(&Self, &Expr, Type) -> bool,
+        mut replaces_loop: impl FnMut(&mut Self, &mut Expr, Type) -> bool,
     ) -> StdResult<Type, Self::Error> {
         let mut result_type = Type::None;
         let loops = self.comprehension_loop(plan, 0, input, &mut |scope, output, conditions| {
@@ -189,9 +189,10 @@ pub(super) trait EagerDisplay: ClauseLowering<Body = Vec<Statement>> {
                 }
                 _ => None,
             };
-            let (item, ty) = scope.collection_value(output, collector, key.as_ref(), guarded)?;
+            let (mut item, ty) =
+                scope.collection_value(output, collector, key.as_ref(), guarded)?;
             result_type = ty;
-            if replaces_loop(scope, &item, ty) {
+            if replaces_loop(scope, &mut item, ty) {
                 destination = None;
             }
             let Some((result, ref mut body)) = destination else {
@@ -556,7 +557,7 @@ impl Checker<'_> {
         &mut self,
         display: &Plan<'_>,
         collector: Collector,
-        decimal: Option<&mut decimal_join::Consumer>,
+        join: Option<&mut row_joins::RowJoin<'_>>,
     ) -> Result<Expr, String> {
         let mut input = self.input(&display.clauses[0])?;
         // A Python iterator owns its pulls and method dispatch. Only a plain
@@ -608,7 +609,14 @@ impl Checker<'_> {
         self.before_pull(display, 0);
         let mut mapping = None;
         let mut integers = None;
-        let mut candidate = decimal.and_then(|join| join.candidate(display, &input));
+        let mut candidate = join.and_then(|join| match display.clauses {
+            [clause] if clause.ifs.is_empty() => Some((
+                join,
+                clause.target.as_name_expr()?,
+                self.join_candidate(&input)?,
+            )),
+            _ => None,
+        });
         let discarded = self.discarded_function_body();
         let emit = (self.inference.is_none()) && !discarded;
         let checked = self.comprehension_body(
@@ -627,8 +635,10 @@ impl Checker<'_> {
                         integers = cx.split_int_list(display, input, item);
                     }
                 }
-                if let Some(candidate) = candidate.take() {
-                    candidate.confirm(cx, item);
+                if let Some((join, name, row)) = candidate.take()
+                    && let Some(&target) = cx.names.get(name.id.as_str())
+                {
+                    join.check(cx, Some(row), target, item);
                 }
                 integers.is_some() || mapping.is_some() || cx.unrepresented.borrow().is_some()
             },

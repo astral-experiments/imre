@@ -506,6 +506,23 @@ pub unsafe extern "C" fn imre_value_repr(word: usize, kind: u32) -> *const Str {
     unsafe { super::boxed_values::checked_text(WordKind::new(kind), word, true) }
 }
 
+/// Return an owned str() result for the active member of a scalar union.
+///
+/// # Safety
+/// The caller roots the union word and supplies its exact storage kind.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn imre_scalar_str(word: usize, kind: u32) -> *const Str {
+    // SAFETY: the member remains rooted by the union throughout formatting.
+    unsafe {
+        let (kind, word) = super::boxed_values::concrete(WordKind::new(kind), word);
+        if kind.raw() == 2 {
+            crate::imre_int_str(word)
+        } else {
+            super::boxed_values::checked_text(kind, word, false)
+        }
+    }
+}
+
 /// # Safety
 /// The caller roots the value. The walker roots pending cursors before calling Python.
 pub(super) unsafe fn try_write_repr(

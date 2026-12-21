@@ -2,7 +2,6 @@
 
 use super::*;
 use crate::ir::SortKeys;
-use imre_ast::comprehension::Plan;
 
 /// A private comprehension over range(len(...)) appending an invariant
 /// string can use checked sequence repetition. Keep the length expression
@@ -928,10 +927,6 @@ impl Checker<'_> {
         call: &ast::ExprCall,
         style: JoinStyle,
     ) -> Result<Expr, String> {
-        let mut join = decimal_join::Consumer {
-            site: self.call_origin(call),
-            decimal: None,
-        };
         let input = if style == JoinStyle::WindowsCommand
             && let Some(iterable) = self.command_list(source)?
         {
@@ -939,34 +934,21 @@ impl Checker<'_> {
                 iterable,
                 items: false,
             }
-        } else if style == JoinStyle::Plain
-            && let ast::Expr::Generator(generator) = source
-        {
-            let input = self.generator_input(generator, Some(Type::Str), None, Some(&mut join))?;
-            self.hint_empty_iteration(&input, Some(Type::Str));
-            Iteration::Prepared(input)
-        } else if !self.graph.plain_native
-            && style == JoinStyle::Plain
-            && source.is_list_comp_expr()
-            && let Some(plan) = Plan::from_expr(source)
-            && !plan.body_suspends()
-        {
-            let expected = self.expansion_hint(source, Type::Str);
-            let iterable = self.comprehension_display(
-                &plan,
-                comprehensions::Collector::Display(expected),
-                Some(&mut join),
-            )?;
-            Iteration::Container {
-                iterable,
-                items: false,
+        } else if style == JoinStyle::Plain {
+            let mut join = row_joins::RowJoin {
+                separator: &receiver,
+                source,
+                site: self.call_origin(call),
+                result: None,
+            };
+            let input = self.expansion_source(source, Some(Type::Str), Some(&mut join))?;
+            if let Some(result) = join.result {
+                return Ok(result);
             }
+            input.into_iteration(self, source)?
         } else {
-            self.expansion_input(source, (style == JoinStyle::Plain).then_some(Type::Str))?
+            self.expansion_input(source, None)?
         };
-        if let Some(numbers) = join.decimal {
-            return Ok(numbers.join(receiver, self));
-        }
         if style == JoinStyle::WindowsCommand
             && let Iteration::Container { iterable, .. } = &input
             && let Some(name) = match iterable.ty {
@@ -1762,6 +1744,7 @@ mod tests {
             ("str(b) for b in data", false, true),
             ("str(b) for b in data", true, false),
             ("str(b) for b in data[::-1]", false, true),
+            ("map(str, data[i:-1])", false, false),
             ("str(b + 1) for b in data", false, false),
             ("str(b) for b in data if b", false, false),
             ("str(i) for b in data", false, false),
@@ -1785,14 +1768,16 @@ mod tests {
     #[test]
     fn decimal_join_borrows_only_contiguous_slices() {
         for ty in ["bytes", "bytearray"] {
-            for (bounds, copied) in [
-                ("i:-1", false),
-                (":i:1", false),
-                ("::i", true),
-                ("::-1", true),
+            for (item, bounds, copied) in [
+                ("str(b)", "i:-1", false),
+                ("f'{b}'", "i:-1", false),
+                ("str(cast(int, b))", "i:-1", false),
+                ("str(b)", ":i:1", false),
+                ("str(b)", "::i", true),
+                ("str(b)", "::-1", true),
             ] {
                 let src = format!(
-                    "def render(data: {ty}, i: int) -> str:\n    return ', '.join(str(b) for b in data[{bounds}])\n"
+                    "from typing import cast\n\ndef render(data: {ty}, i: int) -> str:\n    return ', '.join({item} for b in data[{bounds}])\n"
                 );
                 let llvm = crate::compile(&src, &Default::default()).unwrap();
                 assert!(llvm.contains(&format!("call ptr @imre_join_decimal_{ty}_slice(")));

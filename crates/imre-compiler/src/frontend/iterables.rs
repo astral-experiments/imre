@@ -644,8 +644,13 @@ impl Checker<'_> {
                     source
                 }
                 mapped => {
-                    let input =
-                        self.callback_input(call, element, mapped, pipelines::Consumption::Eager)?;
+                    let input = self.callback_input(
+                        call,
+                        element,
+                        mapped,
+                        pipelines::Consumption::Eager,
+                        None,
+                    )?;
                     self.hint_empty_iteration(&input, element);
                     return Ok((ExpansionSource::Iteration(Iteration::Prepared(input)), None));
                 }
@@ -657,10 +662,10 @@ impl Checker<'_> {
                     "map requires the builtin int converter and one concrete iterable",
                 ));
             }
-            let input = self.expansion_source(source, None)?;
+            let input = self.expansion_source(source, None, None)?;
             return Ok((input, Some(source)));
         }
-        Ok((self.expansion_source(expression, element)?, None))
+        Ok((self.expansion_source(expression, element, None)?, None))
     }
 
     pub(super) fn consumer_value(

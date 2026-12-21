@@ -1,0 +1,324 @@
+//! A direct join can render checked integer fields without collecting strings.
+
+use super::*;
+
+pub(super) struct RowJoin<'a> {
+    pub separator: &'a Expr,
+    pub source: &'a ast::Expr,
+    pub site: ir::FixedOrigin,
+    pub result: Option<Expr>,
+}
+
+pub(super) enum JoinSource {
+    Bytes(Expr),
+    Ints(Expr),
+    Range(Vec<Expr>),
+    Fixed(Vec<Expr>),
+}
+
+fn fixed_fields(items: &[Expr]) -> Option<Vec<Expr>> {
+    let mut fields = Vec::with_capacity(items.len());
+    for item in items {
+        let ExprKind::Builtin(Builtin::UnionInject, args) = &item.kind else {
+            return None;
+        };
+        let [field] = args.as_slice() else {
+            return None;
+        };
+        if !matches!(field.ty, Type::Str | Type::Int) {
+            return None;
+        }
+        fields.push(field.clone());
+    }
+    // Nonempty decimal digits prevent concat from returning a sole
+    // nonempty string input by identity.
+    fields.iter().any(|f| f.ty == Type::Int).then_some(fields)
+}
+
+/// Only elide a slice immediately consumed by decimal formatting. The
+/// separator, source and bounds must still evaluate once, in that order.
+fn decimal_join(separator: Expr, bytes: Expr, bound: Type) -> Expr {
+    let unit_step = |step: &Expr| {
+        crate::ir::omitted(step)
+            || matches!(&step.kind, ExprKind::Present(n) if n.tagged_integer_literal() == Some(1))
+    };
+    let args = match bytes.kind {
+        ExprKind::Builtin(Builtin::Slice, mut parts) if unit_step(&parts[3]) => {
+            parts.pop();
+            parts.insert(0, separator);
+            parts
+        }
+        _ => vec![separator, bytes, Expr::absent(bound), Expr::absent(bound)],
+    };
+    Expr {
+        ty: Type::Str,
+        kind: ExprKind::Builtin(Builtin::JoinDecimalBytes, args),
+    }
+}
+
+impl Checker<'_> {
+    /// Iteration preparation takes ownership of the source. Only save an
+    /// alternative for those layouts the renderer can consume directly.
+    pub(super) fn join_candidate(&self, input: &Iteration) -> Option<JoinSource> {
+        if self.graph.plain_native {
+            return None;
+        }
+        if let Iteration::Range(args) = input {
+            // A zero step fails before the generator starts. Leave a dynamic
+            // step and its check at the original range call.
+            if let [_, _, step] = args.as_slice()
+                && matches!(step.tagged_integer_literal(), None | Some(0))
+            {
+                return None;
+            }
+            let mut bounds = args.clone();
+            if bounds.len() == 1 {
+                bounds.insert(0, Expr::integer(0));
+            }
+            if bounds.len() == 2 {
+                bounds.push(Expr::integer(1));
+            }
+            return Some(JoinSource::Range(bounds));
+        }
+        let Iteration::Container {
+            iterable,
+            items: false,
+        } = input
+        else {
+            return None;
+        };
+        match iterable.ty {
+            Type::Bytes | Type::ByteArray => Some(JoinSource::Bytes(iterable.clone())),
+            Type::ListInt => Some(JoinSource::Ints(iterable.clone())),
+            _ if let ExprKind::List(items) = &iterable.kind
+                && (2..=ir::STACK_USE_GUIDELINE).contains(&items.len())
+                && self.types.element(iterable.ty) == Some(self.types.string_or_int()) =>
+            {
+                fixed_fields(items).map(JoinSource::Fixed)
+            }
+            _ => None,
+        }
+    }
+
+    /// Scalar lowering erases casts and lone f-string fields. Preserve the
+    /// span of the operation inside them that actually formats the integer.
+    fn row_conversion_origin(&mut self, mut expr: &ast::Expr) -> ir::FixedOrigin {
+        let mut range = expr.range();
+        loop {
+            if let ast::Expr::FString(f) = expr
+                && let Some(field) = f.value.elements().find_map(|e| e.as_interpolation())
+            {
+                range = field.range();
+                expr = &field.expression;
+                continue;
+            }
+            if let ast::Expr::Call(call) = expr {
+                if self.resolve(&call.func) == Some(Binding::Intrinsic(Intrinsic::Cast))
+                    && let [_, value] = call.arguments.args.as_ref()
+                {
+                    expr = value;
+                    continue;
+                }
+                if self.unshadowed_builtin(&call.func, "str") {
+                    break self.call_origin(call);
+                }
+            }
+            break self.fixed_origin(range, None);
+        }
+    }
+}
+
+impl RowJoin<'_> {
+    pub(super) fn generator_frame(&self) -> Arc<ir::FixedFrame> {
+        Arc::new(ir::FixedFrame {
+            filename: self.site.frame.filename.clone(),
+            function: ast::name::Name::new_static("<genexpr>"),
+            caller: Some(self.site.clone()),
+        })
+    }
+
+    /// This is a private item, so a checked str(item) cannot call back
+    /// into Python between pulls. Its spelling and target name don't matter.
+    pub(super) fn check(
+        &mut self,
+        checker: &mut Checker<'_>,
+        source: Option<JoinSource>,
+        target: usize,
+        yielded: &mut Expr,
+    ) {
+        let ExprKind::Builtin(op @ Builtin::Str(_), args) = &mut yielded.kind else {
+            return;
+        };
+        let [item] = args.as_slice() else { return };
+        if !matches!(item.kind, ExprKind::Local(i) if i == target)
+            || item.ty != Type::Int && item.ty != checker.types.string_or_int()
+        {
+            return;
+        }
+        let generator = self.source.is_generator_expr();
+        if let Some(JoinSource::Bytes(bytes)) = source {
+            if generator || self.source.is_list_comp_expr() {
+                self.result = Some(decimal_join(
+                    self.separator.clone(),
+                    bytes,
+                    checker.types.optional(Type::Int),
+                ));
+            }
+            return;
+        }
+        let origins = Arc::new(ir::JoinOrigins {
+            join: self.site.clone(),
+            conversion: match self.source {
+                ast::Expr::Generator(g) => {
+                    let mut origin = checker.row_conversion_origin(&g.elt);
+                    origin.frame = self.generator_frame();
+                    Some(origin)
+                }
+                ast::Expr::ListComp(c) => Some(checker.row_conversion_origin(&c.elt)),
+                _ => None,
+            },
+        });
+        let (op, fields) = match source {
+            Some(JoinSource::Ints(list)) => (Builtin::JoinInts(origins), vec![list]),
+            Some(JoinSource::Range(bounds)) => (Builtin::JoinIntRange(origins), bounds),
+            Some(JoinSource::Fixed(fields)) => (Builtin::JoinFixedRow(origins), fields),
+            _ => {
+                // Keep the same digit-limit traceback on the ordinary path.
+                *op = Builtin::Str(Some(Box::new(origins.item().clone())));
+                return;
+            }
+        };
+        let mut scope = calls::ArgumentScope::default();
+        let args = std::iter::once(self.separator.clone())
+            .chain(fields)
+            .map(|arg| {
+                if generator {
+                    scope.hold(checker, arg)
+                } else {
+                    arg
+                }
+            })
+            .collect();
+        let mut result = Expr {
+            ty: Type::Str,
+            kind: ExprKind::Builtin(op, args),
+        };
+        if generator {
+            let slot = checker.hidden(Type::Str);
+            scope
+                .body
+                .push(checker.generator_frame(vec![Statement::Assign(slot, result)]));
+            scope.clear.push(slot);
+            result = checker.local(slot);
+        }
+        self.result = Some(scope.finish(result));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn inputs(source: &str) -> [String; 2] {
+        [
+            format!("str(x) for x in {source}"),
+            format!("map(str, {source})"),
+        ]
+    }
+
+    fn body(items: &str, plain_native: bool) -> String {
+        let src = format!(
+            "def render(s: str, i: int, data: list[int]) -> str:\n    return s.join({items})\n"
+        );
+        let opts = crate::CompileOptions {
+            plain_native,
+            ..Default::default()
+        };
+        let llvm = crate::compile(&src, &opts).unwrap();
+        llvm.split_once("@fn_0(")
+            .unwrap()
+            .1
+            .split_once("\n}")
+            .unwrap()
+            .0
+            .to_owned()
+    }
+
+    #[test]
+    fn integer_lists_use_the_bulk_writer_only_when_specialization_is_enabled() {
+        for source in ["data", "[i, 1]"] {
+            for items in inputs(source) {
+                for plain in [false, true] {
+                    let ir = body(&items, plain);
+                    assert_eq!(
+                        ir.contains("call ptr @imre_str_join_ints("),
+                        !plain,
+                        "{items}"
+                    );
+                    assert_eq!(ir.contains("call ptr @imre_str_join("), plain, "{items}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_adapter_must_run_its_own_pulls() {
+        for source in ["reversed(data)", "filter(None, data)"] {
+            for items in inputs(source) {
+                let ir = body(&items, false);
+                assert!(ir.contains("call ptr @imre_str_join("), "{items}");
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_row_polls_for_each_field_and_exhaustion() {
+        for items in inputs("[s, i]") {
+            let ir = body(&items, false);
+            assert!(ir.contains("call ptr @imre_str_concat_parts("), "{items}");
+            assert_eq!(
+                ir.matches("call i1 @imre_typed_interrupt(").count(),
+                3,
+                "{items}"
+            );
+            let plain = body(&items, true);
+            assert!(plain.contains("call ptr @imre_str_join("), "{items}");
+        }
+    }
+
+    #[test]
+    fn wide_mixed_rows_use_a_list_without_per_field_stack_buffers() {
+        let row = format!("[{}s]", "i, ".repeat(ir::STACK_USE_GUIDELINE));
+        for items in inputs(&row) {
+            let ir = body(&items, false);
+            assert!(ir.contains("call ptr @imre_str_join("), "{items}");
+            assert!(!ir.contains(" x { ptr, i64 }]"), "{items}");
+        }
+    }
+
+    #[test]
+    fn fuse_decimal_conversion_of_the_loop_binding() {
+        for (items, expected) in [
+            ("[str(n) for n in data]", Some("ints")),
+            ("str(n) for n in range(i)", Some("int_range")),
+            ("map(str, range(i))", Some("int_range")),
+            ("[str(n) for n in range(i, -1, -1)]", Some("int_range")),
+            ("str(n) for n in range(2, 7, i)", None),
+            ("str(n) for n in data if n", None),
+            ("str(i) for n in data", None),
+            ("str(data.pop()) for n in data", None),
+            ("str(n) for n in data for m in data", None),
+        ] {
+            for plain_native in [false, true] {
+                let llvm = body(items, plain_native);
+                for name in ["ints", "int_range"] {
+                    assert_eq!(
+                        llvm.contains(&format!("call ptr @imre_str_join_{name}(")),
+                        !plain_native && expected == Some(name),
+                        "{items}"
+                    );
+                }
+            }
+        }
+    }
+}

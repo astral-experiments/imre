@@ -49,7 +49,7 @@ impl Emitter<'_, '_> {
                     conversion: conversion.clone(),
                 };
                 let (ty, operand) =
-                    self.with_fault_origin(Some(CheckedFaultOrigin::SplitField(origins)), |e| {
+                    self.at_fault_origin(Some(CheckedFaultOrigin::SplitField(origins)), |e| {
                         if let Builtin::SplitIntList { sep, strip, .. } = op {
                             let strip = strip.map_or(-1, i32::from);
                             let call = format!(

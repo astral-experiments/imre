@@ -563,7 +563,7 @@ impl Checker<'_> {
             } else {
                 pipelines::Consumption::Normal
             };
-            let input = self.callback_input(inner, None, pipeline, consumption)?;
+            let input = self.callback_input(inner, None, pipeline, consumption, None)?;
             return self.next_prepared(input, rest, call);
         }
         let source = self.expr(source)?;

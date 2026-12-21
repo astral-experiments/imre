@@ -65,9 +65,11 @@ impl Emitter<'_, '_> {
             exception = self.attach_exception(exception, call);
             self.release_operand(&cause);
         }
-        if let Some(origin) = &raised.origin {
+        let mut site = raised.origin.as_deref();
+        while let Some(origin) = site {
             let call = self.exception_frame(&exception.value.operand, origin);
             exception = self.attach_exception(exception, call);
+            site = origin.frame.caller.as_ref();
         }
         self.void_call("imre_exception_raise", &[&exception.value]);
         self.release_operand(&exception);

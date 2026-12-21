@@ -48,6 +48,7 @@ class Job:
     creates_directory: Path | None = None
     input_pins: dict[str, dict[str, str]] = field(default_factory=dict)
     checks: tuple["Job", ...] = ()
+    python_only: bool = False  # Acceptance input outside the Rust reference's domain.
     traceback: str = (
         ""  # Untimed checks can require an exact traceback or the final line.
     )
@@ -349,15 +350,76 @@ def utterance_manifest(work):
             print(key, (i * 433 % 2017) / 8, file=lengths)
 
 
-def sized_inputs(spec, job):
-    """Use the same commands and input path for every size."""
+DIGITS_AT_LIMIT = "9" * 4300
+
+
+def digit_limit_error(detail=""):
+    return (
+        f"ValueError: Exceeds the limit (4300 digits) for integer string conversion{detail}; "
+        "use sys.set_int_max_str_digits() to increase the limit\n"
+    )
+
+
+def bed_errors(work, prefix, outputs, *bad_rows):
+    """Each malformed row must preserve the output of all preceding rows."""
+    case = Job(
+        "malformed", [[]], outputs, status=1, traceback="exact", python_only=True
+    )
+    checks = []
+    for name, row, error in bad_rows:
+        path = work / (name + ".stdin")
+        path.write_text(prefix + row, encoding="utf-8")
+        checks.append(replace(case, name=name, stdin=path, stderr=error))
+    return tuple(checks)
+
+
+def vcflib_inputs(spec, work, cache):
+    pos = 2**128
+    good = f"chr1\t{pos}\tα\tCAT\n"
+    expected = f"chr1\t{pos - 1}\t{pos + 2}\tα\n"
+    checks = bed_errors(
+        work,
+        good,
+        {"stdout": sha256(expected.encode()).hexdigest()},
+        ("missing-allele", "chr1 2 n", "IndexError: list index out of range\n"),
+        (
+            "parse-limit",
+            f"chr1 {DIGITS_AT_LIMIT}1 n AAA",
+            digit_limit_error(": value has 4301 digits"),
+        ),
+        # Parsing succeeds, but adding the allele length gives end a 4301st digit.
+        ("format-limit", f"chr1 {DIGITS_AT_LIMIT} n AAA", digit_limit_error()),
+    )
+    for fixture in spec["input"]:
+        pin = {k: fixture[k] for k in ("source", "sha256")}
+        path = cache.raw(pin["source"], pin["sha256"])
+        if pin["source"].endswith(".gz"):
+            vcf = work / (fixture["name"] + ".vcf")
+            with gzip.open(path) as src, vcf.open("wb") as dst:
+                shutil.copyfileobj(src, dst)
+            path = vcf
+        yield Job(
+            f"{spec['name']}-{fixture['name']}",
+            [[]],
+            {"stdout": fixture["stdout"]},
+            stdin=path,
+            inputs=(path,),
+            input_pins={"vcf": pin},
+            checks=checks,
+        )
+        checks = ()
+
+
+def sized_inputs(spec, original):
+    """Reuse the input path across sizes. Run untimed checks at the original size."""
+    job = replace(original, checks=())
     (path,) = job.inputs
     block = path.read_bytes()
     # Galaxy's id_only mode needs a FASTA title even without any sequence.
     path.write_bytes(b">r\n" if job.name == "galaxy-length" else b"")
     yield replace(job, name=f"{job.name}-minimum", outputs=spec["minimum"])
     path.write_bytes(block)
-    yield job
+    yield original
     path.write_bytes(block * 64)
     yield replace(job, name=f"{job.name}-64x", outputs=spec["large"])
     if job.name == "galaxy-fastq":
@@ -563,6 +625,9 @@ def prepare(spec, work, cache):
     owner, project, rev, _ = spec["source"].split("/", 3)
     repo = f"{owner}/{project}"
     name = spec["name"]
+    if name == "vcflib-bed":
+        yield from vcflib_inputs(spec, work, cache)
+        return
     if name in ("uv-trampoline", "uv-lock-changes"):
         yield from uv_locks(spec, work, cache)
         return
@@ -1038,12 +1103,15 @@ def prepare(spec, work, cache):
     elif name == "ucsc-bed12":
         job.stdin = work / "input"
         job.inputs = (job.stdin,)
-        job.stdin.write_text(
-            (
-                "chr1\t215\t1032\tBAC-A\t500\t+\t2\t215,1000,\t40,32,\n"
-                "chr2\t0\t1\tBAC-B\t0\t-\t1\t0\t1\n"
-            )
-            * 4096
+        rows = (
+            "chr1\t215\t1032\tBAC-A\t500\t+\t2\t215,1000,\t40,32,\n"
+            "chr2\t0\t1\tBAC-B\t0\t-\t1\t0\t1\n"
+        ) * 4096
+        job.stdin.write_text(rows)
+        # The block start fits the parse limit. Its offset from chromStart does not.
+        bad = f"chr1\t-{DIGITS_AT_LIMIT}\t1\tn\t0\t+\t1\t{DIGITS_AT_LIMIT}\t1"
+        job.checks = bed_errors(
+            work, rows, outputs, ("format-limit", bad, digit_limit_error())
         )
     elif name == "ucsc-variants":
 

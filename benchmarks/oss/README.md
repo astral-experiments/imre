@@ -19,6 +19,7 @@ python3.14 benchmarks/oss/run.py --offline --survey-only --output benchmarks/loc
 python3.14 benchmarks/oss/run.py --latency-only --output benchmarks/local/latency.json
 python3.14 benchmarks/oss/run.py --workload sra-tools --output benchmarks/local/sra.json
 python3.14 benchmarks/oss/run.py --workload graphaligner --output benchmarks/local/graph.json
+python3.14 benchmarks/oss/run.py --workload vcflib-bed --output benchmarks/local/vcflib.json
 python3.14 benchmarks/oss/run.py --workload odgi --output benchmarks/local/odgi.json
 python3.14 benchmarks/oss/run.py --workload verkko --output benchmarks/local/verkko.json
 python3.14 benchmarks/oss/run.py --workload verkko-coverage --output benchmarks/local/coverage.json
@@ -26,9 +27,10 @@ python3.14 benchmarks/oss/run.py --workload verkko-coverage --output benchmarks/
 
 The ESP-IDF job requires GNU `as` and `objdump`. Use a new output path each time.
 The first full run needs curl and access to GitHub and Maven Central
-(about 130 MiB). The runner caches and verifies the downloads, including both
-GPU source archives, in `benchmarks/local/oss`. Use `--cache DIR` to share
-the files between revisions. A changed checksum stops the run, even offline.
+(about 125 MiB transferred and 161 MiB cached). The runner verifies the
+downloads, including both GPU source archives, in `benchmarks/local/oss`.
+Use `--cache DIR` to share the files between revisions. A changed checksum
+stops the run, even offline.
 Review sources and build rules before updating any pin or expected result.
 Only the workload catalog is executed. Each script runs in a temporary
 directory and receives a minimal environment. This is **not a sandbox**.
@@ -49,6 +51,7 @@ revision and toolchain, and check the input pins and CPU.
 | uv trampoline versions | Run the [version check](https://github.com/astral-sh/uv/blob/0c1b869685cb586f0eca1fcaeb91721732fe9c4f/.github/workflows/test-windows-trampolines.yml#L37) on both workspaces’ lockfiles. Both pin `windows` 0.61.3. Substituting the trampoline lockfile from uv 0.6.0 (0.59.0) must report the mismatch on stderr and exit 1. |
 | uv lockfile changes | Run the [fork PR check](https://github.com/astral-sh/uv/blob/0c1b869685cb586f0eca1fcaeb91721732fe9c4f/.github/workflows/ci.yml#L170) on a local Git history of three upstream `Cargo.lock` snapshots. Accept [#23527](https://github.com/astral-sh/uv/pull/23527), which reuses `indexmap`, and an empty diff. Reject the `reflink-copy` upgrade in [#23754](https://github.com/astral-sh/uv/pull/23754) with the package diagnostic on stdout and exit 1. |
 | BEDTools genome coverage test | The upstream generator writes a million SAM records to a file. |
+| vcflib VCF to BED | Run [`vcf2bed.py`](https://github.com/vcflib/vcflib/blob/b6f022c3980b754bb901d1a70766dd3d6e3cf990/scripts/vcf2bed.py) unchanged on two upstream samples. Verify all 21,058 BED records for scaffold612 and all 6,109 for the chromosome 22 sample. |
 | UCSC Virtual Geneticist | Run [`vgVariantToBed.py`](https://github.com/ucscGenomeBrowser/kent/blob/2b109d3fbe51afb2c24790f77e2e21986d360151/src/hg/makeDb/scripts/vgVariant/vgVariantToBed.py) on 8,192 synthetic variants. Check the escaped HTML in every BED row. A malformed variant must report its line number and preserve the preceding rows. |
 | ESPnet transcript cleanup | Prepare a proxy for TED-LIUM from 2,542 public TED transcripts. Split suffixes and sentence boundaries into 265,628 lines without timing metadata. |
 | vg FASTQ generation | Extract the 20,000 sequence lines from vg's simulated FASTQ fixture and format them with names and quality scores. |
@@ -213,6 +216,14 @@ the separate `--no-cache` build and direct executable timings.
 
 ### Genome graphs and alignments
 
+The [vcflib reference](vcflib-bed.rs) uses checked 64-bit coordinates.
+On each uncompressed file we target at least 3× CPython’s speed and at
+most 2× Rust’s wall time.
+
+Untimed checks compare Imre’s tracebacks and partial output with CPython’s.
+A coordinate can exceed the digit limit on input or cross it when vcflib
+computes an interval end or UCSC computes a block offset.
+
 ODGI's [LPA fixture](https://github.com/pangenome/odgi/blob/fb43f0817d8f3b81ce854f111d6daed8c4c8cbf4/test/LPA.gfa)
 has 3,751 nodes and 5,195 links. The `-64x` jobs keep the topology of 64
 disjoint copies, with 240,064 unique nodes and 332,480 links. For GraphAligner
@@ -370,9 +381,9 @@ set its `workload` name in `survey.toml` and add the corresponding job
 in `workloads.toml` with reviewed inputs and output checks. The runner
 reuses the original source pin for the timed job.
 
-Both modes accept 18/30 survey scripts. The catalog runs 112 timed jobs
-covering 85 standalone scripts and two modules imported by local drivers.
-Of the standalone scripts, 18 come from the survey, 25 from the independent
+Both modes accept 19/30 survey scripts. The catalog runs 114 timed jobs
+covering 86 standalone scripts and two modules imported by local drivers.
+Of the standalone scripts, 19 come from the survey, 25 from the independent
 sample, 27 from the challenge and 15 appear only in the catalog.
 
 ## Milestone 17 challenge

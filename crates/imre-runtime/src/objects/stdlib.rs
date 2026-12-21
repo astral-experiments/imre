@@ -1,6 +1,8 @@
 //! Scalar sorting, callback-based sorting, and UTF-8 builders.
 
 pub(super) mod comparator;
+mod join_ints;
+pub(super) use join_ints::join_decimal;
 
 use crate::StrOwner;
 use std::cmp::Ordering;
@@ -744,72 +746,11 @@ pub unsafe extern "C" fn imre_str_join(separator: *const Str, values: *const Obj
                 .iter()
                 .map(|&word| (&*(word as *const Str)).as_str());
             let Some(result) = join_native_parts(separator, parts.len(), parts) else {
-                super::exceptions::sequence_allocation_failed();
-                return std::ptr::null();
+                return Error::memory_error().returning(std::ptr::null());
             };
             super::finish(own_joined(result).map(StrOwner::into_raw), std::ptr::null())
         })
     }
-}
-
-/// Join decimal spellings without building a list of temporary string owners.
-pub(super) fn join_ints<T: std::borrow::Borrow<crate::Int>>(
-    separator: &str,
-    values: impl Iterator<Item = T>,
-) -> crate::Result<StrOwner> {
-    let mut text = Str::default();
-    let mut buffer = itoa::Buffer::new();
-    // Exhaust conversions before allocating space for a repeated wide
-    // separator. Otherwise a large join can hide a later digit-limit error.
-    // Decimal integers cannot contain the NUL marking these boundaries.
-    let boundary = if separator.len() > 1 { "\0" } else { separator };
-    let mut count = 0usize;
-    for value in values {
-        let value = value.borrow();
-        if count.is_multiple_of(4096) {
-            check_interrupt()?;
-        }
-        let wide;
-        let digits = if let Some(n) = value.as_small() {
-            buffer.format(n)
-        } else {
-            // Share str(int)'s digit limit and error message.
-            wide = crate::integer_text::decimal_string(value)?;
-            wide.as_str()
-        };
-        let sep = if count == 0 { "" } else { boundary };
-        let extra = sep
-            .len()
-            .checked_add(digits.len())
-            .ok_or_else(Error::allocation)?;
-        text.try_reserve(extra).map_err(|_| Error::allocation())?;
-        text.push_str(sep);
-        text.push_str(digits);
-        count += 1;
-    }
-    if separator.len() > 1 && count > 1 {
-        let bytes = text.len() - (count - 1);
-        text = join_utf8(separator, Some(bytes), count, text.split('\0'))
-            .ok_or_else(Error::allocation)?;
-    }
-    own_joined(text)
-}
-
-/// # Safety
-/// The caller roots the separator and an exact list[int]. Converting exact
-/// integers cannot reenter Python or mutate the list during its borrow.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn imre_str_join_ints(
-    separator: *const Str,
-    values: *const List,
-) -> *const Str {
-    // SAFETY: both inputs stay rooted and the result owns its storage.
-    let result = unsafe {
-        (*values)
-            .0
-            .with(|items| join_ints(&*separator, items.iter()))
-    };
-    crate::finish(result.map(StrOwner::into_raw), std::ptr::null())
 }
 
 /// Parse a decimal format width or field index using Python's Unicode decimal digits.
@@ -1049,7 +990,7 @@ fn replace_matches(
             .and_then(|extra| retained.checked_add(extra))
             .ok_or_else(Error::memory_error)?
     };
-    let mut result = Str::try_with_capacity(len).map_err(|_| Error::memory_error())?;
+    let mut result = crate::try_str_buffer(len).ok_or_else(Error::memory_error)?;
     // SAFETY: Fill the fresh allocation in order with complete UTF-8 fragments.
     // A full inline string overwrites its length tag with its final UTF-8 byte.
     let mut remaining = &mut (unsafe { result.spare_capacity_mut() })[..len];
@@ -1407,25 +1348,6 @@ mod tests {
             super::super::imre_object_release(values);
         }
         assert!(texts.iter().all(|text| StrOwner::strong_count(text) == 1));
-    }
-
-    #[test]
-    fn joining_integers_handles_empty_inline_and_spilled_lists() {
-        let numbers = [0, crate::MIN_SMALL, crate::MAX_SMALL, i64::MIN, i64::MAX];
-        for count in 0..=numbers.len() {
-            let numbers = &numbers[..count];
-            let list = List::new(numbers.iter().map(|&n| crate::Int::new(n.into())).collect());
-            let parts: Vec<_> = numbers.iter().map(i64::to_string).collect();
-            for sep in ["", ",", "雪\0"] {
-                let separator = Str::new(sep);
-                // SAFETY: both inputs live through the call, which transfers one owner.
-                let raw = unsafe { imre_str_join_ints(&separator, &list) };
-                assert!(!raw.is_null());
-                // SAFETY: success transfers one exact string owner.
-                let joined = unsafe { StrOwner::from_raw(raw) };
-                assert_eq!(joined.as_str(), parts.join(sep));
-            }
-        }
     }
 
     #[test]

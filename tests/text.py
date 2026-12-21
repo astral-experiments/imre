@@ -117,13 +117,6 @@ REJECTED = {
 }
 
 
-LIMITED_FIRST_LINE = {
-    "expandtabs": b"MemoryError()",
-    "integer_join": b"digit limit",
-    "translate": b"MemoryError()",
-}
-
-
 def limit_address_space() -> None:
     cap = 128 * 1024 * 1024
     resource.setrlimit(resource.RLIMIT_AS, (cap, cap))
@@ -139,7 +132,7 @@ def limited_output(command: list[str]) -> bytes:
         # CPython runs in isolated mode and ignores this override.
         env={k: v for k, v in os.environ.items() if k != "PYTHONINTMAXSTRDIGITS"},
     )
-    assert not result.stderr, result
+    assert not result.stderr and result.stdout.startswith(b"MemoryError()\n"), result
     return result.stdout
 
 
@@ -185,7 +178,6 @@ def main() -> None:
         if sys.platform == "linux" and not args.sanitize:
             for source in sorted((FIXTURES.parent / "text_limits").glob("*.py")):
                 expected = limited_output([args.python, "-I", str(source)])
-                assert expected.splitlines()[0] == LIMITED_FIRST_LINE[source.stem], (source, expected)
                 binary = temporary / source.stem
                 for level in args.opt_levels:
                     built = run([compiler, "build", str(source), "-o", str(binary),

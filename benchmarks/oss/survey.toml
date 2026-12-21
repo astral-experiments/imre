@@ -181,6 +181,7 @@ task = "Convert the V8 embedded assembly file into inline assembly for Windows C
 blocker = "type inference"
 
 [[script]]
+workload = "vcflib-bed"
 source = "vcflib/vcflib/b6f022c3980b754bb901d1a70766dd3d6e3cf990/scripts/vcf2bed.py"
 sha256 = "2b6560c0c35e1679190871be76121e6f05c4fe7c43573e4ada6831e8289bb86c"
 task = "Convert VCF variants on standard input to BED intervals."

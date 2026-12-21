@@ -6,6 +6,10 @@ pub(crate) mod control;
 use ruff_python_ast::CmpOp;
 use ruff_python_ast::UnaryOp;
 use std::collections::BTreeSet;
+use std::sync::Arc;
+
+/// Bound the width of sequence displays staged on the native stack.
+pub(crate) const STACK_USE_GUIDELINE: usize = 30;
 
 /// Return the exact value when it fits in the tagged integer representation.
 pub(crate) fn tagged_integer(value: i64) -> Option<i64> {
@@ -1019,6 +1023,20 @@ pub(crate) struct SplitFieldOrigins {
     pub conversion: Option<Box<FixedOrigin>>,
 }
 
+#[derive(Clone)]
+pub(crate) struct JoinOrigins {
+    pub join: FixedOrigin,
+    /// Generator frames include the join as their caller. Comprehensions
+    /// convert in the enclosing frame and builtin map has no conversion site.
+    pub conversion: Option<FixedOrigin>,
+}
+
+impl JoinOrigins {
+    pub(crate) fn item(&self) -> &FixedOrigin {
+        self.conversion.as_ref().unwrap_or(&self.join)
+    }
+}
+
 /// Traceback position of a checked call.
 #[derive(Clone)]
 pub(crate) enum CallSite {
@@ -1929,8 +1947,11 @@ pub(crate) enum Builtin {
     BytesSplit,
     /// Separator, bytes or bytearray, and optional start and stop bounds.
     JoinDecimalBytes,
-    JoinIntList(Option<Box<FixedOrigin>>),
-    JoinIntRange(Option<Box<FixedOrigin>>),
+    JoinInts(Arc<JoinOrigins>),
+    /// Separator, start, stop, step for an exact integer range.
+    JoinIntRange(Arc<JoinOrigins>),
+    /// Separator followed by eagerly evaluated display fields with deferred conversions.
+    JoinFixedRow(Arc<JoinOrigins>),
     BytesInterpolate,
     FloatDivmod,
     UrlsafeB64encode,

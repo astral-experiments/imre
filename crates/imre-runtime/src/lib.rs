@@ -580,6 +580,17 @@ impl Drop for List {
 /// representation directly.
 pub type Str = compact_str::CompactString;
 
+// CompactString 0.10 assumes the capacity fits below its tag before allocation.
+const MAX_STR_CAPACITY: usize = (usize::MAX >> 8) - 1;
+
+/// Reserve a calculated output size, which may exceed any individual input.
+fn try_str_buffer(bytes: usize) -> Option<Str> {
+    if bytes > MAX_STR_CAPACITY {
+        return None;
+    }
+    Str::try_with_capacity(bytes).ok()
+}
+
 /// Immutable byte storage; native handles share ownership and expose no mutable view.
 pub type Bytes = Vec<u8>;
 /// CPython's variable-size bytes header, cached hash and trailing NUL also need to fit.
@@ -1408,7 +1419,7 @@ pub unsafe extern "C" fn imre_int_str(value: usize) -> *const Str {
 fn checked_owned_str(text: Str) -> Result<*const Str> {
     StrOwner::try_new(text)
         .map(StrOwner::into_raw)
-        .map_err(|_| Error::allocation())
+        .map_err(|_| Error::memory_error())
 }
 
 /// Returns an owned Python spelling for a compiler-validated boolean.
