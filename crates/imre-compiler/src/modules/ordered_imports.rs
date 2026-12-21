@@ -1,9 +1,9 @@
-//! Preserve the source binding behind statically resolved import names during initialization.
+//! Preserve the source binding when an import or declaration is folded during initialization.
 use super::*;
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 
 pub(super) struct Bindings {
-    imports: Vec<HashMap<String, usize>>,
+    declarations: Vec<HashMap<String, usize>>,
     all_names: bool,
 }
 
@@ -11,7 +11,7 @@ impl Bindings {
     pub(super) fn new(modules: &[SourceModule], all_names: bool) -> Self {
         Self {
             all_names,
-            imports: modules
+            declarations: modules
                 .iter()
                 .map(|module| {
                     let mut names = HashMap::new();
@@ -19,6 +19,13 @@ impl Bindings {
                         let (aliases, dotted) = match stmt {
                             ast::Stmt::Import(import) => (&import.names, true),
                             ast::Stmt::ImportFrom(import) => (&import.names, false),
+                            ast::Stmt::Assign(_)
+                                if module.type_guards.binary_search(&index).is_ok()
+                                    && let Some(name) = value_name(stmt) =>
+                            {
+                                names.entry(name.to_owned()).or_insert(index);
+                                continue;
+                            }
                             _ => continue,
                         };
                         for alias in aliases {
@@ -76,16 +83,16 @@ struct Reads<'a> {
 
 impl Reads<'_> {
     fn name(&mut self, module: ModuleId, name: &str, expr: &ast::Expr) {
-        if !self.bindings.all_names && !BUILTIN_FUNCTIONS.contains(&name) {
+        if !self.bindings.all_names && !is_builtin_name(name) {
             return;
         }
-        let import = self.bindings.imports[module]
+        let declaration = self.bindings.declarations[module]
             .get(name)
             .map(|&statement| DefinitionId { module, statement });
         let definition = match self.graph.modules[module].bindings.get(name) {
             Some(Binding::Definition(def)) => Some(*def),
             Some(Binding::Module(child))
-                if import.is_none() && self.graph.is_package_child(module, name, *child) =>
+                if declaration.is_none() && self.graph.is_package_child(module, name, *child) =>
             {
                 // A qualified package.child lookup requires publication on the parent.
                 // A local alias obtained from the sys.modules fallback has no such requirement.
@@ -94,7 +101,7 @@ impl Reads<'_> {
                     statement: self.graph.modules[*child].parsed.syntax().body.len(),
                 })
             }
-            _ if import.is_none() => return,
+            _ if declaration.is_none() => return,
             _ => None,
         };
         // Qualified reads already resolved their namespace. A bare name
@@ -102,7 +109,7 @@ impl Reads<'_> {
         if expr.is_name_expr() && !self.graph.may_read_module_binding(module, expr, name) {
             return;
         }
-        self.out.extend(import);
+        self.out.extend(declaration);
         self.out.extend(definition);
     }
 }

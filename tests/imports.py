@@ -612,9 +612,9 @@ REJECTED = {
     "intrinsic_changes_between_calls": ({
         "main.py": "import scores\nprint(scores.First.value, scores.read())\n",
         "scores.py": (
-            "def read() -> int: return round(1.8)\n"
+            "def read(): return complex(1.8)\n"
             "class First:\n    value = read()\n"
-            "from math import floor as round\n"
+            "from math import floor as complex\n"
         ),
     }, "import before its binding is available"),
     "computed_entry_prefix": ({"main.py": "label = str(7)\nimport sys\n"}, "imports must precede"),
@@ -670,6 +670,18 @@ REJECTED = {
             "print(read())\n"
             "ord = size\n"
             "print(read())\n"
+        ),
+    }, 'may read "ord" before its module assignment runs'),
+    "call_before_class_alias_assignment": ({
+        "main.py": (
+            "from dataclasses import dataclass\n"
+            "@dataclass\n"
+            "class Letter:\n"
+            "    text: str\n"
+            "def show(): print(ord('B'))\n"
+            "show()\n"
+            "ord = Letter\n"
+            "show()\n"
         ),
     }, 'may read "ord" before its module assignment runs'),
     "normalized_reserved_alias": ({"main.py": "from helper import f as ℕone\n", "helper.py": HELPER}, "reserved"),

@@ -10,7 +10,7 @@ use ruff_db::parsed::ParsedModuleRef;
 use ruff_python_ast::{self as ast, name::Name};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
-use crate::analysis::{CheckedDiagnostic, Session};
+use crate::analysis::{CheckedDiagnostic, Session, is_builtin_name};
 use crate::frontend::phase::Diagnostic;
 use crate::ir::{
     Builtin, CopyOperation, CsvRows, FnmatchOperation, PosixPathOperation, SysEncoding,
@@ -3464,7 +3464,7 @@ impl SourceGraph {
         let binding = resolve_binding(&self.modules, module, expression)?;
         let root = namespace_root(expression);
         let name = root.as_name_expr()?.id.as_str();
-        if BUILTIN_FUNCTIONS.contains(&name) && !self.may_read_module_binding(module, root, name) {
+        if is_builtin_name(name) && !self.may_read_module_binding(module, root, name) {
             return None;
         }
         Some(binding)
@@ -4179,12 +4179,10 @@ impl<'a> Loader<'a> {
         // Folding a late binding (e.g. `from math import floor as round`)
         // can erase a use that needed to call the builtin during initialization.
         let validate_import_order = self.ordered_imports
-            || self.modules.iter().any(|module| {
-                module
-                    .bindings
-                    .keys()
-                    .any(|name| BUILTIN_FUNCTIONS.contains(&name.as_str()))
-            });
+            || self
+                .modules
+                .iter()
+                .any(|module| module.bindings.keys().any(|name| is_builtin_name(name)));
         let guard_search = self.inputs.missing.len();
         for name in declarations {
             if !self.by_name.contains_key(&name) {
@@ -4299,8 +4297,7 @@ impl<'a> Loader<'a> {
                     | ast::Stmt::ImportFrom(_)
             ) || is_entry
                 && value_name(statement).is_some_and(|name| {
-                    BUILTIN_FUNCTIONS.contains(&name)
-                        && self.session.has_deferred_module_read(id, name)
+                    is_builtin_name(name) && self.session.has_deferred_module_read(id, name)
                 })
         });
         let mut executable = false;

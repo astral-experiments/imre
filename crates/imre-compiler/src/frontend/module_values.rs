@@ -897,18 +897,20 @@ impl Initialization {
             {
                 continue;
             }
+            let erased = module.type_guards.binary_search(&index).is_ok();
+            if checker.graph.has_ordered_imports()
+                && (matches!(statement, ast::Stmt::Import(_) | ast::Stmt::ImportFrom(_))
+                    || erased && statement.is_assign_stmt())
+            {
+                available.insert(definition);
+            }
             // Module-level PEP 695 alias bodies are lazy. Annotations use
             // their resolved type, and reading an alias object stays unsupported.
             if matches!(statement, ast::Stmt::TypeAlias(a) if a.type_params.is_none())
-                || module.type_guards.binary_search(&index).is_ok()
+                || erased
                 || local_functions::type_variable(checker.graph, checker.module, statement)
             {
                 continue;
-            }
-            if checker.graph.has_ordered_imports()
-                && matches!(statement, ast::Stmt::Import(_) | ast::Stmt::ImportFrom(_))
-            {
-                available.insert(definition);
             }
 
             match statement {
@@ -1175,6 +1177,16 @@ impl ModuleValues {
                         &current,
                     );
                 }
+                let at = &module.parsed.syntax().body[checkpoint.statement];
+                let before_assignment = |name: Option<&str>| {
+                    let value = name.map_or_else(|| "a value".into(), |name| format!("{name:?}"));
+                    module.error(
+                        at,
+                        &format!(
+                            "this statement may read {value} before its module assignment runs"
+                        ),
+                    )
+                };
                 if let Some(read) = required_bindings
                     .difference(&checkpoint.definitions)
                     .min_by_key(|read| (read.module, read.statement))
@@ -1191,11 +1203,12 @@ impl ModuleValues {
                         Some(ast::Stmt::FunctionDef(_)) => {
                             "module initialization references a function before it is available"
                         }
+                        Some(stmt) if let Some(name) = crate::modules::value_name(stmt) => {
+                            return Err(before_assignment(Some(name)));
+                        }
                         _ => "module initialization references a class before it is available",
                     };
-                    return Err(
-                        module.error(&module.parsed.syntax().body[checkpoint.statement], reason)
-                    );
+                    return Err(module.error(at, reason));
                 }
                 if references.iter().any(|&id| {
                     callables
@@ -1203,7 +1216,7 @@ impl ModuleValues {
                         .is_some_and(|definition| !checkpoint.definitions.contains(definition))
                 }) {
                     return Err(module.error(
-                        &module.parsed.syntax().body[checkpoint.statement],
+                        at,
                         "module initialization references a function before it is available",
                     ));
                 }
@@ -1212,19 +1225,13 @@ impl ModuleValues {
                     .filter(|&i| i >= checkpoint.initialized)
                     .min()
                 {
-                    let value = self
+                    let name = self
                         .definitions
                         .borrow()
                         .iter()
                         .find(|(_, s)| s.index == slot)
-                        .and_then(|(&(id, _), _)| graph.modules[id.module].value_name_at(id))
-                        .map_or_else(|| "a value".into(), |name| format!("{name:?}"));
-                    return Err(module.error(
-                        &module.parsed.syntax().body[checkpoint.statement],
-                        &format!(
-                            "this statement may read {value} before its module assignment runs"
-                        ),
-                    ));
+                        .and_then(|(&(id, _), _)| graph.modules[id.module].value_name_at(id));
+                    return Err(before_assignment(name));
                 }
             }
         }
