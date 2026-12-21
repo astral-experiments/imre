@@ -920,13 +920,13 @@ unsafe fn replace_string(
 ) -> *const Str {
     // SAFETY: all input strings stay rooted until replacement completes.
     let (text, old, new) = unsafe { (&*value, &*old, &*new) };
-    match replace_text(text, old, new, limit, old == new) {
-        Ok(Some(result)) => StrOwner::into_raw(StrOwner::new(result)),
-        Ok(None) => {
-            // SAFETY: transfer one additional strong count from the original allocation.
-            unsafe { StrOwner::increment_strong_count(value) };
-            value
-        }
+    let Some(result) = replace_text(text, old, new, limit) else {
+        // SAFETY: transfer one additional strong count from the original allocation.
+        unsafe { StrOwner::increment_strong_count(value) };
+        return value;
+    };
+    match result.and_then(crate::checked_owned_str) {
+        Ok(result) => result,
         Err(_) => {
             super::exceptions::sequence_allocation_failed();
             std::ptr::null()
@@ -934,38 +934,80 @@ unsafe fn replace_string(
     }
 }
 
-/// Reserve the complete replacement once, counting empty matches at Unicode boundaries.
-/// An unchanged result lets the caller retain its original string.
-pub(crate) fn replace_text(
+/// Return None when the caller can keep the original string.
+fn replace_text(value: &str, old: &str, new: &str, limit: usize) -> Option<crate::Result<Str>> {
+    if limit == 0 || old == new {
+        return None;
+    }
+    // A one-byte UTF-8 pattern is ASCII, so every match is a character boundary.
+    if let [byte] = *old.as_bytes() {
+        let mut matches = memchr::memchr_iter(byte, value.as_bytes());
+        let first = matches.next()?;
+        Some(if limit < value.len() - first {
+            replace_matches(value, 1, new, first, matches.take(limit - 1))
+        } else if let [to] = *new.as_bytes() {
+            replace_byte(value, first, byte, to)
+        } else {
+            // Without take(), count() can use memchr's vectorized counter.
+            replace_matches(value, 1, new, first, matches)
+        })
+    } else {
+        let mut matches = value.match_indices(old).take(limit).map(|(i, _)| i);
+        let first = matches.next()?;
+        Some(replace_matches(value, old.len(), new, first, matches))
+    }
+}
+
+fn replace_byte(value: &str, first: usize, from: u8, to: u8) -> crate::Result<Str> {
+    assert!(from.is_ascii() && to.is_ascii());
+    let mut result = Str::try_new(value).map_err(|_| Error::memory_error())?;
+    // SAFETY: Replacing ASCII with ASCII preserves UTF-8.
+    let bytes = unsafe { result.as_mut_str().as_bytes_mut() };
+    // Unconditional stores let LLVM replace a vector of bytes at a time.
+    for byte in &mut bytes[first..] {
+        *byte = if *byte == from { to } else { *byte };
+    }
+    Ok(result)
+}
+
+// Keep construction off the no-match path.
+#[inline(never)]
+fn replace_matches(
     value: &str,
-    old: &str,
+    width: usize,
     new: &str,
-    limit: usize,
-    same_pattern: bool,
-) -> crate::Result<Option<Str>> {
-    let matches = || value.match_indices(old).take(limit);
-    if same_pattern || (old.is_empty() && new.is_empty()) {
-        return Ok(None);
-    }
-    let count = matches().count();
-    if count == 0 {
-        return Ok(None);
-    }
-    let retained = value.len() - count * old.len();
-    let len = new
-        .len()
-        .checked_mul(count)
-        .and_then(|extra| retained.checked_add(extra))
-        .ok_or_else(Error::memory_error)?;
+    first: usize,
+    matches: impl Iterator<Item = usize> + Clone,
+) -> crate::Result<Str> {
+    let len = if width == new.len() {
+        value.len()
+    } else {
+        let count = 1 + matches.clone().count();
+        let retained = value.len() - count * width;
+        new.len()
+            .checked_mul(count)
+            .and_then(|extra| retained.checked_add(extra))
+            .ok_or_else(Error::memory_error)?
+    };
     let mut result = Str::try_with_capacity(len).map_err(|_| Error::memory_error())?;
+    // SAFETY: Fill the fresh allocation in order with complete UTF-8 fragments.
+    // A full inline string overwrites its length tag with its final UTF-8 byte.
+    let mut remaining = &mut (unsafe { result.spare_capacity_mut() })[..len];
     let mut copied = 0;
-    for (index, _) in matches() {
-        result.push_str(&value[copied..index]);
-        result.push_str(new);
-        copied = index + old.len();
+    for index in std::iter::once(first).chain(matches) {
+        for part in [&value[copied..index], new] {
+            let (out, rest) = remaining.split_at_mut(part.len());
+            out.write_copy_of_slice(part.as_bytes());
+            remaining = rest;
+        }
+        copied = index + width;
     }
-    result.push_str(&value[copied..]);
-    Ok(Some(result))
+    // Slice as str so the final fragment also starts at a UTF-8 boundary.
+    let suffix = &value[copied..];
+    remaining.write_copy_of_slice(suffix.as_bytes());
+    // SAFETY: All len bytes are initialized and each fragment is valid UTF-8.
+    unsafe { result.set_len(len) };
+    Ok(result)
 }
 
 /// Formats a binary64 value with correctly rounded fixed decimal precision.
@@ -1310,7 +1352,7 @@ mod tests {
     #[test]
     fn unchanged_replacements_return_an_owner_of_the_source() {
         let value = StrOwner::new(Str::from("word".repeat(1024)));
-        for (old, new) in [("absent", "!"), ("word", "word"), ("", "")] {
+        for (old, new) in [("?", "!"), ("absent", "!"), ("word", "word"), ("", "")] {
             let old = StrOwner::new(Str::from(old));
             let new = StrOwner::new(Str::from(new));
             // SAFETY: the three inputs stay rooted, and the result transfers an owner.
