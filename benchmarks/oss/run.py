@@ -52,6 +52,7 @@ class Cache:
                     [
                         "curl",
                         "-qfsSL",
+                        "--compressed",
                         "--proto",
                         "=https",
                         "--retry",
@@ -183,14 +184,16 @@ def verify_case(case, commands, work):
     if len(case.calls) != 1 or case.traceback not in ("", "exact", "last-line"):
         raise ValueError(f"Invalid acceptance case {case.name}")
     errors = {}
-    for key, command in commands.items():
+    engines = ("cpython", "imre") if case.python_only else commands
+    for key in engines:
         _, errors[key] = execute(
-            case, command, work, traceback=bool(case.traceback) and key != "rust"
+            case, commands[key], work, traceback=bool(case.traceback) and key != "rust"
         )
     if case.traceback == "exact" and errors["imre"] != errors["cpython"]:
         raise ValueError(f"{case.name}: traceback mismatch: {errors!r}")
     return dict(
         name=case.name,
+        engines=list(errors),
         outputs=case.outputs,
         exit_status=case.status,
         stderr=case.stderr,
@@ -358,6 +361,8 @@ def measure(args, spec, work, cache):
                 metadata.update(speedup_goal=2, rust_time_goal=1.5)
             elif job.name == "bazel-lock-32x":
                 metadata.update(speedup_goal=2, rust_time_goal=2)
+            elif spec["name"] == "vcflib-bed":
+                metadata.update(speedup_goal=3, rust_time_goal=2)
             elif job.name == "duckdb-html-64x":
                 commands["rust_buffered"] = [rust, "--buffered"]
                 metadata.update(
@@ -398,7 +403,7 @@ def measure(args, spec, work, cache):
                 ns = invoke(job, commands[key], work)
                 if sample >= 0:
                     wall[key].append(ns)
-        if launcher and "rust_time_goal" in metadata:
+        if "rust_time_goal" in metadata:
             native = median(wall["imre"])
             metadata["goals_met"] = (
                 median(wall["cpython"]) / native >= metadata["speedup_goal"]

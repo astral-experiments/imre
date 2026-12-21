@@ -587,6 +587,19 @@ stdout = "f00088d1d9fbc6905b11d3661a0d13b23205d66cb3e033ea6d84562af5d36552"
 stderr = "vgVariantToBed: 8192 rows, 4096 with pubLossOfFunction -1 set to empty\n"
 
 [[script]]
+name = "vcflib-bed"
+[[script.input]]
+name = "scaffold612"
+source = "vcflib/vcflib/b6f022c3980b754bb901d1a70766dd3d6e3cf990/samples/scaffold612.vcf"
+sha256 = "2793505b81cdc292eab3dc9059f428c419c04d19f749d3418dd7d9d63d4e3c55"
+stdout = "d3a77ba6503dc2ff5f34109a6a4c31545084b52723f017e88b6bcedc4713d9c2"
+[[script.input]]
+name = "chr22"
+source = "vcflib/vcflib/b6f022c3980b754bb901d1a70766dd3d6e3cf990/samples/1kg-phaseIII-v5a.20130502.genotypes.chr22-16-16.5mb.vcf.gz"
+sha256 = "dc51bb225c075f451f9387a98f12b358b46276a8089181dcc2def43fcbe6b5e8"
+stdout = "8f137eeda1cd3f71dc365be876ea6260d5a273325a9db6239b714b38b69c9bc4"
+
+[[script]]
 name = "wireshark-ignore"
 args = ["pre-commit-ignore.conf"]
 stdout = "6ebce85ee20fc8ed3781fa0b68d39267363a8d6e884cac1c6fe5391c3fab7b37"
