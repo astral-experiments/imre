@@ -1,7 +1,6 @@
 //! Hosts ty's real semantic analysis and Ruff's cached parser over one source snapshot.
 
 mod bindings;
-mod builtin_reads;
 #[cfg(test)]
 mod closed_program_tests;
 mod correlated_calls;
@@ -9,6 +8,7 @@ mod exact_calls;
 #[cfg(test)]
 mod incremental_tests;
 mod inferred_shapes;
+mod name_lookup;
 mod scalar_contracts;
 mod stores;
 mod tuple_displays;
@@ -18,7 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-pub(crate) use builtin_reads::{NameLookup, is_builtin_name};
+pub(crate) use name_lookup::{NameLookup, is_builtin_name};
 use ruff_db::diagnostic::{Diagnostic, DiagnosticId, DisplayDiagnosticConfig, Severity};
 use ruff_db::files::{File, Files, system_path_to_file};
 use ruff_db::parsed::ParsedModuleRef;
@@ -339,41 +339,6 @@ impl<'session> OperandTypes<'session> {
             .inferred_scalar_layout(self.module, original, rule)
     }
 
-    /// Resolve a deferred physical name read to the binding in its module frame.
-    pub(crate) fn reads_deferred_global(self, expression: &Expr) -> bool {
-        let parsed = self.parsed();
-        let Some((Expr::Name(name), scope, _)) = self.original_operand(&parsed, expression.into())
-        else {
-            return false;
-        };
-        let session = self.session;
-        let file = session.files[self.module];
-        *deferred_global(&session.db, file, scope, name.id.clone())
-    }
-
-    /// A nested function can publish a name that has no assignment in the module body.
-    pub(crate) fn reads_nested_module_binding(self, expression: &Expr) -> bool {
-        let parsed = self.parsed();
-        let Some((original, scope, file)) = self.original_operand(&parsed, expression.into())
-        else {
-            return false;
-        };
-        if !scope.is_global() {
-            return false;
-        }
-        let db = &self.session.db;
-        let index = ty_python_core::semantic_index(db, file);
-        let Some(usage) = index.try_expression_use_id(original.into()) else {
-            return false;
-        };
-        index.use_def_map(scope).bindings_at_use(usage).any(|binding| {
-            binding.binding.definition().is_some_and(|definition| {
-                matches!(definition.kind(db), ty_python_core::definition::DefinitionKind::NestedBindings(bindings)
-                    if bindings.visible_binding_sources(index, scope).next().is_some())
-            })
-        })
-    }
-
     fn original_operand<'p>(
         self,
         parsed: &'p ParsedModuleRef,
@@ -399,27 +364,6 @@ impl<'session> OperandTypes<'session> {
         }
         Some((original, scope, file))
     }
-}
-
-#[salsa::tracked]
-fn deferred_global(
-    db: &dyn Db,
-    file: File,
-    scope: FileScopeId,
-    name: ruff_python_ast::name::Name,
-) -> bool {
-    let index = ty_python_core::semantic_index(db, db.program_file(file));
-    let Some(symbol) = index.place_table(scope).symbol_id(name.as_str()) else {
-        return false;
-    };
-    index.symbol_resolves_to_global_scope(symbol, scope)
-        && index
-            .place_table(FileScopeId::global())
-            .symbol_by_name(name.as_str())
-            .is_some_and(|symbol| symbol.is_bound())
-        && index
-            .ancestor_scopes(scope)
-            .any(|(_, scope)| !scope.is_eager())
 }
 
 impl Session {
@@ -1575,27 +1519,6 @@ impl Session {
             }
         }
         candidates.into_iter().map(|(_, range)| range).collect()
-    }
-
-    /// Only an assignment through an explicit global can replace the module's binding.
-    pub(crate) fn nested_global_writes(
-        &self,
-        module: usize,
-        tokens: &Tokens,
-    ) -> std::collections::HashSet<String> {
-        if !tokens.iter().any(|token| token.kind() == TokenKind::Global) {
-            return Default::default();
-        }
-        let index =
-            ty_python_core::semantic_index(&self.db, self.db.program_file(self.files[module]));
-        index
-            .scope_ids()
-            .map(|scope| scope.file_scope_id(&self.db))
-            .filter(|scope| !scope.is_global())
-            .flat_map(|scope| index.place_table(scope).symbols())
-            .filter(|symbol| symbol.is_global() && symbol.is_bound())
-            .map(|symbol| symbol.name().to_string())
-            .collect()
     }
 
     /// An unused declaration in a top-level function cannot change a closure's binding.
@@ -4874,32 +4797,6 @@ impl Db for Database {
 #[cfg(test)]
 mod diagnostic_mode_tests {
     use super::*;
-
-    #[test]
-    fn deferred_global_checks_physical_reads_and_refreshes_after_edits() {
-        let root = Path::new("/project");
-        let mut session = Session::new(root, &[]).unwrap();
-        let source = "def read():\n    left\n    right\nleft = 1\nright = 2\n";
-        let path = root.join("main.py");
-        let parsed = session.add(&path, source, crate::SourceKind::File).unwrap();
-        let body = &parsed.suite()[0].as_function_def_stmt().unwrap().body;
-        let left = body[0].as_expr_stmt().unwrap().value.as_ref();
-        let right = body[1].as_expr_stmt().unwrap().value.as_ref();
-        let reads = session.operand_types(0);
-        assert!(reads.reads_deferred_global(left));
-        assert!(reads.reads_deferred_global(right));
-
-        let mut forwarded = left.as_name_expr().unwrap().clone();
-        forwarded.id = right.as_name_expr().unwrap().id.clone();
-        assert!(!reads.reads_deferred_global(&Expr::Name(forwarded)));
-
-        session
-            .write_file(path.to_str().unwrap(), &source.replace("left = 1\n", ""))
-            .unwrap();
-        let reads = session.operand_types(0);
-        assert!(!reads.reads_deferred_global(left));
-        assert!(reads.reads_deferred_global(right));
-    }
 
     #[test]
     fn adding_a_package_child_refreshes_an_earlier_import_lookup() {

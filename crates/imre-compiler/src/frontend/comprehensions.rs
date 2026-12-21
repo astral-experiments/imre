@@ -27,7 +27,7 @@ pub(super) struct Helper {
     pub module: ModuleId,
     pub function: ir::Function,
     pub calls: HashSet<usize>,
-    pub class_reads: HashSet<DefinitionId>,
+    pub binding_reads: HashSet<DefinitionId>,
     /// Local functions and lambdas own frames; implementation helpers run in the caller.
     pub source_frame: bool,
 }

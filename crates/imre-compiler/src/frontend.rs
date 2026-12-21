@@ -1111,7 +1111,6 @@ fn lower_graph(
     let helpers = Helpers::new(inference.len() + graph.initializers(entry_declarations).count());
     let globals = ModuleValues::default();
     let mut initializations = Vec::new();
-    let mut available = HashSet::new();
     for (module, range) in graph.initializers(entry_declarations) {
         let checker = Checker::new(
             graph,
@@ -1122,7 +1121,7 @@ fn lower_graph(
             &helpers,
             &globals,
         );
-        Initialization::lower(checker, &mut available, range, Some(&mut initializations))
+        Initialization::lower(checker, range, Some(&mut initializations))
             .map_err(|error| error.terminal_in(graph, module))?;
     }
     let checker_for = |module| {
@@ -1145,7 +1144,7 @@ fn lower_graph(
     let mut zip_sums = Vec::new();
     let mut owners = Vec::new();
     let mut call_graph = Vec::new();
-    let mut class_reads = Vec::new();
+    let mut binding_reads = Vec::new();
     let mut body_reports = Vec::new();
     for (module_id, source, signature) in &definitions {
         let definition = source.as_ref();
@@ -1169,10 +1168,9 @@ fn lower_graph(
         let LoweredBody { function, facts } = body;
         let FunctionFacts {
             calls,
-            class_reads: mut reads,
+            binding_reads: reads,
             ..
         } = facts;
-        graph.ordered_reads(*module_id, &definition.body, true, &mut reads);
         let (function, calls, reads) = if let Some(&policy) = classes.cached.get(&signature.id) {
             let raw = helpers.reserve();
             helpers.finish(
@@ -1181,7 +1179,7 @@ fn lower_graph(
                     module: *module_id,
                     function,
                     calls,
-                    class_reads: reads,
+                    binding_reads: reads,
                     source_frame: false,
                 },
             );
@@ -1197,18 +1195,20 @@ fn lower_graph(
         owners.push(*module_id);
         completed.push(function);
         call_graph.push(calls);
-        class_reads.push(reads);
+        binding_reads.push(reads);
     }
     let mut reports = body_reports.into_iter();
     if let Some(primary) = reports.next() {
         return Err(primary.with_following(reports));
     }
     let mut factories = Vec::with_capacity(record_factories.len());
-    for class in record_factories {
-        let module = classes.declarations.definitions[class].definition.module;
+    for factory in record_factories {
+        let module = classes.declarations.definitions[factory.class]
+            .definition
+            .module;
         factories.push(
             checker_for(module)
-                .record_factory_body(class)
+                .record_factory_body(factory)
                 .map_err(|error| error.terminal_in(graph, module))?,
         );
     }
@@ -1238,7 +1238,7 @@ fn lower_graph(
             module: module_id,
             function: initialization.function,
             calls: initialization.calls,
-            class_reads: HashSet::new(),
+            binding_reads: HashSet::new(),
             source_frame: module.archive.is_none(),
         }
     });
@@ -1257,7 +1257,7 @@ fn lower_graph(
         owners.push(helper.module);
         functions.push(helper.function);
         call_graph.push(helper.calls);
-        class_reads.push(helper.class_reads);
+        binding_reads.push(helper.binding_reads);
     }
     let mut entry_operations = EntryOperations::default();
     let mut callable_targets = crate::callables::TargetCollector::default();
@@ -1361,7 +1361,7 @@ fn lower_graph(
             initializer_ids.clone().zip(&initialization_order),
             graph,
             functions,
-            &class_reads,
+            &binding_reads,
             &callable_definitions,
             &callable_targets.constructed,
         )?;
@@ -1560,7 +1560,7 @@ struct LoweredBody {
 struct FunctionFacts {
     cannot_return: bool,
     calls: HashSet<usize>,
-    class_reads: HashSet<DefinitionId>,
+    binding_reads: HashSet<DefinitionId>,
     default_reads: Option<Vec<caller_cache::DefaultId>>,
 }
 
@@ -1621,6 +1621,7 @@ fn lower_body(
         )
     } else if classes.keyword_copies.contains(&signature.id) {
         let class = signature.method.unwrap().class;
+        checker.record_scope_reads(&definition.body);
         let value = checker.dispatch_record(
             class,
             checker.local(params[0]),
@@ -2985,7 +2986,10 @@ struct Checker<'a> {
     locals: Vec<Type>,
     assigned: assignments::Assigned,
     calls: HashSet<usize>,
-    class_reads: std::cell::RefCell<HashSet<DefinitionId>>,
+    /// Nested bodies emitted as separate native functions.
+    outlined: HashSet<TextRange>,
+    binding_reads: std::cell::RefCell<HashSet<DefinitionId>>,
+    class_namespace: Option<module_values::ClassNamespace>,
     default_reads: Option<Vec<caller_cache::DefaultId>>,
     loop_breaks: Vec<Option<LocalState>>,
     block_depth: usize,
@@ -3006,6 +3010,29 @@ struct Checker<'a> {
 }
 
 impl<'a> Checker<'a> {
+    fn function_body(
+        &mut self,
+        definition: &ast::StmtFunctionDef,
+        statements: &[ast::Stmt],
+        output: Option<&mut Vec<Statement>>,
+    ) -> Result<bool, String> {
+        let emitted = output.is_some();
+        let falls = self.lower_function_suite(definition, statements, output)?;
+        if emitted {
+            self.record_scope_reads(statements);
+        }
+        Ok(falls)
+    }
+
+    fn record_scope_reads(&mut self, body: &[ast::Stmt]) {
+        self.graph.scope_reads(
+            self.module,
+            body,
+            &self.outlined,
+            self.binding_reads.get_mut(),
+        );
+    }
+
     /// Move the function and the dependencies established while checking its operations together.
     fn completed_body(
         self,
@@ -3025,7 +3052,7 @@ impl<'a> Checker<'a> {
                 facts: FunctionFacts {
                     cannot_return,
                     calls: self.calls,
-                    class_reads: self.class_reads.into_inner(),
+                    binding_reads: self.binding_reads.into_inner(),
                     default_reads: self.default_reads,
                 },
             },
@@ -3105,7 +3132,9 @@ impl<'a> Checker<'a> {
             locals: Vec::new(),
             assigned: assignments::Assigned::default(),
             calls: HashSet::new(),
-            class_reads: Default::default(),
+            outlined: HashSet::new(),
+            binding_reads: Default::default(),
+            class_namespace: None,
             default_reads: None,
             loop_breaks: Vec::new(),
             block_depth: 0,
@@ -8450,6 +8479,7 @@ impl<'a> Checker<'a> {
             ast::Expr::Name(name) if self.shadowing_locals.contains(name.id.as_str()) => {
                 self.read_name_slot(expression, name.id.as_str(), self.names[name.id.as_str()])
             }
+            ast::Expr::Name(_) if let Some(value) = self.class_local_value(expression) => value,
             ast::Expr::Call(call) => {
                 let mut result = self.call(call)?;
                 let constructor = matches!(result.kind, ExprKind::Construct { .. });
@@ -8707,32 +8737,7 @@ impl<'a> Checker<'a> {
             return self.shutil_function_value(op, None, expression);
         }
         match binding {
-            Some(Binding::Value(mut definition)) => {
-                let module = &self.graph.modules[definition.module];
-                if definition.module == self.module
-                    && let ast::Expr::Name(name) = expression
-                    && module.implicit_value_name(0) == Some(name.id.as_str())
-                {
-                    // A deferred load sees the namespace at invocation. An eager load before
-                    // the first explicit assignment still sees the value installed on entry.
-                    if self
-                        .graph
-                        .session
-                        .operand_types(self.module)
-                        .reads_deferred_global(expression)
-                    {
-                        return Err(self.unsupported_builtin(name.id.as_str(), expression));
-                    }
-                    if definition.statement != 0
-                        && self.globals.slot(definition, 0).is_none()
-                        && self
-                            .graph
-                            .session
-                            .is_unbound_module_read(self.module, expression)
-                    {
-                        definition.statement = 0;
-                    }
-                }
+            Some(Binding::Value(definition)) => {
                 let value = self.read_module_value(definition, None, expression)?;
 
                 return Ok(value);
@@ -9129,7 +9134,8 @@ impl<'a> Checker<'a> {
             ast::Expr::Name(name)
                 if name.id == "__package__"
                     && !self.names.contains_key("__package__")
-                    && binding.is_none() =>
+                    && binding.is_none()
+                    && self.graph.reads_implicit(self.module, expression) =>
             {
                 match self.graph.module_package(self.module) {
                     Some(package) => (Type::Str, ExprKind::Str(package.to_owned())),
@@ -9157,14 +9163,14 @@ impl<'a> Checker<'a> {
                         ));
                     }
                     if binding.is_none() {
-                        let operands = self.graph.session.operand_types(self.module);
-                        if operands.reads_deferred_global(expression)
-                            || (self.module_scope
-                                && operands.reads_nested_module_binding(expression))
-                        {
-                            return Err(self.unsupported_builtin(name, expression));
+                        if self.graph.needs_global_slot(self.module, expression, name) {
+                            return Err(self.classified_error(
+                                Kind::UnsupportedRepresentation,
+                                expression,
+                                &format!("cannot determine an initial value for global {name:?}. Initialize it with a top-level `{name} = ...` assignment"),
+                            ));
                         }
-                        if name == "__doc__" {
+                        if name == "__doc__" && self.graph.reads_implicit(self.module, expression) {
                             return Ok(Expr::none());
                         }
                         if let Some(value) = annotations::builtin_type(name) {
@@ -11106,6 +11112,9 @@ impl<'a> Checker<'a> {
     }
 
     fn call(&mut self, mut call: &ast::ExprCall) -> Result<Expr, String> {
+        if let Some(value) = self.class_local_call(call)? {
+            return Ok(value);
+        }
         if self.unshadowed_builtin(&call.func, "range") {
             return self.range_value(call);
         }

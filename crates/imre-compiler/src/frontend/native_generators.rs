@@ -265,7 +265,11 @@ impl Checker<'_> {
         pull.next
             .insert(0, Statement::If(producer.local(first), begin, Vec::new()));
         pull.clear.extend([capture, first]);
+        producer.record_scope_reads(&function.body);
         self.locals = producer.locals;
+        self.binding_reads
+            .get_mut()
+            .extend(producer.binding_reads.into_inner());
         Some(pull)
     }
 }

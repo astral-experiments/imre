@@ -1843,7 +1843,6 @@ impl Inference {
             let class_globals = classes.declarations.has_class_values(graph.entry);
             let helpers = Helpers::new(self.len() + graph.initializers(class_globals).count());
             let globals = ModuleValues::default();
-            let mut available = HashSet::new();
             let mut errors = Vec::new();
             let mut completed_calls = classes.nonreturning_functions.clone();
             let mut conflicting_returns = None;
@@ -1852,8 +1851,7 @@ impl Inference {
                     graph, module, signatures, classes, types, &helpers, &globals,
                 );
                 checker.inference = Some(self);
-                if let Err(diagnostic) = Initialization::lower(checker, &mut available, range, None)
-                {
+                if let Err(diagnostic) = Initialization::lower(checker, range, None) {
                     errors.push((module, diagnostic));
                 }
             }
@@ -2043,7 +2041,7 @@ impl Inference {
                                 ty == Type::None || ty.builtin_scalar_name().is_some()
                             })
                         && checker.calls.is_empty()
-                        && checker.class_reads.borrow().is_empty()
+                        && checker.binding_reads.borrow().is_empty()
                         && graph.session.function_uses_fixed_names(
                             *module,
                             function,

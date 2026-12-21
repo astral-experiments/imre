@@ -1,4 +1,4 @@
-//! Prove a bare builtin load from Python's lexical bindings, without inferring its type.
+//! Resolve bare names from Python's lexical bindings and the order of eager stores.
 
 use ruff_python_ast::name::Name;
 use ty_python_core::SemanticIndex;
@@ -10,6 +10,7 @@ use super::*;
 
 #[derive(Clone, Copy, Default, Eq, PartialEq, salsa::SalsaValue)]
 struct Uses {
+    implicit: bool,
     shadowed: bool,
     nested_write: bool,
     deferred_module_read: bool,
@@ -17,7 +18,8 @@ struct Uses {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NameLookup {
-    Builtin,
+    /// Reads a builtin or the initial value provided by the module loader.
+    Implicit,
     /// May read the module binding. Initialization must check that it has run.
     Global,
     /// Searches a possibly bound class local before falling back to globals.
@@ -52,23 +54,37 @@ pub(crate) fn is_builtin_name(name: &str) -> bool {
         && !matches!(name, "__name__" | "__doc__" | "__spec__" | "__package__" | "__loader__")
 }
 
-/// Most files leave builtin spellings untouched. Share this inventory across
-/// all uses and inference passes. Salsa invalidates it with the source index.
+/// Find names with initial values and globals that must survive the entry script's frame.
 #[salsa::tracked(returns(ref))]
-fn builtin_uses(db: &dyn Db, file: File) -> HashMap<Name, Uses> {
+fn module_uses(db: &dyn Db, file: File) -> HashMap<Name, Uses> {
     let index = ty_python_core::semantic_index(db, db.program_file(file));
+    let globals = index.place_table(FileScopeId::global());
     let mut result = HashMap::<Name, Uses>::new();
     for scope in index.scope_ids() {
         let scope = scope.file_scope_id(db);
         let table = index.place_table(scope);
-        for symbol in table.symbols().filter(|s| is_builtin_name(s.name())) {
-            let uses = result.entry(symbol.name().clone()).or_default();
-            uses.shadowed |= symbol.is_bound() || symbol.is_declared();
-            uses.nested_write |= !scope.is_global() && symbol.is_global() && symbol.is_bound();
-            if symbol.is_used() && !uses.deferred_module_read && deferred(index, scope) {
-                let id = table.symbol_id(symbol.name()).unwrap();
-                uses.deferred_module_read = lookup(index, scope, id) != NameLookup::Slot;
+        // A generator local to the script is consumed in its entry frame.
+        // Only a separately lowered body needs longer-lived storage.
+        let separate_body = index.ancestor_scopes(scope).any(|(_, s)| !s.is_eager());
+        for symbol in table.symbols() {
+            let implicit = is_builtin_name(symbol.name())
+                || matches!(symbol.name().as_str(), "__package__" | "__doc__");
+            let module_read = separate_body
+                && symbol.is_used()
+                && globals
+                    .symbol_by_name(symbol.name())
+                    .is_some_and(|s| s.is_bound())
+                && lookup(index, scope, table.symbol_id(symbol.name()).unwrap())
+                    != NameLookup::Slot;
+            let nested_write = !scope.is_global() && symbol.is_global() && symbol.is_bound();
+            if !implicit && !module_read && !nested_write {
+                continue;
             }
+            let uses = result.entry(symbol.name().clone()).or_default();
+            uses.implicit = implicit;
+            uses.shadowed |= symbol.is_bound() || symbol.is_declared();
+            uses.nested_write |= nested_write;
+            uses.deferred_module_read |= module_read;
         }
     }
     result
@@ -82,6 +98,23 @@ struct Write {
     statement: TextSize,
     before_store: Option<TextRange>,
     enclosing_if: Option<usize>,
+}
+
+fn precedes_stores(
+    read: TextRange,
+    stores: Option<&[Write]>,
+    deferred: bool,
+    type_guards: &[usize],
+) -> bool {
+    stores.is_some_and(|stores| {
+        stores.iter().all(|w| {
+            w.enclosing_if
+                .is_some_and(|n| type_guards.binary_search(&n).is_ok())
+                || !deferred
+                    && (read.end() <= w.statement
+                        || w.before_store.is_some_and(|r| r.contains_range(read)))
+        })
+    })
 }
 
 #[salsa::tracked(returns(ref))]
@@ -142,41 +175,51 @@ fn writes(db: &dyn Db, file: File, scope: FileScopeId, name: Name) -> Option<Vec
 }
 
 impl Session {
-    /// Where Python looks for this name at this use. Only an implicit
-    /// lookup can reach Builtin. Even `from builtins import len` creates
-    /// a binding whose availability depends on when the import runs.
     pub(crate) fn name_lookup(
         &self,
         module: usize,
         expression: &Expr,
         type_guards: &[usize],
+        strip_docstrings: bool,
     ) -> Option<NameLookup> {
         // Forwarded or synthesized operands may carry another node's index.
         let operands = self.operand_types(module);
         let parsed = operands.parsed();
         let (name_use, scope, file) = operands.original_operand(&parsed, expression.into())?;
         let name = name_use.as_name_expr()?;
-        let uses = builtin_uses(&self.db, self.files[module]).get(&name.id);
+        // Bytecode creates these bindings in the class namespace even
+        // when the source contains no assignment for the symbol table.
+        if name.id.starts_with("__")
+            && !scope.is_global()
+            && let NodeWithScopeKind::Class(class) = ty_python_core::semantic_index(&self.db, file)
+                .scope(scope)
+                .node()
+            && match name.id.as_str() {
+                "__module__" | "__qualname__" | "__firstlineno__" => true,
+                "__type_params__" => class.node(&parsed).type_params.is_some(),
+                "__doc__" => {
+                    !strip_docstrings
+                        && matches!(
+                            class.node(&parsed).body.first(),
+                            Some(Stmt::Expr(e)) if e.value.is_string_literal_expr()
+                        )
+                }
+                _ => false,
+            }
+        {
+            return Some(NameLookup::ClassLocal);
+        }
+        let uses = module_uses(&self.db, self.files[module])
+            .get(&name.id)
+            .filter(|u| u.implicit);
         if uses.is_some_and(|u| !u.shadowed) {
-            return Some(NameLookup::Builtin);
+            return Some(NameLookup::Implicit);
         }
         let index = ty_python_core::semantic_index(&self.db, file);
         let id = index.place_table(scope).symbol_id(name.id.as_str())?;
         let precedes_writes = |owner, deferred: bool, guards: &[usize]| {
-            let Some(stores) = writes(&self.db, self.files[module], owner, name.id.clone()) else {
-                return false;
-            };
-            stores.iter().all(|w| {
-                if w.enclosing_if
-                    .is_some_and(|n| guards.binary_search(&n).is_ok())
-                {
-                    return true;
-                }
-                !deferred
-                    && (name_use.end() <= w.statement
-                        || w.before_store
-                            .is_some_and(|r| r.contains_range(name_use.range())))
-            })
+            let stores = writes(&self.db, self.files[module], owner, name.id.clone());
+            precedes_stores(name_use.range(), stores.as_deref(), deferred, guards)
         };
         Some(match lookup(index, scope, id) {
             NameLookup::Slot => NameLookup::Slot,
@@ -186,17 +229,43 @@ impl Session {
             _ if uses.is_some_and(|u| !u.nested_write)
                 && precedes_writes(FileScopeId::global(), deferred(index, scope), type_guards) =>
             {
-                NameLookup::Builtin
+                NameLookup::Implicit
             }
             _ => NameLookup::Global,
         })
     }
 
     /// Determine if an entry assignment needs storage visible to later calls.
-    pub(crate) fn has_deferred_module_read(&self, module: usize, name: &str) -> bool {
-        builtin_uses(&self.db, self.files[module])
+    pub(crate) fn needs_module_slot(&self, module: usize, name: &str) -> bool {
+        module_uses(&self.db, self.files[module])
             .get(name)
-            .is_some_and(|u| u.deferred_module_read)
+            .is_some_and(|u| u.deferred_module_read || u.nested_write)
+    }
+
+    pub(crate) fn has_nested_write(&self, module: usize, name: &str) -> bool {
+        module_uses(&self.db, self.files[module])
+            .get(name)
+            .is_some_and(|u| u.nested_write)
+    }
+
+    /// A top-level relative import reads __package__ before it binds any aliases.
+    pub(crate) fn import_uses_loader_package(
+        &self,
+        module: usize,
+        import: TextSize,
+        type_guards: &[usize],
+    ) -> bool {
+        let file = self.files[module];
+        let name = "__package__";
+        module_uses(&self.db, file).get(name).is_none_or(|uses| {
+            !uses.nested_write
+                && precedes_stores(
+                    TextRange::empty(import),
+                    writes(&self.db, file, FileScopeId::global(), name.into()).as_deref(),
+                    false,
+                    type_guards,
+                )
+        })
     }
 }
 
@@ -212,7 +281,7 @@ mod tests {
                 if matches!(e, Expr::Name(n) if n.id == "ord" && n.ctx.is_load()) {
                     reads.push((
                         e.start(),
-                        session.name_lookup(module, e, &[]) == Some(NameLookup::Builtin),
+                        session.name_lookup(module, e, &[], false) == Some(NameLookup::Implicit),
                     ));
                 }
                 false
@@ -266,6 +335,22 @@ mod tests {
     }
 
     #[test]
+    fn slot_requirements_refresh_after_edits() {
+        let root = Path::new("/project");
+        let mut session = Session::new(root, &[]).unwrap();
+        let body = "def copy():\n    global right\n    right = left\n";
+        let path = root.join("main.py");
+        session
+            .add(&path, &format!("{body}left = 1\n"), crate::SourceKind::File)
+            .unwrap();
+        assert!(session.needs_module_slot(0, "left"));
+        assert!(session.needs_module_slot(0, "right"));
+        session.write_file(path.to_str().unwrap(), body).unwrap();
+        assert!(!session.needs_module_slot(0, "left"));
+        assert!(session.needs_module_slot(0, "right"));
+    }
+
+    #[test]
     fn a_node_index_or_companion_stub_is_not_binding_evidence() {
         let root = Path::new("/project");
         let mut session = Session::new(root, &[]).unwrap();
@@ -284,7 +369,7 @@ mod tests {
             .unwrap()
             .clone();
         name.id = "ord".into();
-        assert_eq!(session.name_lookup(0, &Expr::Name(name), &[]), None);
+        assert_eq!(session.name_lookup(0, &Expr::Name(name), &[], false), None);
         session.write_file("/project/m.pyi", "").unwrap();
         session
             .write_file("/project/m.py", "from dependency import ord\nord\n")

@@ -2,14 +2,18 @@
 
 use super::*;
 
-impl Checker<'_> {
+pub(super) struct Normalizer<'a> {
+    pub field: &'a str,
+    pub wrapper: usize,
+    pub module: ModuleId,
+    pub call: &'a ast::ExprCall,
+}
+
+impl<'a> Checker<'a> {
     /// A Python constructor can accept a literal mapping when its first and
     /// only post-init action wraps that field in a generated, side-effect-free
     /// dataclass. Store the normalized value directly in the fixed record.
-    pub(super) fn normalized_record_input(
-        &self,
-        class: usize,
-    ) -> Option<(String, usize, ast::ExprCall)> {
+    pub(super) fn normalized_record_input(&self, class: usize) -> Option<Normalizer<'a>> {
         let owner = &self.classes.declarations.definitions[class];
         if !owner.generated_initializer || !owner.dataclass?.frozen {
             return None;
@@ -95,13 +99,17 @@ impl Checker<'_> {
             || wrapper
                 .fields
                 .iter()
-                .any(|f| matches!(f.default, Some(crate::classes::FieldDefault::Record(_))))
+                .any(|f| matches!(f.default, Some(crate::classes::FieldDefault::Record { .. })))
         {
             return None;
         }
         let offset = owner.fields.iter().position(|f| f.name == field)?;
-        (self.classes.fields[class][offset] == Type::Class(index))
-            .then(|| (field.to_owned(), index, wrap.clone()))
+        (self.classes.fields[class][offset] == Type::Class(index)).then_some(Normalizer {
+            field,
+            wrapper: index,
+            module,
+            call: wrap,
+        })
     }
 }
 

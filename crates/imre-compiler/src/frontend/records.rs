@@ -278,7 +278,7 @@ pub(super) fn field_default(
             return calls::scalar_default(value, ty, types, source).map(Some);
         }
         // The factory's initializer must be known before its native call is bound.
-        FieldDefault::Record(_) => return Ok(None),
+        FieldDefault::Record { .. } => return Ok(None),
         FieldDefault::Factory(factory) => factory,
     };
     let concrete = types.payload(ty).unwrap_or(ty);
@@ -323,7 +323,13 @@ pub(super) fn field_default(
     }))
 }
 
-/// A zero-argument constructor has a single native thunk shared by all fields.
+#[derive(Eq, PartialEq, Hash)]
+pub(super) struct RecordFactory {
+    pub class: usize,
+    reads: Vec<DefinitionId>,
+}
+
+/// Share a factory across fields with the same constructor and lookup dependencies.
 /// Calling it for each missing argument preserves a fresh nested record and its
 /// fresh container defaults without expanding a tree of constructors in the IR.
 pub(super) fn record_factories(
@@ -333,12 +339,11 @@ pub(super) fn record_factories(
     inference: &inference::Inference,
     graph: &SourceGraph,
     types: &Types,
-) -> std::result::Result<Vec<usize>, String> {
-    let mut factories = Vec::new();
-    let mut thunks = HashMap::new();
+) -> std::result::Result<Vec<RecordFactory>, String> {
+    let mut thunks = indexmap::IndexMap::new();
     for (class, record) in classes.declarations.definitions.iter().enumerate() {
         for (index, field) in record.fields.iter().enumerate() {
-            let Some(FieldDefault::Record(target)) = field.default else {
+            let Some(FieldDefault::Record { target, ref lambda }) = field.default else {
                 continue;
             };
             let id = classes.declarations.ids[&target];
@@ -356,9 +361,19 @@ pub(super) fn record_factories(
             if !record.generated_initializer {
                 continue;
             }
-            let function = *thunks.entry(id).or_insert_with(|| {
+            // Direct factories capture the constructor at class definition.
+            // Lambdas look up its name whenever a missing field is filled.
+            let mut reads = HashSet::new();
+            if let Some(lambda) = lambda {
+                graph.expression_reads(field.module, &lambda.body, &HashSet::new(), &mut reads);
+                // The helper already calls the target's initializer.
+                reads.remove(&target);
+            }
+            let mut reads: Vec<_> = reads.into_iter().collect();
+            reads.sort_unstable_by_key(|d| (d.module, d.statement));
+            let factory = RecordFactory { class: id, reads };
+            let function = *thunks.entry(factory).or_insert_with(|| {
                 let function = inference.register(Vec::new(), Some(concrete), Vec::new());
-                factories.push(id);
                 owners.push(target);
                 function
             });
@@ -384,7 +399,7 @@ pub(super) fn record_factories(
             definitions[signature.id].2.params[index].default = Some(value);
         }
     }
-    Ok(factories)
+    Ok(thunks.into_keys().collect())
 }
 
 pub(super) fn class_object(graph: &SourceGraph, definition: &crate::classes::Class) -> Expr {
@@ -400,8 +415,9 @@ impl Checker<'_> {
     /// Lower the zero-argument call shared by fields that construct this dataclass.
     pub(super) fn record_factory_body(
         mut self,
-        class: usize,
+        factory: RecordFactory,
     ) -> Result<comprehensions::Helper, String> {
+        let RecordFactory { class, reads } = factory;
         let name = &self.classes.declarations.definitions[class].node.name;
         let range = name.range();
         let returns = Type::Class(class);
@@ -430,9 +446,7 @@ impl Checker<'_> {
         self.frame = LexicalFrame::Named("__imre_record_factory".into());
         let result = self.block(&source);
         let (body, _) = self.finish_region(result)?;
-        let mut class_reads = self.class_reads.into_inner();
-        self.graph
-            .ordered_reads(self.module, &source, true, &mut class_reads);
+        self.binding_reads.get_mut().extend(reads);
         Ok(comprehensions::Helper {
             module: self.module,
             function: ir::Function {
@@ -442,7 +456,7 @@ impl Checker<'_> {
                 body,
             },
             calls: self.calls,
-            class_reads,
+            binding_reads: self.binding_reads.into_inner(),
             source_frame: true,
         })
     }
@@ -719,7 +733,7 @@ impl Checker<'_> {
                 }
                 if namedtuple || self.classes.declarations.ids.contains_key(&definition) {
                     // Static dispatch and constant folding can erase the class name from the IR.
-                    self.class_reads.borrow_mut().insert(definition);
+                    self.binding_reads.borrow_mut().insert(definition);
                 }
             }
             binding
@@ -758,7 +772,7 @@ impl Checker<'_> {
         else {
             return None;
         };
-        self.class_reads.borrow_mut().insert(owner.definition);
+        self.binding_reads.borrow_mut().insert(owner.definition);
         Some(*binding)
     }
 
@@ -1162,7 +1176,7 @@ impl Checker<'_> {
         let decl = &self.classes.declarations.definitions[class];
         let value = match decl.static_bindings.get(attribute.attr.as_str()) {
             Some(ClassValue::Runtime { owner, ordinal }) => {
-                self.class_reads.borrow_mut().insert(decl.definition);
+                self.binding_reads.borrow_mut().insert(decl.definition);
                 let value = self.globals.class_value(*owner, *ordinal).ok_or_else(|| {
                     error(
                         self.source,
@@ -1184,7 +1198,7 @@ impl Checker<'_> {
             }
             _ => return self.direct_class_attribute(attribute, class, receiver, expected),
         };
-        self.class_reads.borrow_mut().insert(decl.definition);
+        self.binding_reads.borrow_mut().insert(decl.definition);
         Ok(self.evaluated_receiver(receiver, value))
     }
 
@@ -1560,6 +1574,14 @@ impl Checker<'_> {
                     "asdict copy methods accept only keyword fields",
                 ));
             }
+            let method = signature.method.unwrap();
+            let owner = &self.classes.declarations.definitions[method.class];
+            self.graph.scope_reads(
+                owner.method_origins[method.index].module,
+                &owner.methods[method.index].body,
+                &HashSet::new(),
+                self.binding_reads.get_mut(),
+            );
             return self.copy_with_keywords(class, receiver, &call.arguments.keywords, call);
         }
         if self.classes.generators.contains(&signature.id)
@@ -1861,21 +1883,25 @@ impl Checker<'_> {
             return Ok(error);
         }
         let mut scope = calls::ArgumentScope::default();
-        let normalization = self.normalized_record_input(class);
-        let args = if let Some((field, wrapper, template)) = normalization {
+        let args = if let Some(normalizer) = self.normalized_record_input(class) {
             let params = &signature.params[1..];
             let mut normalized = None;
             let args = self.arguments_with(call, params, None, |checker, index, value| {
-                if params[index].name == field && matches!(value, ast::Expr::Dict(_)) {
-                    let mut conversion = template.clone();
+                if params[index].name == normalizer.field && matches!(value, ast::Expr::Dict(_)) {
+                    let mut conversion = normalizer.call.clone();
                     conversion.arguments.keywords[0].value = value.clone();
                     normalized = Some(value.range());
-                    checker.construct(&conversion, wrapper)
+                    checker.construct(&conversion, normalizer.wrapper)
                 } else {
                     checker.direct_argument(value, params[index].ty, params[index].sign_only)
                 }
             })?;
             if let Some(range) = normalized {
+                self.graph.resolve_read(
+                    normalizer.module,
+                    &normalizer.call.func,
+                    self.binding_reads.get_mut(),
+                );
                 // A keyword diagnostic covers its original spelling, including ** unpacking.
                 let module = &self.graph.modules[self.module];
                 let nodes = ast::find_node::covering_node(module.parsed.syntax().into(), range);

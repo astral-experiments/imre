@@ -344,7 +344,7 @@ impl<'a> Checker<'a> {
                     body: vec![Statement::Return(result)],
                 },
                 calls,
-                class_reads: HashSet::new(),
+                binding_reads: HashSet::new(),
                 source_frame: false,
             },
         );
@@ -759,6 +759,15 @@ impl<'a> Checker<'a> {
         let body = helper.finish_region(result)?;
         let returns = body.ty;
         let body = vec![Statement::Return(body)];
+        self.outlined.insert(lambda.range());
+        if self.inference.is_none() {
+            self.graph.expression_reads(
+                self.module,
+                &lambda.body,
+                &helper.outlined,
+                helper.binding_reads.get_mut(),
+            );
+        }
         self.helpers.finish(
             id,
             comprehensions::Helper {
@@ -770,7 +779,7 @@ impl<'a> Checker<'a> {
                     body,
                 },
                 calls: helper.calls,
-                class_reads: helper.class_reads.into_inner(),
+                binding_reads: helper.binding_reads.into_inner(),
                 source_frame: true,
             },
         );

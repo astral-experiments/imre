@@ -19,6 +19,13 @@ ORDERED_DEFINITIONS = (
     "def bound(value: int) -> int: return scale(value)\n"
     "print(bound(f(3)))\n"
 )
+SCORE_DEFAULT = (
+    "def read():\n"
+    "    def score(): return floor(1.8)\n"
+    "    try: return score()\n"
+    "    except NameError: return -1\n"
+    "class First:\n    value = read()\n"
+)
 
 # The wrong call is never executed. Checked builds must diagnose it in either source order.
 LOCALE_CALL = "def typed(n: int) -> int: return n\ndef unused() -> int: return typed({argument})\n"
@@ -39,6 +46,34 @@ WRAPPED_MEASURE = (
     "result = wrapper(scores.measure)\n"
     "print(result(), result.__name__, result.__doc__, result.__wrapped__ is scores.measure)\n"
 )
+
+
+def build_before_import(arguments: str) -> dict[str, str]:
+    return {
+        "artifacts.py": (
+            "from dataclasses import dataclass, field\n"
+            "@dataclass(frozen=True)\n"
+            "class Artifact:\n"
+            "    data: dict[str, int] = field(default_factory=dict)\n"
+        ),
+        "config.py": (
+            "from dataclasses import dataclass, field\n"
+            "import artifacts\n"
+            "@dataclass(frozen=True)\n"
+            "class Build:\n"
+            "    target: artifacts.Artifact = field(default_factory=lambda: Artifact())\n"
+            "    def __post_init__(self) -> None:\n"
+            "        if isinstance(self.target, dict):\n"
+            "            object.__setattr__(self, 'target', Artifact(data=self.target))\n"
+            "class Defaults:\n"
+            f"    size = len(Build({arguments}).target.data)\n"
+            "from artifacts import Artifact\n"
+        ),
+        "main.py": (
+            "from config import Build, Defaults\n"
+            "print(Defaults.size, Build().target.data, Build({'id': 2}).target.data)\n"
+        ),
+    }
 
 
 REJECTED = {
@@ -594,6 +629,14 @@ REJECTED = {
         "main.py": "import pkg.parent\n", "pkg/__init__.py": "", "pkg/child.py": HELPER,
         "pkg/parent.py": "from . import child\nvalue = late(1)\nfrom .child import f as late\n",
     }, "import before its binding is available"),
+    "default_factory_before_import": (
+        build_before_import(""),
+        'may use "Artifact" before the import on line 11 runs',
+    ),
+    "field_conversion_before_import": (
+        build_before_import("{'id': 1}"),
+        'may use "Artifact" before the import on line 11 runs',
+    ),
     "cached_target_early_alias_through_function": ({
         "main.py": "import pkg.parent\n", "pkg/__init__.py": "", "pkg/child.py": HELPER,
         "pkg/parent.py": ("from . import child\ndef read() -> int:\n    return late(1)\n"
@@ -615,6 +658,19 @@ REJECTED = {
             "def read(): return complex(1.8)\n"
             "class First:\n    value = read()\n"
             "from math import floor as complex\n"
+        ),
+    }, "import before its binding is available"),
+    "class_initializer_calls_before_import": ({
+        "main.py": "import scores\nprint(scores.First.value, scores.read())\n",
+        "scores.py": SCORE_DEFAULT + "from math import floor\n",
+    }, "scores.py:5:1: Imre: module initialization references an import before its binding is available"),
+    "module_loaded_before_alias": ({
+        "main.py": "import backend\nimport config\nprint(config.Summary.label)\n",
+        "backend.py": "def text(): return 'ready'\n",
+        "config.py": (
+            "def report(): return ops.text()\n"
+            "class Summary: label = report()\n"
+            "import backend as ops\n"
         ),
     }, "import before its binding is available"),
     "computed_entry_prefix": ({"main.py": "label = str(7)\nimport sys\n"}, "imports must precede"),
@@ -672,6 +728,16 @@ REJECTED = {
             "print(read())\n"
         ),
     }, 'may read "ord" before its module assignment runs'),
+    "late_class_alias_chain": ({
+        "main.py": (
+            "class Status:\n    label = 'ready'\n"
+            "Message = Status\n"
+            "def text(): return Reply.label\n"
+            "def report(): print(text())\n"
+            "report()\n"
+            "Reply = Message\n"
+        ),
+    }, 'may read "Reply" before its module assignment runs'),
     "call_before_class_alias_assignment": ({
         "main.py": (
             "from dataclasses import dataclass\n"
@@ -684,17 +750,21 @@ REJECTED = {
             "show()\n"
         ),
     }, 'may read "ord" before its module assignment runs'),
-    "class_method_hides_import": ({
-        "helper.py": "def ord(s: str) -> int: return 1\n",
+    "early_package_override": ({
         "main.py": (
-            "from helper import ord\n"
-            "class C:\n"
-            "    @staticmethod\n"
-            "    def ord(s: str) -> int: return 2\n"
-            "    value = ord('B')\n"
-            "print(C.value)\n"
+            "def report(): print(__package__)\n"
+            "report()\n"
+            "__package__ = 'worker'\n"
+            "report()\n"
         ),
-    }, "cannot determine which binding of 'ord' this read uses"),
+    }, 'may read "__package__" before its module assignment runs'),
+    "relative_import_after_package_override": ({
+        "main.py": "import jobs\nprint(jobs.LABEL)\n",
+        "jobs/__init__.py": "__package__ = 'other'\nfrom .settings import LABEL\n",
+        "jobs/settings.py": "LABEL = 'original'\n",
+        "other/__init__.py": "",
+        "other/settings.py": "LABEL = 'redirected'\n",
+    }, "relative import may use a rebound __package__"),
     "class_method_hides_builtin_type": ({
         "main.py": (
             "class C:\n"
@@ -704,6 +774,16 @@ REJECTED = {
             "print(C.origin)\n"
         ),
     }, "cannot determine which binding of 'int' this read uses"),
+    "staticmethod_reads_unfinished_class": ({
+        "main.py": (
+            "class Config:\n"
+            "    timeout = 30\n"
+            "    @staticmethod\n"
+            "    def read(): return Config.timeout\n"
+            "    default = read()\n"
+            "print(Config.default)\n"
+        ),
+    }, "class before it is available"),
     "normalized_reserved_alias": ({"main.py": "from helper import f as ℕone\n", "helper.py": HELPER}, "reserved"),
     "stdlib_shadow": ({"main.py": "import sys\n", "sys.py": HELPER}, "standard-library"),
     "operator_provider_shadow": ({
@@ -743,6 +823,45 @@ ACCEPTED = {
     "parameter_function_shadow": {
         "main.py": "from helper import f\ndef g(f: int) -> int:\n    return f\nprint(g(7))\n",
         "helper.py": HELPER,
+    },
+    "class_initializer_calls_after_import": {
+        "main.py": "import scores\nprint(scores.First.value, scores.read())\n",
+        "scores.py": "from math import floor\n" + SCORE_DEFAULT,
+    },
+    "explicit_field_skips_factory_and_conversion": build_before_import("artifacts.Artifact({'id': 3})"),
+    "published_child_before_reexport": {
+        "pkg/__init__.py": "from . import bridge\nfrom . import feature\n",
+        "pkg/bridge.py": "import pkg.feature\nlabel = pkg.feature.__name__\n",
+        "pkg/feature.py": "",
+        "main.py": "import pkg\nprint(pkg.bridge.label)\n",
+    },
+    "class_method_hides_import": {
+        "helper.py": "def ord(s: str) -> int: return len(s.encode())\n",
+        "main.py": (
+            "from helper import ord\n"
+            "class Width:\n"
+            "    @staticmethod\n"
+            "    def ord(s: str) -> int: return len(s)\n"
+            "    chars = ord(s='é')\n"
+            "print(Width.chars, ord('é'))\n"
+        ),
+    },
+    "override_module_metadata": {
+        "jobs/defaults.py": "DESCRIPTION = 'Runtime settings'\n",
+        "jobs/__init__.py": (
+            '"""Job defaults."""\n'
+            "from .defaults import DESCRIPTION\n"
+            "print(__package__, __doc__)\n"
+            "def describe(): print(__package__, __doc__)\n"
+            "__package__ = 'runner.jobs'\n"
+            "__doc__ = DESCRIPTION\n"
+        ),
+        "main.py": (
+            "import jobs\n"
+            "def main():\n    jobs.describe()\n    print(__package__)\n"
+            "__package__ = 'runner'\n"
+            "main()\n"
+        ),
     },
     "imported_encoding": {"main.py": IMPORT, "helper.py": "# coding: latin1\n" + HELPER},
     "unreached_initializer_local": {

@@ -179,7 +179,7 @@ struct Input {
 impl Checker<'_> {
     /// Validates the complete ordinary implementation even when a fast exit
     /// applies. Earlier statements (including any length checks) still run first.
-    pub(super) fn function_body(
+    pub(super) fn lower_function_suite(
         &mut self,
         definition: &ast::StmtFunctionDef,
         stmts: &[ast::Stmt],
