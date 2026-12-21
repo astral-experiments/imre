@@ -580,6 +580,13 @@ stdout = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 stdout = "4f714cf3bd4dc1217362f64753957fe871a5ccda1532936f203cddab10732281"
 
 [[script]]
+name = "ucsc-variants"
+source = "ucscGenomeBrowser/kent/2b109d3fbe51afb2c24790f77e2e21986d360151/src/hg/makeDb/scripts/vgVariant/vgVariantToBed.py"
+sha256 = "1932fa6d332eb5ea55759dcf662b5dc6f6a3c035898566f6331e508dceef37b7"
+stdout = "f00088d1d9fbc6905b11d3661a0d13b23205d66cb3e033ea6d84562af5d36552"
+stderr = "vgVariantToBed: 8192 rows, 4096 with pubLossOfFunction -1 set to empty\n"
+
+[[script]]
 name = "wireshark-ignore"
 args = ["pre-commit-ignore.conf"]
 stdout = "6ebce85ee20fc8ed3781fa0b68d39267363a8d6e884cac1c6fe5391c3fab7b37"

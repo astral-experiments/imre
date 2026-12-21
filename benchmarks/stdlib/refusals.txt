@@ -33,7 +33,6 @@ imports/getopt
 imports/getpass
 imports/gettext
 imports/graphlib
-imports/html
 imports/idlelib
 imports/imaplib
 imports/ipaddress

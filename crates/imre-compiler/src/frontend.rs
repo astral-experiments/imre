@@ -2169,6 +2169,10 @@ fn error(source: &str, node: &impl Ranged, message: &str) -> Failure {
     Diagnostic::at(source, node, message.to_owned()).into()
 }
 
+fn unsupported_module_member(module: &str, member: &str) -> String {
+    format!("unsupported module member `{module}.{member}`")
+}
+
 pub(crate) fn diagnostic_message(source: &str, node: &impl Ranged, message: &str) -> String {
     Diagnostic::at(source, node, message).to_string()
 }
@@ -8246,13 +8250,27 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn describe_missing_member(&self, expression: &ast::Expr, failure: Failure) -> Failure {
+        failure.map_message(|message| {
+            if let ast::Expr::Attribute(attr) = expression
+                && let Some(Binding::Module(id)) = self.resolve(&attr.value)
+                && self.graph.modules[id].bundled
+                && self.resolve(expression).is_none()
+            {
+                unsupported_module_member(&self.graph.modules[id].name, &attr.attr)
+            } else {
+                message
+            }
+        })
+    }
+
     fn unsupported_call(&self, call: &ast::ExprCall) -> Failure {
         let name = match call.func.as_ref() {
             ast::Expr::Name(name) => name.id.as_str(),
             ast::Expr::Attribute(method) => method.attr.as_str(),
             _ => "indirect call",
         };
-        self.unsupported_builtin(name, call)
+        self.describe_missing_member(&call.func, self.unsupported_builtin(name, call))
     }
 
     fn unsupported_builtin(&self, name: &str, node: &impl Ranged) -> Failure {
@@ -8435,10 +8453,7 @@ impl<'a> Checker<'a> {
             return Err(error(
                 self.source,
                 expression,
-                &format!(
-                    "unsupported module member `{}.{}`",
-                    module.id, attribute.attr
-                ),
+                &unsupported_module_member(&module.id, &attribute.attr),
             ));
         }
         Ok(())
@@ -11005,7 +11020,9 @@ impl<'a> Checker<'a> {
                 {
                     return Err(self.unsupported_builtin("str method descriptor", attribute));
                 }
-                let (receiver, field, ty) = self.field_value(attribute, receiver)?;
+                let (receiver, field, ty) = self
+                    .field_value(attribute, receiver)
+                    .map_err(|err| self.describe_missing_member(expression, err))?;
                 if let Some(name) = attribute.value.as_name_expr()
                     && let Some(&slot) = self.names.get(name.id.as_str())
                     && self.present_fields.contains(&(slot, field))
