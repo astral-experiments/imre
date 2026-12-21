@@ -828,6 +828,16 @@ impl Checker<'_> {
         element: Option<Type>,
         join: Option<&mut row_joins::RowJoin<'_>>,
     ) -> Result<ExpansionSource, String> {
+        if join.is_some()
+            && expression.is_list_comp_expr()
+            && let Some(plan) = imre_ast::comprehension::Plan::from_expr(expression)
+            && !plan.body_suspends()
+        {
+            let expected = self.expansion_hint(expression, Type::Str);
+            return self
+                .comprehension_display(&plan, comprehensions::Collector::Display(expected), join)
+                .map(ExpansionSource::Value);
+        }
         if let Some(input) = self.pipeline_input(expression, element, None, join)? {
             if let Iteration::Prepared(prepared) = &input {
                 self.hint_empty_iteration(prepared, element);

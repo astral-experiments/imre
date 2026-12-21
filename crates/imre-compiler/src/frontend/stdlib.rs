@@ -937,7 +937,8 @@ impl Checker<'_> {
         } else if style == JoinStyle::Plain {
             let mut join = row_joins::RowJoin {
                 separator: &receiver,
-                call,
+                source,
+                site: self.call_origin(call),
                 result: None,
             };
             let input = self.expansion_source(source, Some(Type::Str), Some(&mut join))?;
@@ -1205,8 +1206,8 @@ impl Checker<'_> {
             | Type::PlainObject
             | Type::StrDescriptor(_)
             | Type::Placeholder(_) => Builtin::Repr,
-            Type::Int
-            | Type::Float
+            Type::Int => self.checked_builtin_call(Builtin::Str, at, std::slice::from_ref(&value)),
+            Type::Float
             | Type::Bool
             | Type::Str
             | Type::Bytes
@@ -1218,7 +1219,7 @@ impl Checker<'_> {
             | Type::TimeoutExpired
             | Type::JsonRoot
             | Type::JsonObject
-            | Type::JsonValue => Builtin::Str,
+            | Type::JsonValue => Builtin::Str(None),
             _ => {
                 return match self.structured_display("str", &value, at)? {
                     Some(text) => Ok(text),
@@ -1619,7 +1620,7 @@ impl Checker<'_> {
         } else {
             Expr {
                 ty: Type::Str,
-                kind: ExprKind::Builtin(Builtin::Str, vec![value]),
+                kind: ExprKind::Builtin(Builtin::Str(None), vec![value]),
             }
         })
     }
@@ -1633,7 +1634,7 @@ impl Checker<'_> {
         }
         let digits = |value| Expr {
             ty: Type::Str,
-            kind: ExprKind::Builtin(Builtin::Str, vec![value]),
+            kind: ExprKind::Builtin(Builtin::Str(None), vec![value]),
         };
         if matches!(sign, "" | "-") {
             return digits(value);

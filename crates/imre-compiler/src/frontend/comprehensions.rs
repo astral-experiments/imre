@@ -178,7 +178,7 @@ pub(super) trait EagerDisplay: ClauseLowering<Body = Vec<Statement>> {
         input: Self::Input,
         collector: Collector,
         mut destination: Option<(usize, &mut Vec<Statement>)>,
-        mut replaces_loop: impl FnMut(&Self, &Expr, Type) -> bool,
+        mut replaces_loop: impl FnMut(&mut Self, &mut Expr, Type) -> bool,
     ) -> StdResult<Type, Self::Error> {
         let mut result_type = Type::None;
         let loops = self.comprehension_loop(plan, 0, input, &mut |scope, output, conditions| {
@@ -189,9 +189,10 @@ pub(super) trait EagerDisplay: ClauseLowering<Body = Vec<Statement>> {
                 }
                 _ => None,
             };
-            let (item, ty) = scope.collection_value(output, collector, key.as_ref(), guarded)?;
+            let (mut item, ty) =
+                scope.collection_value(output, collector, key.as_ref(), guarded)?;
             result_type = ty;
-            if replaces_loop(scope, &item, ty) {
+            if replaces_loop(scope, &mut item, ty) {
                 destination = None;
             }
             let Some((result, ref mut body)) = destination else {
@@ -549,13 +550,14 @@ impl Checker<'_> {
     ) -> Result<Expr, String> {
         let display = Plan::from_expr(expression)
             .ok_or_else(|| error(self.source, expression, "unsupported comprehension display"))?;
-        self.comprehension_display(&display, Collector::Display(expected))
+        self.comprehension_display(&display, Collector::Display(expected), None)
     }
 
     pub(super) fn comprehension_display(
         &mut self,
         display: &Plan<'_>,
         collector: Collector,
+        join: Option<&mut row_joins::RowJoin<'_>>,
     ) -> Result<Expr, String> {
         let mut input = self.input(&display.clauses[0])?;
         // A Python iterator owns its pulls and method dispatch. Only a plain
@@ -607,6 +609,14 @@ impl Checker<'_> {
         self.before_pull(display, 0);
         let mut mapping = None;
         let mut integers = None;
+        let mut candidate = join.and_then(|join| match display.clauses {
+            [clause] if clause.ifs.is_empty() => Some((
+                join,
+                clause.target.as_name_expr()?,
+                self.join_candidate(&input),
+            )),
+            _ => None,
+        });
         let discarded = self.discarded_function_body();
         let emit = (self.inference.is_none()) && !discarded;
         let checked = self.comprehension_body(
@@ -624,6 +634,11 @@ impl Checker<'_> {
                     } else {
                         integers = cx.split_int_list(display, input, item);
                     }
+                }
+                if let Some((join, name, row)) = candidate.take()
+                    && let Some(&target) = cx.names.get(name.id.as_str())
+                {
+                    join.check(cx, row, target, item);
                 }
                 integers.is_some() || mapping.is_some() || cx.unrepresented.borrow().is_some()
             },
@@ -745,17 +760,8 @@ impl Checker<'_> {
         if self.names.get(target.id.as_str()) != Some(key) {
             return None;
         }
-        let (text, strip) =
-            if let ExprKind::Builtin(Builtin::Text(ir::TextOperation::Strip(0)), args) = &text.kind
-                && let [source, chars] = args.as_slice()
-                && let ExprKind::Present(chars) = &chars.kind
-                && let ExprKind::Str(chars) = &chars.kind
-                && let [byte] = *chars.as_bytes()
-            {
-                (source, Some(byte))
-            } else {
-                (text, None)
-            };
+        let mut text = text.clone();
+        let strip = text.take_ascii_strip();
         Some(Expr {
             ty: Type::ListInt,
             kind: ExprKind::Builtin(
@@ -764,7 +770,7 @@ impl Checker<'_> {
                     strip,
                     origin: origin.clone(),
                 },
-                vec![text.clone()],
+                vec![text],
             ),
         })
     }
@@ -1066,7 +1072,7 @@ async def invalid(values: list[int]) -> int:
                 format!("def edge(row: str) -> int:\n    i, j = {rows}\n    return i - j\n");
             let llvm = compile(&source, &CompileOptions::default()).unwrap();
             assert_eq!(
-                llvm.contains("call i64 @imre_str_unpack_split_ints("),
+                llvm.contains("call i64 @imre_str_unpack_ints("),
                 fused,
                 "{rows}"
             );
@@ -1074,21 +1080,52 @@ async def invalid(values: list[int]) -> int:
     }
 
     #[test]
+    fn split_consumers_absorb_only_literal_ascii_strip_characters() {
+        for (trim, fused) in [
+            ("strip(':')", true),
+            ("lstrip(':')", true),
+            ("rstrip(':')", true),
+            ("rstrip('é')", false),
+            ("strip('xy')", false),
+            ("lstrip(chars)", false),
+        ] {
+            let source = format!(
+                "def row(s: str, chars: str) -> list[int]:\n    fields = s.{trim}.split('|')\n    return [int(n) for n in fields[0].{trim}.split(',')]\n"
+            );
+            let llvm = compile(&source, &CompileOptions::default()).unwrap();
+            assert_eq!(
+                llvm.contains("call void @imre_str_split_spans("),
+                fused,
+                "{trim}"
+            );
+            assert_eq!(
+                llvm.contains("call void @imre_str_field_spans("),
+                !fused,
+                "{trim}"
+            );
+            assert_eq!(llvm.contains("call ptr @imre_str_strip("), !fused, "{trim}");
+        }
+        let source = "def same(s: str, other: str) -> bool:\n    fields = s.strip(':').split('|')\n    return fields[0] is other\n";
+        let llvm = compile(source, &CompileOptions::default()).unwrap();
+        assert!(llvm.contains("call ptr @imre_str_strip("));
+    }
+
+    #[test]
     fn fixed_integer_unpacks_consume_inline_file_lines_without_a_list() {
         let source = "with open('data.txt') as f:\n    for line in f:\n        a, b, c = [int(x) for x in line.strip('\\n').split(' ')]\n        print(a, b, c)\n";
         let llvm = compile(source, &CompileOptions::default()).unwrap();
-        assert!(llvm.contains("call i64 @imre_span_unpack_split_ints("));
-        assert!(!llvm.contains("call ptr @imre_span_split_int_list("));
+        assert!(llvm.contains("call i64 @imre_span_unpack_ints("));
+        assert!(!llvm.contains("call ptr @imre_span_parse_int_list("));
         for target in ["items", "items = a, b, c", "a, *rest"] {
             let source = format!(
                 "def f(row: str) -> None:\n    {target} = [int(x) for x in row.split(' ')]\n"
             );
             let llvm = compile(&source, &CompileOptions::default()).unwrap();
             assert!(
-                llvm.contains("call ptr @imre_str_split_int_list("),
+                llvm.contains("call ptr @imre_str_parse_int_list("),
                 "{target}"
             );
-            assert!(!llvm.contains("call i64 @imre_str_unpack_split_ints("));
+            assert!(!llvm.contains("call i64 @imre_str_unpack_ints("));
         }
     }
 

@@ -2744,6 +2744,9 @@ impl<'s> Checker<'s> {
             .as_ref()
             .and_then(|_| zip_sums::lists(self, generator));
         let first = self.pull_source(plan.outer, None, Consumption::Normal, join.is_some())?;
+        let frame = join
+            .as_ref()
+            .map(|join| LexicalFrame::Positioned(join.generator_frame()));
         let direct_join = join.and_then(|join| match plan.clauses {
             [clause] if clause.ifs.is_empty() => Some((
                 join,
@@ -2759,6 +2762,9 @@ impl<'s> Checker<'s> {
         // those mutable slots must be proved again inside the lazy body.
         self.narrowed = assignments::Narrowed::new();
         first.evaluate.append(&mut first.acquire);
+        // Only the body runs in the virtual generator frame. In particular,
+        // errors acquiring the outer input belong to the caller.
+        let enclosing = frame.map(|frame| std::mem::replace(&mut self.frame, frame));
         let mut clauses = GeneratorClauses {
             checker: self,
             pulls: Vec::with_capacity(plan.clauses.len()),
@@ -2770,15 +2776,18 @@ impl<'s> Checker<'s> {
                 None => scope.checker.expr(item),
             }
         });
-        let mut yielded = yielded?;
         let mut pulls = clauses.pulls;
+        if let Some(frame) = enclosing {
+            self.frame = frame;
+        }
+        let mut yielded = yielded?;
         // The nested scopes finish inside out. Resume PCs are numbered in source order.
         pulls.reverse();
         let value = self.hidden(yielded.ty);
         if let Some((join, name, row)) = direct_join
             && let Some(&target) = self.names.get(name.id.as_str())
         {
-            join.check(self, row, target, &mut yielded, Some(&generator.elt));
+            join.check(self, row, target, &mut yielded);
         }
         if let (Some(out), Some((lists, targets))) = (zip_sum, lists)
             && yielded.ty == Type::Int
@@ -3147,7 +3156,7 @@ impl<'s> Checker<'s> {
                     }
                 };
                 if let Some(join) = join {
-                    join.check(self, row, input.value, &mut operation, None);
+                    join.check(self, row, input.value, &mut operation);
                 }
                 (operation, false)
             }

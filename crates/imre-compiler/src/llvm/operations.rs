@@ -65,9 +65,11 @@ impl Emitter<'_, '_> {
             exception = self.attach_exception(exception, call);
             self.release_operand(&cause);
         }
-        if let Some(origin) = &raised.origin {
+        let mut site = raised.origin.as_deref();
+        while let Some(origin) = site {
             let call = self.exception_frame(&exception.value.operand, origin);
             exception = self.attach_exception(exception, call);
+            site = origin.frame.caller.as_ref();
         }
         self.void_call("imre_exception_raise", &[&exception.value]);
         self.release_operand(&exception);
@@ -320,13 +322,18 @@ impl Emitter<'_, '_> {
             return result;
         }
         if self.unobserved_identity
-            && let (Builtin::Str, [arg]) = (op, args)
+            && let (Builtin::Str(origin), [arg]) = (op, args)
             && arg.ty == Type::Int
             && let ExprKind::Local(slot) = arg.kind
             && self.borrowed_params[slot]
         {
             let integer = self.operand(arg);
-            let text = self.call("imre_int_str_repeated", Type::Str, &[&integer.value]);
+            let text = self.call_at(
+                "imre_int_str_repeated",
+                Type::Str,
+                &[&integer.value],
+                origin.as_deref(),
+            );
             self.release_operand(&integer);
             return text;
         }
@@ -590,16 +597,25 @@ impl Emitter<'_, '_> {
             Builtin::SplitTextSource {
                 fields,
                 byte,
+                strip,
                 count_all,
             },
             args,
         ) = &expression.kind
         {
             let value = self.expr(&args[0]);
-            self.line(format!(
-                "call void @imre_str_field_spans(ptr {}, ptr %text_fields{slot}, i32 {fields}, i32 {}, i1 {count_all})",
-                value.operand, byte.map_or(-1, i32::from)
-            ));
+            let operands = format!(
+                "ptr {}, ptr %text_fields{slot}, i32 {fields}, i32 {}, i1 {count_all}",
+                value.operand,
+                byte.map_or(-1, i32::from)
+            );
+            self.line(match strip {
+                Some(trim) => format!(
+                    "call void @imre_str_split_spans({operands}, i32 {})",
+                    i32::from(*trim)
+                ),
+                None => format!("call void @imre_str_field_spans({operands})"),
+            });
             self.store(slot, &value);
             return None;
         }

@@ -4,13 +4,15 @@ use super::*;
 
 pub(super) struct RowJoin<'a> {
     pub separator: &'a Expr,
-    pub call: &'a ast::ExprCall,
+    pub source: &'a ast::Expr,
+    pub site: ir::FixedOrigin,
     pub result: Option<Expr>,
 }
 
 pub(super) enum JoinSource {
     Bytes(Expr),
     Ints(Expr),
+    Range(Vec<Expr>),
     Fixed(Vec<Expr>),
 }
 
@@ -61,6 +63,23 @@ impl Checker<'_> {
         if self.graph.plain_native {
             return None;
         }
+        if let Iteration::Range(args) = input {
+            // A zero step fails before the generator starts. Leave a dynamic
+            // step and its check at the original range call.
+            if let [_, _, step] = args.as_slice()
+                && matches!(step.tagged_integer_literal(), None | Some(0))
+            {
+                return None;
+            }
+            let mut bounds = args.clone();
+            if bounds.len() == 1 {
+                bounds.insert(0, Expr::integer(0));
+            }
+            if bounds.len() == 2 {
+                bounds.push(Expr::integer(1));
+            }
+            return Some(JoinSource::Range(bounds));
+        }
         let Iteration::Container {
             iterable,
             items: false,
@@ -85,7 +104,7 @@ impl Checker<'_> {
     /// span of the operation inside them that actually formats the integer.
     fn row_conversion_origin(&mut self, mut expr: &ast::Expr) -> ir::FixedOrigin {
         let mut range = expr.range();
-        let mut origin = loop {
+        loop {
             if let ast::Expr::FString(f) = expr
                 && let Some(field) = f.value.elements().find_map(|e| e.as_interpolation())
             {
@@ -105,16 +124,19 @@ impl Checker<'_> {
                 }
             }
             break self.fixed_origin(range, None);
-        };
-        origin.frame = Arc::new(ir::FixedFrame {
-            filename: origin.frame.filename.clone(),
-            function: ast::name::Name::new_static("<genexpr>"),
-        });
-        origin
+        }
     }
 }
 
 impl RowJoin<'_> {
+    pub(super) fn generator_frame(&self) -> Arc<ir::FixedFrame> {
+        Arc::new(ir::FixedFrame {
+            filename: self.site.frame.filename.clone(),
+            function: ast::name::Name::new_static("<genexpr>"),
+            caller: Some(self.site.clone()),
+        })
+    }
+
     /// This is a private item, so a checked str(item) cannot call back
     /// into Python between pulls. Its spelling and target name don't matter.
     pub(super) fn check(
@@ -123,9 +145,8 @@ impl RowJoin<'_> {
         source: Option<JoinSource>,
         target: usize,
         yielded: &mut Expr,
-        genexpr: Option<&ast::Expr>,
     ) {
-        let ExprKind::Builtin(op @ Builtin::Str, args) = &mut yielded.kind else {
+        let ExprKind::Builtin(op @ Builtin::Str(_), args) = &mut yielded.kind else {
             return;
         };
         let [item] = args.as_slice() else { return };
@@ -134,8 +155,9 @@ impl RowJoin<'_> {
         {
             return;
         }
+        let generator = self.source.is_generator_expr();
         if let Some(JoinSource::Bytes(bytes)) = source {
-            if genexpr.is_some() {
+            if generator || self.source.is_list_comp_expr() {
                 self.result = Some(decimal_join(
                     self.separator.clone(),
                     bytes,
@@ -145,15 +167,24 @@ impl RowJoin<'_> {
             return;
         }
         let origins = Arc::new(ir::JoinOrigins {
-            join: checker.call_origin(self.call),
-            conversion: genexpr.map(|expr| checker.row_conversion_origin(expr)),
+            join: self.site.clone(),
+            conversion: match self.source {
+                ast::Expr::Generator(g) => {
+                    let mut origin = checker.row_conversion_origin(&g.elt);
+                    origin.frame = self.generator_frame();
+                    Some(origin)
+                }
+                ast::Expr::ListComp(c) => Some(checker.row_conversion_origin(&c.elt)),
+                _ => None,
+            },
         });
         let (op, fields) = match source {
             Some(JoinSource::Ints(list)) => (Builtin::JoinInts(origins), vec![list]),
+            Some(JoinSource::Range(bounds)) => (Builtin::JoinIntRange(origins), bounds),
             Some(JoinSource::Fixed(fields)) => (Builtin::JoinFixedRow(origins), fields),
             _ => {
                 // Keep the same digit-limit traceback on the ordinary path.
-                *op = Builtin::JoinFieldText(origins);
+                *op = Builtin::Str(Some(Box::new(origins.item().clone())));
                 return;
             }
         };
@@ -161,7 +192,7 @@ impl RowJoin<'_> {
         let args = std::iter::once(self.separator.clone())
             .chain(fields)
             .map(|arg| {
-                if genexpr.is_some() {
+                if generator {
                     scope.hold(checker, arg)
                 } else {
                     arg
@@ -172,7 +203,7 @@ impl RowJoin<'_> {
             ty: Type::Str,
             kind: ExprKind::Builtin(op, args),
         };
-        if genexpr.is_some() {
+        if generator {
             let slot = checker.hidden(Type::Str);
             scope
                 .body
@@ -262,6 +293,32 @@ mod tests {
             let ir = body(&items, false);
             assert!(ir.contains("call ptr @imre_str_join("), "{items}");
             assert!(!ir.contains(" x { ptr, i64 }]"), "{items}");
+        }
+    }
+
+    #[test]
+    fn fuse_decimal_conversion_of_the_loop_binding() {
+        for (items, expected) in [
+            ("[str(n) for n in data]", Some("ints")),
+            ("str(n) for n in range(i)", Some("int_range")),
+            ("map(str, range(i))", Some("int_range")),
+            ("[str(n) for n in range(i, -1, -1)]", Some("int_range")),
+            ("str(n) for n in range(2, 7, i)", None),
+            ("str(n) for n in data if n", None),
+            ("str(i) for n in data", None),
+            ("str(data.pop()) for n in data", None),
+            ("str(n) for n in data for m in data", None),
+        ] {
+            for plain_native in [false, true] {
+                let llvm = body(items, plain_native);
+                for name in ["ints", "int_range"] {
+                    assert_eq!(
+                        llvm.contains(&format!("call ptr @imre_str_join_{name}(")),
+                        !plain_native && expected == Some(name),
+                        "{items}"
+                    );
+                }
+            }
         }
     }
 }

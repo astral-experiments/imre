@@ -2,6 +2,7 @@
 
 pub(super) mod comparator;
 mod join_ints;
+pub(super) use join_ints::join_decimal;
 
 use crate::StrOwner;
 use std::cmp::Ordering;

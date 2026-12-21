@@ -1,6 +1,7 @@
 """Compare native text parsing, fixed regexes and bounded URL decoding with CPython."""
 
 import argparse
+import os
 from pathlib import Path
 import resource
 import subprocess
@@ -123,7 +124,13 @@ def limit_address_space() -> None:
 
 def limited_output(command: list[str]) -> bytes:
     result = subprocess.run(
-        command, check=True, capture_output=True, preexec_fn=limit_address_space, timeout=60
+        command,
+        check=True,
+        capture_output=True,
+        preexec_fn=limit_address_space,
+        timeout=60,
+        # CPython runs in isolated mode and ignores this override.
+        env={k: v for k, v in os.environ.items() if k != "PYTHONINTMAXSTRDIGITS"},
     )
     assert not result.stderr and result.stdout.startswith(b"MemoryError()\n"), result
     return result.stdout

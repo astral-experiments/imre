@@ -4,7 +4,6 @@ use ruff_python_ast::CmpOp;
 use ruff_python_ast::UnaryOp;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
-use std::sync::Arc;
 
 use crate::borrows::{self, FunctionBorrows};
 use crate::contracts::{
@@ -750,7 +749,6 @@ struct CallSite<'a> {
 /// Source to attach only when an already-evaluated checked operation fails.
 enum CheckedFaultOrigin {
     Single(ir::FixedOrigin),
-    JoinItem(Arc<ir::JoinOrigins>),
     SplitField(ir::SplitFieldOrigins),
     CopySource {
         site: ir::FixedOrigin,
@@ -1174,13 +1172,13 @@ impl Emitter<'_, '_> {
 
     fn at_builtin_origin<R>(&mut self, builtin: &Builtin, emit: impl FnOnce(&mut Self) -> R) -> R {
         let origin = match builtin {
-            Builtin::JoinFixedRow(sites) | Builtin::JoinInts(sites) => {
-                Some(CheckedFaultOrigin::Single(sites.join.clone()))
-            }
-            Builtin::JoinFieldText(sites) => Some(CheckedFaultOrigin::JoinItem(Arc::clone(sites))),
+            Builtin::JoinFixedRow(sites)
+            | Builtin::JoinInts(sites)
+            | Builtin::JoinIntRange(sites) => Some(CheckedFaultOrigin::Single(sites.join.clone())),
             Builtin::Process(_, site) => site.clone().map(CheckedFaultOrigin::Single),
             Builtin::Int(origin)
             | Builtin::Float(origin)
+            | Builtin::Str(origin)
             | Builtin::ListGet(origin)
             | Builtin::ListGetI32(origin)
             | Builtin::ListGetStable(origin)
@@ -1212,17 +1210,17 @@ impl Emitter<'_, '_> {
         value
     }
 
-    fn at_join_item<R>(
-        &mut self,
-        sites: &Arc<ir::JoinOrigins>,
-        emit: impl FnOnce(&mut Self) -> R,
-    ) -> R {
-        self.at_fault_origin(Some(CheckedFaultOrigin::JoinItem(Arc::clone(sites))), emit)
+    fn at_join_item<R>(&mut self, sites: &ir::JoinOrigins, emit: impl FnOnce(&mut Self) -> R) -> R {
+        self.at_fault_origin(Some(CheckedFaultOrigin::Single(sites.item().clone())), emit)
     }
 
     fn attach_pending_frame(&mut self, origin: &ir::FixedOrigin) {
-        let frame = self.exception_frame("null", origin);
-        self.line(frame);
+        let mut site = Some(origin);
+        while let Some(origin) = site {
+            let frame = self.exception_frame("null", origin);
+            self.line(frame);
+            site = origin.frame.caller.as_ref();
+        }
     }
 
     /// The fused helper raises IndexError during the lookup. Its other failures
@@ -1267,12 +1265,6 @@ impl Emitter<'_, '_> {
         } else if let Some(site) = &active {
             match site {
                 CheckedFaultOrigin::Single(origin) => self.attach_pending_frame(origin),
-                CheckedFaultOrigin::JoinItem(sites) => {
-                    if let Some(conversion) = &sites.conversion {
-                        self.attach_pending_frame(conversion);
-                    }
-                    self.attach_pending_frame(&sites.join);
-                }
                 CheckedFaultOrigin::SplitField(origins) => self.attach_split_field_frame(origins),
                 CheckedFaultOrigin::CopySource { site, list, index } => {
                     // A failed copy leaves the list unchanged. Only on this
@@ -3365,7 +3357,9 @@ impl Emitter<'_, '_> {
             }
             if let Some((format, integer)) = integer_string_argument(expression) {
                 let integer = self.operand(integer);
-                owners.extend(self.write_integer_part(&integer.value, format, &part));
+                owners.extend(self.at_builtin_origin(format, |e| {
+                    e.write_integer_part(&integer.value, format, &part)
+                }));
                 self.release_operand(&integer);
                 continue;
             }
@@ -4683,8 +4677,10 @@ impl Emitter<'_, '_> {
         if let Some(v) = self.at_builtin_origin(builtin, |e| e.line_builtin(builtin, expressions)) {
             return v;
         }
-        if matches!(builtin, Builtin::Int(_) | Builtin::SetContains)
-            && let Some(v) = self.borrowed_field(builtin, expressions)
+        if matches!(
+            builtin,
+            Builtin::Int(_) | Builtin::SetContains | Builtin::SplitIntList { .. }
+        ) && let Some(v) = self.borrowed_field(builtin, expressions)
         {
             return v;
         }
@@ -7016,7 +7012,7 @@ impl Emitter<'_, '_> {
                 ],
             ),
             Builtin::JoinFixedRow(sites) => self.join_fixed_row(&args, sites),
-            Builtin::JoinInts(sites) => self.join_ints(&args[0].value, &args[1].value, sites),
+            Builtin::JoinInts(sites) | Builtin::JoinIntRange(sites) => self.join_ints(&args, sites),
             Builtin::BytesSplit => {
                 let separator = self.optional_object_pointer(&args[1].value);
                 Value {
@@ -7896,7 +7892,7 @@ impl Emitter<'_, '_> {
             Builtin::DecimalIntegerText => {
                 self.call("imre_decimal_int_text", Type::Str, &[&args[0].value])
             }
-            Builtin::JoinFieldText(_) | Builtin::Str => match args[0].value.ty {
+            Builtin::Str(_) => match args[0].value.ty {
                 Type::JsonRoot | Type::JsonObject | Type::JsonValue => {
                     self.call("imre_json_text", Type::Str, &[&args[0].value])
                 }
@@ -9602,7 +9598,7 @@ impl Emitter<'_, '_> {
             Builtin::SplitIntList { sep, strip, .. } => Value {
                 ty: Type::ListInt,
                 operand: self.checked_pointer(format!(
-                    "call ptr @imre_str_split_int_list(ptr {}, i32 {sep}, i32 {})",
+                    "call ptr @imre_str_parse_int_list(ptr {}, i32 {sep}, i32 {})",
                     args[0].value.operand,
                     strip.map_or(-1, i32::from)
                 )),
@@ -10986,7 +10982,7 @@ fn concat_leaves<'e>(emitter: &Emitter<'_, '_>, expression: &'e Expr) -> Vec<&'e
                         && emitter.ascii_index_literal(right).is_some());
             // Every exact float has a bounded representation. A bare local
             // requires no checked subscription or user code to produce it.
-            let local_float = matches!(&right.kind, ExprKind::Builtin(Builtin::Str, args)
+            let local_float = matches!(&right.kind, ExprKind::Builtin(Builtin::Str(_), args)
                 if matches!(args.as_slice(), [Expr { ty: Type::Float, kind: ExprKind::Local(_), .. }]));
             if matches!(
                 right.kind,
@@ -11013,7 +11009,10 @@ fn concat_leaves<'e>(emitter: &Emitter<'_, '_>, expression: &'e Expr) -> Vec<&'e
 /// Small integers with these formats always fit the 40-byte conversion scratch.
 fn integer_string_argument(expression: &Expr) -> Option<(&Builtin, &Expr)> {
     if let ExprKind::Builtin(op, args) = &expression.kind
-        && matches!(op, Builtin::Str | Builtin::HexFormat { width: 0..=40, .. })
+        && matches!(
+            op,
+            Builtin::Str(_) | Builtin::HexFormat { width: 0..=40, .. }
+        )
         && let [value] = args.as_slice()
         && value.ty == Type::Int
     {
@@ -12111,16 +12110,18 @@ declare ptr @imre_str_split_whitespace(ptr)
 declare void @imre_row_prepare(ptr, i64, ptr, i32, i1)
 declare i32 @imre_row_part(ptr, i64, ptr)
 declare void @imre_str_field_spans(ptr, ptr, i32, i32, i1)
+declare void @imre_str_split_spans(ptr, ptr, i32, i32, i1, i32)
 declare ptr @imre_str_field_at(ptr, ptr, i32)
 declare i32 @imre_str_field_eq(ptr, ptr, i32, ptr)
 declare i32 @imre_set_contains_field(ptr, ptr, i32, ptr)
 declare i64 @imre_str_field_int(ptr, ptr, i32)
+declare ptr @imre_str_field_int_list(ptr, ptr, i32, i32, i32)
 declare void @imre_str_field_gap(ptr, ptr, i32, i32, ptr)
 declare i64 @imre_str_split_int_field(ptr, i32)
-declare ptr @imre_str_split_int_list(ptr, i32, i32)
-declare ptr @imre_span_split_int_list(ptr, i64, i32, i32)
-declare i64 @imre_str_unpack_split_ints(ptr, i32, i32, ptr, i64)
-declare i64 @imre_span_unpack_split_ints(ptr, i64, i32, i32, ptr, i64)
+declare ptr @imre_str_parse_int_list(ptr, i32, i32)
+declare ptr @imre_span_parse_int_list(ptr, i64, i32, i32)
+declare i64 @imre_str_unpack_ints(ptr, i32, i32, ptr, i64)
+declare i64 @imre_span_unpack_ints(ptr, i64, i32, i32, ptr, i64)
 declare void @imre_str_prepare_int_fields(ptr, ptr, i32) nounwind
 declare ptr @imre_str_split(ptr, ptr, i64, i32)
 declare ptr @imre_str_split_private(ptr, ptr, i64, i32)
@@ -12193,6 +12194,7 @@ declare ptr @imre_heap_merge(ptr, i64, i32, i32)
 declare void @imre_sort_keys_by_comparator(ptr, i32, ptr, i32, ptr, ptr, i32, i32, i32)
 declare ptr @imre_str_join(ptr, ptr)
 declare ptr @imre_str_join_ints(ptr, ptr)
+declare ptr @imre_str_join_int_range(ptr, i64, i64, i64)
 declare ptr @imre_join_buffer_new(ptr)
 declare i32 @imre_join_buffer_append_decimal(ptr, ptr, ptr, ptr, i1 zeroext, i64, i64, ptr)
 declare i32 @imre_join_buffer_append(ptr, ptr)

@@ -111,14 +111,14 @@ impl Builtin {
             Self::FunctionWrappedGet(_) => Contract::new(true, PreservesLists),
             Self::Repr | Self::ReprWithMethods(_) => Contract::new(true, Unknown),
             Self::BaseObjectRepr | Self::DefaultRecordRepr => Contract::new(true, PreservesLists),
-            Self::Str
+            Self::Str(_)
                 if args
                     .first()
                     .is_some_and(|e| matches!(e.ty, Type::Bytes | Type::ImportException)) =>
             {
                 Contract::new(true, PreservesLists)
             }
-            Self::Str
+            Self::Str(_)
                 if args.first().is_some_and(|e| {
                     matches!(
                         e.ty,
@@ -128,10 +128,10 @@ impl Builtin {
             {
                 Contract::new(true, Unknown)
             }
-            Self::Str if args.first().is_some_and(|e| e.ty == Type::Int) => {
+            Self::Str(_) if args.first().is_some_and(|e| e.ty == Type::Int) => {
                 Contract::new(true, PreservesOwners)
             }
-            Self::Str | Self::DecimalIntegerText => Contract::new(true, PreservesLists),
+            Self::Str(_) | Self::DecimalIntegerText => Contract::new(true, PreservesLists),
             Self::Linecache(..) | Self::CachePath(_) => Contract::new(true, Unknown),
             Self::Calendar(op) => Contract::new(
                 matches!(
@@ -502,7 +502,7 @@ impl Builtin {
             | Self::FloatDivmod
             | Self::JoinDecimalBytes
             | Self::JoinInts(_)
-            | Self::JoinFieldText(_)
+            | Self::JoinIntRange(_)
             | Self::JoinFixedRow(_)
             | Self::BytesHex
             | Self::BytesInterpolate
@@ -975,8 +975,9 @@ impl Builtin {
                 && (2..=crate::ir::STACK_USE_GUIDELINE).contains(&fields.len())
                 && fields.iter().any(|f| f.ty == Type::Int)
                 && fields.iter().all(|f| text(f.ty) || f.ty == Type::Int)),
-            Self::JoinFieldText(_) => matches!(args, [field] if result == Type::Str
-                && (field.ty == Type::Int || field.ty == types.string_or_int())),
+            Self::JoinIntRange(_) => matches!(args, [sep, start, stop, step]
+                if text(sep.ty) && result == Type::Str
+                && start.ty == Type::Int && stop.ty == Type::Int && step.ty == Type::Int),
             Self::SortedIntSet => matches!(args, [source]
                 if types.set_element(source.ty) == Some(Type::Int) && result == Type::ListInt),
             Self::SetUpdate => matches!(args, [receiver, source]
@@ -1241,10 +1242,8 @@ impl Builtin {
                     && signature(&[Type::Str], Type::Int)
             }
             Self::SplitIntField(..) => signature(&[Type::Str], Type::Int),
-            Self::SplitIntList { sep, strip, .. } => {
-                sep.is_ascii()
-                    && strip.is_none_or(|b| b.is_ascii())
-                    && signature(&[Type::Str], Type::ListInt)
+            Self::SplitIntList { sep, .. } => {
+                sep.is_ascii() && signature(&[Type::Str], Type::ListInt)
             }
             Self::MatchingSplitIter(_) => {
                 signature(&[Type::Str, Type::Str, Type::Int], Type::Iterator)
@@ -1628,6 +1627,9 @@ pub(crate) fn runtime_call_may_raise(name: &str) -> bool {
                 | "imre_string_iterable_list"
                 | "imre_str_join"
                 | "imre_str_join_ints"
+                | "imre_str_join_int_range"
+                | "imre_join_decimal_bytes_slice"
+                | "imre_join_decimal_bytearray_slice"
                 | "imre_scalar_str"
                 | "imre_join_buffer_new"
                 | "imre_join_buffer_finish"

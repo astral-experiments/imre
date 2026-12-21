@@ -18,6 +18,9 @@ SPECIALIZATIONS = (
     "expressions/slice_boundaries.py",
     "text/indexed_ordinals.py",
     "text/field_joins.py",
+    "text/joined_rows.py",
+    "unpacking/list_slices.py",
+    "iterator_pipelines/mapped_fields.py",
     "iterator_pipelines/split_matches.py",
     "iterator_pipelines/ownership.py",
     "containers/dictionaries.py",
@@ -35,7 +38,11 @@ def run(command: list[str], stdin: str = "", cwd: Path | None = None) -> subproc
         input=stdin.encode(),
         capture_output=True,
         timeout=60,
-        env={**os.environ, "ASAN_OPTIONS": "detect_leaks=1:halt_on_error=1"},
+        env={
+            **os.environ,
+            "ASAN_OPTIONS": "detect_leaks=1:halt_on_error=1",
+            "PYTHONINTMAXSTRDIGITS": "4300",
+        },
     )
 
 
@@ -113,6 +120,43 @@ SOURCE_BOUNDARIES = {
 
 # Compare every frame when the compiled operation retains its source location.
 TRACEBACK_ERRORS = {
+    "short_window": ("row = [0, 1]\na, b = row[1:3]\n", "ValueError"),
+    "absent_numeric_column": (
+        "fields = '3|'.rstrip('|').split('|')\n"
+        "print([int(x) for x in fields[1].rstrip(',').split(',')])\n",
+        "IndexError",
+    ),
+    "invalid_numeric_column": (
+        "fields = '|3|,4,'.lstrip('|').split('|')\n"
+        "print([int(x) for x in fields[1].rstrip(',').split(',')])\n",
+        "ValueError",
+    ),
+    "column_conversion": (
+        "a, b = 'bad|1'.split('|')\na = int(a)\n",
+        "ValueError",
+    ),
+    "mapped_extra_field": (
+        "a, b = map(int, '1 2 bad 4'.split())\n",
+        "ValueError",
+    ),
+    "joined_conversion": (
+        "row = ['1', 'bad']\nprint(','.join(str(int(s)) for s in row))\n",
+        "ValueError",
+    ),
+    "joined_unpack": (
+        "rows = [['x', 'y'], ['z']]\nprint(','.join(a for a, b in rows))\n",
+        "ValueError",
+    ),
+    "eager_join_digit_limit": (
+        "print(','.join([f'{n}' for n in [10**4300]]))\n",
+        "ValueError",
+    ),
+    "nested_join_digit_limit": (
+        "def write(values: list[int]):\n"
+        "    print('\\t'.join(['chr1', ','.join(str(n) for n in values) + ',']))\n"
+        "write([0, 10**4300])\n",
+        "ValueError",
+    ),
     "recursive": ('def f(x: int) -> int:\n    return f(x)\nf(1)\n', "RecursionError"),
     "bounds": ("x = [1]\nprint(x[1])\n", "IndexError"),
     "copy_bounds": (

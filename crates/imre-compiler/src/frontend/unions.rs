@@ -21,7 +21,7 @@ impl Checker<'_> {
         }
         Some(Expr {
             ty: Type::Str,
-            kind: ExprKind::Builtin(Builtin::Str, vec![value.clone()]),
+            kind: ExprKind::Builtin(Builtin::Str(None), vec![value.clone()]),
         })
     }
 

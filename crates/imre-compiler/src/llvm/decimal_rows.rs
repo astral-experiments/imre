@@ -1,18 +1,24 @@
 //! Lower decimal joins without materializing a sequence of formatted strings.
-use super::{Arc, Builtin, Emitter, Expr, ExprKind, Operand, Type, Value, concat_leaves};
+use super::{Builtin, Emitter, Expr, ExprKind, Operand, Type, Value, concat_leaves};
 use crate::ir;
 
 impl Emitter<'_, '_> {
-    pub(super) fn join_ints(
-        &mut self,
-        separator: &Value,
-        list: &Value,
-        sites: &Arc<ir::JoinOrigins>,
-    ) -> Value {
-        let result = self.instruction(format!(
-            "call ptr @imre_str_join_ints(ptr {}, ptr {})",
-            separator.operand, list.operand
-        ));
+    pub(super) fn join_ints(&mut self, args: &[Operand], sites: &ir::JoinOrigins) -> Value {
+        let call = match args {
+            [separator, list] => format!(
+                "call ptr @imre_str_join_ints(ptr {}, ptr {})",
+                separator.value.operand, list.value.operand
+            ),
+            [separator, start, stop, step] => format!(
+                "call ptr @imre_str_join_int_range(ptr {}, i64 {}, i64 {}, i64 {})",
+                separator.value.operand,
+                start.value.operand,
+                stop.value.operand,
+                step.value.operand
+            ),
+            _ => unreachable!("checked integer join layout"),
+        };
+        let result = self.instruction(call);
         // For map, both failures belong to the join and share one cleanup.
         if sites.conversion.is_some() {
             self.at_join_item(sites, |e| e.check_integer_conversion(&result));
@@ -26,11 +32,7 @@ impl Emitter<'_, '_> {
         })
     }
 
-    pub(super) fn join_fixed_row(
-        &mut self,
-        args: &[Operand],
-        sites: &Arc<ir::JoinOrigins>,
-    ) -> Value {
+    pub(super) fn join_fixed_row(&mut self, args: &[Operand], sites: &ir::JoinOrigins) -> Value {
         let (separator, fields) = args.split_first().expect("checked row separator");
         let count = 2 * fields.len() - 1;
         let scratch = self.entry_alloca(format!("[{count} x {{ ptr, i64 }}]"));
@@ -44,9 +46,9 @@ impl Emitter<'_, '_> {
             let part = self.part_slot(&scratch, 2 * i);
             let field = &field.value;
             if field.ty == Type::Int {
-                owners.extend(
-                    self.at_join_item(sites, |e| e.write_integer_part(field, &Builtin::Str, &part)),
-                );
+                owners.extend(self.at_join_item(sites, |e| {
+                    e.write_integer_part(field, &Builtin::Str(None), &part)
+                }));
             } else {
                 self.store_string_part(&part, &field.operand, "-1");
             }
