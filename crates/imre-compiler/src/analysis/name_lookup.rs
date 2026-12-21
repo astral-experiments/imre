@@ -27,8 +27,48 @@ pub(crate) enum NameLookup {
     Slot, // a function local or a closure cell, even when uninitialized
 }
 
-fn lookup(index: &SemanticIndex<'_>, scope: FileScopeId, id: ScopedSymbolId) -> NameLookup {
-    if index.symbol_resolves_to_global_scope(id, scope) {
+/// Find the class that supplies the cell, and the frame that performs the load.
+/// Class bodies read their own namespace. Methods, lambdas and generators can
+/// close over the defining class, even through intermediate functions.
+pub(super) fn class_closure(
+    index: &SemanticIndex<'_>,
+    scope: FileScopeId,
+    name: &str,
+) -> Option<(FileScopeId, FileScopeId)> {
+    let mut frame = None;
+    for (id, ancestor) in index.ancestor_scopes(scope) {
+        if id != scope && ancestor.kind() == ScopeKind::Class {
+            // A comprehension inlined directly into a class does not capture it.
+            return Some((id, frame?));
+        }
+        if index
+            .place_table(id)
+            .symbol_by_name(name)
+            .is_some_and(|s| s.is_local() || s.is_global())
+        {
+            return None;
+        }
+        if !ancestor.is_eager()
+            || matches!(
+                ancestor.node(),
+                NodeWithScopeKind::Class(_) | NodeWithScopeKind::GeneratorExpression(_)
+            )
+        {
+            frame.get_or_insert(id);
+        }
+    }
+    None
+}
+
+pub(super) fn lookup(
+    index: &SemanticIndex<'_>,
+    scope: FileScopeId,
+    id: ScopedSymbolId,
+) -> NameLookup {
+    let name = index.place_table(scope).symbol(id).name();
+    if stores::implicit_cell(name) && class_closure(index, scope, name).is_some() {
+        NameLookup::Slot
+    } else if index.symbol_resolves_to_global_scope(id, scope) {
         NameLookup::Global
     } else if index.scope(scope).kind() == ScopeKind::Class
         && index.place_table(scope).symbol(id).is_local()
@@ -175,6 +215,75 @@ fn writes(db: &dyn Db, file: File, scope: FileScopeId, name: Name) -> Option<Vec
 }
 
 impl Session {
+    /// Keep a name local to the entry frame if any of its writes (such as a
+    /// loop target) can't update a shared slot. Immediate callers can still
+    /// capture the local. An out-of-frame reader would require a slot.
+    pub(crate) fn local_only_stores(
+        &self,
+        module: usize,
+        parsed: &ParsedModuleRef,
+        start: usize,
+    ) -> HashSet<Name> {
+        let tail = &parsed.suite()[start..];
+        let mut locals = HashSet::new();
+        let mut shared = HashSet::new();
+        for write in crate::modules::value_writes(tail) {
+            // Deletions don't define a value, so ty doesn't list them below.
+            if let Stmt::Delete(delete) = write {
+                for target in &delete.targets {
+                    ruff_python_ast::helpers::any_over_expr(target, |e| {
+                        if let Expr::Name(n) = e
+                            && n.ctx.is_del()
+                        {
+                            locals.insert(n.id.clone());
+                        }
+                        false
+                    });
+                }
+            } else if let Some(target) = crate::modules::write_target(write) {
+                shared.insert(target.range());
+            }
+        }
+        let db = &self.db;
+        let index = ty_python_core::semantic_index(db, db.program_file(self.files[module]));
+        let scope = FileScopeId::global();
+        let globals = index.place_table(scope);
+        let start = tail[0].start();
+        for (_, def, _) in index.use_def_map(scope).definitions_with_usage() {
+            let Some(id) = def.place(db).as_symbol() else {
+                continue;
+            };
+            let kind = def.kind(db);
+            if matches!(
+                kind,
+                DefinitionKind::LoopHeader(_) | DefinitionKind::NestedBindings(_)
+            ) {
+                continue;
+            }
+            let target = kind.target_range(parsed);
+            if target.start() >= start && !shared.contains(&target) {
+                locals.insert(globals.symbol(id).name().clone());
+            }
+        }
+        locals
+    }
+
+    /// Zero-argument super also reads the class cell, along with the
+    /// first argument of its own frame.
+    pub(crate) fn class_cell(&self, module: usize, expression: &Expr) -> Option<TextRange> {
+        let operands = self.operand_types(module);
+        let parsed = operands.parsed();
+        let (read, scope, file) = operands.original_operand(&parsed, expression.into())?;
+        let index = ty_python_core::semantic_index(&self.db, file);
+        let (class, frame) = class_closure(index, scope, "__class__")?;
+        match read.as_name_expr()?.id.as_str() {
+            "__class__" => {}
+            "super" if index.class_definition_of_method(frame).is_some() => {}
+            _ => return None,
+        }
+        Some(index.scope(class).node().as_class()?.node(&parsed).range())
+    }
+
     pub(crate) fn name_lookup(
         &self,
         module: usize,
@@ -216,7 +325,8 @@ impl Session {
             return Some(NameLookup::Implicit);
         }
         let index = ty_python_core::semantic_index(&self.db, file);
-        let id = index.place_table(scope).symbol_id(name.id.as_str())?;
+        let table = index.place_table(scope);
+        let id = table.source_symbol_id(name.id.as_str())?;
         let precedes_writes = |owner, deferred: bool, guards: &[usize]| {
             let stores = writes(&self.db, self.files[module], owner, name.id.clone());
             precedes_stores(name_use.range(), stores.as_deref(), deferred, guards)

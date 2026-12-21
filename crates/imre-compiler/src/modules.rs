@@ -38,6 +38,7 @@ mod entry_profile;
 
 mod namedtuple_fields;
 mod ordered_imports;
+pub(crate) use ordered_imports::SourceReads;
 mod os;
 pub(crate) use os::credential_arity;
 mod reachability;
@@ -2427,18 +2428,19 @@ impl SearchRoots {
 }
 
 impl SourceModule {
-    /// Consecutive executable statements can borrow their original parsed body.
-    pub(crate) fn executable_statements(&self) -> std::borrow::Cow<'_, [ast::Stmt]> {
-        use std::borrow::Cow;
+    /// Keep declarations interleaved with script locals in the entry frame.
+    /// Even an erased declaration, such as a class alias, binds a name here.
+    fn ordered_script(&self) -> Option<Range<usize>> {
+        let first = *self.executable.first()?;
+        let end = self.parsed.syntax().body.len();
+        (first + self.executable.len() != end).then_some(first..end)
+    }
 
-        let source = &self.parsed.syntax().body;
-        let Some((&first, &last)) = self.executable.first().zip(self.executable.last()) else {
-            return Cow::Borrowed(&[]);
-        };
-        if self.executable.len() == last - first + 1 {
-            Cow::Borrowed(&source[first..=last])
-        } else {
-            Cow::Owned(self.executable.iter().map(|&i| source[i].clone()).collect())
+    /// Code that runs after all declarations have executed.
+    pub(crate) fn script(&self) -> &[ast::Stmt] {
+        match (self.executable.first(), self.ordered_script()) {
+            (Some(&first), None) => &self.parsed.syntax().body[first..],
+            _ => &[],
         }
     }
 
@@ -2471,7 +2473,7 @@ impl SourceModule {
     }
 
     fn local_value(&self, id: ModuleId, statement: &ast::Stmt) -> Option<DefinitionId> {
-        let name = value_name(statement)?;
+        let name = write_target(statement)?.as_name_expr()?.id.as_str();
         let Binding::Value(first) = *self.bindings.get(name)? else {
             return None;
         };
@@ -2838,6 +2840,19 @@ impl SourceGraph {
         self.reachable.is_some()
     }
 
+    pub(crate) fn check_name_collisions(&self) -> Result<(), Diagnostic> {
+        for (id, module) in self.modules.iter().enumerate() {
+            let skipped = self
+                .reachable
+                .as_ref()
+                .map_or(&[][..], |r| r.skipped[id].as_slice());
+            self.session
+                .check_name_collisions(id, skipped)
+                .map_err(|(at, message)| module.diagnostic(&at, &message))?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn entry_may_call(&self) -> impl Fn(&DefinitionId) -> bool + '_ {
         let entry = std::cell::LazyCell::new(|| reachability::Reachable::collect(self));
         move |id| {
@@ -3129,6 +3144,16 @@ impl SourceGraph {
         (skipped, overloads)
     }
 
+    pub(crate) fn is_ordered_script(&self, id: ModuleId, range: &Range<usize>) -> bool {
+        id == self.entry && self.modules[id].ordered_script().as_ref() == Some(range)
+    }
+
+    pub(crate) fn initializer_helpers(&self, entry_declarations: bool) -> usize {
+        self.initializers(entry_declarations)
+            .filter(|(id, range)| !self.is_ordered_script(*id, range))
+            .count()
+    }
+
     /// Entry segments preserve globals, platform import checks, and definition-time effects.
     pub(crate) fn initializers(
         &self,
@@ -3141,6 +3166,7 @@ impl SourceGraph {
                 *id != self.entry
                     || !module.snapshots.is_empty()
                     || entry_declarations
+                    || module.ordered_script().is_some()
                     || !module.entry_globals.is_empty()
                     || !module.overloads.is_empty()
                     || !module.rebound_values.is_empty()
@@ -3473,23 +3499,38 @@ impl SourceGraph {
             read(None, binding);
             return Some(binding);
         }
-        let lookup = |root: &ast::Expr, name: &str, binding| {
-            match self.name_lookup(module, root, name) {
-                // Preserve explicit bindings on compiler-generated operands.
-                None | Some(NameLookup::Global) => Some(binding),
-                Some(NameLookup::Implicit)
-                    if name == "__doc__"
-                        && self.modules[module].implicit_value_name(0).is_some() =>
-                {
-                    Some(Binding::Value(DefinitionId {
-                        module,
-                        statement: 0,
-                    }))
-                }
-                _ => None,
+        let source = &self.modules[module];
+        let root = namespace_root(expression);
+        let name = root.as_name_expr()?.id.as_str();
+        if name == "__class__"
+            && let Some(class) = self.session.class_cell(module, root)
+        {
+            let body = &source.parsed.syntax().body;
+            let statement = body
+                .binary_search_by_key(&class.start(), Ranged::start)
+                .ok()?;
+            let binding = Binding::Definition(DefinitionId { module, statement });
+            read(None, binding);
+            return resolve_members(&self.modules, module, expression, binding, &mut read);
+        }
+        let binding = *source.bindings.get(name)?;
+        let binding = match self.name_lookup(module, root, name) {
+            // Preserve explicit bindings on compiler-generated operands.
+            None | Some(NameLookup::Global) => {
+                read(Some((module, name)), binding);
+                binding
             }
+            Some(NameLookup::Implicit)
+                if name == "__doc__" && source.implicit_value_name(0).is_some() =>
+            {
+                Binding::Value(DefinitionId {
+                    module,
+                    statement: 0,
+                })
+            }
+            _ => return None,
         };
-        resolve_path(&self.modules, module, expression, &lookup, &mut read)
+        resolve_members(&self.modules, module, expression, binding, &mut read)
     }
 
     fn is_package_child(&self, parent: ModuleId, name: &str, child: ModuleId) -> bool {
@@ -3647,23 +3688,14 @@ impl SourceGraph {
         if let Some(import) = self.local_static_binding(module, expression) {
             return self.local_import_value(module, expression, import);
         }
-        match expression {
-            ast::Expr::Name(name) => self.modules[module]
-                .type_bindings
-                .get(name.id.as_str())
-                .copied()
-                .or_else(|| self.resolve(module, expression)),
-            ast::Expr::Attribute(attribute) => match self.resolve_type(module, &attribute.value)? {
-                Binding::Module(target) => {
-                    self.modules[module].source_attribute(&self.modules[target], attribute)
-                }
-                Binding::IntrinsicModule(target) => {
-                    stdlib_attribute(&self.modules, module, target, attribute).ok()
-                }
-                _ => None,
-            },
-            _ => None,
-        }
+        let root = namespace_root(expression);
+        let name = root.as_name_expr()?.id.as_str();
+        let binding = self.modules[module]
+            .type_bindings
+            .get(name)
+            .copied()
+            .or_else(|| self.resolve(module, root))?;
+        resolve_members(&self.modules, module, expression, binding, &mut |_, _| {})
     }
 }
 
@@ -3794,39 +3826,28 @@ fn resolve_binding(
     module: ModuleId,
     expression: &ast::Expr,
 ) -> Option<Binding> {
-    resolve_path(
-        modules,
-        module,
-        expression,
-        &|_, _, binding| Some(binding),
-        &mut |_, _| {},
-    )
+    let name = namespace_root(expression).as_name_expr()?.id.as_str();
+    let binding = *modules[module].bindings.get(name)?;
+    resolve_members(modules, module, expression, binding, &mut |_, _| {})
 }
 
-fn resolve_path(
+fn resolve_members(
     modules: &[SourceModule],
     module: ModuleId,
     expression: &ast::Expr,
-    lookup: &impl Fn(&ast::Expr, &str, Binding) -> Option<Binding>,
+    root: Binding,
     read: &mut impl FnMut(Option<(ModuleId, &str)>, Binding),
 ) -> Option<Binding> {
-    let (origin, binding) = match expression {
-        ast::Expr::Name(name) => {
-            let name = name.id.as_str();
-            let binding = lookup(expression, name, *modules[module].bindings.get(name)?)?;
-            (Some((module, name)), binding)
-        }
-        ast::Expr::Attribute(attr) => {
-            match resolve_path(modules, module, &attr.value, lookup, read)? {
-                Binding::Module(target) => (
-                    Some((target, attr.attr.as_str())),
-                    modules[module].source_attribute(&modules[target], attr)?,
-                ),
-                Binding::IntrinsicModule(target) => {
-                    (None, stdlib_attribute(modules, module, target, attr).ok()?)
-                }
-                _ => return None,
-            }
+    let ast::Expr::Attribute(attr) = expression else {
+        return Some(root);
+    };
+    let (origin, binding) = match resolve_members(modules, module, &attr.value, root, read)? {
+        Binding::Module(target) => (
+            Some((target, attr.attr.as_str())),
+            modules[module].source_attribute(&modules[target], attr)?,
+        ),
+        Binding::IntrinsicModule(target) => {
+            (None, stdlib_attribute(modules, module, target, attr).ok()?)
         }
         _ => return None,
     };
@@ -4312,8 +4333,7 @@ impl<'a> Loader<'a> {
                 self.local_declarations.insert(name.to_owned());
             }
         };
-        let mut last_declaration = None;
-        let mut slots = HashSet::new();
+        let mut declaration_end = 0;
         for (at, stmt) in suite.iter().enumerate() {
             match stmt {
                 ast::Stmt::FunctionDef(f) => function_imports(f, &mut imports, &mut declaration),
@@ -4323,23 +4343,9 @@ impl<'a> Loader<'a> {
                     }
                 }
                 ast::Stmt::Import(_) | ast::Stmt::ImportFrom(_) => {}
-                _ => {
-                    if !is_entry {
-                        continue;
-                    }
-                    // Allocate the slot at its first store. Later stores can run
-                    // with the rest of the script in its entry frame.
-                    let name = value_name(stmt)
-                        .filter(|_| module_value(stmt).is_some())
-                        .or_else(|| branch_initializer(stmt).map(|(name, _, _)| name));
-                    if !name.is_some_and(|name| {
-                        self.session.needs_module_slot(id, name) && slots.insert(name)
-                    }) {
-                        continue;
-                    }
-                }
+                _ => continue,
             }
-            last_declaration = Some(at);
+            declaration_end = at + 1;
         }
         if !imports.is_empty() {
             for module_name in imports
@@ -4366,6 +4372,7 @@ impl<'a> Loader<'a> {
         let mut definition_prefix = false;
         let mut field_separators = Vec::new();
         let mut runtime_classes = Vec::new();
+        let mut local_only = None;
         for (index, statement) in suite.iter().enumerate() {
             if self.modules[id].archive.is_some() && !native_declaration(statement) {
                 return Err(self.modules[id].error(statement,
@@ -4622,14 +4629,31 @@ impl<'a> Loader<'a> {
                             }
                         }
                     }
-                    let entry_global = is_entry
+                    let mut entry_global = is_entry
                         && !executable
-                        && (last_declaration.is_some_and(|last| index <= last)
+                        && (index < declaration_end
                             || matches!(
                                 module_value(statement),
                                 Some(ast::Expr::Call(call)) if resolve_binding(&self.modules, id, &call.func) == Some(Binding::Intrinsic(Intrinsic::RegexCompile))
                             ));
-                    let initializer = branch_initializer(statement).filter(|(name, _, _)| {
+                    let branch = branch_initializer(statement);
+                    if is_entry
+                        && !entry_global
+                        && index >= declaration_end
+                        && let Some(name) = value_name(statement)
+                            .filter(|_| module_value(statement).is_some())
+                            .or_else(|| branch.map(|(name, _, _)| name))
+                        && !self.modules[id].bindings.contains_key(name)
+                        && self.session.needs_module_slot(id, name)
+                        && !local_only
+                            .get_or_insert_with(|| {
+                                self.session.local_only_stores(id, &parsed, declaration_end)
+                            })
+                            .contains(name)
+                    {
+                        entry_global = true;
+                    }
+                    let initializer = branch.filter(|(name, _, _)| {
                         entry_global && !self.modules[id].bindings.contains_key(*name)
                     });
                     if let ast::Stmt::If(guard) = statement
@@ -4701,11 +4725,13 @@ impl<'a> Loader<'a> {
                 }
             }
         }
-        if is_entry && let Some(last) = last_declaration {
+        if is_entry && declaration_end != 0 {
             let module = &mut self.modules[id];
             // Optional imports and type aliases keep their import-scan rules. Execute
             // their prefix in the same initializer as the intervening declarations.
-            let prefix = module.executable.partition_point(|&index| index < last);
+            let prefix = module
+                .executable
+                .partition_point(|&index| index < declaration_end);
             if prefix != 0 {
                 module
                     .entry_globals
@@ -4754,29 +4780,21 @@ impl<'a> Loader<'a> {
             module.parsed = self.session.replace_source(id, source)?;
         }
         self.loading.remove(&id);
+        if is_entry
+            && let Some(Range { start, .. }) = self.modules[id].ordered_script()
+            && segment < start
+        {
+            self.initialization.push((id, segment..start));
+            segment = start;
+        }
         self.initialization.push((id, segment..suite.len()));
         Ok(())
     }
 
     /// Record writes to established values, including those inside module-level control flow.
     fn scan_value_writes(&mut self, id: ModuleId, statement: &ast::Stmt) -> Result<(), String> {
-        use ast::statement_visitor::{StatementVisitor, walk_stmt};
-
-        #[derive(Default)]
-        struct Writes<'a>(Vec<&'a ast::Stmt>);
-        impl<'a> StatementVisitor<'a> for Writes<'a> {
-            fn visit_stmt(&mut self, stmt: &'a ast::Stmt) {
-                if value_name(stmt).is_some() {
-                    self.0.push(stmt);
-                } else if !matches!(stmt, ast::Stmt::FunctionDef(_) | ast::Stmt::ClassDef(_)) {
-                    walk_stmt(self, stmt);
-                }
-            }
-        }
-        let mut writes = Writes::default();
-        writes.visit_stmt(statement);
         let module = &mut self.modules[id];
-        for stmt in writes.0 {
+        for stmt in value_writes(std::slice::from_ref(statement)) {
             if let Some(first) = module.local_value(id, stmt) {
                 if self.partial_value_imports.contains(&first) {
                     return Err(module.error(stmt,
@@ -6338,6 +6356,26 @@ fn signature_declaration(function: &ast::StmtFunctionDef) -> bool {
             if matches!(&*statement.value, ast::Expr::EllipsisLiteral(_)))
 }
 
+/// Simple assignments, augmented assignments and deletions in this module frame.
+pub(crate) fn value_writes(body: &[ast::Stmt]) -> Vec<&ast::Stmt> {
+    use ast::statement_visitor::{StatementVisitor, walk_stmt};
+
+    #[derive(Default)]
+    struct Writes<'a>(Vec<&'a ast::Stmt>);
+    impl<'a> StatementVisitor<'a> for Writes<'a> {
+        fn visit_stmt(&mut self, stmt: &'a ast::Stmt) {
+            if stmt.is_delete_stmt() || write_target(stmt).is_some_and(ast::Expr::is_name_expr) {
+                self.0.push(stmt);
+            } else if !matches!(stmt, ast::Stmt::FunctionDef(_) | ast::Stmt::ClassDef(_)) {
+                walk_stmt(self, stmt);
+            }
+        }
+    }
+    let mut writes = Writes::default();
+    writes.visit_body(body);
+    writes.0
+}
+
 /// A single named assignment can initialize or replace a module value.
 pub(crate) fn value_name(statement: &ast::Stmt) -> Option<&str> {
     Some(value_target(statement)?.as_name_expr()?.id.as_str())
@@ -6350,6 +6388,14 @@ pub(crate) fn value_target(statement: &ast::Stmt) -> Option<&ast::Expr> {
         }
         ast::Stmt::AnnAssign(assignment) => Some(&assignment.target),
         _ => None,
+    }
+}
+
+/// An augmented store can update a slot that has already been initialized.
+pub(crate) fn write_target(statement: &ast::Stmt) -> Option<&ast::Expr> {
+    match statement {
+        ast::Stmt::AugAssign(a) => Some(&a.target),
+        stmt => value_target(stmt),
     }
 }
 

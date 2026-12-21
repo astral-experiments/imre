@@ -486,7 +486,7 @@ pub(super) fn value_error<'db>(
     }
 }
 
-fn implicit_cell(name: &str) -> bool {
+pub(super) fn implicit_cell(name: &str) -> bool {
     matches!(
         name,
         "__class__" | "__classdict__" | "__conditional_annotations__"

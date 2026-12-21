@@ -761,12 +761,7 @@ impl<'a> Checker<'a> {
         let body = vec![Statement::Return(body)];
         self.outlined.insert(lambda.range());
         if self.inference.is_none() {
-            self.graph.expression_reads(
-                self.module,
-                &lambda.body,
-                &helper.outlined,
-                helper.binding_reads.get_mut(),
-            );
+            helper.source_reads().visit_expr(&lambda.body);
         }
         self.helpers.finish(
             id,

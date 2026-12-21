@@ -67,6 +67,31 @@ REJECTED = {
     "contextlib_dormant_bad_annotation": "from contextlib import ExitStack\ndef dormant():\n    status: int = True\n",
     "contextlib_wrong_instance": "from contextlib import ExitStack\ndef consume(stack: ExitStack): pass\nconsume(True)\n",
     "early_class_alias_default": "class Message: pass\ndef create(factory=Alias): return factory()\nAlias = Message\n",
+    "private_global_in_class": (
+        "__port = 80\n"
+        "_Net__port = 443\n"
+        "class Net:\n"
+        "    default = __port\n"
+        "print(Net.default)\n"
+    ),
+    "super_with_global_class": (
+        "class Reader:\n"
+        "    def text(self): return 'ok'\n"
+        "__class__ = Reader\n"
+        "class Stream(Reader):\n"
+        "    def text(self):\n"
+        "        global __class__\n"
+        "        return super().text()\n"
+        "print(Stream().text())\n"
+    ),
+    "private_parameter_written_by_full_name": (
+        "class Net:\n"
+        "    @staticmethod\n"
+        "    def offset(__port: int) -> int:\n"
+        "        _Net__port = __port + 1\n"
+        "        return __port\n"
+        "print(Net.offset(80))\n"
+    ),
     "nested_class_bad_return": "class Outer:\n    class Inner:\n        def label(self) -> str:\n            return 42\n",
     "nested_class_with_invalid_sibling": "class Outer:\n    class Inner: pass\n    x: int\n    x: str\n",
     "nested_class_duplicate_name": "class Outer:\n    class Inner: pass\n    class Inner: pass\n",
@@ -211,6 +236,14 @@ CHECKED = {
     "constructor_factory_recursion": CELL.replace("self.value = value", "self.value = construct_value(value)")
         + "def construct_value(value: int) -> int:\n    return Cell(value).value\n",
     "recursive_str": CELL + '    def __str__(self) -> str:\n        return str(self)\n',
+}
+
+EXPECTED_DIAGNOSTICS = {
+    "direct_field_cycle": "cyclic heap types are unsupported",
+    "mutual_field_cycle": "cyclic heap types are unsupported",
+    "private_global_in_class": "class-private name '__port' requires lookup as '_Net__port'",
+    "super_with_global_class": "super() requires the defining method's __class__ cell",
+    "private_parameter_written_by_full_name": "two spellings of the same binding",
 }
 
 IMPORTED_REJECTIONS = {
@@ -367,8 +400,8 @@ def main() -> None:
                 reachable = run([compiler, "check", str(case / "main.py"), "--reachable-only"], temporary)
                 for rejection in (result, reachable):
                     assert rejection.returncode and "the base must be a known fixed-layout class" in rejection.stderr, (name, rejection.stderr)
-            if name in {"direct_field_cycle", "mutual_field_cycle"}:
-                assert "cyclic heap types are unsupported" in result.stderr, (name, result.stderr)
+            if name in EXPECTED_DIAGNOSTICS:
+                assert EXPECTED_DIAGNOSTICS[name] in result.stderr, (name, result.stderr)
             checks += 1
     print(f"Passed {checks} class checks ({len(REJECTED) + len(IMPORTED_REJECTIONS)} rejections; optimization levels {args.opt_levels}; ASan={args.sanitize})")
 

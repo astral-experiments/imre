@@ -28,7 +28,7 @@ REJECTED = {
         "main.py": "def relay(label: str) -> None:\n    print(label)\nrelay('before')\ndef print(label: str) -> None:\n    pass\nrelay('after')\n",
     },
     "entry_call_before_definition": {"main.py": "VALUE = make()\ndef make() -> int:\n    return 1\n"},
-    "entry_early_read": {"main.py": "def read() -> int:\n    return SECOND\nFIRST = read()\nSECOND = 2\ndef last() -> None:\n    pass\n"},
+    "entry_early_read": {"main.py": "def read() -> int:\n    return SECOND\nFIRST = read()\nSECOND = 2\n"},
     "early_class_entry_enum": {
         "main.py": 'from enum import StrEnum\ndef read() -> str:\n    return Later.ITEM.value\nVALUE = read()\nclass Later(StrEnum):\n    ITEM = "item"\nprint(VALUE)\n',
     },
@@ -175,10 +175,12 @@ def main() -> None:
             actual = run([compiler, "check", str(case / "main.py")], temporary)
             assert actual.returncode == 1 and actual.stderr, (name, actual.stdout, actual.stderr)
             assert "panicked" not in actual.stderr, (name, actual.stderr)
+            if name == "entry_early_read":
+                assert 'main.py:3:1: Imre: this statement may read "SECOND"' in actual.stderr, actual.stderr
             if name.startswith("early_class_"):
-                assert "references a class before it is available" in actual.stderr, actual.stderr
+                assert 'may use "Later" before the definition' in actual.stderr, actual.stderr
             if name == "early_builtin_shadow_in_callback":
-                assert "calls a definition before it is available" in actual.stderr, actual.stderr
+                assert 'may use "print" before the definition on line 4 runs' in actual.stderr, actual.stderr
             if name == "uninitialized_rebinding":
                 assert "module value is not initialized on this path" in actual.stderr, actual.stderr
             checks += 1

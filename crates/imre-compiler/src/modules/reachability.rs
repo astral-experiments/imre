@@ -748,6 +748,10 @@ impl Reachable {
                     for item in items() {
                         if let ast::Stmt::FunctionDef(method) = item {
                             let name = method.name.as_str();
+                            let runtime_name = ty_python_core::private_name::canonical_identifier(
+                                Some(class.name.as_str()),
+                                name,
+                            );
                             // These protocols have implicit call sites in the supported language.
                             // An unsupported operator still fails when checking its expression.
                             let property = accessors.contains(name) || (refs.found.properties.contains(name)
@@ -796,6 +800,8 @@ impl Reachable {
                                 };
                             if (property
                                 || refs.found.reads_class_attribute(id, name)
+                                // A skipped private override would expose the base method.
+                                || (runtime_name != name && (refs.found.reads_class_attribute(id, &runtime_name) || refs.found.attributes.contains(runtime_name.as_ref())))
                                 || unittest_method
                                 || assertion_helper
                                 || mock_dispatch

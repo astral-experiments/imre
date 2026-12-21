@@ -365,7 +365,9 @@ pub(super) fn record_factories(
             // Lambdas look up its name whenever a missing field is filled.
             let mut reads = HashSet::new();
             if let Some(lambda) = lambda {
-                graph.expression_reads(field.module, &lambda.body, &HashSet::new(), &mut reads);
+                graph
+                    .source_reads(field.module, &HashSet::new(), &mut reads)
+                    .visit_expr(&lambda.body);
                 // The helper already calls the target's initializer.
                 reads.remove(&target);
             }
@@ -1576,12 +1578,13 @@ impl Checker<'_> {
             }
             let method = signature.method.unwrap();
             let owner = &self.classes.declarations.definitions[method.class];
-            self.graph.scope_reads(
-                owner.method_origins[method.index].module,
-                &owner.methods[method.index].body,
-                &HashSet::new(),
-                self.binding_reads.get_mut(),
-            );
+            self.graph
+                .source_reads(
+                    owner.method_origins[method.index].module,
+                    &HashSet::new(),
+                    self.binding_reads.get_mut(),
+                )
+                .visit_body(&owner.methods[method.index].body);
             return self.copy_with_keywords(class, receiver, &call.arguments.keywords, call);
         }
         if self.classes.generators.contains(&signature.id)

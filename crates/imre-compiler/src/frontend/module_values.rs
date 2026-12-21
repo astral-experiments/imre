@@ -285,21 +285,40 @@ impl Checker<'_> {
                 "this class-local call requires a previously defined, synchronous, non-generator static method",
             )
         };
-        let signature = self.classes.methods[ns.class]
-            .get(name)
-            .ok_or_else(unsupported)?;
         let class = &self.classes.declarations.definitions[ns.class];
-        let method = signature.method.ok_or_else(unsupported)?;
-        if method.class != ns.class
-            || class.method_kinds[method.index] != crate::classes::MethodKind::Static
-            || class.method_origins[method.index] != class.definition
-            || class.methods[method.index].end() > call.start()
-            || self.classes.generators.contains(&signature.id)
+        let signature = if let Some(crate::classes::ClassValue::Binding(Binding::Definition(id))) =
+            class.static_bindings.get(name)
+        {
+            // For staticmethod(helper), the collector captured the function
+            // at assignment time. Its module definition must already be live.
+            let source = &self.graph.modules[id.module];
+            if !source.is_program_source()
+                || !matches!(&source.parsed.syntax().body[id.statement], ast::Stmt::FunctionDef(f) if f.decorator_list.is_empty())
+            {
+                return Err(unsupported());
+            }
+            self.functions.get(id).ok_or_else(unsupported)?
+        } else {
+            let signature = self.classes.methods[ns.class]
+                .get(name)
+                .ok_or_else(unsupported)?;
+            let method = signature.method.ok_or_else(unsupported)?;
+            if method.class != ns.class
+                || class.method_kinds[method.index] != crate::classes::MethodKind::Static
+                || class.method_origins[method.index] != class.definition
+                || class.methods[method.index].end() > call.start()
+            {
+                return Err(unsupported());
+            }
+            ns.calls.push(signature.id);
+            signature
+        };
+        if self.classes.generators.contains(&signature.id)
+            || self.classes.producer_items.contains_key(&signature.id)
             || signature.asynchronous
         {
             return Err(unsupported());
         }
-        ns.calls.push(signature.id);
         let expanded = self.expand_closed_call(call);
         self.source_call(expanded.as_ref().unwrap_or(call), signature, None, 0)
             .map(Some)
@@ -561,6 +580,21 @@ impl Checker<'_> {
         let value = match statement {
             ast::Stmt::Assign(assign) => {
                 self.assignment_rhs(&assign.targets[0], &assign.value, (ty, None))?
+            }
+            ast::Stmt::AugAssign(assign) => {
+                if !matches!(
+                    ty,
+                    Type::Bool | Type::Int | Type::Float | Type::Str | Type::Bytes
+                ) {
+                    return Err(self.classified_error(
+                        Kind::UnsupportedRepresentation, &*assign.target,
+                        "in-place updates of a shared global require bool, int, float, str or bytes",
+                    ));
+                }
+                let old = self.read_module_value(first, None, &*assign.target)?;
+                let rhs = self.expr(&assign.value)?;
+                let value = self.binary_expr(assign.op, old, rhs, statement)?;
+                self.coerce(value, ty, statement)?
             }
             _ => {
                 let value = self.module_assignment(statement)?;
@@ -911,106 +945,164 @@ pub(super) struct InitializationOrder {
     checkpoints: Vec<Checkpoint>,
 }
 
+pub(super) struct ModuleBlock {
+    start: usize,
+    pending: Option<Failure>,
+    checkpoints: Option<Vec<Checkpoint>>,
+}
+
+impl ModuleBlock {
+    fn statement(
+        &mut self,
+        checker: &mut Checker<'_>,
+        index: usize,
+        body: &mut Vec<Statement>,
+    ) -> Result<(), String> {
+        let module = &checker.graph.modules[checker.module];
+        checker.globals.provisional_return.set(false);
+        // A refused region cannot publish a fixed initializer. Continue checking
+        // its bindings and diagnostics without retaining stores or their checkpoints.
+        if checker.unrepresented.get_mut().is_some() {
+            self.checkpoints = None;
+        }
+        let emit = self.checkpoints.is_some();
+        if !emit {
+            body.clear();
+        }
+        let statement = &module.parsed.syntax().body[index];
+        let definition = DefinitionId {
+            module: checker.module,
+            statement: index,
+        };
+        if module.import_config_slot(statement).is_some()
+            || checker.graph.unused_literal_global(definition)
+        {
+            return Ok(());
+        }
+        let imported_main = checker.graph.imported_main_guard(checker.module, statement);
+        if checker.graph.reachable_only() && imported_main {
+            return Ok(());
+        }
+        let initialized = checker.globals.types.borrow().len();
+        let start = body.len();
+        checker.initialize_statement(
+            definition,
+            imported_main,
+            &mut self.pending,
+            body,
+            self.checkpoints.as_mut(),
+        )?;
+        if imported_main {
+            // Check the body for diagnostics even though it never executes.
+            checker.binding_reads.get_mut().clear();
+            body.truncate(start);
+            return Ok(());
+        }
+        // Class stores have their own checkpoints. Publishing a function
+        // emits references to the function itself without executing it.
+        let start = if matches!(
+            statement,
+            ast::Stmt::FunctionDef(_) | ast::Stmt::ClassDef(_)
+        ) {
+            body.len()
+        } else {
+            start
+        };
+        self.record(checker, index, start..body.len(), initialized);
+        Ok(())
+    }
+
+    fn record(
+        &mut self,
+        checker: &mut Checker<'_>,
+        index: usize,
+        body: Range<usize>,
+        initialized: usize,
+    ) {
+        if let Some(checkpoints) = &mut self.checkpoints {
+            let statement = &checker.graph.modules[checker.module].parsed.syntax().body[index];
+            checker.source_reads().initializer(statement);
+            if !body.is_empty() || !checker.binding_reads.get_mut().is_empty() {
+                Checkpoint::record(Some(checkpoints), index, body, initialized, checker);
+            }
+        }
+    }
+
+    pub(super) fn declaration(
+        &mut self,
+        checker: &mut Checker<'_>,
+        at: usize,
+        body: &mut Vec<Statement>,
+    ) -> Result<bool, String> {
+        let index = self.start + at;
+        if checker.graph.modules[checker.module]
+            .executable
+            .binary_search(&index)
+            .is_ok()
+        {
+            return Ok(false);
+        }
+        self.statement(checker, index, body)?;
+        Ok(true)
+    }
+
+    pub(super) fn local_statement(
+        &mut self,
+        checker: &mut Checker<'_>,
+        at: usize,
+        body: Range<usize>,
+    ) {
+        let initialized = checker.globals.types.borrow().len();
+        self.record(checker, self.start + at, body, initialized);
+    }
+}
+
 impl Initialization {
     /// Infers values in execution order while deferring callable body checks.
     pub fn lower(
         mut checker: Checker<'_>,
         range: Range<usize>,
-        output: Option<&mut Vec<Self>>,
-    ) -> Result<(), String> {
+        emit: bool,
+    ) -> Result<Option<Self>, String> {
         checker.module_scope = true;
         let module = &checker.graph.modules[checker.module];
         let mut body = Vec::new();
-        let mut checkpoints = output.as_ref().map(|_| Vec::new());
-        let mut pending = None;
         // The index after the last statement stands for publication on the parent package.
         let end = range.end + usize::from(range.end == module.parsed.syntax().body.len());
-        for index in range {
-            checker.globals.provisional_return.set(false);
-            // A refused region cannot publish a fixed initializer. Continue checking
-            // its bindings and diagnostics without retaining stores or their checkpoints.
-            if checker.unrepresented.get_mut().is_some() {
-                checkpoints = None;
+        let mut init = ModuleBlock {
+            start: range.start,
+            pending: None,
+            checkpoints: emit.then(Vec::new),
+        };
+        if checker.graph.is_ordered_script(checker.module, &range) {
+            // Locals can be live across a global's first store. Keep them in the entry frame.
+            let statements = &module.parsed.syntax().body[range];
+            let result = checker.lower_suite(
+                statements,
+                emit.then_some(&mut body),
+                Suite::Entry(&mut init),
+            );
+            checker.finish_region(result)?;
+        } else {
+            for index in range {
+                init.statement(&mut checker, index, &mut body)?;
             }
-            let emit = checkpoints.is_some();
-            if !emit {
-                body.clear();
-            }
-            let statement = &module.parsed.syntax().body[index];
-            let definition = DefinitionId {
+        }
+        checker.finish_region(init.pending.map_or(Ok(()), Err))?;
+        Ok(init.checkpoints.map(|checkpoints| Self {
+            order: InitializationOrder {
                 module: checker.module,
-                statement: index,
-            };
-            if module.import_config_slot(statement).is_some()
-                || checker.graph.unused_literal_global(definition)
-            {
-                continue;
-            }
-            let imported_main = checker.graph.imported_main_guard(checker.module, statement);
-            if checker.graph.reachable_only() && imported_main {
-                continue;
-            }
-            let initialized = checker.globals.types.borrow().len();
-            let start = body.len();
-            checker.initialize_statement(
-                definition,
-                imported_main,
-                &mut pending,
-                &mut body,
-                checkpoints.as_mut(),
-            )?;
-            if imported_main {
-                // Check the body for diagnostics even though it never executes.
-                checker.binding_reads.get_mut().clear();
-                body.truncate(start);
-                continue;
-            }
-            // Class stores have their own checkpoints. Publishing a function
-            // emits references to the function itself without executing it.
-            let start = if matches!(
-                statement,
-                ast::Stmt::FunctionDef(_) | ast::Stmt::ClassDef(_)
-            ) {
-                body.len()
-            } else {
-                start
-            };
-            if emit {
-                checker.graph.initializer_reads(
-                    checker.module,
-                    statement,
-                    &checker.outlined,
-                    checker.binding_reads.get_mut(),
-                );
-            }
-            if start != body.len() || !checker.binding_reads.get_mut().is_empty() {
-                Checkpoint::record(
-                    checkpoints.as_mut(),
-                    index,
-                    start..body.len(),
-                    initialized,
-                    &mut checker,
-                );
-            }
-        }
-        checker.finish_region(pending.map_or(Ok(()), Err))?;
-        if let (Some(output), Some(checkpoints)) = (output, checkpoints) {
-            output.push(Self {
-                order: InitializationOrder {
-                    module: checker.module,
-                    end,
-                    checkpoints,
-                },
-                function: ir::Function {
-                    params: Vec::new(),
-                    returns: Type::None,
-                    locals: checker.locals,
-                    body,
-                },
-                calls: checker.calls,
-            });
-        }
-        Ok(())
+                end,
+                checkpoints,
+            },
+            function: ir::Function {
+                params: Vec::new(),
+                returns: Type::None,
+                locals: checker.locals,
+                body,
+            },
+            calls: checker.calls,
+        }))
     }
 }
 
@@ -1196,7 +1288,7 @@ impl ModuleValues {
     /// Requiring every potential callee to be available is deliberately conservative.
     pub(super) fn validate_initializers<'a>(
         &self,
-        initializers: impl IntoIterator<Item = (usize, &'a InitializationOrder)>,
+        initializers: impl IntoIterator<Item = (&'a ir::Function, &'a InitializationOrder)>,
         graph: &SourceGraph,
         functions: &[ir::Function],
         binding_reads: &[HashSet<DefinitionId>],
@@ -1228,7 +1320,7 @@ impl ModuleValues {
                         .find(|&id| callables.get(id).is_none_or(available))
                 };
                 collect(
-                    &functions[initializer].body[checkpoint.body.clone()],
+                    &initializer.body[checkpoint.body.clone()],
                     &mut reads,
                     &mut calls,
                     &mut references,

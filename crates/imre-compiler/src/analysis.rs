@@ -8,6 +8,7 @@ mod exact_calls;
 #[cfg(test)]
 mod incremental_tests;
 mod inferred_shapes;
+mod name_collisions;
 mod name_lookup;
 mod scalar_contracts;
 mod stores;

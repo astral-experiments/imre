@@ -71,7 +71,7 @@ def build_before_import(arguments: str) -> dict[str, str]:
         ),
         "main.py": (
             "from config import Build, Defaults\n"
-            "print(Defaults.size, Build().target.data, Build({'id': 2}).target.data)\n"
+            "print(Defaults.size, len(Build().target.data), Build({'id': 2}).target.data['id'])\n"
         ),
     }
 
@@ -472,7 +472,7 @@ REJECTED = {
         "main.py": "import pkg.parent\n", "pkg/__init__.py": "",
         "pkg/parent.py": "from . import child\ndef later(n: int) -> int:\n    return n + 1\n",
         "pkg/child.py": "from . import parent\nprint(parent.later(41))\n",
-    }, "references a function before it is available"),
+    }, 'may use "later" before the definition at '),
     "partial_child_custom_getattr": ({
         "main.py": "import pkg.http\n",
         "pkg/__init__.py": "def __getattr__(name: str) -> str:\n    print(name)\n    return \"custom\"\n",
@@ -628,7 +628,7 @@ REJECTED = {
     "cached_target_early_alias": ({
         "main.py": "import pkg.parent\n", "pkg/__init__.py": "", "pkg/child.py": HELPER,
         "pkg/parent.py": "from . import child\nvalue = late(1)\nfrom .child import f as late\n",
-    }, "import before its binding is available"),
+    }, 'may use "late" before the import on line 3 runs'),
     "default_factory_before_import": (
         build_before_import(""),
         'may use "Artifact" before the import on line 11 runs',
@@ -637,21 +637,35 @@ REJECTED = {
         build_before_import("{'id': 1}"),
         'may use "Artifact" before the import on line 11 runs',
     ),
+    "copy_before_asdict_import": ({
+        "main.py": (
+            "from dataclasses import dataclass\n"
+            "from typing import Self\n"
+            "@dataclass(frozen=True)\n"
+            "class Options:\n"
+            "    jobs: int = 1\n"
+            "    def copy(self, **changes) -> Self:\n"
+            "        return type(self)(**{**asdict(self), **changes})\n"
+            "class Defaults: jobs = Options().copy(jobs=2).jobs\n"
+            "from dataclasses import asdict\n"
+            "print(Defaults.jobs)\n"
+        ),
+    }, 'may use "asdict" before the import on line 9 runs'),
     "cached_target_early_alias_through_function": ({
         "main.py": "import pkg.parent\n", "pkg/__init__.py": "", "pkg/child.py": HELPER,
         "pkg/parent.py": ("from . import child\ndef read() -> int:\n    return late(1)\n"
                           "value = read()\nfrom .child import f as late\n"),
-    }, "import before its binding is available"),
+    }, 'may use "late" before the import on line 5 runs'),
     "unpublished_child_attribute": ({
         "main.py": "import pkg.child\n", "pkg/__init__.py": "", "pkg/other.py": "",
         "pkg/child.py": "import pkg\n" + HELPER + "observed = pkg.child.f(1)\nfrom . import other\n",
-    }, "import before its binding is available"),
+    }, 'may use "pkg.child" before the module finishes importing'),
     "entry_reads_late_intrinsic": ({
         "main.py": (
             '__all__ = ("A",)\nimport sys\ndef read(): return math.pi\n'
             'class A:\n    value = read()\nimport math\nprint(A.value)\n'
         ),
-    }, "import before its binding is available"),
+    }, 'may use "math" before the import on line 6 runs'),
     "intrinsic_changes_between_calls": ({
         "main.py": "import scores\nprint(scores.First.value, scores.read())\n",
         "scores.py": (
@@ -659,11 +673,11 @@ REJECTED = {
             "class First:\n    value = read()\n"
             "from math import floor as complex\n"
         ),
-    }, "import before its binding is available"),
+    }, 'may use "complex" before the import on line 4 runs'),
     "class_initializer_calls_before_import": ({
         "main.py": "import scores\nprint(scores.First.value, scores.read())\n",
         "scores.py": SCORE_DEFAULT + "from math import floor\n",
-    }, "scores.py:5:1: Imre: module initialization references an import before its binding is available"),
+    }, 'scores.py:5:1: Imre: this statement may use "floor" before the import on line 7 runs'),
     "module_loaded_before_alias": ({
         "main.py": "import backend\nimport config\nprint(config.Summary.label)\n",
         "backend.py": "def text(): return 'ready'\n",
@@ -672,7 +686,7 @@ REJECTED = {
             "class Summary: label = report()\n"
             "import backend as ops\n"
         ),
-    }, "import before its binding is available"),
+    }, 'may use "ops" before the import on line 3 runs'),
     "computed_entry_prefix": ({"main.py": "label = str(7)\nimport sys\n"}, "imports must precede"),
     "entry_import_overwrite": ({"main.py": "sys = 3\nimport sys\n"}, "cannot be rebound"),
     "late_future": ({"main.py": "name = 'hi'\nfrom __future__ import division\n"}, "beginning of the file"),
@@ -773,7 +787,7 @@ REJECTED = {
             "    origin = int.__module__\n"
             "print(C.origin)\n"
         ),
-    }, "cannot determine which binding of 'int' this read uses"),
+    }, "the class-local binding 'int' has no native value"),
     "staticmethod_reads_unfinished_class": ({
         "main.py": (
             "class Config:\n"
@@ -783,7 +797,7 @@ REJECTED = {
             "    default = read()\n"
             "print(Config.default)\n"
         ),
-    }, "class before it is available"),
+    }, 'may use "Config" before the definition on line 1 runs'),
     "normalized_reserved_alias": ({"main.py": "from helper import f as ℕone\n", "helper.py": HELPER}, "reserved"),
     "stdlib_shadow": ({"main.py": "import sys\n", "sys.py": HELPER}, "standard-library"),
     "operator_provider_shadow": ({

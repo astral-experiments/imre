@@ -106,60 +106,24 @@ impl SourceGraph {
         });
     }
 
-    pub(crate) fn initializer_reads(
-        &self,
-        owner: ModuleId,
-        stmt: &ast::Stmt,
-        outlined: &HashSet<TextRange>,
-        out: &mut HashSet<DefinitionId>,
-    ) {
-        Reads {
-            graph: self,
-            owner,
-            initializer: true,
-            outlined,
-            out,
-        }
-        .visit_stmt(stmt);
-    }
-
     /// Inlined bodies execute in the caller. Outlined bodies have their own read set.
-    pub(crate) fn scope_reads(
-        &self,
+    pub(crate) fn source_reads<'a>(
+        &'a self,
         owner: ModuleId,
-        body: &[ast::Stmt],
-        outlined: &HashSet<TextRange>,
-        out: &mut HashSet<DefinitionId>,
-    ) {
-        Reads {
+        outlined: &'a HashSet<TextRange>,
+        out: &'a mut HashSet<DefinitionId>,
+    ) -> SourceReads<'a> {
+        SourceReads {
             graph: self,
             owner,
             initializer: false,
             outlined,
             out,
         }
-        .visit_body(body);
-    }
-
-    pub(crate) fn expression_reads(
-        &self,
-        owner: ModuleId,
-        expr: &ast::Expr,
-        outlined: &HashSet<TextRange>,
-        out: &mut HashSet<DefinitionId>,
-    ) {
-        Reads {
-            graph: self,
-            owner,
-            initializer: false,
-            outlined,
-            out,
-        }
-        .visit_expr(expr);
     }
 }
 
-struct Reads<'a> {
+pub(crate) struct SourceReads<'a> {
     graph: &'a SourceGraph,
     owner: ModuleId,
     initializer: bool,
@@ -167,7 +131,12 @@ struct Reads<'a> {
     out: &'a mut HashSet<DefinitionId>,
 }
 
-impl Reads<'_> {
+impl SourceReads<'_> {
+    pub(crate) fn initializer(mut self, stmt: &ast::Stmt) {
+        self.initializer = true;
+        self.visit_stmt(stmt);
+    }
+
     fn defaults(&mut self, params: &ast::Parameters) {
         for param in params.iter_non_variadic_params() {
             if let Some(default) = param.default() {
@@ -177,7 +146,7 @@ impl Reads<'_> {
     }
 }
 
-impl<'ast> Visitor<'ast> for Reads<'_> {
+impl<'ast> Visitor<'ast> for SourceReads<'_> {
     fn visit_expr(&mut self, expr: &'ast ast::Expr) {
         match expr {
             ast::Expr::Name(name) if name.ctx.is_load() => {

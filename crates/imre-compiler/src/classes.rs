@@ -29,7 +29,7 @@ pub(crate) use constants::ClassValue;
 pub(crate) use dataclasses::{ContainerFactory, DataclassOptions, FieldDefault};
 pub(crate) use exception_forwarders::{ForwardingInitializer, mangle_fields, private_field};
 pub(crate) use exceptions::explicit_message_initializer;
-pub(crate) use inheritance::{direct_base_init, super_init, super_method};
+pub(crate) use inheritance::{direct_base_init, resolved_super_init, super_init, super_method};
 
 pub(crate) const EXCEPTION_ARGS_SLOT: &str = "<exception arguments>";
 
@@ -703,7 +703,7 @@ fn collect_class<'syntax>(
         }
     }
     let forwarder = exception_layout
-        .then(|| ForwardingInitializer::collect(definition, node, base.map(|(_, c)| c), module))
+        .then(|| ForwardingInitializer::collect(graph, definition, node, base.map(|(_, c)| c)))
         .flatten();
     if base.is_some_and(|(_, c)| c.forwarder.is_some()) && forwarder.is_none() {
         return Err(module.diagnostic(

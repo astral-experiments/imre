@@ -25,12 +25,14 @@ class Retry:
     name = __qualname__
     line = __firstlineno__
     initial = timeout()
+    system_timeout = staticmethod(timeout)
 
     @staticmethod
     def timeout() -> int:
         return 1
 
     delay = timeout()
+    system_delay = system_timeout()
 
     @staticmethod
     def default() -> int:
@@ -38,4 +40,4 @@ class Retry:
 
 
 print(Retry.module, Retry.name, Retry.line)
-print(Retry.initial, Retry.delay, Retry.default())
+print(Retry.initial, Retry.delay, Retry.system_delay, Retry.default())

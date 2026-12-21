@@ -873,7 +873,9 @@ reject a loop that calls and reassigns `ord`, even if a `break` prevents
 a second iteration.
 
 An entry script can initialize a global with one assignment in each arm
-of an `if`/`else`. Both values must fit one native type.
+of an `if`/`else`. Both values must fit one native type. To update a
+module-level counter inside a function, declare it `global` before
+using `+=`.
 
 An `enumerate` index initialized to `None` stays `None` on empty input.
 A helper that always exits via `sys.exit` can terminate an exception
@@ -1040,9 +1042,9 @@ Any imported Python must itself fit the native subset.
 
 `imre check` and `imre build` resolve imports under one module root. By default this is the entry file's directory, or the parent of its outermost package when enclosing directories contain `__init__.py`. `--module-root DIRECTORY` selects the root explicitly. An entry inside a package follows `python -m package.program` semantics: enclosing package initializers are loaded and relative imports are valid. A package `__main__.py` can be the entry; `__init__.py` itself cannot.
 
-For example, `import package.operations` binds `package`, `import package.operations as operations` binds the child module, and `from package.operations import solve as run` binds the same function under `run`. Module-qualified calls and imported calls resolve to their defining module's namespace. In an imported module, fixed exports initialized with scalar, list, or tuple literals may precede imports. The compiler initializes those values before the dependency runs; other executable code must follow imports. Reassigning an imported function or module alias is unsupported.
+For example, `import package.operations` binds `package`, `import package.operations as operations` binds the child module, and `from package.operations import solve as run` binds the same function under `run`. Module-qualified calls and imported calls resolve to their defining module's namespace. In an imported module, fixed exports initialized with scalar, list, or tuple literals may precede imports. The compiler initializes those values before the dependency runs. Imported-module definitions may follow value assignments; calls made during initialization must only reach definitions and globals already initialized at that point, including through methods, constructors, and comprehension helpers. Imported functions and module aliases cannot be reassigned.
 
-Imported modules, including package `__init__.py` files, run their typed top-level code once before their importer continues. Dependencies initialize in import order, and each initializer follows source order. Direct unconditional `NAME = expression` and `NAME: T = expression` assignments create typed exported value bindings. Aliases and re-exports share the same storage, so mutations to an imported dictionary remain visible in the defining module. Chained, unpacked, or conditional initializer locals are not exported. Initialized globals are released on both normal and exceptional exits.
+Imported modules, including package `__init__.py` files, run their typed top-level code once before their importer continues. Dependencies initialize in import order, and each initializer follows source order. Direct unconditional `NAME = expression` and `NAME: T = expression` assignments create typed exported value bindings. Aliases and re-exports share the same storage, so mutations to an imported dictionary remain visible in the defining module. Chained, unpacked, or conditional initializer locals are not exported. A module can import postponed annotations and read its own module docstring through `__doc__`. Initialized global owners are released on normal and exceptional process exits.
 
 In an entry script, an unconditional assignment to a global can follow a
 function that reads it.
@@ -1055,16 +1057,14 @@ prefix = "build"
 report()
 ```
 
-Put the assignment before the first call that needs it. The same rule applies
-to imports and class aliases. If a call made during module initialization
-could use a binding too early, Imre rejects it. An uncalled function can
-refer to a later import in its body. Its default arguments still run when
-the `def` executes.
+If you move `report()` above the assignment, compilation fails at the
+call. This also applies when the call needs a later import or class alias.
+Default arguments are evaluated earlier, when the `def` executes.
 
 Before a top-level assignment to `__package__`, a direct read gets the
 value supplied by the loader. Similarly, `__doc__` initially holds the
-module's docstring or `None`. Put relative imports before any assignment
-to `__package__` so Imre can tell which files to compile.
+module's docstring or `None`. Keep relative imports above assignments
+to `__package__`.
 
 An optional `if __name__ == "__main__":` guard without an `else` is supported. Every loaded module is type-checked and lowered for validation, including unused functions and inactive guards. The fixed `__name__` string is `"__main__"` in the entry and the qualified module name in imported code.
 
@@ -1700,10 +1700,17 @@ A dataclass has neither tuple length nor indexing; both operations raise its
 ordinary Python `TypeError`. Inheritance, mutable container fields, and
 unguarded access on a general `object` are outside this subset.
 
-A class body can call a static method it has already defined. For example,
-if the class defines a static method named `timeout`, a subsequent
-`delay = timeout()` uses that method. A bare `timeout()` inside another
-method skips the class namespace and looks in the enclosing scopes.
+If `Retry` defines a static method named `timeout`, a later assignment
+in the class body can use `delay = timeout()`. Inside another method,
+a bare name skips the class namespace. Use `Retry.timeout()` there.
+
+A class body can also read its own `__module__`, `__qualname__`,
+and `__firstlineno__`. In an inherited method, the implicit
+`__class__` still refers to the class that defined the method.
+
+Python changes names like `__port` to `_Net__port` inside a class
+named `Net`. Imre can reject a global lookup through `__port` or a
+method that uses both spellings for the same local variable.
 
 Class bodies may bind a string literal or a fixed tuple of up to 1024 string
 literals. A tuple may alias an earlier tuple in the same class or concatenate

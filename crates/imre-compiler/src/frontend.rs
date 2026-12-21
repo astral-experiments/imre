@@ -2,6 +2,7 @@
 
 use ruff_python_ast::CmpOp;
 use ruff_python_ast::UnaryOp;
+use ruff_python_ast::visitor::Visitor;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::result::Result as StdResult;
@@ -685,6 +686,7 @@ fn lower_graph(
     typing::collect_sites(graph, &types);
     namedtuples::collect(graph, &types)?;
     let mut declarations = Classes::collect(graph)?;
+    graph.check_name_collisions()?;
     namedtuples::typed_layouts(graph, &mut declarations, &types)?;
     let (mut classes, mut initializer_defaults) = ClassInfo::new(graph, &types, &mut declarations)?;
     dataclass_values::validate(&classes, graph, &types)?;
@@ -1050,10 +1052,10 @@ fn lower_graph(
             classes.nonreturning_functions.insert(signature.id);
         }
     }
-    let entry_statements = graph.modules[graph.entry].executable_statements();
+    let entry_statements = graph.modules[graph.entry].script();
     inference.solve(
         graph,
-        &entry_statements,
+        entry_statements,
         &callable_definitions,
         &mut definitions,
         &mut signatures,
@@ -1108,22 +1110,9 @@ fn lower_graph(
         || graph.modules[graph.entry].parsed.syntax().body.iter().any(|stmt| {
             matches!(stmt, ast::Stmt::FunctionDef(def) if inspect::marks_function(graph, graph.entry, def))
         });
-    let helpers = Helpers::new(inference.len() + graph.initializers(entry_declarations).count());
+    let helpers = Helpers::new(inference.len() + graph.initializer_helpers(entry_declarations));
     let globals = ModuleValues::default();
     let mut initializations = Vec::new();
-    for (module, range) in graph.initializers(entry_declarations) {
-        let checker = Checker::new(
-            graph,
-            module,
-            &signatures,
-            &classes,
-            &types,
-            &helpers,
-            &globals,
-        );
-        Initialization::lower(checker, range, Some(&mut initializations))
-            .map_err(|error| error.terminal_in(graph, module))?;
-    }
     let checker_for = |module| {
         Checker::new(
             graph,
@@ -1135,6 +1124,18 @@ fn lower_graph(
             &globals,
         )
     };
+    let mut ordered_entry = None;
+    for (module, range) in graph.initializers(entry_declarations) {
+        let tail = graph.is_ordered_script(module, &range);
+        let initialization = Initialization::lower(checker_for(module), range, true)
+            .map_err(|error| error.terminal_in(graph, module))?
+            .expect("a lowered initializer has checkpoints");
+        if tail {
+            ordered_entry = Some((initialization.function, initialization.order));
+        } else {
+            initializations.push(initialization);
+        }
+    }
     let mut startup = Vec::new();
     if let Some(cache) = cache.as_deref_mut() {
         cache.validate_abi(&definitions, &globals);
@@ -1212,19 +1213,24 @@ fn lower_graph(
                 .map_err(|error| error.terminal_in(graph, module))?,
         );
     }
-    let mut checker = checker_for(graph.entry);
-    checker.module_scope = true;
-    checker.nonreturning_functions = &completed_calls;
-    let mut body = Vec::new();
-    let result = checker.lower_block(&entry_statements, Some(&mut body));
-    checker
-        .finish_region(result)
-        .map_err(|error| error.terminal_in(graph, graph.entry))?;
-    let mut entry = ir::Function {
-        params: Vec::new(),
-        returns: Type::None,
-        locals: checker.locals,
-        body,
+    let (mut entry, entry_order) = if let Some((entry, order)) = ordered_entry {
+        (entry, Some(order))
+    } else {
+        let mut checker = checker_for(graph.entry);
+        checker.module_scope = true;
+        checker.nonreturning_functions = &completed_calls;
+        let mut body = Vec::new();
+        let result = checker.lower_block(entry_statements, Some(&mut body));
+        checker
+            .finish_region(result)
+            .map_err(|error| error.terminal_in(graph, graph.entry))?;
+        let entry = ir::Function {
+            params: Vec::new(),
+            returns: Type::None,
+            locals: checker.locals,
+            body,
+        };
+        (entry, None)
     };
     let functions = &mut completed;
     let first_initializer = functions.len() + factories.len();
@@ -1358,7 +1364,10 @@ fn lower_graph(
             }
         }
         globals.validate_initializers(
-            initializer_ids.clone().zip(&initialization_order),
+            functions[initializer_ids.clone()]
+                .iter()
+                .zip(&initialization_order)
+                .chain(entry_order.as_ref().map(|order| (&entry, order))),
             graph,
             functions,
             &binding_reads,
@@ -1621,7 +1630,7 @@ fn lower_body(
         )
     } else if classes.keyword_copies.contains(&signature.id) {
         let class = signature.method.unwrap().class;
-        checker.record_scope_reads(&definition.body);
+        checker.source_reads().visit_body(&definition.body);
         let value = checker.dispatch_record(
             class,
             checker.local(params[0]),
@@ -3009,6 +3018,12 @@ struct Checker<'a> {
     initializing: bool,
 }
 
+enum Suite<'a> {
+    Block,
+    Function(&'a ast::StmtFunctionDef),
+    Entry(&'a mut module_values::ModuleBlock),
+}
+
 impl<'a> Checker<'a> {
     fn function_body(
         &mut self,
@@ -3019,18 +3034,14 @@ impl<'a> Checker<'a> {
         let emitted = output.is_some();
         let falls = self.lower_function_suite(definition, statements, output)?;
         if emitted {
-            self.record_scope_reads(statements);
+            self.source_reads().visit_body(statements);
         }
         Ok(falls)
     }
 
-    fn record_scope_reads(&mut self, body: &[ast::Stmt]) {
-        self.graph.scope_reads(
-            self.module,
-            body,
-            &self.outlined,
-            self.binding_reads.get_mut(),
-        );
+    fn source_reads(&mut self) -> crate::modules::SourceReads<'_> {
+        self.graph
+            .source_reads(self.module, &self.outlined, self.binding_reads.get_mut())
     }
 
     /// Move the function and the dependencies established while checking its operations together.
@@ -5811,14 +5822,14 @@ impl<'a> Checker<'a> {
         statements: &[ast::Stmt],
         output: Option<&mut Vec<Statement>>,
     ) -> Result<bool, String> {
-        self.lower_function_block(statements, output, None)
+        self.lower_suite(statements, output, Suite::Block)
     }
 
-    fn lower_function_block(
+    fn lower_suite(
         &mut self,
         statements: &[ast::Stmt],
         mut output: Option<&mut Vec<Statement>>,
-        function: Option<&ast::StmtFunctionDef>,
+        mut suite: Suite<'_>,
     ) -> Result<bool, String> {
         if let Some(reason) = statements.first().and_then(|first| {
             self.graph
@@ -5843,6 +5854,10 @@ impl<'a> Checker<'a> {
         }
 
         if self.block_depth == 0 && !self.module_scope {
+            let function = match suite {
+                Suite::Function(f) => Some(f),
+                _ => None,
+            };
             if let Some(ast::Stmt::For(last)) = function.and_then(|f| f.body.last())
                 && last.orelse.is_empty()
             {
@@ -5902,6 +5917,19 @@ impl<'a> Checker<'a> {
         // incoming loop values or bindings from a different branch.
         let mut first_store = self.locals.len();
         for (index, statement) in statements.iter().enumerate() {
+            let emitting = output.is_some();
+            let body = output.as_deref_mut().unwrap_or(&mut discarded);
+            self.reachable = reachable && falls_through;
+            if let Suite::Entry(init) = &mut suite
+                && init.declaration(self, index, body)?
+            {
+                falls_through &= self.reachable;
+                previous_sum = false;
+                length_guard = None;
+                fallthrough_field = None;
+                first_store = self.locals.len();
+                continue;
+            }
             let mut fresh = None;
             if let ast::Stmt::Assign(assignment) = statement
                 && let [ast::Expr::Tuple(targets)] = assignment.targets.as_slice()
@@ -5974,7 +6002,6 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
-            self.reachable = reachable && falls_through;
             let sum = zip_sums::rhs(statement);
             self.zip_sum_rhs = sum.filter(|_| {
                 !self.graph.plain_native
@@ -5984,8 +6011,6 @@ impl<'a> Checker<'a> {
             previous_sum = sum.is_some();
             let tuple = length_guard.and_then(|guard| self.guarded_tuple(statement, guard));
             let enclosing_tuple = std::mem::replace(&mut self.fixed_tuple, tuple);
-            let emitting = output.is_some();
-            let body = output.as_deref_mut().unwrap_or(&mut discarded);
 
             let ops = body.len();
             let continues = if let Some((name, ast::Expr::Generator(generator))) = fresh
@@ -6038,6 +6063,9 @@ impl<'a> Checker<'a> {
                 unbound_locals::assigned(statement).and_then(|n| self.bound_flags.get(n))
             {
                 body.push(Statement::Assign(*flag, Expr::boolean(true)));
+            }
+            if let Suite::Entry(init) = &mut suite {
+                init.local_statement(self, index, ops..body.len());
             }
             if self.discarded_function_body() && emitting {
                 *body = Vec::new();
@@ -6221,7 +6249,7 @@ impl<'a> Checker<'a> {
         }
         if let Some(first) = module.rebound_target(self.module, statement)
             && (self.module_scope
-                || crate::modules::value_target(statement).is_some_and(|target| {
+                || crate::modules::write_target(statement).is_some_and(|target| {
                     self.graph.session.explicitly_global(self.module, target)
                 }))
         {
@@ -11577,6 +11605,13 @@ impl<'a> Checker<'a> {
         if let Some((method, name)) = crate::classes::super_method(call)
             && self.unshadowed_builtin(name, "super")
         {
+            if self.graph.session.class_cell(self.module, name).is_none() {
+                return Err(error(
+                    self.source,
+                    name,
+                    "super() requires the defining method's __class__ cell and first argument",
+                ));
+            }
             if method.attr.as_str() == "__init__" {
                 return self.call_super_initializer(call);
             }
