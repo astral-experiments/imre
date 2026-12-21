@@ -1530,21 +1530,24 @@ fn field_boundaries(bytes: &[u8], sep: u8, mut visit: impl FnMut(usize) -> bool)
 /// by `fields` pairs of offsets and lengths. The separator is ASCII or -1
 /// for whitespace splitting.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn imre_str_field_spans(
+pub unsafe extern "C" fn imre_str_split_spans(
     value: *const Str,
     output: *mut usize,
     fields: u32,
     separator: i32,
     count_all: bool,
+    strip: i32,
 ) {
     // SAFETY: the source is rooted for this scan.
-    let source = unsafe { &*value };
+    let owner = unsafe { &*value };
+    let source = crate::strip_split_source(owner, strip);
+    let base = source.as_ptr() as usize - owner.as_ptr() as usize;
     let mut count = 0;
     let mut visit = |start, len| {
         if count < fields as usize {
             // SAFETY: the caller provides two words for each requested span.
             unsafe {
-                output.add(1 + 2 * count).write(start);
+                output.add(1 + 2 * count).write(base + start);
                 output.add(2 + 2 * count).write(len);
             }
         }
@@ -1610,8 +1613,16 @@ pub unsafe extern "C" fn imre_str_field_eq(
     i32::from(&source.as_bytes()[range] == literal.as_bytes())
 }
 
+unsafe fn field_text(source: &str, fields: *const usize, index: u32) -> crate::Result<&str> {
+    // SAFETY: the caller passes this source's initialized table and an
+    // index below the number of requested spans.
+    let range = unsafe { field_range(fields, index) }.ok_or_else(Error::index)?;
+    Ok(&source[range])
+}
+
 /// # Safety
-/// The input owns the requested field in the initialized span table.
+/// Root the source and pass its initialized field table. The index must
+/// be below the number of spans requested at the split.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn imre_str_field_int(
     value: *const Str,
@@ -1619,11 +1630,29 @@ pub unsafe extern "C" fn imre_str_field_int(
     index: u32,
 ) -> usize {
     // SAFETY: index is below the table capacity and value is rooted.
-    let (source, range) = unsafe { (&*value, field_range(fields, index)) };
-    let Some(range) = range else {
-        return Error::index().returning(1);
-    };
-    crate::finish(crate::decimal_word(&source[range]), 1)
+    let field = unsafe { field_text(&*value, fields, index) };
+    crate::finish(field.and_then(crate::decimal_word), 1)
+}
+
+/// Parse a delimited list inside an existing column, without copying it.
+///
+/// # Safety
+/// Root the source and pass its initialized field table. The index must
+/// be below the number of spans requested at the split.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn imre_str_field_int_list(
+    value: *const Str,
+    fields: *const usize,
+    index: u32,
+    sep: u32,
+    strip: i32,
+) -> *const crate::List {
+    // SAFETY: the caller supplies the initialized spans and live source.
+    let field = unsafe { field_text(&*value, fields, index) };
+    crate::finish(
+        field.and_then(|text| crate::split_int_list(text, sep as u8, strip)),
+        std::ptr::null(),
+    )
 }
 
 /// Materialize a split field at the original subscription, preserving its bounds error.
@@ -1983,9 +2012,27 @@ mod tests {
             for full in [false, true] {
                 let mut spans = [0; 7];
                 // SAFETY: text is live and spans holds the count and three pairs.
-                unsafe { imre_str_field_spans(&text, spans.as_mut_ptr(), 3, 124, full) };
+                unsafe { imre_str_split_spans(&text, spans.as_mut_ptr(), 3, 124, full, -1) };
                 assert_eq!(spans[0] >> 1, if full { 6 } else { 4 });
                 assert_eq!(spans[1..], [0, padding, padding + 1, 0, padding + 2, 2]);
+            }
+        }
+    }
+
+    #[test]
+    fn trimmed_split_offsets_refer_to_the_original_owner() {
+        for (mode, expected) in [
+            (0, [5, 2, 2, 5, 1]),
+            (1, [5, 2, 2, 5, 3]),
+            (2, [5, 0, 4, 5, 1]),
+        ] {
+            for (text, sep) in [("::é|a::", 124), ("::é a::", -1)] {
+                let owner = Str::new(text);
+                let mut spans = [0; 5];
+                let strip = (mode << 8) | i32::from(b':');
+                // SAFETY: owner is live and spans holds the count and two pairs.
+                unsafe { imre_str_split_spans(&owner, spans.as_mut_ptr(), 2, sep, true, strip) };
+                assert_eq!(spans, expected);
             }
         }
     }

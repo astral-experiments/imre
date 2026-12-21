@@ -214,14 +214,14 @@ impl Emitter<'_, '_> {
         let (call, owner) = if let Some(slot) = local(&args[0]).filter(|&s| self.line_slots[s]) {
             let (data, len) = self.line_data(slot);
             (
-                format!("call i64 @imre_span_unpack_split_ints(ptr {data}, i64 {len}, {tail})"),
+                format!("call i64 @imre_span_unpack_ints(ptr {data}, i64 {len}, {tail})"),
                 None,
             )
         } else {
             let source = self.operand(&args[0]);
             (
                 format!(
-                    "call i64 @imre_str_unpack_split_ints(ptr {}, {tail})",
+                    "call i64 @imre_str_unpack_ints(ptr {}, {tail})",
                     source.value.operand
                 ),
                 Some(source),
@@ -360,7 +360,7 @@ impl Emitter<'_, '_> {
             return Some(Value {
                 ty: Type::ListInt,
                 operand: self.checked_pointer(format!(
-                    "call ptr @imre_span_split_int_list(ptr {data}, i64 {len}, i32 {sep}, i32 {})",
+                    "call ptr @imre_span_parse_int_list(ptr {data}, i64 {len}, i32 {sep}, i32 {})",
                     strip.map_or(-1, i32::from)
                 )),
                 small_integer: false,

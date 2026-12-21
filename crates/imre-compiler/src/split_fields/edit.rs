@@ -133,6 +133,8 @@ fn rewrite(body: &mut [Statement], locals: &mut Vec<Type>, selected: &[bool]) {
                     Builtin::SplitTextSource {
                         fields: width,
                         byte: Some(byte),
+                        // Rejoining reads gaps up to the end of the source.
+                        strip: None,
                         count_all: false,
                     },
                     vec![source.clone()],

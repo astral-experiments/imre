@@ -58,7 +58,10 @@ The snapshot must be complete before storing to any target. For instance,
 `fields[1], last = fields[:2]` must give `last` the original second
 element. Exposing these reads can also let
 [split-field analysis](../crates/imre-compiler/src/split_fields/text.rs)
-replace the list of fields with spans into the input string.
+replace the list of fields with spans into the input string. A column
+containing comma-separated numbers can be parsed from its span. A
+missing column still raises at the subscript, and a bad number still
+raises at the conversion.
 
 In `",".join(str(n) for n in values)`, the
 [join analysis](../crates/imre-compiler/src/frontend/decimal_join.rs)

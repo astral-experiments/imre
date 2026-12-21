@@ -1560,10 +1560,12 @@ fn decimal_value(original: &str) -> Result<Int> {
 }
 
 fn strip_split_source(source: &str, strip: i32) -> &str {
-    if strip >= 0 {
-        source.trim_matches(char::from(strip as u8))
-    } else {
-        source
+    let ch = char::from(strip as u8);
+    match strip >> 8 {
+        0 => source.trim_matches(ch),
+        1 => source.trim_start_matches(ch),
+        2 => source.trim_end_matches(ch),
+        _ => source, // -1 for no trim
     }
 }
 
@@ -1585,7 +1587,7 @@ fn split_int_list(source: &str, sep: u8, strip: i32) -> Result<*const List> {
 /// # Safety
 /// The caller roots an immutable string for the conversion.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn imre_str_split_int_list(
+pub unsafe extern "C" fn imre_str_parse_int_list(
     source: *const Str,
     sep: u32,
     strip: i32,
@@ -1600,7 +1602,7 @@ pub unsafe extern "C" fn imre_str_split_int_list(
 /// # Safety
 /// The caller roots a valid, immutable UTF-8 span for the conversion.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn imre_span_split_int_list(
+pub unsafe extern "C" fn imre_span_parse_int_list(
     data: *const u8,
     len: usize,
     sep: u32,
@@ -1670,7 +1672,7 @@ fn unpack_split_ints(
 /// The separator is ASCII. The caller roots a live string and lends disjoint, aligned scratch space
 /// for `count` integer words. A nonzero result transfers all words to the caller.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn imre_str_unpack_split_ints(
+pub unsafe extern "C" fn imre_str_unpack_ints(
     source: *const Str,
     sep: u32,
     strip: i32,
@@ -1686,9 +1688,9 @@ pub unsafe extern "C" fn imre_str_unpack_split_ints(
 
 /// # Safety
 /// The separator is ASCII. The caller roots an immutable UTF-8 span and lends scratch space as for
-/// `imre_str_unpack_split_ints`.
+/// `imre_str_unpack_ints`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn imre_span_unpack_split_ints(
+pub unsafe extern "C" fn imre_span_unpack_ints(
     data: *const u8,
     len: usize,
     sep: u32,

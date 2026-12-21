@@ -595,6 +595,7 @@ impl Emitter<'_, '_> {
             Builtin::SplitTextSource {
                 fields,
                 byte,
+                strip,
                 count_all,
             },
             args,
@@ -602,8 +603,8 @@ impl Emitter<'_, '_> {
         {
             let value = self.expr(&args[0]);
             self.line(format!(
-                "call void @imre_str_field_spans(ptr {}, ptr %text_fields{slot}, i32 {fields}, i32 {}, i1 {count_all})",
-                value.operand, byte.map_or(-1, i32::from)
+                "call void @imre_str_split_spans(ptr {}, ptr %text_fields{slot}, i32 {fields}, i32 {}, i1 {count_all}, i32 {})",
+                value.operand, byte.map_or(-1, i32::from), strip.map_or(-1, i32::from)
             ));
             self.store(slot, &value);
             return None;

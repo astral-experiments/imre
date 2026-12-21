@@ -114,6 +114,16 @@ SOURCE_BOUNDARIES = {
 # Compare every frame when the compiled operation retains its source location.
 TRACEBACK_ERRORS = {
     "short_window": ("row = [0, 1]\na, b = row[1:3]\n", "ValueError"),
+    "absent_numeric_column": (
+        "fields = '3|'.rstrip('|').split('|')\n"
+        "print([int(x) for x in fields[1].rstrip(',').split(',')])\n",
+        "IndexError",
+    ),
+    "invalid_numeric_column": (
+        "fields = '|3|,4,'.lstrip('|').split('|')\n"
+        "print([int(x) for x in fields[1].rstrip(',').split(',')])\n",
+        "ValueError",
+    ),
     "column_conversion": (
         "a, b = 'bad|1'.split('|')\na = int(a)\n",
         "ValueError",

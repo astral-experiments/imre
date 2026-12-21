@@ -1802,7 +1802,7 @@ mod tests {
             }));
             assert_eq!(llvm.contains("call ptr @imre_seq_slice("), plain_native);
             assert_eq!(
-                llvm.contains("call void @imre_str_field_spans("),
+                llvm.contains("call void @imre_str_split_spans("),
                 !plain_native
             );
         }

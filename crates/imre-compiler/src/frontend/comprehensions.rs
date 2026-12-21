@@ -750,17 +750,8 @@ impl Checker<'_> {
         if self.names.get(target.id.as_str()) != Some(key) {
             return None;
         }
-        let (text, strip) =
-            if let ExprKind::Builtin(Builtin::Text(ir::TextOperation::Strip(0)), args) = &text.kind
-                && let [source, chars] = args.as_slice()
-                && let ExprKind::Present(chars) = &chars.kind
-                && let ExprKind::Str(chars) = &chars.kind
-                && let [byte] = *chars.as_bytes()
-            {
-                (source, Some(byte))
-            } else {
-                (text, None)
-            };
+        let mut text = text.clone();
+        let strip = text.take_ascii_strip();
         Some(Expr {
             ty: Type::ListInt,
             kind: ExprKind::Builtin(
@@ -769,7 +760,7 @@ impl Checker<'_> {
                     strip,
                     origin: origin.clone(),
                 },
-                vec![text.clone()],
+                vec![text],
             ),
         })
     }
@@ -1071,7 +1062,7 @@ async def invalid(values: list[int]) -> int:
                 format!("def edge(row: str) -> int:\n    i, j = {rows}\n    return i - j\n");
             let llvm = compile(&source, &CompileOptions::default()).unwrap();
             assert_eq!(
-                llvm.contains("call i64 @imre_str_unpack_split_ints("),
+                llvm.contains("call i64 @imre_str_unpack_ints("),
                 fused,
                 "{rows}"
             );
@@ -1079,21 +1070,43 @@ async def invalid(values: list[int]) -> int:
     }
 
     #[test]
+    fn split_consumers_absorb_only_literal_ascii_strip_characters() {
+        for (trim, fused) in [
+            ("strip(':')", true),
+            ("lstrip(':')", true),
+            ("rstrip(':')", true),
+            ("rstrip('é')", false),
+            ("strip('xy')", false),
+            ("lstrip(chars)", false),
+        ] {
+            let source = format!(
+                "def row(s: str, chars: str) -> list[int]:\n    fields = s.{trim}.split('|')\n    return [int(n) for n in fields[0].{trim}.split(',')]\n"
+            );
+            let llvm = compile(&source, &CompileOptions::default()).unwrap();
+            assert!(llvm.contains("call void @imre_str_split_spans("), "{trim}");
+            assert_eq!(llvm.contains("call ptr @imre_str_strip("), !fused, "{trim}");
+        }
+        let source = "def same(s: str, other: str) -> bool:\n    fields = s.strip(':').split('|')\n    return fields[0] is other\n";
+        let llvm = compile(source, &CompileOptions::default()).unwrap();
+        assert!(llvm.contains("call ptr @imre_str_strip("));
+    }
+
+    #[test]
     fn fixed_integer_unpacks_consume_inline_file_lines_without_a_list() {
         let source = "with open('data.txt') as f:\n    for line in f:\n        a, b, c = [int(x) for x in line.strip('\\n').split(' ')]\n        print(a, b, c)\n";
         let llvm = compile(source, &CompileOptions::default()).unwrap();
-        assert!(llvm.contains("call i64 @imre_span_unpack_split_ints("));
-        assert!(!llvm.contains("call ptr @imre_span_split_int_list("));
+        assert!(llvm.contains("call i64 @imre_span_unpack_ints("));
+        assert!(!llvm.contains("call ptr @imre_span_parse_int_list("));
         for target in ["items", "items = a, b, c", "a, *rest"] {
             let source = format!(
                 "def f(row: str) -> None:\n    {target} = [int(x) for x in row.split(' ')]\n"
             );
             let llvm = compile(&source, &CompileOptions::default()).unwrap();
             assert!(
-                llvm.contains("call ptr @imre_str_split_int_list("),
+                llvm.contains("call ptr @imre_str_parse_int_list("),
                 "{target}"
             );
-            assert!(!llvm.contains("call i64 @imre_str_unpack_split_ints("));
+            assert!(!llvm.contains("call i64 @imre_str_unpack_ints("));
         }
     }
 

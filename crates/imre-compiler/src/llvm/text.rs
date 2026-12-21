@@ -156,7 +156,7 @@ impl Emitter<'_, '_> {
             let count = i + 1;
             let spans = self.entry_alloca(format!("[{} x i64]", 1 + 2 * count));
             self.line(format!(
-                "call void @imre_str_field_spans(ptr {}, ptr {spans}, i32 {count}, i32 -1, i1 false)",
+                "call void @imre_str_split_spans(ptr {}, ptr {spans}, i32 {count}, i32 -1, i1 false, i32 -1)",
                 source.value.operand
             ));
             let operand = self.checked_pointer(format!(

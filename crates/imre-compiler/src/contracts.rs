@@ -1230,10 +1230,8 @@ impl Builtin {
                     && signature(&[Type::Str], Type::Int)
             }
             Self::SplitIntField(..) => signature(&[Type::Str], Type::Int),
-            Self::SplitIntList { sep, strip, .. } => {
-                sep.is_ascii()
-                    && strip.is_none_or(|b| b.is_ascii())
-                    && signature(&[Type::Str], Type::ListInt)
+            Self::SplitIntList { sep, .. } => {
+                sep.is_ascii() && signature(&[Type::Str], Type::ListInt)
             }
             Self::MatchingSplitIter(_) => {
                 signature(&[Type::Str, Type::Str, Type::Int], Type::Iterator)

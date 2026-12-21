@@ -1195,6 +1195,14 @@ impl Emitter<'_, '_> {
             }
             _ => None,
         };
+        self.with_fault_origin(origin, emit)
+    }
+
+    fn with_fault_origin<R>(
+        &mut self,
+        origin: Option<CheckedFaultOrigin>,
+        emit: impl FnOnce(&mut Self) -> R,
+    ) -> R {
         let parent = std::mem::replace(&mut self.fault_origin, origin);
         let value = emit(self);
         self.fault_origin = parent;
@@ -9563,7 +9571,7 @@ impl Emitter<'_, '_> {
             Builtin::SplitIntList { sep, strip, .. } => Value {
                 ty: Type::ListInt,
                 operand: self.checked_pointer(format!(
-                    "call ptr @imre_str_split_int_list(ptr {}, i32 {sep}, i32 {})",
+                    "call ptr @imre_str_parse_int_list(ptr {}, i32 {sep}, i32 {})",
                     args[0].value.operand,
                     strip.map_or(-1, i32::from)
                 )),
@@ -12073,17 +12081,18 @@ declare ptr @imre_int_hex_part_into(i64, i32, i32, ptr, ptr)
 declare ptr @imre_str_split_whitespace(ptr)
 declare void @imre_row_prepare(ptr, i64, ptr, i32, i1)
 declare i32 @imre_row_part(ptr, i64, ptr)
-declare void @imre_str_field_spans(ptr, ptr, i32, i32, i1)
+declare void @imre_str_split_spans(ptr, ptr, i32, i32, i1, i32)
 declare ptr @imre_str_field_at(ptr, ptr, i32)
 declare i32 @imre_str_field_eq(ptr, ptr, i32, ptr)
 declare i32 @imre_set_contains_field(ptr, ptr, i32, ptr)
 declare i64 @imre_str_field_int(ptr, ptr, i32)
+declare ptr @imre_str_field_int_list(ptr, ptr, i32, i32, i32)
 declare void @imre_str_field_gap(ptr, ptr, i32, i32, ptr)
 declare i64 @imre_str_split_int_field(ptr, i32)
-declare ptr @imre_str_split_int_list(ptr, i32, i32)
-declare ptr @imre_span_split_int_list(ptr, i64, i32, i32)
-declare i64 @imre_str_unpack_split_ints(ptr, i32, i32, ptr, i64)
-declare i64 @imre_span_unpack_split_ints(ptr, i64, i32, i32, ptr, i64)
+declare ptr @imre_str_parse_int_list(ptr, i32, i32)
+declare ptr @imre_span_parse_int_list(ptr, i64, i32, i32)
+declare i64 @imre_str_unpack_ints(ptr, i32, i32, ptr, i64)
+declare i64 @imre_span_unpack_ints(ptr, i64, i32, i32, ptr, i64)
 declare void @imre_str_prepare_int_fields(ptr, ptr, i32) nounwind
 declare ptr @imre_str_split(ptr, ptr, i64, i32)
 declare ptr @imre_str_split_private(ptr, ptr, i64, i32)
@@ -13532,7 +13541,7 @@ print(show("x"))
         let body = function_body(
             "def field(s: str) -> str:\n    fields = s.split()\n    if len(fields) != 2:\n        raise ValueError('two fields required')\n    return fields[1]\n",
         );
-        assert!(body.contains("@imre_str_field_spans("), "{body}");
+        assert!(body.contains("@imre_str_split_spans("), "{body}");
         assert!(body.contains("@imre_str_field_at("), "{body}");
         assert!(!body.contains("@imre_str_split_whitespace("), "{body}");
 
@@ -13559,7 +13568,7 @@ print(show("x"))
             "def looped(s: str, n: int) -> str:\n    fields = s.split()\n    first = ''\n    for i in range(n):\n        first = fields[0]\n    return first\n",
         ] {
             let body = function_body(source);
-            assert!(!body.contains("@imre_str_field_spans("), "{body}");
+            assert!(!body.contains("@imre_str_split_spans("), "{body}");
         }
     }
 

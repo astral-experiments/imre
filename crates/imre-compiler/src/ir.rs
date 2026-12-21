@@ -900,6 +900,26 @@ impl Expr {
         matches!(&limit.kind, ExprKind::Int(n) if n == "-1").then_some((text, byte))
     }
 
+    /// Let a split scan the original string when trimming has no other operands to evaluate.
+    pub(crate) fn take_ascii_strip(&mut self) -> Option<AsciiStrip> {
+        if let ExprKind::Builtin(Builtin::Text(TextOperation::Strip(mode @ 0..=2)), args) =
+            &mut self.kind
+            && let [_, chars] = args.as_slice()
+            && let ExprKind::Present(chars) = &chars.kind
+            && let ExprKind::Str(chars) = &chars.kind
+            && let [byte] = *chars.as_bytes()
+        {
+            let strip = AsciiStrip {
+                byte,
+                mode: *mode as u8,
+            };
+            *self = args.swap_remove(0);
+            Some(strip)
+        } else {
+            None
+        }
+    }
+
     /// A single explicit split whose immediately selected field is its prefix
     /// (`split(sep, 1)[0]`) or its suffix (`rsplit(sep, 1)[-1]`).
     pub(crate) fn selected_split_args(&self, index: &Self) -> Option<(bool, [&Self; 2])> {
@@ -914,6 +934,19 @@ impl Expr {
         };
         (selected && matches!(&limit.kind, ExprKind::Int(n) if n == "1"))
             .then_some((reverse, [source, separator.as_ref()]))
+    }
+}
+
+/// The split ABI packs the strip mode above the ASCII byte and uses -1 for no trim.
+#[derive(Clone, Copy)]
+pub(crate) struct AsciiStrip {
+    byte: u8,
+    mode: u8,
+}
+
+impl From<AsciiStrip> for i32 {
+    fn from(strip: AsciiStrip) -> Self {
+        i32::from(strip.byte) | (i32::from(strip.mode) << 8)
     }
 }
 
@@ -2002,7 +2035,7 @@ pub(crate) enum Builtin {
     /// Eager base-ten conversion after an optional strip and an ASCII split.
     SplitIntList {
         sep: u8,
-        strip: Option<u8>,
+        strip: Option<AsciiStrip>,
         origin: Option<Box<FixedOrigin>>,
     },
     /// Prepare small decimal fields from one private immutable split source.
@@ -2011,6 +2044,7 @@ pub(crate) enum Builtin {
     SplitTextSource {
         fields: u8,
         byte: Option<u8>,
+        strip: Option<AsciiStrip>,
         count_all: bool,
     },
     /// Private source of dynamically indexed fragments of a buffered write.
