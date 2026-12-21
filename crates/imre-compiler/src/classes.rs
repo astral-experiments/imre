@@ -152,6 +152,8 @@ pub(crate) struct Class<'syntax> {
     pub(crate) abc: bool,
     /// This layout inherits the collections.abc.Mapping primitives and mixins.
     pub(crate) mapping: bool,
+    /// A custom slot must agree with generated equality after field types resolve.
+    pub(crate) custom_eq: Option<MethodSource>,
     pub(crate) toml_hash: bool,
     pub(crate) dataclass: Option<DataclassOptions>,
     pub(crate) enum_members: Option<enums::Members>,
@@ -224,6 +226,12 @@ pub(crate) struct Field {
 
 fn context_method(name: &str) -> bool {
     matches!(name, "__enter__" | "__exit__")
+}
+
+/// Dataclasses look up defaults on the class. Outside the reserved dunder
+/// names, type.mro is the sole inherited attribute of an ordinary root class.
+pub(crate) fn inherited_dataclass_default(name: &str, field: &ast::StmtAnnAssign) -> bool {
+    name == "mro" && field.value.is_none()
 }
 
 fn empty_slots(name: &str, value: &ast::Expr) -> bool {
@@ -729,6 +737,7 @@ fn collect_class<'syntax>(
         base.map_or_else(HashMap::new, |(_, b)| b.exception_aliases.clone());
     let mut static_bindings = base.map_or_else(HashMap::new, |(_, b)| b.static_bindings.clone());
     let mut hash = None;
+    let mut custom_eq = None;
     let mut fields = base
         .map(|(_, base)| base.fields.clone())
         .unwrap_or_default();
@@ -762,6 +771,13 @@ fn collect_class<'syntax>(
                     || matches!(args.args.as_ref(), [base]
                     if graph.reads_builtin(definition.module, base, "object")))
         });
+    let capture_method = |method: &ast::StmtFunctionDef| match source {
+        Cow::Borrowed(_) => MethodSource::Parsed(
+            module.parsed.clone(),
+            AstNodeRef::new(&module.parsed, method),
+        ),
+        Cow::Owned(_) => MethodSource::Owned(Arc::new(method.clone())),
+    };
     let marked_abstract = |method: &ast::StmtFunctionDef| {
         matches!(method.decorator_list.as_slice(), [decorator]
             if graph.resolve(definition.module, &decorator.expression) == Some(Binding::Intrinsic(Intrinsic::AbstractMethod)))
@@ -858,6 +874,12 @@ fn collect_class<'syntax>(
                     );
                 };
                 let name = name.id.as_str();
+                if dataclass.is_some() && inherited_dataclass_default(name, field) {
+                    return Err(module.diagnostic(
+                        field,
+                        "dataclass field 'mro' inherits a default from type.mro. Use dataclasses.field() for a required field",
+                    ));
+                }
                 if annotations_only && field.value.is_none() {
                     continue;
                 }
@@ -967,6 +989,14 @@ fn collect_class<'syntax>(
                     continue;
                 } else {
                     abstract_methods.remove(name);
+                }
+                if omitted && name == "__eq__" && dataclass.is_some_and(|d| d.eq) {
+                    if !names.insert(name.to_owned()) {
+                        return Err(module.diagnostic(method, "duplicate __eq__ method"));
+                    }
+                    custom_eq = Some(capture_method(method));
+                    class_bindings.insert(name.to_owned());
+                    continue;
                 }
                 if name == "__hash__" {
                     if hash.is_some() || !dataclass.is_some_and(|d| d.frozen && d.eq) {
@@ -1123,16 +1153,9 @@ fn collect_class<'syntax>(
                     }
                     initializer = Some(methods.len());
                 }
-                let mut binding = if matches!(source, Cow::Borrowed(_)) {
-                    ClassMethod {
-                        name: method.name.clone(),
-                        function: MethodSource::Parsed(
-                            module.parsed.clone(),
-                            AstNodeRef::new(&module.parsed, method),
-                        ),
-                    }
-                } else {
-                    method.clone().into()
+                let mut binding = ClassMethod {
+                    name: method.name.clone(),
+                    function: capture_method(method),
                 };
                 if forwarder.is_some() {
                     mangle_fields(node.name.as_str(), binding.function.make_mut(), |_| true);
@@ -1567,6 +1590,7 @@ fn collect_class<'syntax>(
         init_exposes_self,
         node: source.clone(),
         fields,
+        custom_eq,
         toml_hash: hash.is_some(),
         methods,
         method_kinds,

@@ -3176,7 +3176,10 @@ impl<'a> Checker<'a> {
                     bound && !self.module_scope
                 }
                 Some(Binding::Definition(id)) => {
-                    (bound || matches!(ty, Type::Callable(_))) && self.functions.contains_key(id)
+                    // A shadowed function may have no reachable body or native signature.
+                    (bound || matches!(ty, Type::Callable(_)))
+                        && self.graph.modules[id.module].parsed.syntax().body[id.statement]
+                            .is_function_def_stmt()
                 }
                 _ => false,
             }

@@ -924,8 +924,8 @@ fn simple_dataclass(
             };
             if !names.insert(name.id.as_str())
                 || inherited_names.contains(name.id.as_str())
+                || crate::classes::inherited_dataclass_default(name.id.as_str(), field)
                 || !field.simple
-                || !inert_annotation(graph, module, &field.annotation)
             {
                 return false;
             }
@@ -941,23 +941,43 @@ fn simple_dataclass(
             had_default |= has_default;
         }
     }
-    true
+    // Dataclass reads the finished class namespace. Even a later class
+    // binding can shadow a builtin or imported type in a field annotation.
+    class.body.iter().all(|stmt| match stmt {
+        ast::Stmt::AnnAssign(field) => {
+            !ast::helpers::any_over_expr(&field.annotation, |expr| {
+                expr.as_name_expr()
+                    .is_some_and(|n| names.contains(n.id.as_str()))
+            }) && inert_annotation(graph, module, &field.annotation)
+        }
+        _ => true,
+    })
 }
 
 /// Dataclass construction reads field annotations. Even subscripting a
 /// user-defined type can call Python code via __class_getitem__.
 fn inert_annotation(graph: &SourceGraph, module: ModuleId, expr: &ast::Expr) -> bool {
-    if let ast::Expr::BinOp(op) = expr
-        && op.op == ast::Operator::BitOr
-    {
-        let builtin = |ty: &ast::Expr| {
-            ty.as_name_expr()
-                .is_some_and(|n| graph.reads_builtin(module, ty, n.id.as_str()))
-                && super::type_aliases::static_type(&graph.modules, module, ty)
-        };
-        return builtin(&op.left) && (builtin(&op.right) || op.right.is_none_literal_expr());
+    let builtin = |ty: &ast::Expr| {
+        ty.as_name_expr()
+            .is_some_and(|n| graph.reads_builtin(module, ty, n.id.as_str()))
+            && super::type_aliases::static_type(&graph.modules, module, ty)
+    };
+    match expr {
+        // Dataclasses interpret quoted markers such as "dataclasses.KW_ONLY".
+        // A plain forward reference or static type alias cannot supply one.
+        ast::Expr::StringLiteral(s) => {
+            let name = s.value.to_str();
+            ruff_python_stdlib::identifiers::is_identifier(name)
+                && matches!(
+                    graph.modules[module].bindings.get(name),
+                    None | Some(Binding::TypeAlias(..))
+                )
+        }
+        ast::Expr::BinOp(op) if op.op == ast::Operator::BitOr => {
+            builtin(&op.left) && (builtin(&op.right) || op.right.is_none_literal_expr())
+        }
+        _ => super::type_aliases::static_type(&graph.modules, module, expr),
     }
-    super::type_aliases::static_type(&graph.modules, module, expr)
 }
 
 /// These two flags only change generated method metadata. A default, a factory,
@@ -999,8 +1019,12 @@ fn is_dataclass(graph: &SourceGraph, module: ModuleId, class: &ast::StmtClassDef
 }
 
 fn method_effect(graph: &SourceGraph, module: ModuleId, method: &ast::StmtFunctionDef) -> bool {
-    // Subclass creation can call this without a single explicit method reference.
-    method.name.as_str() == "__init_subclass__" || definition_effect(graph, module, method)
+    // type.__new__ consumes these namespace entries even on unused classes.
+    // Subclass creation can also invoke a hook without any explicit reference.
+    matches!(
+        method.name.as_str(),
+        "__slots__" | "__qualname__" | "__classcell__" | "__classdictcell__" | "__init_subclass__"
+    ) || definition_effect(graph, module, method)
 }
 
 fn class_effect(graph: &SourceGraph, module: ModuleId, class: &ast::StmtClassDef) -> bool {
@@ -1382,6 +1406,13 @@ if __name__ == "__main__":
     }
 
     #[test]
+    fn a_parameter_can_shadow_a_pruned_function_without_lowering_its_body() {
+        let source = "def cold(): return globals()\ndef choose(cold: int) -> int: return cold\nprint(choose(7))\n";
+        reachable(source).unwrap();
+        assert!(reachable(&format!("{source}print(cold())\n")).is_err());
+    }
+
+    #[test]
     fn bound_native_methods_do_not_retain_unrelated_methods_with_the_same_name() {
         let source = "from pathlib import Path\nclass Local:\n    def __init__(self) -> None:\n        pass\n    def exists(self):\n        return globals()\nlocal = Local()\nprint(Path('.').exists())\n";
         reachable(source).unwrap();
@@ -1393,10 +1424,13 @@ if __name__ == "__main__":
         let mut graph = super::SourceGraph::single_with_mode(&source, true).unwrap();
         crate::frontend::lower_with_caller_cache(&mut graph, None)
             .unwrap_or_else(|e| panic!("{call}: {e}"));
-        let super::ast::Stmt::ClassDef(class) = &graph.modules[graph.entry].parsed.syntax().body[1]
-        else {
-            panic!("expected an indexable class")
-        };
+        let class = graph.modules[graph.entry]
+            .parsed
+            .syntax()
+            .body
+            .iter()
+            .find_map(super::ast::Stmt::as_class_def_stmt)
+            .expect("expected an indexable class");
         let super::ast::Stmt::FunctionDef(index) = &class.body[0] else {
             panic!("expected __index__")
         };
@@ -1410,6 +1444,7 @@ if __name__ == "__main__":
     #[test]
     fn typed_index_roots_survive_aliases_without_admitting_unrelated_methods() {
         let source = r#"
+import math
 def width() -> int:
     return 5
 class Width:
@@ -1427,7 +1462,7 @@ pad = str.zfill
         assert_index_root(source, "print(pad('2', Child()))", true);
         assert_index_root(source, "print('2'.zfill(Width()))", true);
         assert_index_root(source, "print(pad('2', 2))", false);
-        assert_index_root(source, "import math\nprint(math.perm(Width(), 2))", true);
+        assert_index_root(source, "print(math.perm(Width(), 2))", true);
     }
 
     #[test]
@@ -1571,6 +1606,19 @@ print(Token().clean())
     }
 
     #[test]
+    fn skipped_bodies_must_be_valid_python() {
+        for declaration in [
+            "def cold(x, x): pass",
+            "def cold(): break",
+            "def cold(): nonlocal missing",
+            "def cold(): await work()",
+        ] {
+            let error = reachable(&format!("{declaration}\nprint(42)\n")).unwrap_err();
+            assert!(error.contains("invalid-syntax"), "{declaration}: {error}");
+        }
+    }
+
+    #[test]
     fn reachable_only_checks_import_bindings_but_can_skip_cold_calls() {
         let source = "from math import sqrt as root\ndef cold():\n    return root(9)\nprint(42)\n";
         reachable(source).unwrap();
@@ -1611,6 +1659,11 @@ print(Token().clean())
     fn cold_tuple_defaults_and_field_options_do_not_hide_definition_errors() {
         let cold = "from dataclasses import dataclass, field\n@dataclass\nclass Cold:\n    key: int = field(repr=False)\n    items: tuple[int, ...] = ()\n    def unused(self):\n        return globals()\nprint(42)\n";
         reachable(cold).unwrap();
+        reachable(&format!(
+            "from collections.abc import Collection\n{}",
+            cold.replace("tuple[int, ...]", "Collection[int]")
+        ))
+        .unwrap();
         assert!(
             reachable(&cold.replace("    def unused", "    required: str\n    def unused"))
                 .is_err()
@@ -1653,6 +1706,23 @@ owner = Owner()
     }
 
     #[test]
+    fn dataclasses_see_inherited_defaults() {
+        let source = "from dataclasses import dataclass, field\n@dataclass\nclass Cold:\n    mro: int\n    second: int\nprint(42)\n";
+        for reachable_only in [false, true] {
+            let options = CompileOptions {
+                reachable_only,
+                ..Default::default()
+            };
+            let error = compile(source, &options).unwrap_err();
+            assert!(error.contains("type.mro"), "{error}");
+            let explicit = source.replace("mro: int", "mro: int = field()");
+            compile(&explicit, &options).unwrap();
+            let inherited = "from dataclasses import dataclass\nclass Base:\n    def first(self) -> int: return 1\n@dataclass\nclass Cold(Base):\n    first: int\n    second: int\nprint(42)\n";
+            assert!(compile(inherited, &options).is_err());
+        }
+    }
+
+    #[test]
     fn live_classes_cannot_hide_unsupported_protocols() {
         for method in [
             "def __eq__(self, other): return True",
@@ -1667,6 +1737,39 @@ owner = Owner()
             reachable(&format!("{class}print(42)\n")).unwrap();
             let error = reachable(&format!("{class}obj = Custom()\n")).unwrap_err();
             assert!(error.contains("fixed-layout class"), "{method}: {error}");
+        }
+    }
+
+    #[test]
+    fn custom_dataclass_equality_must_match_generated_semantics() {
+        let source = r#"from dataclasses import dataclass
+@dataclass(frozen=True)
+class Point:
+    x: int
+    y: int
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, Point):
+            return NotImplemented
+        return self.x == other.x and self.y == other.y
+p = Point(1, 2)
+print(p == p, Point(1, 3) in {p: 4})
+"#;
+        reachable(source).unwrap();
+        for (before, after) in [
+            ("isinstance(other", "isinstance(self"),
+            ("other", "Point"),
+            ("return NotImplemented", "return False"),
+            (" and self.y == other.y", ""),
+            ("other.y", "other.x"),
+            ("x: int", "x: float"),
+            ("@dataclass", "NotImplemented = True\n@dataclass"),
+            (
+                "p = Point",
+                "@dataclass(frozen=True)\nclass Child(Point): pass\nc = Child(1, 2)\np = Point",
+            ),
+        ] {
+            let changed = source.replace(before, after);
+            assert!(reachable(&changed).is_err(), "{changed}");
         }
     }
 
@@ -1707,6 +1810,12 @@ owner = Owner()
     fn unused_classes_still_check_base_resolution_and_class_body_stores() {
         for declaration in [
             "from dataclasses import dataclass\nclass A:\n    def __class_getitem__(cls, x): print(x)\n@dataclass\nclass Cold:\n    field: A[int]",
+            "from dataclasses import dataclass\nimport dataclasses\n@dataclass\nclass Cold:\n    a: 'dataclasses.KW_ONLY'\n    b: 'dataclasses.KW_ONLY'",
+            "from dataclasses import dataclass\nfrom typing import Sequence\n@dataclass\nclass Cold:\n    values: Sequence[int, int]",
+            "from dataclasses import dataclass\n@dataclass\nclass Cold:\n    list: int = 1\n    values: list[int] = ()",
+            "class Cold:\n    def __slots__(self): pass",
+            "class Cold:\n    def __qualname__(self): pass",
+            "class Cold:\n    def __classcell__(self): pass",
             "class Cold(Missing): pass",
             "class A: pass\nclass Cold(A, A): pass",
             "class A:\n    def __init_subclass__(cls): print(123)\nclass B(A): pass",
@@ -1717,6 +1826,21 @@ owner = Owner()
                 reachable(&format!("{declaration}\nprint(42)\n")).is_err(),
                 "{declaration}"
             );
+        }
+    }
+
+    #[test]
+    fn eager_typing_aliases_validate_their_arguments_even_when_unused() {
+        for subscription in [
+            "Sequence[int, int]",
+            "Mapping[int]",
+            "Mapping[int, ()]",
+            "Sequence['oops(']",
+        ] {
+            let source = format!(
+                "from typing import Sequence, Mapping\nAlias = {subscription}\nprint(42)\n"
+            );
+            assert!(reachable(&source).is_err(), "{subscription}");
         }
     }
 

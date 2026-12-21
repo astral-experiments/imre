@@ -139,6 +139,28 @@ pub(super) fn resolve<'syntax>(
             // The independent root has no ancestors. It precedes the entire storage lineage.
             class.bases.rotate_right(1);
         }
+        // Dataclasses can take defaults from descriptors. A pruned method
+        // still participates in that lookup, including through a base class.
+        if class.dataclass.is_some() && graph.reachable_only() {
+            for owner in std::iter::once(&class)
+                .chain(class.bases.iter().map(|&id| layouts[id].as_ref().unwrap()))
+            {
+                for stmt in &owner.node.body {
+                    let ast::Stmt::FunctionDef(method) =
+                        graph.runtime_class_item(owner.definition.module, stmt)
+                    else {
+                        continue;
+                    };
+                    let name = method.name.as_str();
+                    if class.fields.iter().any(|field| field.name == name) {
+                        return Err(module.diagnostic(
+                            node,
+                            &format!("dataclass field '{name}' conflicts with a method"),
+                        ));
+                    }
+                }
+            }
+        }
         if exceptions.layouts.contains(&definition) {
             let index = (exceptions.ids[&definition] - exceptions::FIRST_USER_EXCEPTION) as usize;
             let mro = &exceptions.named[index].ancestors;

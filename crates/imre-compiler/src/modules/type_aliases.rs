@@ -41,7 +41,7 @@ pub(super) fn static_type(modules: &[SourceModule], module: ModuleId, value: &as
                             | Intrinsic::NominalClass("collections.abc.Sequence")
                             | Intrinsic::Mapping
                             | Intrinsic::TYPING_MAPPING
-                            | Intrinsic::Named("collections.abc.Collection")
+                            | Intrinsic::Declaration("collections.abc.Collection")
                             | Intrinsic::Literal
                     )
             )
@@ -75,20 +75,34 @@ pub(super) fn static_type(modules: &[SourceModule], module: ModuleId, value: &as
                         }
                     });
             }
-            let sealed = matches!(
-                binding,
+            if builtin || binding == Some(Binding::Intrinsic(Intrinsic::Literal)) {
+                return static_type(modules, module, &s.slice);
+            }
+            // typing generics check arity and parse forward references at
+            // subscription time, even if nobody later uses the alias.
+            let arity = match binding {
+                Some(Binding::Intrinsic(Intrinsic::Mapping | Intrinsic::TYPING_MAPPING)) => 2,
                 Some(Binding::Intrinsic(
                     Intrinsic::Iterable
-                        | Intrinsic::Iterator
-                        | Intrinsic::TYPING_SEQUENCE
-                        | Intrinsic::NominalClass("collections.abc.Sequence")
-                        | Intrinsic::Mapping
-                        | Intrinsic::TYPING_MAPPING
-                        | Intrinsic::Named("collections.abc.Collection")
-                        | Intrinsic::Literal
-                ))
-            );
-            (builtin || sealed) && static_type(modules, module, &s.slice)
+                    | Intrinsic::Iterator
+                    | Intrinsic::TYPING_SEQUENCE
+                    | Intrinsic::NominalClass("collections.abc.Sequence")
+                    | Intrinsic::Declaration("collections.abc.Collection"),
+                )) => 1,
+                _ => return false,
+            };
+            let arguments = match &*s.slice {
+                ast::Expr::Tuple(t) => t.elts.as_slice(),
+                arg => std::slice::from_ref(arg),
+            };
+            arguments.len() == arity
+                && arguments.iter().all(|arg| match arg {
+                    ast::Expr::Tuple(_) => false,
+                    ast::Expr::StringLiteral(text) => {
+                        ruff_python_stdlib::identifiers::is_identifier(text.value.to_str())
+                    }
+                    _ => static_type(modules, module, arg),
+                })
         }
         _ => false,
     }

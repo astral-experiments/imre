@@ -931,6 +931,7 @@ fn namespace_class(
         storage_base: None,
         bases: Vec::new(),
         abstract_methods: Default::default(),
+        custom_eq: None,
         toml_hash: false,
         abc: false,
         mapping: false,

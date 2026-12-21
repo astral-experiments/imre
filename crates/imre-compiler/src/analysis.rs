@@ -3241,6 +3241,11 @@ fn file_errors<'db>(db: &'db dyn Db, checked: CheckedFile<'db>) -> Vec<CheckedEr
     source_diagnostics(db, file)
         .iter()
         .filter(|diagnostic| {
+            // Python must be able to compile the entire module, including
+            // function bodies and profile branches we won't lower.
+            if diagnostic.id() == DiagnosticId::InvalidSyntax {
+                return checks == FileChecks::Full;
+            }
             let rule = diagnostic.id().as_str();
             if checks == FileChecks::Full
                 && matches!(
