@@ -111,14 +111,14 @@ impl Builtin {
             Self::FunctionWrappedGet(_) => Contract::new(true, PreservesLists),
             Self::Repr | Self::ReprWithMethods(_) => Contract::new(true, Unknown),
             Self::BaseObjectRepr | Self::DefaultRecordRepr => Contract::new(true, PreservesLists),
-            Self::Str
+            Self::Str(_)
                 if args
                     .first()
                     .is_some_and(|e| matches!(e.ty, Type::Bytes | Type::ImportException)) =>
             {
                 Contract::new(true, PreservesLists)
             }
-            Self::Str
+            Self::Str(_)
                 if args.first().is_some_and(|e| {
                     matches!(
                         e.ty,
@@ -128,10 +128,10 @@ impl Builtin {
             {
                 Contract::new(true, Unknown)
             }
-            Self::Str if args.first().is_some_and(|e| e.ty == Type::Int) => {
+            Self::Str(_) if args.first().is_some_and(|e| e.ty == Type::Int) => {
                 Contract::new(true, PreservesOwners)
             }
-            Self::Str | Self::DecimalIntegerText => Contract::new(true, PreservesLists),
+            Self::Str(_) | Self::DecimalIntegerText => Contract::new(true, PreservesLists),
             Self::Linecache(..) | Self::CachePath(_) => Contract::new(true, Unknown),
             Self::Calendar(op) => Contract::new(
                 matches!(
@@ -501,6 +501,8 @@ impl Builtin {
             | Self::DecodeLatin1
             | Self::FloatDivmod
             | Self::JoinDecimalBytes
+            | Self::JoinIntList(_)
+            | Self::JoinIntRange(_)
             | Self::BytesHex
             | Self::BytesInterpolate
             | Self::UrlsafeB64encode
@@ -1614,6 +1616,10 @@ pub(crate) fn runtime_call_may_raise(name: &str) -> bool {
                 | "imre_url_unquote"
                 | "imre_string_iterable_list"
                 | "imre_str_join"
+                | "imre_str_join_ints"
+                | "imre_str_join_int_range"
+                | "imre_join_decimal_bytes_slice"
+                | "imre_join_decimal_bytearray_slice"
                 | "imre_join_buffer_new"
                 | "imre_join_buffer_finish"
                 | "imre_str_replace"

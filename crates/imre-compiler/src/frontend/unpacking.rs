@@ -36,14 +36,65 @@ pub(super) fn concat(left: Expr, right: Expr) -> Expr {
 }
 
 /// Uses the sealed ValueError category so ordinary handlers catch arity errors.
-fn unpack_error(message: Expr) -> Statement {
-    Statement::raise(Expr {
+fn unpack_error(message: Expr, origin: ir::FixedOrigin) -> Statement {
+    let error = Expr {
         ty: Type::Exception,
         kind: ExprKind::Exception {
             kind: exception_kind("ValueError").unwrap(),
             message: Some(Box::new(message)),
         },
-    })
+    };
+    Statement::raise_at(error, None, Some(origin))
+}
+
+/// A fixed, forward window can only be shorter than the target count.
+/// Replace the slice with its source only when every bound is effect-free.
+fn take_fixed_slice(value: &mut Expr, count: usize) -> Option<i64> {
+    let ExprKind::Builtin(Builtin::Slice, args) = &mut value.kind else {
+        return None;
+    };
+    let [_, start, stop, step] = args.as_slice() else {
+        return None;
+    };
+    let literal = |bound: &Expr| match &bound.kind {
+        ExprKind::Present(n) => n.tagged_integer_literal(),
+        _ => None,
+    };
+    let start = if ir::omitted(start) {
+        0
+    } else {
+        literal(start)?
+    };
+    if start < 0
+        || literal(stop)? - start != count as i64
+        || !(ir::omitted(step) || literal(step) == Some(1))
+    {
+        return None;
+    }
+    *value = args.swap_remove(0);
+    Some(start)
+}
+
+/// On underflow report the clipped slice length, including an empty
+/// window if the start lies beyond the end of the list.
+fn available_from(length: Expr, start: i64) -> Expr {
+    if start == 0 {
+        return length;
+    }
+    let start = Expr::integer(start);
+    let empty = comparison(length.clone(), Compare::Less, start.clone());
+    let remaining = Expr {
+        ty: Type::Int,
+        kind: ExprKind::Binary(Binary::Subtract, Box::new(length), Box::new(start)),
+    };
+    Expr {
+        ty: Type::Int,
+        kind: ExprKind::Conditional(
+            Box::new(empty),
+            Box::new(Expr::integer(0)),
+            Box::new(remaining),
+        ),
+    }
 }
 
 /// Target traversal and operand lifetimes are shared by checked and namespace suites.
@@ -407,7 +458,7 @@ impl Checker<'_> {
         {
             return Ok(None);
         }
-        let mut value = self.expr(&assign.value)?;
+        let mut value = self.with_call_highlighting(statement, |cx| cx.expr(&assign.value))?;
         if self.graph.session.assigned_none(self.module, target) {
             value = self.coerce(value, self.types.optional(Type::Int), target)?;
         }
@@ -1291,7 +1342,7 @@ impl PatternBinder for Checker<'_> {
         target: &ast::Expr,
         targets: &[ast::Expr],
         star: Option<usize>,
-        value: Expr,
+        mut value: Expr,
         row: Option<Row>,
     ) -> StdResult<PatternSnapshot, Self::Error> {
         let fixed = targets.len() - usize::from(star.is_some());
@@ -1337,12 +1388,24 @@ impl PatternBinder for Checker<'_> {
                 .is_some_and(|limit| limit < fixed);
         let list =
             matches!(value.ty, Type::ListInt | Type::List(_)) && !matches!(row, Some(Row::Mapped));
-        let unpack_guards = |body: &mut Vec<Statement>, length: Expr| {
+        let window = if list && row.is_none() && star.is_none() && !self.graph.plain_native {
+            take_fixed_slice(&mut value, fixed)
+        } else {
+            None
+        };
+        let start = window.unwrap_or(0);
+        let unpack_guards = |checker: &mut Self, body: &mut Vec<Statement>, length: usize| {
+            let origin = checker.fixed_origin(target.range(), None);
+            let length = checker.local(length);
             let with_length = |prefix: String| {
                 concat(
                     concat(
                         string(format!("{prefix}, got ")),
-                        builtin(Type::Str, Builtin::Str, vec![length.clone()]),
+                        builtin(
+                            Type::Str,
+                            Builtin::Str(None),
+                            vec![available_from(length.clone(), start)],
+                        ),
                     ),
                     string(")"),
                 )
@@ -1356,12 +1419,16 @@ impl PatternBinder for Checker<'_> {
                 let message =
                     with_length(format!("not enough values to unpack (expected {expected}"));
                 body.push(Statement::If(
-                    comparison(length.clone(), Compare::Less, Expr::integer(fixed)),
-                    vec![unpack_error(message)],
+                    comparison(
+                        length.clone(),
+                        Compare::Less,
+                        Expr::integer(start + fixed as i64),
+                    ),
+                    vec![unpack_error(message, origin.clone())],
                     Vec::new(),
                 ));
             }
-            if star.is_none() && !split_fits {
+            if star.is_none() && !split_fits && window.is_none() {
                 let prefix = format!("too many values to unpack (expected {fixed}");
                 let message = if list {
                     with_length(prefix)
@@ -1370,7 +1437,7 @@ impl PatternBinder for Checker<'_> {
                 };
                 body.push(Statement::If(
                     comparison(length.clone(), Compare::Greater, Expr::integer(fixed)),
-                    vec![unpack_error(message)],
+                    vec![unpack_error(message, origin)],
                     Vec::new(),
                 ));
             }
@@ -1379,6 +1446,7 @@ impl PatternBinder for Checker<'_> {
         // space and reuse the ordinary arity checks and ordered target stores.
         if star.is_none()
             && row.is_none()
+            && window.is_none()
             && (1..=8).contains(&fixed)
             && matches!(
                 value.kind,
@@ -1394,19 +1462,26 @@ impl PatternBinder for Checker<'_> {
                 length,
                 items,
             }];
-            unpack_guards(&mut body, self.local(length));
+            unpack_guards(self, &mut body, length);
             return Ok(PatternSnapshot { body, clear });
         }
-        let (captured, mut body) = if let Some(Row::Projected(captured)) = row {
-            (captured, Vec::new())
+        let mut body = Vec::new();
+        let mut clear = Vec::new();
+        let captured = if let Some(Row::Projected(captured)) = row {
+            clear.push(captured);
+            captured
+        } else if window.is_some()
+            && let ExprKind::Local(slot) = value.kind
+        {
+            // Only length and exact list reads precede the snapshot. Leave
+            // these visible to split-field analysis and never clear the user's slot.
+            slot
         } else {
             let captured = self.hidden(value.ty);
-            (
-                captured,
-                vec![Statement::Assign(captured, consume_row(value, row))],
-            )
+            body.push(Statement::Assign(captured, consume_row(value, row)));
+            clear.push(captured);
+            captured
         };
-        let mut clear = vec![captured];
         if fields.is_none() && (fixed != 0 || star.is_none()) {
             let length = self.hidden(Type::Int);
             clear.push(length);
@@ -1414,7 +1489,7 @@ impl PatternBinder for Checker<'_> {
                 length,
                 builtin(Type::Int, Builtin::Len, vec![self.local(captured)]),
             ));
-            unpack_guards(&mut body, self.local(length));
+            unpack_guards(self, &mut body, length);
         }
         let mut snapshot = PatternSnapshot { body, clear };
         for (index, target) in targets.iter().enumerate() {
@@ -1445,7 +1520,7 @@ impl PatternBinder for Checker<'_> {
                 let position = if star.is_some_and(|star| index > star) {
                     -(targets.len() as i64 - index as i64)
                 } else {
-                    index as i64
+                    start + index as i64
                 };
                 let kind = match self.locals[captured] {
                     Type::Str => Builtin::StringGet,
@@ -1694,6 +1769,69 @@ impl Checker<'_> {
 #[cfg(test)]
 mod tests {
     use crate::CompileOptions;
+
+    #[test]
+    fn conversion_of_fresh_text_retains_the_assignment_line_without_carets() {
+        let source = "def convert(line: str) -> int:\n    a, b = line.split('|')\n    a = int(a)\n    return a\n";
+        for plain_native in [false, true] {
+            let options = CompileOptions {
+                plain_native,
+                ..Default::default()
+            };
+            let llvm = crate::compile(source, &options).unwrap();
+            assert!(llvm.lines().any(|line| {
+                line.contains("call ptr @imre_exception_at_frame(ptr null")
+                    && line.ends_with("i32 3, i32 0, i32 0, i32 0)")
+            }));
+        }
+    }
+
+    #[test]
+    fn fixed_list_unpack_exposes_split_fields_without_a_slice() {
+        let source = "def row(line: str) -> str:\n    fields = line.split('|')\n    a, b = fields[0:2]\n    return a + b + fields[2]\n";
+        for plain_native in [false, true] {
+            let options = CompileOptions {
+                plain_native,
+                ..Default::default()
+            };
+            let llvm = crate::compile(source, &options).unwrap();
+            // Both lowering modes report the error at the unpack target.
+            assert!(llvm.lines().any(|line| {
+                line.contains("call ptr @imre_exception_at_frame(")
+                    && line.ends_with("i32 3, i32 4, i32 4, i32 8)")
+            }));
+            assert_eq!(llvm.contains("call ptr @imre_seq_slice("), plain_native);
+            assert_eq!(
+                llvm.contains("call void @imre_str_field_spans("),
+                !plain_native
+            );
+        }
+    }
+
+    #[test]
+    fn unpack_elides_only_an_immediate_literal_window_of_matching_width() {
+        for (assignment, elide) in [
+            ("a, b = xs[:2]", true),
+            ("a, b = xs[3:5:1]", true),
+            ("a, b = xs[:3]", false),
+            ("a, b = xs[-2:]", false),
+            ("a, b = xs[:2:0]", false),
+            ("a, b = xs[:4:2]", false),
+            ("a, b = xs[:n]", false),
+            ("a, *b = xs[:2]", false),
+            ("copy = a, b = xs[:2]", false),
+        ] {
+            let source = format!(
+                "def unpack(xs: list[int], n: int) -> None:\n    {assignment}\n    print(a, b)\n"
+            );
+            let llvm = crate::compile(&source, &CompileOptions::default()).unwrap();
+            assert_eq!(
+                llvm.contains("call ptr @imre_list_slice("),
+                !elide,
+                "{assignment}"
+            );
+        }
+    }
 
     #[test]
     fn nested_json_assignment_names_the_read_only_view_and_the_store() {

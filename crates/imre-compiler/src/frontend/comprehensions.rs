@@ -549,13 +549,14 @@ impl Checker<'_> {
     ) -> Result<Expr, String> {
         let display = Plan::from_expr(expression)
             .ok_or_else(|| error(self.source, expression, "unsupported comprehension display"))?;
-        self.comprehension_display(&display, Collector::Display(expected))
+        self.comprehension_display(&display, Collector::Display(expected), None)
     }
 
     pub(super) fn comprehension_display(
         &mut self,
         display: &Plan<'_>,
         collector: Collector,
+        decimal: Option<&mut decimal_join::Consumer>,
     ) -> Result<Expr, String> {
         let mut input = self.input(&display.clauses[0])?;
         // A Python iterator owns its pulls and method dispatch. Only a plain
@@ -607,6 +608,7 @@ impl Checker<'_> {
         self.before_pull(display, 0);
         let mut mapping = None;
         let mut integers = None;
+        let mut candidate = decimal.and_then(|join| join.candidate(display, &input));
         let discarded = self.discarded_function_body();
         let emit = (self.inference.is_none()) && !discarded;
         let checked = self.comprehension_body(
@@ -624,6 +626,9 @@ impl Checker<'_> {
                     } else {
                         integers = cx.split_int_list(display, input, item);
                     }
+                }
+                if let Some(candidate) = candidate.take() {
+                    candidate.confirm(cx, item);
                 }
                 integers.is_some() || mapping.is_some() || cx.unrepresented.borrow().is_some()
             },

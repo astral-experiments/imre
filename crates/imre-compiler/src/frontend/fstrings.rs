@@ -236,7 +236,7 @@ impl Checker<'_> {
             's' if value.ty.is_format_scalar()
                 || matches!(value.ty, Type::StrLiteral(_) | Type::None) =>
             {
-                Builtin::Str
+                Builtin::Str(None)
             }
             'r' | 'a' if self.has_builtin_repr(value.ty) => Builtin::Repr,
             's' if matches!(

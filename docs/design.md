@@ -50,6 +50,26 @@ It checks the entire loop body. Even a write *after* the last read could
 rebind `d` for the next iteration. If an alias can write to the dictionary
 or a call has unknown effects, the loop keeps its ordinary native lookups.
 
+Two lists in a record converter may never be observed by Python. In
+`a, b = fields[:2]`, only the selected elements and the arity check
+matter. For a literal forward slice of exactly the target width, Imre
+checks the clipped length and takes a snapshot of the selected elements.
+The snapshot must be complete before storing to any target. For instance,
+`fields[1], last = fields[:2]` must give `last` the original second
+element. Exposing these reads can also let
+[split-field analysis](../crates/imre-compiler/src/split_fields/text.rs)
+replace the list of fields with spans into the input string.
+
+In `",".join(str(n) for n in values)`, the
+[join analysis](../crates/imre-compiler/src/frontend/decimal_join.rs)
+checks the resolved conversion and its argument. For an unfiltered
+comprehension over an exact integer list or a range with a known nonzero
+step, the runtime can append digits straight to the result string.
+The separator and input are still evaluated once, in that order.
+Failure on a late integer must preserve Python's digit-limit error and
+must leave the failing row unprinted. The conversion retains its source
+location, including the generator frame when applicable.
+
 By default Imre specializes its IR even at `--opt-level 0`. For differential
 testing, `--plain-native` skips optional Imre specializations while keeping
 native lowering. The LLVM optimization level is independent.

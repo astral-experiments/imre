@@ -2726,7 +2726,7 @@ impl<'s> Checker<'s> {
         generator: &ast::ExprGenerator,
         element: Option<Type>,
         zip_sum: Option<&mut Option<zip_sums::Sum>>,
-        decimal_bytes: Option<&mut Option<Expr>>,
+        decimal: Option<&mut decimal_join::Consumer>,
     ) -> Result<Prepared, String> {
         let plan = Plan::generator(generator);
         // A synchronous consumer cannot resume an asynchronous generator.
@@ -2741,17 +2741,10 @@ impl<'s> Checker<'s> {
             .as_ref()
             .and_then(|_| zip_sums::lists(self, generator));
         let first = self.expansion_input(plan.outer, None)?;
-        let bytes = match &first {
-            Iteration::Container {
-                iterable,
-                items: false,
-            } if decimal_bytes.is_some()
-                && matches!(iterable.ty, Type::Bytes | Type::ByteArray) =>
-            {
-                Some(iterable.clone())
-            }
-            _ => None,
-        };
+        let frame = decimal.as_ref().map(|join| join.generator_frame());
+        let candidate = decimal
+            .filter(|_| !self.graph.plain_native)
+            .and_then(|join| join.candidate(&plan, &first));
         let mut first = self.prepare_iteration(first, generator, false)?;
         let first_private = self.locals.len();
         let scope = self.enter_comprehension(plan.collect_target_names::<Vec<_>>());
@@ -2759,6 +2752,9 @@ impl<'s> Checker<'s> {
         // those mutable slots must be proved again inside the lazy body.
         self.narrowed = assignments::Narrowed::new();
         first.evaluate.append(&mut first.acquire);
+        // Only the body runs in the virtual generator frame. In particular,
+        // errors acquiring the outer input belong to the caller.
+        let enclosing = frame.map(|frame| std::mem::replace(&mut self.frame, frame));
         let mut clauses = GeneratorClauses {
             checker: self,
             pulls: Vec::with_capacity(plan.clauses.len()),
@@ -2770,22 +2766,16 @@ impl<'s> Checker<'s> {
                 None => scope.checker.expr(item),
             }
         });
-        let yielded = yielded?;
         let mut pulls = clauses.pulls;
+        if let Some(frame) = enclosing {
+            self.frame = frame;
+        }
+        let yielded = yielded?;
         // The nested scopes finish inside out. Resume PCs are numbered in source order.
         pulls.reverse();
         let value = self.hidden(yielded.ty);
-        // Only a direct, checked conversion of the private loop target can
-        // omit the per-item calls. The outer expression still runs once.
-        if let (Some(out), Some(bytes)) = (decimal_bytes, bytes)
-            && let [clause] = plan.clauses
-            && clause.ifs.is_empty()
-            && let Some(name) = clause.target.as_name_expr()
-            && let ExprKind::Builtin(Builtin::Str, args) = &yielded.kind
-            && matches!(args.as_slice(), [arg] if arg.ty == Type::Int
-                && matches!(arg.kind, ExprKind::Local(i) if self.names.get(name.id.as_str()) == Some(&i)))
-        {
-            *out = Some(bytes);
+        if let Some(candidate) = candidate {
+            candidate.confirm(self, &yielded);
         }
         if let (Some(out), Some((lists, targets))) = (zip_sum, lists)
             && yielded.ty == Type::Int

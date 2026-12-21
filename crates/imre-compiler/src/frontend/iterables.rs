@@ -361,7 +361,7 @@ impl Checker<'_> {
                 imre_ast::comprehension::Output::List(&display.elt),
             );
             let subtotal =
-                self.comprehension_display(&plan, comprehensions::Collector::IntegerSum)?;
+                self.comprehension_display(&plan, comprehensions::Collector::IntegerSum, None)?;
             let start = self.integer_fold_start(call)?;
             return Ok(add_start(subtotal, start));
         }

@@ -239,7 +239,7 @@ fn forward_formats(region: &mut [Statement]) {
         let Statement::Assign(id, value) = stmt else {
             break;
         };
-        let ExprKind::Builtin(Builtin::Str, args) = &value.kind else {
+        let ExprKind::Builtin(Builtin::Str(_), args) = &value.kind else {
             break;
         };
         if !matches!(part.kind, ExprKind::Local(i) if i == *id) || args[0].ty != Type::Int {

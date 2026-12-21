@@ -320,13 +320,18 @@ impl Emitter<'_, '_> {
             return result;
         }
         if self.unobserved_identity
-            && let (Builtin::Str, [arg]) = (op, args)
+            && let (Builtin::Str(origin), [arg]) = (op, args)
             && arg.ty == Type::Int
             && let ExprKind::Local(slot) = arg.kind
             && self.borrowed_params[slot]
         {
             let integer = self.operand(arg);
-            let text = self.call("imre_int_str_repeated", Type::Str, &[&integer.value]);
+            let text = self.call_at(
+                "imre_int_str_repeated",
+                Type::Str,
+                &[&integer.value],
+                origin.as_deref(),
+            );
             self.release_operand(&integer);
             return text;
         }

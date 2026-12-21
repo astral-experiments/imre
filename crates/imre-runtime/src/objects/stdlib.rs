@@ -752,6 +752,55 @@ pub unsafe extern "C" fn imre_str_join(separator: *const Str, values: *const Obj
     }
 }
 
+/// Join decimal spellings without building a list of temporary string owners.
+pub(super) fn join_ints<T: std::borrow::Borrow<crate::Int>>(
+    separator: &str,
+    values: impl Iterator<Item = T>,
+) -> crate::Result<StrOwner> {
+    let mut text = Str::default();
+    let mut buffer = itoa::Buffer::new();
+    for (index, value) in values.enumerate() {
+        let value = value.borrow();
+        if index % 4096 == 0 {
+            check_interrupt()?;
+        }
+        let wide;
+        let digits = if let Some(n) = value.as_small() {
+            buffer.format(n)
+        } else {
+            // Share str(int)'s digit limit and error message.
+            wide = crate::integer_text::decimal_string(value)?;
+            wide.as_str()
+        };
+        let sep = if index == 0 { "" } else { separator };
+        let extra = sep
+            .len()
+            .checked_add(digits.len())
+            .ok_or_else(Error::allocation)?;
+        text.try_reserve(extra).map_err(|_| Error::allocation())?;
+        text.push_str(sep);
+        text.push_str(digits);
+    }
+    own_joined(text)
+}
+
+/// # Safety
+/// The caller roots the separator and an exact list[int]. Converting exact
+/// integers cannot reenter Python or mutate the list during its borrow.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn imre_str_join_ints(
+    separator: *const Str,
+    values: *const List,
+) -> *const Str {
+    // SAFETY: both inputs stay rooted and the result owns its storage.
+    let result = unsafe {
+        (*values)
+            .0
+            .with(|items| join_ints(&*separator, items.iter()))
+    };
+    crate::finish(result.map(StrOwner::into_raw), std::ptr::null())
+}
+
 /// Parse a decimal format width or field index using Python's Unicode decimal digits.
 pub(crate) fn format_index(name: &str) -> crate::Result<Option<usize>> {
     let mut tail = name;
@@ -1305,6 +1354,25 @@ mod tests {
             super::super::imre_object_release(values);
         }
         assert!(texts.iter().all(|text| StrOwner::strong_count(text) == 1));
+    }
+
+    #[test]
+    fn joining_integers_handles_empty_inline_and_spilled_lists() {
+        let numbers = [0, crate::MIN_SMALL, crate::MAX_SMALL, i64::MIN, i64::MAX];
+        for count in 0..=numbers.len() {
+            let numbers = &numbers[..count];
+            let list = List::new(numbers.iter().map(|&n| crate::Int::new(n.into())).collect());
+            let parts: Vec<_> = numbers.iter().map(i64::to_string).collect();
+            for sep in ["", ",", "雪\0"] {
+                let separator = Str::new(sep);
+                // SAFETY: both inputs live through the call, which transfers one owner.
+                let raw = unsafe { imre_str_join_ints(&separator, &list) };
+                assert!(!raw.is_null());
+                // SAFETY: success transfers one exact string owner.
+                let joined = unsafe { StrOwner::from_raw(raw) };
+                assert_eq!(joined.as_str(), parts.join(sep));
+            }
+        }
     }
 
     #[test]

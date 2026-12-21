@@ -961,6 +961,8 @@ fn negative_component(value: &Expr) -> Option<i64> {
 pub(crate) struct FixedFrame {
     pub filename: String,
     pub function: ruff_python_ast::name::Name,
+    /// A statically inlined frame unwinds through this site in its caller.
+    pub caller: Option<FixedOrigin>,
 }
 
 #[derive(Clone)]
@@ -1705,7 +1707,7 @@ pub(crate) enum Builtin {
     Statistic(imre_ast::statistics::Statistic),
     IntSignAsFloat,
     Bool,
-    Str,
+    Str(Option<Box<FixedOrigin>>),
     /// Wrap a fixed record after constructor/post-init, preserving exception identity.
     NamedException {
         kind: u32,
@@ -1894,6 +1896,8 @@ pub(crate) enum Builtin {
     BytesSplit,
     /// Separator, bytes or bytearray, and optional start and stop bounds.
     JoinDecimalBytes,
+    JoinIntList(Option<Box<FixedOrigin>>),
+    JoinIntRange(Option<Box<FixedOrigin>>),
     BytesInterpolate,
     FloatDivmod,
     UrlsafeB64encode,

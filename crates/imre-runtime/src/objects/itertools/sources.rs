@@ -120,6 +120,22 @@ pub(in crate::objects) struct Progression {
 }
 
 impl Progression {
+    fn new(start: Int, stop: Int, step: Int) -> crate::Result<Self> {
+        let sign = step.cmp(&Int::from_usize(0));
+        if sign.is_eq() {
+            return Err(Error::new(
+                Kind::ValueError,
+                "range() arg 3 must not be zero",
+            ));
+        }
+        Ok(Self {
+            current: RefCell::new(start),
+            step,
+            stop,
+            ascending: sign.is_gt(),
+        })
+    }
+
     /// Collect a nonempty range of tagged integers in a single allocation.
     pub(super) fn collect_small(&self) -> Option<crate::Result<Vec<Int>>> {
         let mut current = self.current.borrow_mut();
@@ -147,19 +163,20 @@ impl Progression {
         range_length(&self.current.borrow(), &self.stop, &self.step)
     }
 
-    pub(super) fn next(&self) -> Option<OwnedWord> {
+    fn next_int(&self) -> Option<Int> {
         let mut current = self.current.borrow_mut();
-        // SAFETY: the current value, limit and step remain independently rooted;
-        // exact integer comparison and addition cannot reenter or raise.
-        unsafe {
-            let order = crate::imre_int_compare(current.0, self.stop.0);
-            if (self.ascending && order >= 0) || (!self.ascending && order <= 0) {
-                return None;
-            }
-            let next = Int(crate::imre_int_binary(current.0, self.step.0, 0));
-            let old = std::mem::replace(&mut *current, next);
-            Some(OwnedWord::from_owned(old.into_raw(), WordKind::new(2)))
+        let order = current.cmp(&self.stop);
+        if (self.ascending && order.is_ge()) || (!self.ascending && order.is_le()) {
+            return None;
         }
+        let next = current.add(&self.step);
+        Some(std::mem::replace(&mut *current, next))
+    }
+
+    pub(super) fn next(&self) -> Option<OwnedWord> {
+        let n = self.next_int()?;
+        // SAFETY: transfer the cursor's previous integer to the matching word kind.
+        Some(unsafe { OwnedWord::from_owned(n.into_raw(), WordKind::new(2)) })
     }
 }
 
@@ -238,15 +255,29 @@ pub unsafe extern "C" fn imre_progression(start: usize, stop: usize, step: usize
             step: CountValue::Int(step),
         }));
     };
-    let sign = step.big().sign();
-    if sign == num_bigint::Sign::NoSign {
-        return Error::new(Kind::ValueError, "range() arg 3 must not be zero")
-            .returning(std::ptr::null());
+    match Progression::new(start, stop, step) {
+        Ok(range) => crate::ObjectOwner::into_raw(adapter(Adapter::Progression(range))),
+        Err(error) => error.returning(std::ptr::null()),
     }
-    crate::ObjectOwner::into_raw(adapter(Adapter::Progression(Progression {
-        current: RefCell::new(start),
-        step,
-        stop,
-        ascending: sign == num_bigint::Sign::Plus,
-    })))
+}
+
+/// # Safety
+/// The caller roots an exact string and three canonical integer arguments.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn imre_str_join_int_range(
+    separator: *const Str,
+    start: usize,
+    stop: usize,
+    step: usize,
+) -> *const Str {
+    // SAFETY: acquire the range operands and borrow the immutable separator.
+    let result = unsafe {
+        Progression::new(
+            (*Int::borrow(start)).clone(),
+            (*Int::borrow(stop)).clone(),
+            (*Int::borrow(step)).clone(),
+        )
+        .and_then(|range| stdlib::join_ints(&*separator, std::iter::from_fn(|| range.next_int())))
+    };
+    crate::finish(result.map(StrOwner::into_raw), std::ptr::null())
 }

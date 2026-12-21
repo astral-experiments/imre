@@ -79,7 +79,7 @@ fn can_reuse_value(suite: &[Statement], entry: (usize, usize), locals: &[Type]) 
                 }
                 ExprKind::Builtin(Builtin::DictContains, args) => args[0].ty.is_format_scalar(),
                 ExprKind::Builtin(
-                    Builtin::Bool | Builtin::Str | Builtin::Print | Builtin::FormatJoin,
+                    Builtin::Bool | Builtin::Str(_) | Builtin::Print | Builtin::FormatJoin,
                     args,
                 ) => args.iter().all(|arg| arg.ty.is_format_scalar()),
                 ExprKind::Binary(_, a, b) => a.ty.is_format_scalar() && b.ty.is_format_scalar(),

@@ -54,6 +54,7 @@ mod count_elements;
 mod counter;
 mod csv;
 mod dataclass_values;
+mod decimal_join;
 mod defaultdict;
 mod defaultdict_factory;
 mod deque;
@@ -6054,17 +6055,27 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn with_call_highlighting<T>(
+        &mut self,
+        statement: &ast::Stmt,
+        lower: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let enclosing = std::mem::replace(
+            &mut self.unhighlighted_call,
+            imre_ast::unhighlighted_call(statement),
+        );
+        let result = lower(self);
+        self.unhighlighted_call = enclosing;
+        result
+    }
+
     fn statement(
         &mut self,
         statement: &ast::Stmt,
         output: Option<&mut Vec<Statement>>,
     ) -> Result<bool, String> {
-        let enclosing = std::mem::replace(
-            &mut self.unhighlighted_call,
-            imre_ast::unhighlighted_call(statement),
-        );
-        let result = self.lower_statement(statement, output);
-        self.unhighlighted_call = enclosing;
+        let result =
+            self.with_call_highlighting(statement, |cx| cx.lower_statement(statement, output));
 
         if let Err(error) = &result {
             match statement {
@@ -7068,6 +7079,7 @@ impl<'a> Checker<'a> {
                 let frame = Arc::new(ir::FixedFrame {
                     filename: self.source_filename(),
                     function: name.clone(),
+                    caller: None,
                 });
                 self.frame = LexicalFrame::Positioned(Arc::clone(&frame));
                 frame

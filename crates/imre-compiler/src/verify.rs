@@ -606,6 +606,18 @@ impl Verifier<'_> {
             ExprKind::Field(receiver, field) => self.field(receiver.ty, *field, value.ty),
             ExprKind::Builtin(operation, args) => {
                 match operation {
+                    Builtin::JoinIntList(_) | Builtin::JoinIntRange(_) => {
+                        same(value.ty, Type::Str)?;
+                        let params: &[Type] = if matches!(operation, Builtin::JoinIntList(_)) {
+                            &[Type::Str, Type::ListInt]
+                        } else {
+                            &[Type::Str, Type::Int, Type::Int, Type::Int]
+                        };
+                        require(
+                            args.iter().map(|a| &a.ty).eq(params),
+                            "integer join operands must match its source layout",
+                        )?;
+                    }
                     Builtin::StaticFunction(function) => {
                         let [entry] = args.as_slice() else {
                             return Err("static function needs one callable".into());

@@ -2,27 +2,7 @@
 
 use super::*;
 use crate::ir::SortKeys;
-
-/// Only elide a slice immediately consumed by decimal formatting. The
-/// separator, source and bounds must still evaluate once, in that order.
-fn decimal_join(separator: Expr, bytes: Expr, bound: Type) -> Expr {
-    let unit_step = |step: &Expr| {
-        crate::ir::omitted(step)
-            || matches!(&step.kind, ExprKind::Present(n) if n.tagged_integer_literal() == Some(1))
-    };
-    let args = match bytes.kind {
-        ExprKind::Builtin(Builtin::Slice, mut parts) if unit_step(&parts[3]) => {
-            parts.pop();
-            parts.insert(0, separator);
-            parts
-        }
-        _ => vec![separator, bytes, Expr::absent(bound), Expr::absent(bound)],
-    };
-    Expr {
-        ty: Type::Str,
-        kind: ExprKind::Builtin(Builtin::JoinDecimalBytes, args),
-    }
-}
+use imre_ast::comprehension::Plan;
 
 /// A private comprehension over range(len(...)) appending an invariant
 /// string can use checked sequence repetition. Keep the length expression
@@ -948,6 +928,10 @@ impl Checker<'_> {
         call: &ast::ExprCall,
         style: JoinStyle,
     ) -> Result<Expr, String> {
+        let mut join = decimal_join::Consumer {
+            site: self.call_origin(call),
+            decimal: None,
+        };
         let input = if style == JoinStyle::WindowsCommand
             && let Some(iterable) = self.command_list(source)?
         {
@@ -955,24 +939,34 @@ impl Checker<'_> {
                 iterable,
                 items: false,
             }
-        } else if !self.graph.plain_native
-            && style == JoinStyle::Plain
+        } else if style == JoinStyle::Plain
             && let ast::Expr::Generator(generator) = source
         {
-            let mut bytes = None;
-            let input = self.generator_input(generator, Some(Type::Str), None, Some(&mut bytes))?;
-            if let Some(bytes) = bytes {
-                return Ok(decimal_join(
-                    receiver,
-                    bytes,
-                    self.types.optional(Type::Int),
-                ));
-            }
+            let input = self.generator_input(generator, Some(Type::Str), None, Some(&mut join))?;
             self.hint_empty_iteration(&input, Some(Type::Str));
             Iteration::Prepared(input)
+        } else if !self.graph.plain_native
+            && style == JoinStyle::Plain
+            && source.is_list_comp_expr()
+            && let Some(plan) = Plan::from_expr(source)
+            && !plan.body_suspends()
+        {
+            let expected = self.expansion_hint(source, Type::Str);
+            let iterable = self.comprehension_display(
+                &plan,
+                comprehensions::Collector::Display(expected),
+                Some(&mut join),
+            )?;
+            Iteration::Container {
+                iterable,
+                items: false,
+            }
         } else {
             self.expansion_input(source, (style == JoinStyle::Plain).then_some(Type::Str))?
         };
+        if let Some(numbers) = join.decimal {
+            return Ok(numbers.join(receiver, self));
+        }
         if style == JoinStyle::WindowsCommand
             && let Iteration::Container { iterable, .. } = &input
             && let Some(name) = match iterable.ty {
@@ -1230,8 +1224,8 @@ impl Checker<'_> {
             | Type::PlainObject
             | Type::StrDescriptor(_)
             | Type::Placeholder(_) => Builtin::Repr,
-            Type::Int
-            | Type::Float
+            Type::Int => self.checked_builtin_call(Builtin::Str, at, std::slice::from_ref(&value)),
+            Type::Float
             | Type::Bool
             | Type::Str
             | Type::Bytes
@@ -1243,7 +1237,7 @@ impl Checker<'_> {
             | Type::TimeoutExpired
             | Type::JsonRoot
             | Type::JsonObject
-            | Type::JsonValue => Builtin::Str,
+            | Type::JsonValue => Builtin::Str(None),
             _ => {
                 return match self.structured_display("str", &value, at)? {
                     Some(text) => Ok(text),
@@ -1644,7 +1638,7 @@ impl Checker<'_> {
         } else {
             Expr {
                 ty: Type::Str,
-                kind: ExprKind::Builtin(Builtin::Str, vec![value]),
+                kind: ExprKind::Builtin(Builtin::Str(None), vec![value]),
             }
         })
     }
@@ -1658,7 +1652,7 @@ impl Checker<'_> {
         }
         let digits = |value| Expr {
             ty: Type::Str,
-            kind: ExprKind::Builtin(Builtin::Str, vec![value]),
+            kind: ExprKind::Builtin(Builtin::Str(None), vec![value]),
         };
         if matches!(sign, "" | "-") {
             return digits(value);

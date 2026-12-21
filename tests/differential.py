@@ -17,6 +17,8 @@ SPECIALIZATIONS = (
     "primitives/masked_arithmetic.py",
     "expressions/slice_boundaries.py",
     "text/indexed_ordinals.py",
+    "text/joined_rows.py",
+    "unpacking/list_slices.py",
     "iterator_pipelines/split_matches.py",
     "iterator_pipelines/ownership.py",
     "containers/dictionaries.py",
@@ -111,6 +113,15 @@ SOURCE_BOUNDARIES = {
 
 # Compare every frame when the compiled operation retains its source location.
 TRACEBACK_ERRORS = {
+    "short_window": ("row = [0, 1]\na, b = row[1:3]\n", "ValueError"),
+    "column_conversion": (
+        "a, b = 'bad|1'.split('|')\na = int(a)\n",
+        "ValueError",
+    ),
+    "joined_conversion": (
+        "row = ['1', 'bad']\nprint(','.join(str(int(s)) for s in row))\n",
+        "ValueError",
+    ),
     "recursive": ('def f(x: int) -> int:\n    return f(x)\nf(1)\n', "RecursionError"),
     "bounds": ("x = [1]\nprint(x[1])\n", "IndexError"),
     "copy_bounds": (

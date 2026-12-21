@@ -1174,7 +1174,10 @@ impl Emitter<'_, '_> {
         let origin = match builtin {
             Builtin::Process(_, site) => site.clone().map(CheckedFaultOrigin::Single),
             Builtin::Int(origin)
+            | Builtin::JoinIntRange(origin)
+            | Builtin::JoinIntList(origin)
             | Builtin::Float(origin)
+            | Builtin::Str(origin)
             | Builtin::ListGet(origin)
             | Builtin::ListGetI32(origin)
             | Builtin::ListGetStable(origin)
@@ -1199,8 +1202,12 @@ impl Emitter<'_, '_> {
     }
 
     fn attach_pending_frame(&mut self, origin: &ir::FixedOrigin) {
-        let frame = self.exception_frame("null", origin);
-        self.line(frame);
+        let mut site = Some(origin);
+        while let Some(origin) = site {
+            let frame = self.exception_frame("null", origin);
+            self.line(frame);
+            site = origin.frame.caller.as_ref();
+        }
     }
 
     /// The fused helper raises IndexError during the lookup. Its other failures
@@ -3345,7 +3352,7 @@ impl Emitter<'_, '_> {
                     // with address one, which can never be an aligned string owner.
                     let failed =
                         self.instruction(format!("icmp eq ptr {owner}, inttoptr (i64 1 to ptr)"));
-                    self.check_failed(&failed);
+                    self.at_builtin_origin(format, |emitter| emitter.check_failed(&failed));
                     let value = self.owned(Value {
                         ty: Type::Str,
                         operand: owner,
@@ -6951,6 +6958,15 @@ impl Emitter<'_, '_> {
                 )),
                 small_integer: false,
             },
+            Builtin::JoinIntList(_) | Builtin::JoinIntRange(_) => self.call(
+                if matches!(builtin, Builtin::JoinIntList(_)) {
+                    "imre_str_join_ints"
+                } else {
+                    "imre_str_join_int_range"
+                },
+                Type::Str,
+                &args.iter().map(|a| &a.value).collect::<Vec<_>>(),
+            ),
             Builtin::JoinDecimalBytes => self.call(
                 if args[1].value.ty == Type::ByteArray {
                     "imre_join_decimal_bytearray_slice"
@@ -7844,7 +7860,7 @@ impl Emitter<'_, '_> {
             Builtin::DecimalIntegerText => {
                 self.call("imre_decimal_int_text", Type::Str, &[&args[0].value])
             }
-            Builtin::Str => match args[0].value.ty {
+            Builtin::Str(_) => match args[0].value.ty {
                 Type::JsonRoot | Type::JsonObject | Type::JsonValue => {
                     self.call("imre_json_text", Type::Str, &[&args[0].value])
                 }
@@ -10931,7 +10947,7 @@ fn concat_leaves<'e>(emitter: &Emitter<'_, '_>, expression: &'e Expr) -> Vec<&'e
                         && emitter.ascii_index_literal(right).is_some());
             // Every exact float has a bounded representation. A bare local
             // requires no checked subscription or user code to produce it.
-            let local_float = matches!(&right.kind, ExprKind::Builtin(Builtin::Str, args)
+            let local_float = matches!(&right.kind, ExprKind::Builtin(Builtin::Str(_), args)
                 if matches!(args.as_slice(), [Expr { ty: Type::Float, kind: ExprKind::Local(_), .. }]));
             if matches!(
                 right.kind,
@@ -10958,7 +10974,10 @@ fn concat_leaves<'e>(emitter: &Emitter<'_, '_>, expression: &'e Expr) -> Vec<&'e
 /// Small integers with these formats always fit the 40-byte conversion scratch.
 fn integer_string_argument(expression: &Expr) -> Option<(&Builtin, &Expr)> {
     if let ExprKind::Builtin(op, args) = &expression.kind
-        && matches!(op, Builtin::Str | Builtin::HexFormat { width: 0..=40, .. })
+        && matches!(
+            op,
+            Builtin::Str(_) | Builtin::HexFormat { width: 0..=40, .. }
+        )
         && let [value] = args.as_slice()
         && value.ty == Type::Int
     {
@@ -12136,6 +12155,8 @@ declare ptr @imre_heap_select(ptr, i32, i64, i32)
 declare ptr @imre_heap_merge(ptr, i64, i32, i32)
 declare void @imre_sort_keys_by_comparator(ptr, i32, ptr, i32, ptr, ptr, i32, i32, i32)
 declare ptr @imre_str_join(ptr, ptr)
+declare ptr @imre_str_join_ints(ptr, ptr)
+declare ptr @imre_str_join_int_range(ptr, i64, i64, i64)
 declare ptr @imre_join_buffer_new(ptr)
 declare i32 @imre_join_buffer_append_decimal(ptr, ptr, ptr, ptr, i1 zeroext, i64, i64, ptr)
 declare i32 @imre_join_buffer_append(ptr, ptr)
