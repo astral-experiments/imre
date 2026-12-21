@@ -410,16 +410,16 @@ def vcflib_inputs(spec, work, cache):
         checks = ()
 
 
-def sized_inputs(spec, job):
-    """Use the same commands and input path for every size."""
+def sized_inputs(spec, original):
+    """Reuse the input path across sizes. Run untimed checks at the original size."""
+    job = replace(original, checks=())
     (path,) = job.inputs
     block = path.read_bytes()
     # Galaxy's id_only mode needs a FASTA title even without any sequence.
     path.write_bytes(b">r\n" if job.name == "galaxy-length" else b"")
-    yield replace(job, name=f"{job.name}-minimum", outputs=spec["minimum"], checks=())
+    yield replace(job, name=f"{job.name}-minimum", outputs=spec["minimum"])
     path.write_bytes(block)
-    yield job
-    job = replace(job, checks=())
+    yield original
     path.write_bytes(block * 64)
     yield replace(job, name=f"{job.name}-64x", outputs=spec["large"])
     if job.name == "galaxy-fastq":
@@ -1103,20 +1103,15 @@ def prepare(spec, work, cache):
     elif name == "ucsc-bed12":
         job.stdin = work / "input"
         job.inputs = (job.stdin,)
-        job.stdin.write_text(
-            (
-                "chr1\t215\t1032\tBAC-A\t500\t+\t2\t215,1000,\t40,32,\n"
-                "chr2\t0\t1\tBAC-B\t0\t-\t1\t0\t1\n"
-            )
-            * 4096
-        )
+        rows = (
+            "chr1\t215\t1032\tBAC-A\t500\t+\t2\t215,1000,\t40,32,\n"
+            "chr2\t0\t1\tBAC-B\t0\t-\t1\t0\t1\n"
+        ) * 4096
+        job.stdin.write_text(rows)
         # The block start fits the parse limit. Its offset from chromStart does not.
         bad = f"chr1\t-{DIGITS_AT_LIMIT}\t1\tn\t0\t+\t1\t{DIGITS_AT_LIMIT}\t1"
         job.checks = bed_errors(
-            work,
-            job.stdin.read_text(),
-            outputs,
-            ("format-limit", bad, digit_limit_error()),
+            work, rows, outputs, ("format-limit", bad, digit_limit_error())
         )
     elif name == "ucsc-variants":
 

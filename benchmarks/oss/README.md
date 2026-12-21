@@ -51,7 +51,7 @@ revision and toolchain, and check the input pins and CPU.
 | uv trampoline versions | Run the [version check](https://github.com/astral-sh/uv/blob/0c1b869685cb586f0eca1fcaeb91721732fe9c4f/.github/workflows/test-windows-trampolines.yml#L37) on both workspaces’ lockfiles. Both pin `windows` 0.61.3. Substituting the trampoline lockfile from uv 0.6.0 (0.59.0) must report the mismatch on stderr and exit 1. |
 | uv lockfile changes | Run the [fork PR check](https://github.com/astral-sh/uv/blob/0c1b869685cb586f0eca1fcaeb91721732fe9c4f/.github/workflows/ci.yml#L170) on a local Git history of three upstream `Cargo.lock` snapshots. Accept [#23527](https://github.com/astral-sh/uv/pull/23527), which reuses `indexmap`, and an empty diff. Reject the `reflink-copy` upgrade in [#23754](https://github.com/astral-sh/uv/pull/23754) with the package diagnostic on stdout and exit 1. |
 | BEDTools genome coverage test | The upstream generator writes a million SAM records to a file. |
-| vcflib VCF to BED | Run [`vcf2bed.py`](https://github.com/vcflib/vcflib/blob/b6f022c3980b754bb901d1a70766dd3d6e3cf990/scripts/vcf2bed.py) unchanged on two complete upstream files. Verify all 21,058 BED records for scaffold612 and all 6,109 for chromosome 22. |
+| vcflib VCF to BED | Run [`vcf2bed.py`](https://github.com/vcflib/vcflib/blob/b6f022c3980b754bb901d1a70766dd3d6e3cf990/scripts/vcf2bed.py) unchanged on two upstream samples. Verify all 21,058 BED records for scaffold612 and all 6,109 for the chromosome 22 sample. |
 | UCSC Virtual Geneticist | Run [`vgVariantToBed.py`](https://github.com/ucscGenomeBrowser/kent/blob/2b109d3fbe51afb2c24790f77e2e21986d360151/src/hg/makeDb/scripts/vgVariant/vgVariantToBed.py) on 8,192 synthetic variants. Check the escaped HTML in every BED row. A malformed variant must report its line number and preserve the preceding rows. |
 | ESPnet transcript cleanup | Prepare a proxy for TED-LIUM from 2,542 public TED transcripts. Split suffixes and sentence boundaries into 265,628 lines without timing metadata. |
 | vg FASTQ generation | Extract the 20,000 sequence lines from vg's simulated FASTQ fixture and format them with names and quality scores. |
@@ -217,13 +217,12 @@ the separate `--no-cache` build and direct executable timings.
 ### Genome graphs and alignments
 
 The [vcflib reference](vcflib-bed.rs) uses checked 64-bit coordinates.
-We decompress chromosome 22 before timing. On each file we target at
-least 3× CPython’s speed and at most 2× Rust’s wall time.
+On each uncompressed file we target at least 3× CPython’s speed and at
+most 2× Rust’s wall time.
 
-Untimed checks require Imre and CPython to produce identical tracebacks
-and partial output. A 4,301-digit coordinate fails to parse. A valid
-coordinate can also gain a digit when vcflib computes a variant’s end
-or UCSC computes a block offset. Those rows fail during formatting.
+Untimed checks compare Imre’s tracebacks and partial output with CPython’s.
+A coordinate can exceed the digit limit on input or cross it when vcflib
+computes an interval end or UCSC computes a block offset.
 
 ODGI's [LPA fixture](https://github.com/pangenome/odgi/blob/fb43f0817d8f3b81ce854f111d6daed8c4c8cbf4/test/LPA.gfa)
 has 3,751 nodes and 5,195 links. The `-64x` jobs keep the topology of 64

@@ -361,8 +361,6 @@ def measure(args, spec, work, cache):
                 metadata.update(speedup_goal=2, rust_time_goal=1.5)
             elif job.name == "bazel-lock-32x":
                 metadata.update(speedup_goal=2, rust_time_goal=2)
-            elif spec["name"] == "vcflib-bed":
-                metadata.update(speedup_goal=3, rust_time_goal=2)
             elif job.name == "duckdb-html-64x":
                 commands["rust_buffered"] = [rust, "--buffered"]
                 metadata.update(
@@ -374,6 +372,8 @@ def measure(args, spec, work, cache):
                 metadata["speedup_goal"] = 3
                 if spec["name"] in ("verkko", "odgi"):
                     metadata["rust_time_goal"] = 1.5
+                elif spec["name"] == "vcflib-bed":
+                    metadata["rust_time_goal"] = 2
         elif job.name in (
             "espnet",
             "vg",

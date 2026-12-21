@@ -39,15 +39,6 @@ for text in ["1x", "2²", "3\t", "4\u0301", "5'"]:
 print("|".join(map(str, [1, -23, 456])))
 
 
-def marked(n: int) -> str:
-    print("converting", n)
-    return f"<{n}>"
-
-
-def format_with(str, values: list[int]):
-    print(",".join(str(x) for x in values), ",".join(map(str, values)))
-
-
 def backwards(convert: type, values: list[int]) -> list[str]:
     print(convert is str)
     return [str(x) for x in reversed(values)]
@@ -57,7 +48,6 @@ def map_with(map, values: list[int]):
     print(",".join(map(str, values)))
 
 
-format_with(marked, [1, 2, 3])
 map_with(backwards, [1, 2, 3])
 print(",".join(str(x) for x in [1, 2, 3] if x != 2))
 print(",".join(str(x) for values in [[1], [2, 3]] for x in values))

@@ -1010,11 +1010,9 @@ In an enumerated split loop, a guard such as `"TODO" in line` or
 `line.find("TODO") >= 0` can skip materializing nonmatching fields.
 An explicit search offset or a dynamic needle keeps the ordinary search.
 
-`separator.join(source)` takes one positional argument, a supported immediate
-iterable yielding exact strings. The separator evaluates first. Rebinding it
-while producing the strings does not change the separator used for that call.
-Empty input returns `""`. If the iterable yields one string, the result is
-that same object.
+`separator.join(source)` evaluates the separator once, then consumes its
+single positional argument, a supported immediate iterable of exact strings.
+With no items it returns `""`. With one item it returns the original string.
 
 A list literal can mix strings and integers in
 `"\t".join(str(x) for x in [chrom, start, end])` or
