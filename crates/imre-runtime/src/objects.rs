@@ -1061,7 +1061,7 @@ pub unsafe extern "C" fn imre_str_concat_parts(
             // SAFETY: the sum excludes the handle sentinel and overflow.
             return match unsafe { copy_parts(pair, length) } {
                 Some(owner) => StrOwner::into_raw(owner),
-                None => Error::allocation().returning(std::ptr::null()),
+                None => Error::memory_error().returning(std::ptr::null()),
             };
         }
     }
@@ -1397,7 +1397,7 @@ unsafe fn concat_parts(parts: *const StringPart, count: usize) -> Result<StrOwne
         unsafe { std::slice::from_raw_parts(parts, count) }
     };
     // SAFETY: all descriptor sources remain rooted through this call.
-    let (length, shared) = unsafe { concat_size(0, parts) }.ok_or_else(Error::allocation)?;
+    let (length, shared) = unsafe { concat_size(0, parts) }.ok_or_else(Error::memory_error)?;
     if let Some(shared) = shared {
         return Ok(shared);
     }
@@ -1405,7 +1405,7 @@ unsafe fn concat_parts(parts: *const StringPart, count: usize) -> Result<StrOwne
         return text::try_owned_string("");
     }
     // SAFETY: concat_size checked the total length of these rooted parts.
-    unsafe { copy_parts(parts, length) }.ok_or_else(Error::allocation)
+    unsafe { copy_parts(parts, length) }.ok_or_else(Error::memory_error)
 }
 
 /// # Safety
@@ -1413,7 +1413,7 @@ unsafe fn concat_parts(parts: *const StringPart, count: usize) -> Result<StrOwne
 /// byte lengths must sum to `length`.
 #[inline(always)]
 unsafe fn copy_parts(parts: &[StringPart], length: usize) -> Option<StrOwner> {
-    let mut result = Str::try_with_capacity(length).ok()?;
+    let mut result = crate::try_str_buffer(length)?;
     {
         // SAFETY: the fresh result has capacity for the checked total. We fill
         // its spare bytes without reading or moving it, then publish length once.

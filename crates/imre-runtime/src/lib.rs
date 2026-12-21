@@ -580,6 +580,15 @@ impl Drop for List {
 /// representation directly.
 pub type Str = compact_str::CompactString;
 
+/// Reserve a calculated output size, which may exceed any individual input.
+fn try_str_buffer(bytes: usize) -> Option<Str> {
+    // CompactString 0.10 assumes capacity fits below its tag before calling the allocator.
+    if cfg!(target_pointer_width = "64") && bytes >= usize::MAX >> 8 {
+        return None;
+    }
+    Str::try_with_capacity(bytes).ok()
+}
+
 /// Immutable byte storage; native handles share ownership and expose no mutable view.
 pub type Bytes = Vec<u8>;
 /// CPython's variable-size bytes header, cached hash and trailing NUL also need to fit.
