@@ -16,6 +16,8 @@ pub(crate) struct PendingText(Vec<u8>);
 const CHUNK_SIZE: usize = 8192;
 impl PendingText {
     /// Append a whole fragmented write only if it fits without allocation or a flush.
+    // Inlining into the stream checks made LLVM emit memcpy calls for 2-byte writes.
+    #[inline(never)]
     pub(crate) fn try_append_parts<'a>(&mut self, parts: impl Iterator<Item = &'a [u8]>) -> bool {
         let initial = self.0.len();
         let Some(room) = self.0.capacity().min(CHUNK_SIZE - 1).checked_sub(initial) else {
@@ -90,8 +92,7 @@ impl PendingText {
 fn copy_ends<const N: usize>(dst: &mut [std::mem::MaybeUninit<u8>], src: &[u8]) {
     let tail = src.len() - N;
     dst[..N].write_copy_of_slice(&src[..N]);
-    // Keep both copy lengths constant when inlined into a larger write loop.
-    dst[tail..][..N].write_copy_of_slice(&src[tail..][..N]);
+    dst[tail..].write_copy_of_slice(&src[tail..]);
 }
 
 #[cfg(test)]
