@@ -29,6 +29,32 @@ REJECTED = {
     },
     "entry_call_before_definition": {"main.py": "VALUE = make()\ndef make() -> int:\n    return 1\n"},
     "entry_early_read": {"main.py": "def read() -> int:\n    return SECOND\nFIRST = read()\nSECOND = 2\n"},
+    "walrus_updates_global_in_entry": {
+        "main.py": (
+            "def current() -> str: return latest\n"
+            "latest = 'Draft'\n"
+            "rendered = [(latest := title) for title in ['Review', 'Release']]\n"
+            "print(rendered, current())\n"
+        ),
+    },
+    "walrus_updates_global_in_function": {
+        "main.py": (
+            "def render(titles: list[str]) -> list[str]:\n"
+            "    global latest\n"
+            "    return [(latest := title) for title in titles]\n"
+            "latest = 'Draft'\n"
+            "print(render(['Review', 'Release']), latest)\n"
+        ),
+    },
+    "global_without_initializer": {
+        "main.py": (
+            "def current() -> str: return latest\n"
+            "def update(title: str):\n"
+            "    global latest\n"
+            "    latest = title\n"
+            "print(current())\n"
+        ),
+    },
     "loop_overwrites_docstring": {
         "main.py": (
             '"""Original title"""\n'
@@ -191,6 +217,12 @@ def main() -> None:
                 assert 'main.py:3:1: Imre: this statement may read "SECOND"' in actual.stderr, actual.stderr
             if name in {"loop_overwrites_docstring", "comprehension_overwrites_docstring"}:
                 assert 'this target cannot update shared global "__doc__"' in actual.stderr, actual.stderr
+            if name.startswith("walrus_updates_global_"):
+                message = 'main.py:3:14: Imre: this target cannot update shared global "latest"'
+                assert message in actual.stderr, actual.stderr
+                assert "separate `latest = value` statement" in actual.stderr, actual.stderr
+            if name == "global_without_initializer":
+                assert "Initialize it with a top-level `latest = ...`" in actual.stderr, actual.stderr
             if name.startswith("early_class_"):
                 assert 'may use "Later" before the definition' in actual.stderr, actual.stderr
             if name == "early_builtin_shadow_in_callback":

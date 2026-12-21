@@ -546,64 +546,76 @@ fn separate_frame(index: &SemanticIndex<'_>, scope: FileScopeId) -> bool {
     index.ancestor_scopes(scope).any(|(_, s)| !s.is_eager())
 }
 
-impl Session {
-    /// Keep a name local to the entry frame if any of its writes (such as a
-    /// loop target) can't update a shared slot. Immediate callers can still
-    /// capture the local. An out-of-frame reader would require a slot.
-    pub(crate) fn local_only_stores(
-        &self,
-        module: usize,
-        parsed: &ParsedModuleRef,
-        start: usize,
-    ) -> HashSet<Name> {
-        let tail = &parsed.suite()[start..];
-        let mut locals = HashSet::new();
-        let mut shared = HashSet::new();
-        for write in crate::modules::value_writes(tail) {
-            // Deletions don't define a value, so ty doesn't list them below.
-            if let Stmt::Delete(delete) = write {
-                for target in &delete.targets {
-                    ruff_python_ast::helpers::any_over_expr(target, |e| {
-                        if let Expr::Name(n) = e
-                            && n.ctx.is_del()
-                        {
-                            locals.insert(n.id.clone());
-                        }
-                        false
-                    });
-                }
-            } else if let Some(target) = crate::modules::write_target(write) {
-                shared.insert(target.range());
+/// Find writes that can only use a local variable, such as a loop target.
+/// Keep a site for the diagnostic if a function needs that name as a global.
+#[salsa::tracked(returns(ref))]
+fn local_only_stores(db: &dyn Db, file: File, start: usize) -> HashMap<Name, TextRange> {
+    let file = db.program_file(file);
+    let parsed = ruff_db::parsed::parsed_module(db, file.python_file(db)).load(db);
+    let tail = &parsed.suite()[start..];
+    let mut locals = HashMap::new();
+    let Some(first) = tail.first() else {
+        return locals;
+    };
+    let mut shared = HashSet::new();
+    for write in crate::modules::value_writes(tail) {
+        // Deletions don't define a value, so ty doesn't list them below.
+        if let Stmt::Delete(delete) = write {
+            for target in &delete.targets {
+                ruff_python_ast::helpers::any_over_expr(target, |e| {
+                    if let Expr::Name(n) = e
+                        && n.ctx.is_del()
+                    {
+                        locals.entry(n.id.clone()).or_insert(n.range());
+                    }
+                    false
+                });
             }
+        } else if let Some(target) = crate::modules::write_target(write) {
+            shared.insert(target.range());
         }
-        let db = &self.db;
-        let index = ty_python_core::semantic_index(db, db.program_file(self.files[module]));
-        let start = tail[0].start();
-        for scope in index.scope_ids() {
-            let scope = scope.file_scope_id(db);
-            if separate_frame(index, scope) {
+    }
+    let index = ty_python_core::semantic_index(db, file);
+    let start = first.start();
+    for scope in index.scope_ids() {
+        let scope = scope.file_scope_id(db);
+        if separate_frame(index, scope) {
+            continue;
+        }
+        let table = index.place_table(scope);
+        for (_, def, _) in index.use_def_map(scope).definitions_with_usage() {
+            let Some(id) = def.place(db).as_symbol() else {
+                continue;
+            };
+            let kind = def.kind(db);
+            if matches!(
+                kind,
+                DefinitionKind::LoopHeader(_) | DefinitionKind::NestedBindings(_)
+            ) || !index.symbol_resolves_to_global_scope(id, scope)
+            {
                 continue;
             }
-            let table = index.place_table(scope);
-            for (_, def, _) in index.use_def_map(scope).definitions_with_usage() {
-                let Some(id) = def.place(db).as_symbol() else {
-                    continue;
-                };
-                let kind = def.kind(db);
-                if matches!(
-                    kind,
-                    DefinitionKind::LoopHeader(_) | DefinitionKind::NestedBindings(_)
-                ) || !index.symbol_resolves_to_global_scope(id, scope)
-                {
-                    continue;
-                }
-                let target = kind.target_range(parsed);
-                if target.start() >= start && !shared.contains(&target) {
-                    locals.insert(table.symbol(id).name().clone());
-                }
+            let target = kind.target_range(&parsed);
+            if target.start() >= start && !shared.contains(&target) {
+                locals
+                    .entry(table.symbol(id).name().clone())
+                    .or_insert(target);
             }
         }
-        locals
+    }
+    locals
+}
+
+impl Session {
+    pub(crate) fn local_only_store(
+        &self,
+        module: usize,
+        name: &str,
+        start: usize,
+    ) -> Option<TextRange> {
+        local_only_stores(&self.db, self.files[module], start)
+            .get(name)
+            .copied()
     }
 
     /// Determine if an entry assignment needs storage visible to later calls.

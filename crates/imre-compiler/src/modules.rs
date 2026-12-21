@@ -4382,7 +4382,6 @@ impl<'a> Loader<'a> {
         let mut definition_prefix = false;
         let mut field_separators = Vec::new();
         let mut runtime_classes = Vec::new();
-        let mut local_only = None;
         for (index, statement) in suite.iter().enumerate() {
             if self.modules[id].archive.is_some() && !native_declaration(statement) {
                 return Err(self.modules[id].error(statement,
@@ -4657,11 +4656,10 @@ impl<'a> Loader<'a> {
                         && !self.modules[id].bindings.contains_key(name)
                         && (self.modules[id].implicit_value_name(0) == Some(name)
                             || self.session.needs_module_slot(id, name))
-                        && !local_only
-                            .get_or_insert_with(|| {
-                                self.session.local_only_stores(id, &parsed, declaration_end)
-                            })
-                            .contains(name)
+                        && self
+                            .session
+                            .local_only_store(id, name, declaration_end)
+                            .is_none()
                     {
                         entry_global = true;
                     }

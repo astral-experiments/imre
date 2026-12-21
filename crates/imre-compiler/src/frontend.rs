@@ -3334,41 +3334,39 @@ impl<'a> Checker<'a> {
         default: Option<&Expr>,
     ) -> Result<usize, String> {
         let local = self.shadowing_locals.contains(name);
-        let shadows = || {
-            local
-                || self.parameter_shadows_binding(name, ty, bound)
-                || default.is_some_and(Expr::is_unrepresented)
+        let may_shadow = || {
+            !self.module_scope
+                && (self.block_depth == 0 || self.names.contains_key(name))
+                && (local
+                    || self.parameter_shadows_binding(name, ty, bound)
+                    || default.is_some_and(Expr::is_unrepresented))
         };
         let binding = self.graph.modules[self.module].bindings.get(name);
         if self.module_scope && binding == Some(&Binding::ConditionalValue) {
             return Err(self.unsupported_builtin("conditional module binding", node));
         }
-        let conflicts = if let Some(&Binding::Value(site)) = binding {
-            let local = local || self.comprehension_targets.contains(name);
-            let source = &self.graph.modules[site.module];
-            if source.value_name_at(site).is_none() {
-                true
-            } else if self.module_scope && !local {
-                return Err(error(
-                    self.source,
-                    node,
-                    &format!(
-                        "this target cannot update shared global {name:?}. Bind a local here and update the global with a separate `{name} = ...` assignment"
-                    ),
-                ));
-            } else {
+        let conflicts = match binding {
+            Some(&Binding::Value(site))
+                if self.graph.modules[site.module]
+                    .value_name_at(site)
+                    .is_some() =>
+            {
                 // A function local may reuse the spelling. Refuse unsupported
                 // targets if they could be writing through a global statement.
-                !local && self.graph.session.needs_mutable_slot(self.module, name)
+                if !local
+                    && !self.comprehension_targets.contains(name)
+                    && (self.module_scope
+                        || !may_shadow()
+                            && self.graph.session.needs_mutable_slot(self.module, name))
+                {
+                    return Err(self.unsupported_global_target(name, node));
+                }
+                false
             }
-        } else {
-            binding.is_some()
+            _ => binding.is_some() && !may_shadow(),
         };
         if reserved(name) && !BUILTIN_FUNCTIONS.contains(&name) && !local
-            || (conflicts
-                && (self.module_scope
-                    || !shadows()
-                    || (self.block_depth != 0 && !self.names.contains_key(name))))
+            || conflicts
             || self.local_functions.contains_key(name)
             || self.local_classes.contains_key(name)
             || self.class_receiver.as_deref() == Some(name)
@@ -3410,6 +3408,16 @@ impl<'a> Checker<'a> {
     /// Reads a hidden binding at its storage type, without source-level narrowing.
     fn local(&self, slot: usize) -> Expr {
         Expr::local(slot, self.locals[slot])
+    }
+
+    fn unsupported_global_target(&self, name: &str, node: &impl Ranged) -> Failure {
+        error(
+            self.source,
+            node,
+            &format!(
+                "this target cannot update shared global {name:?}. Use a separate `{name} = value` statement to update the global, or choose a different name for a local"
+            ),
+        )
     }
 
     fn classified_error(&self, kind: Kind, node: &impl Ranged, message: &str) -> Failure {
@@ -9206,6 +9214,13 @@ impl<'a> Checker<'a> {
                     }
                     if binding.is_none() {
                         if self.graph.needs_global_slot(self.module, expression, name) {
+                            if let Some(write) =
+                                self.graph.session.local_only_store(self.module, name, 0)
+                            {
+                                return Err(self
+                                    .unsupported_global_target(name, &write)
+                                    .classify(Kind::UnsupportedRepresentation));
+                            }
                             return Err(self.classified_error(
                                 Kind::UnsupportedRepresentation,
                                 expression,
