@@ -90,7 +90,8 @@ impl PendingText {
 fn copy_ends<const N: usize>(dst: &mut [std::mem::MaybeUninit<u8>], src: &[u8]) {
     let tail = src.len() - N;
     dst[..N].write_copy_of_slice(&src[..N]);
-    dst[tail..].write_copy_of_slice(&src[tail..]);
+    // Keep both copy lengths constant when inlined into a larger write loop.
+    dst[tail..][..N].write_copy_of_slice(&src[tail..][..N]);
 }
 
 #[cfg(test)]
