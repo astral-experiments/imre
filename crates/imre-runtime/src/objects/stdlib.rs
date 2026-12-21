@@ -759,9 +759,14 @@ pub(super) fn join_ints<T: std::borrow::Borrow<crate::Int>>(
 ) -> crate::Result<StrOwner> {
     let mut text = Str::default();
     let mut buffer = itoa::Buffer::new();
-    for (index, value) in values.enumerate() {
+    // Exhaust conversions before allocating space for a repeated wide
+    // separator. Otherwise a large join can hide a later digit-limit error.
+    // Decimal integers cannot contain the NUL marking these boundaries.
+    let boundary = if separator.len() > 1 { "\0" } else { separator };
+    let mut count = 0usize;
+    for value in values {
         let value = value.borrow();
-        if index % 4096 == 0 {
+        if count.is_multiple_of(4096) {
             check_interrupt()?;
         }
         let wide;
@@ -772,7 +777,7 @@ pub(super) fn join_ints<T: std::borrow::Borrow<crate::Int>>(
             wide = crate::integer_text::decimal_string(value)?;
             wide.as_str()
         };
-        let sep = if index == 0 { "" } else { separator };
+        let sep = if count == 0 { "" } else { boundary };
         let extra = sep
             .len()
             .checked_add(digits.len())
@@ -780,6 +785,12 @@ pub(super) fn join_ints<T: std::borrow::Borrow<crate::Int>>(
         text.try_reserve(extra).map_err(|_| Error::allocation())?;
         text.push_str(sep);
         text.push_str(digits);
+        count += 1;
+    }
+    if separator.len() > 1 && count > 1 {
+        let bytes = text.len() - (count - 1);
+        text = join_utf8(separator, Some(bytes), count, text.split('\0'))
+            .ok_or_else(Error::allocation)?;
     }
     own_joined(text)
 }
