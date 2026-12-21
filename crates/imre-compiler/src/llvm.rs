@@ -411,7 +411,9 @@ fn emit_program(
                 Builtin::ExtensionImport(name) => {
                     extension_modules.insert(name.clone());
                 }
-                Builtin::GlobalGet(slot) => read_globals[*slot] = true,
+                Builtin::GlobalGet(slot)
+                | Builtin::MutableGlobalGet(slot)
+                | Builtin::MutableGlobalSet(slot) => read_globals[*slot] = true,
                 Builtin::GlobalSet(slot) => {
                     // A fixed string binding has only one initializer.
                     if let [
@@ -1300,7 +1302,7 @@ impl Emitter<'_, '_> {
             };
         }
         if let ExprKind::Builtin(Builtin::GlobalGet(slot), _) = &expression.kind {
-            // A checked global is published once and remains rooted until main exits.
+            // A fixed global remains rooted across calls in later operands.
             Operand {
                 value: self.borrow_global(*slot, expression.ty),
                 ownership: Ownership::Borrowed,
@@ -1338,6 +1340,20 @@ impl Emitter<'_, '_> {
             ty,
             operand: self.instruction(format!("load {}, ptr @{name}", ty.llvm())),
             small_integer: false,
+        }
+    }
+
+    /// The RHS may itself rebind this slot. Release its current value after publishing the new one.
+    fn publish_global(&mut self, slot: usize, value: &Value, replaces: bool) {
+        let name = self.output.global_ref(format!("module_value_{slot}"));
+        let previous = replaces.then(|| self.borrow_global(slot, value.ty));
+        self.line(format!(
+            "store {} {}, ptr @{name}",
+            value.ty.llvm(),
+            value.operand
+        ));
+        if let Some(previous) = previous {
+            self.release(&previous);
         }
     }
 
@@ -4431,11 +4447,18 @@ impl Emitter<'_, '_> {
         None
     }
 
-    /// An immediate integer operation cannot mutate a field or list. Borrow a word
-    /// only if its lookup and any later operand preserve the entire path from
-    /// the local root to the word. Earlier operands have already run.
+    /// Immediate arithmetic can borrow a word if its lookup and any later operand
+    /// preserve its owner. Earlier operands have already run.
     fn integer_operand(&mut self, expression: &Expr, later: Option<&Expr>) -> Operand {
         let stable = || read_only_integer(expression) && later.is_none_or(read_only_integer);
+        if let ExprKind::Builtin(Builtin::MutableGlobalGet(slot), _) = expression.kind
+            && stable()
+        {
+            return Operand {
+                value: self.borrow_global(slot, Type::Int),
+                ownership: Ownership::Borrowed,
+            };
+        }
         if matches!(expression.kind, ExprKind::Field(..)) && stable() {
             return self.immediate_receiver(expression);
         }
@@ -6152,22 +6175,20 @@ impl Emitter<'_, '_> {
                 )),
                 small_integer: false,
             },
-            Builtin::GlobalGet(_) => unreachable!("the checked body emits name reads"),
+            Builtin::GlobalGet(_) | Builtin::MutableGlobalGet(_) => {
+                unreachable!("the checked body emits name reads")
+            }
             Builtin::GlobalSet(slot) => {
-                let name = self.output.global_ref(format!("module_value_{slot}"));
                 let value = &args[0].value;
                 self.retain(value);
-                let previous = matches!(value.ty, Type::Callable(_))
-                    .then(|| self.borrow_global(*slot, value.ty));
-                self.line(format!(
-                    "store {} {}, ptr @{name}",
-                    value.ty.llvm(),
-                    value.operand
-                ));
-                if let Some(previous) = previous {
-                    self.release(&previous);
-                }
+                self.publish_global(*slot, value, matches!(value.ty, Type::Callable(_)));
                 none()
+            }
+            Builtin::MutableGlobalSet(slot) => {
+                let value = self.own_operand(args.into_iter().next().unwrap());
+                self.forget(&value);
+                self.publish_global(*slot, &value, true);
+                return none();
             }
             Builtin::StringIterationList => {
                 self.call("imre_string_iterable_list", returns, &[&args[0].value])
@@ -10938,15 +10959,16 @@ fn read_only_field_operand(expression: &Expr) -> bool {
     }
 }
 
-/// Proves only that integer evaluation cannot mutate a list or invoke user
-/// code. Allocation, arithmetic errors, and current bounds checks remain in
-/// their original order. Integer temporaries have no user-defined finalizers.
+/// Evaluation cannot mutate a list, rebind a global or invoke user code.
+/// Allocation, arithmetic errors and bounds checks stay in their original order.
 fn read_only_integer(expression: &Expr) -> bool {
     if expression.ty != Type::Int {
         return false;
     }
     match &expression.kind {
-        ExprKind::Int(_) | ExprKind::Local(_) | ExprKind::Builtin(Builtin::GlobalGet(_), _) => true,
+        ExprKind::Int(_)
+        | ExprKind::Local(_)
+        | ExprKind::Builtin(Builtin::GlobalGet(_) | Builtin::MutableGlobalGet(_), _) => true,
         ExprKind::Field(..) => read_only_field_operand(expression),
         // Exact integer operators cannot dispatch user code, including bitwise
         // expressions commonly used to mask an index.
@@ -13482,6 +13504,34 @@ print(show("x"))
             .unwrap()
             .0
             .to_owned()
+    }
+
+    #[test]
+    fn global_counter_owns_the_old_value_across_a_call() {
+        let update = |rhs| {
+            function_body(&format!(
+                "def add(step: int):
+    global count
+    count += {rhs}
+
+def reset():
+    global count
+    count = 0
+    return 1
+
+count = 1 << 100
+add(3)
+print(count)"
+            ))
+        };
+        let direct = update("step");
+        assert!(direct.contains("load i64, ptr @module_value_"));
+        assert!(!direct.contains("@imre_list_"));
+        assert!(!direct.contains("@retain_int"));
+
+        let reentrant = update("reset()");
+        let (before_reset, _) = reentrant.split_once("@fn_1(").unwrap();
+        assert!(before_reset.contains("@retain_int"));
     }
 
     #[test]

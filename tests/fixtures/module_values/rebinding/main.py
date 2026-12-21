@@ -13,6 +13,16 @@ def set_label():
     label = NAME
 
 
+def archive(previous: str):
+    global label
+    saved = label
+    label = ""
+    saved += ".bak"
+    print(previous, "->", saved)
+
+
 label = ""
 set_label()
 print(label)
+label += ".txt"
+archive(label)

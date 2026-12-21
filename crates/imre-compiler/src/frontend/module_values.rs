@@ -10,6 +10,7 @@ type ClassLiteral = (Option<ModuleId>, Rc<[String]>);
 
 struct ModuleSlot {
     index: usize,
+    rebindable: bool,
     provisional_return: bool,
 }
 
@@ -110,9 +111,18 @@ impl ModuleValues {
     }
 
     pub(super) fn slot_value(&self, slot: usize) -> Expr {
+        self.load(slot, false)
+    }
+
+    fn load(&self, slot: usize, rebindable: bool) -> Expr {
+        let read = if rebindable {
+            Builtin::MutableGlobalGet(slot)
+        } else {
+            Builtin::GlobalGet(slot)
+        };
         Expr {
             ty: self.types.borrow()[slot],
-            kind: ExprKind::Builtin(Builtin::GlobalGet(slot), vec![]),
+            kind: ExprKind::Builtin(read, vec![]),
         }
     }
 
@@ -174,7 +184,7 @@ impl ModuleValues {
                 if slot.provisional_return {
                     self.provisional_return.set(true);
                 }
-                self.slot_value(slot.index)
+                self.load(slot.index, slot.rebindable)
             }))
     }
 
@@ -185,14 +195,12 @@ impl ModuleValues {
             .map(|slot| slot.index)
     }
 
-    fn insert(&self, definition: DefinitionId, ty: Type) -> usize {
-        self.insert_member(definition, 0, ty)
+    fn insert_fixed(&self, definition: DefinitionId, member: usize, ty: Type) -> usize {
+        self.insert(definition, member, ty, false)
     }
 
-    fn insert_member(&self, definition: DefinitionId, member: usize, ty: Type) -> usize {
-        let mut types = self.types.borrow_mut();
-        let slot = types.len();
-        types.push(ty);
+    fn insert(&self, definition: DefinitionId, member: usize, ty: Type, rebindable: bool) -> usize {
+        let slot = self.reserve(ty);
         assert!(
             self.definitions
                 .borrow_mut()
@@ -200,6 +208,7 @@ impl ModuleValues {
                     (definition, member),
                     ModuleSlot {
                         index: slot,
+                        rebindable,
                         provisional_return: self.provisional_return.get(),
                     }
                 )
@@ -350,7 +359,7 @@ impl Checker<'_> {
         member: Option<usize>,
         at: &impl Ranged,
     ) -> Result<Expr, String> {
-        let storage = self
+        let value = self
             .globals
             .read(definition, member.unwrap_or(0))?
             .ok_or_else(|| {
@@ -360,18 +369,7 @@ impl Checker<'_> {
                     "module value is not initialized on this path",
                 )
             })?;
-        if member.is_none()
-            && !matches!(storage.ty, Type::Callable(_))
-            && self.graph.modules[definition.module]
-                .rebound_values
-                .contains(&definition.statement)
-        {
-            return Ok(Expr {
-                ty: self.types.element(storage.ty).expect("module cell"),
-                kind: ExprKind::Builtin(Builtin::ListGet(None), vec![storage, Expr::integer(0)]),
-            });
-        }
-        self.container_read(storage, at)
+        self.container_read(value, at)
     }
 
     /// Execute assignments in the class namespace at the definition's source position.
@@ -575,8 +573,7 @@ impl Checker<'_> {
                 "module value is not initialized on this path",
             )
         })?;
-        let storage = self.globals.slot_value(slot);
-        let ty = self.types.element(storage.ty).expect("module cell");
+        let ty = self.globals.types.borrow()[slot];
         let value = match statement {
             ast::Stmt::Assign(assign) => {
                 self.assignment_rhs(&assign.targets[0], &assign.value, (ty, None))?
@@ -605,7 +602,10 @@ impl Checker<'_> {
             return Err(self.classified_error(Kind::UnsupportedRepresentation,statement,
                 "module variables need a consistent type across assignments. Use separate variables for different types"));
         }
-        Ok(Statement::assign_item(storage, Expr::integer(0), value))
+        Ok(Statement::Expr(Expr {
+            ty: Type::None,
+            kind: ExprKind::Builtin(Builtin::MutableGlobalSet(slot), vec![value]),
+        }))
     }
 
     fn module_assignment(&mut self, statement: &ast::Stmt) -> Result<Expr, String> {
@@ -696,7 +696,7 @@ impl Checker<'_> {
                 .collect::<Result<Vec<_>, _>>()?;
             for (member, (value, provisional)) in values.into_iter().enumerate() {
                 self.globals.provisional_return.set(provisional);
-                let slot = self.globals.insert_member(definition, member, value.ty);
+                let slot = self.globals.insert_fixed(definition, member, value.ty);
                 if let Some(origin) = self.globals.value_origin(&value) {
                     self.globals.value_origins.borrow_mut().insert(slot, origin);
                 }
@@ -710,27 +710,21 @@ impl Checker<'_> {
             return Ok(());
         }
         let module = &self.graph.modules[self.module];
-        let rebound = if module.rebound_values.contains(&definition.statement) {
-            Some(definition)
-        } else {
-            module.rebound_target(self.module, statement)
-        };
-        if let Some(first) = rebound
-            && first != definition
-        {
+        let rebindable = module.rebound_values.contains(&definition.statement);
+        if !rebindable && let Some(first) = module.rebound_target(self.module, statement) {
             let store = self.replace_global(first, statement)?;
             if let Some(body) = body {
                 body.push(store);
             }
             return Ok(());
         }
-        let parser = if rebound.is_some() {
+        let parser = if rebindable {
             None
         } else {
             self.saved_datetime_parser(statement, calendar::ParserBinding::Global(definition))
         };
         let exact_parser = parser.is_some();
-        let value = if let Some((_, value)) = parser {
+        let mut value = if let Some((_, value)) = parser {
             value
         } else if let Some(ImportSnapshot::Intrinsic(symbol)) = snapshot {
             self.import_sys_value(*symbol)
@@ -756,7 +750,7 @@ impl Checker<'_> {
         // A native frozenset predicate captures only its already-initialized immutable set.
         let frozen_predicate = matches!(&value.kind, ExprKind::Callable { receiver: Some(set), .. }
             if set.ty == Type::FrozenStrings);
-        let fixed_len = rebound.is_none() && self.fixed_len(&value).is_some();
+        let fixed_len = !rebindable && self.fixed_len(&value).is_some();
         let saved = self
             .globals
             .saved_function(&value)
@@ -771,7 +765,7 @@ impl Checker<'_> {
                 };
                 Some(function)
             })
-            .filter(|_| rebound.is_none());
+            .filter(|_| !rebindable);
         if !exact_parser
             && !frozen_predicate
             && !fixed_len
@@ -798,9 +792,10 @@ impl Checker<'_> {
             )
             .classify(Kind::UnsupportedRepresentation));
         }
-        let value = if rebound.is_some() {
-            if !statement.is_expr_stmt()
-                && !class_data_type(value.ty, self.types)
+        if rebindable {
+            if statement.is_expr_stmt() {
+                value = self.coerce(value, Type::ObjectValue, statement)?;
+            } else if !class_data_type(value.ty, self.types)
                 && !matches!(
                     self.types.payload(value.ty).unwrap_or(value.ty),
                     Type::Class(_) | Type::SourceModule
@@ -813,22 +808,11 @@ impl Checker<'_> {
                 )
                 .classify(Kind::UnsupportedRepresentation));
             }
-            let value = if statement.is_expr_stmt() {
-                self.coerce(value, Type::ObjectValue, statement)?
-            } else {
-                value
-            };
-            Expr {
-                ty: self.types.list(value.ty),
-                kind: ExprKind::List(vec![value]),
-            }
-        } else {
-            value
-        };
-        let slot = self.globals.insert(definition, value.ty);
+        }
+        let slot = self.globals.insert(definition, 0, value.ty, rebindable);
         let origin = if fixed_len {
             Some(ValueSource::BuiltinLen)
-        } else if rebound.is_none() && self.types.is_display_container(value.ty) {
+        } else if !rebindable && self.types.is_display_container(value.ty) {
             match statement {
                 ast::Stmt::AnnAssign(assign) => {
                     let declaration = TypeDeclaration {
@@ -865,7 +849,7 @@ impl Checker<'_> {
         if let Some(target) = saved {
             self.globals.publish_function(slot, target);
         }
-        if let Some(groups) = self.globals.regex_groups(&value) {
+        if !rebindable && let Some(groups) = self.globals.regex_groups(&value) {
             self.globals.regex_globals.borrow_mut().insert(slot, groups);
         }
         if let Some(body) = body
@@ -1062,7 +1046,7 @@ impl ModuleBlock {
                     };
                     let value = checker.callable_value(signature, None, None, statement)?;
                     let slot = if first == definition {
-                        checker.globals.insert(first, value.ty)
+                        checker.globals.insert_fixed(first, 0, value.ty)
                     } else {
                         let slot = checker.globals.slot(first, 0).ok_or_else(|| {
                             error(
@@ -1159,13 +1143,10 @@ impl ModuleBlock {
                 // Preserve a real use-before-initialization error for unreached stores.
                 Err(error) if checker.missing_operation(&error) => {
                     if checker.globals.slot(definition, 0).is_none() {
-                        let ty = if module.rebound_values.contains(&index) {
-                            checker.types.list(Type::Unrepresented)
-                        } else {
-                            Type::Unrepresented
-                        };
                         for member in 0..captured.map_or(1, Vec::len) {
-                            checker.globals.insert_member(definition, member, ty);
+                            checker
+                                .globals
+                                .insert_fixed(definition, member, Type::Unrepresented);
                         }
                     }
                 }
@@ -1275,7 +1256,7 @@ impl Initialization {
 }
 
 impl ModuleValues {
-    /// Rejects early direct and transitive reads, including hidden comprehensions.
+    /// Rejects early direct and transitive accesses, including hidden comprehensions.
     /// Requiring every potential callee to be available is deliberately conservative.
     pub(super) fn validate_initializers<'a>(
         &self,
@@ -1294,7 +1275,14 @@ impl ModuleValues {
             for checkpoint in &order.checkpoints {
                 published[order.module] = checkpoint.statement;
                 let available = |id: &DefinitionId| id.statement < published[id.module];
-                let mut reads = HashSet::new();
+                let mut first_uninitialized = None;
+                let mut access = |slot, verb| {
+                    if slot >= checkpoint.initialized
+                        && first_uninitialized.is_none_or(|first| (slot, verb) < first)
+                    {
+                        first_uninitialized = Some((slot, verb));
+                    }
+                };
                 let mut calls = Vec::new();
                 let mut references = Vec::new();
                 let mut visited = HashSet::new();
@@ -1312,7 +1300,7 @@ impl ModuleValues {
                 };
                 collect(
                     &initializer.body[checkpoint.body.clone()],
-                    &mut reads,
+                    &mut access,
                     &mut calls,
                     &mut references,
                     targets,
@@ -1334,7 +1322,7 @@ impl ModuleValues {
                     required_bindings.extend(&binding_reads[id]);
                     collect(
                         &functions[id].body,
-                        &mut reads,
+                        &mut access,
                         &mut calls,
                         &mut references,
                         targets,
@@ -1351,11 +1339,7 @@ impl ModuleValues {
                 {
                     return Err(module.error(at, &graph.unpublished(order.module, read)));
                 }
-                if let Some(slot) = reads
-                    .into_iter()
-                    .filter(|&i| i >= checkpoint.initialized)
-                    .min()
-                {
+                if let Some((slot, verb)) = first_uninitialized {
                     let name = self
                         .definitions
                         .borrow()
@@ -1366,7 +1350,7 @@ impl ModuleValues {
                     return Err(module.error(
                         at,
                         &format!(
-                            "this statement may read {value} before its module assignment runs"
+                            "this statement may {verb} {value} before its module assignment runs"
                         ),
                     ));
                 }
@@ -1379,16 +1363,18 @@ impl ModuleValues {
 
 fn collect(
     body: &[Statement],
-    reads: &mut HashSet<usize>,
+    access: &mut impl FnMut(usize, &'static str),
     calls: &mut Vec<usize>,
     references: &mut Vec<usize>,
     targets: &crate::callables::SourceTargets,
     current: &impl Fn(&Expr) -> Option<usize>,
 ) {
     ir::walk_expressions(body, &mut |value| match &value.kind {
-        ExprKind::Builtin(Builtin::GlobalGet(slot), _) => {
-            reads.insert(*slot);
+        ExprKind::Builtin(Builtin::GlobalGet(slot) | Builtin::MutableGlobalGet(slot), _) => {
+            access(*slot, "read");
         }
+        // A replacement needs the previous value to release it.
+        ExprKind::Builtin(Builtin::MutableGlobalSet(slot), _) => access(*slot, "update"),
         ExprKind::Builtin(Builtin::ReprWithMethods(methods), _) => {
             calls.extend(methods.iter().copied())
         }
