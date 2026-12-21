@@ -6,18 +6,21 @@ use ruff_python_ast::CmpOp;
 
 use super::{Builtin, Expr, ExprKind, Function, IterNextKind, Statement, Type, ir, one_character};
 
+fn string_local(value: &Expr) -> Option<usize> {
+    match value.kind {
+        ExprKind::Local(slot) if value.ty == Type::Str => Some(slot),
+        _ => None,
+    }
+}
+
 fn source(value: &Expr, target: usize) -> Option<usize> {
     let ExprKind::Builtin(Builtin::StringGet, args) = &value.kind else {
         return None;
     };
-    let [text, index] = args.as_slice() else {
-        return None;
-    };
-    let ExprKind::Local(slot) = text.kind else {
-        return None;
-    };
-    (text.ty == Type::Str && matches!(index.kind, ExprKind::Local(i) if i == target))
-        .then_some(slot)
+    match args[1].kind {
+        ExprKind::Local(i) if i == target => string_local(&args[0]),
+        _ => None,
+    }
 }
 
 /// Only ord and comparisons among exact one-character strings can consume a
@@ -41,11 +44,11 @@ fn scalar_source(value: &Expr, target: usize) -> Option<usize> {
     }
 }
 
-/// Range cursors decode on every iteration. Expose both scalar reads where
-/// the comparison executes unconditionally, outside guards and boolean chains.
+/// Only promote unconditional comparisons. A cursor would decode even on
+/// iterations where a guard skips the comparison.
 fn scalarize_pairs(body: &mut [Statement], target: usize) {
     for stmt in body {
-        let (value, last) = match stmt {
+        let (value, ends_block) = match stmt {
             Statement::Assign(_, value) | Statement::Expr(value) => (value, false),
             Statement::If(value, ..) | Statement::Return(value) => (value, true),
             _ => break,
@@ -59,24 +62,16 @@ fn scalarize_pairs(body: &mut [Statement], target: usize) {
             super::take_ordinal(a);
             super::take_ordinal(b);
         }
-        if last {
+        if ends_block {
             break;
         }
     }
 }
 
 fn length_of(bound: &Expr) -> Option<usize> {
-    if let ExprKind::Builtin(Builtin::Len, args) = &bound.kind
-        && let [
-            Expr {
-                ty: Type::Str,
-                kind: ExprKind::Local(slot),
-            },
-        ] = args.as_slice()
-    {
-        Some(*slot)
-    } else {
-        None
+    match &bound.kind {
+        ExprKind::Builtin(Builtin::Len, args) => string_local(&args[0]),
+        _ => None,
     }
 }
 
@@ -92,6 +87,7 @@ pub(super) fn specialize(function: &mut Function) {
         rooted[param] = true;
     }
     for (index, stmt) in function.body.iter_mut().enumerate() {
+        let index = index + 1; // Zero denotes the value on function entry.
         let body = std::slice::from_mut(stmt);
         ir::walk_writes(body, |slot, value| {
             last_write[slot] = index;
@@ -100,26 +96,21 @@ pub(super) fn specialize(function: &mut Function) {
             }
         });
         let in_bounds = |n: usize, s: usize| {
-            bounds
-                .get(&(n, s))
-                .is_some_and(|&proof| last_write[n].max(last_write[s]) <= proof)
+            // A write in the proving statement itself (e.g. := in a
+            // later min argument) can also invalidate the length.
+            last_write[s] < last_write[n] && bounds.get(&(n, s)) == Some(&last_write[n])
         };
         ir::rewrite_statements(body, &mut |stmt| {
             specialize_loop(stmt, &mut function.locals, &rooted, in_bounds);
         });
         if let Statement::Assign(slot, value) = stmt {
             rooted[*slot] = true;
-            // Restrict min to plain lengths. An arbitrary argument could
-            // rebind a string whose length an earlier argument captured.
-            if let Some(s) = length_of(value) {
+            let limits = match &value.kind {
+                ExprKind::Builtin(Builtin::IntExtremum { minimum: true }, args) => args.as_slice(),
+                _ => std::slice::from_ref(value),
+            };
+            for s in limits.iter().filter_map(length_of) {
                 bounds.insert((*slot, s), index);
-            } else if let ExprKind::Builtin(Builtin::IntExtremum { minimum: true }, args) =
-                &value.kind
-                && args.iter().all(|arg| length_of(arg).is_some())
-            {
-                for s in args.iter().filter_map(length_of) {
-                    bounds.insert((*slot, s), index);
-                }
             }
         }
     }

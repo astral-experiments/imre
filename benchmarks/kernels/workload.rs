@@ -153,47 +153,37 @@ fn count(size: usize, rounds: usize) -> u64 {
 }
 
 fn prefix(name: &str, size: usize, rounds: usize) -> u64 {
-    let mixed = || "Aé界🙂".repeat(size / 4);
+    let mut total = 0;
+    if name == "prefix_skipped" {
+        let (a, b) = ("🙂".repeat(size), "界".repeat(size));
+        let selected = vec![false; size];
+        for _ in 0..rounds {
+            let selected = black_box(selected.as_slice());
+            let diff = (0..size).find(|&i| selected[i] && a.chars().nth(i) != b.chars().nth(i));
+            total += diff.unwrap_or(size);
+        }
+        return total as u64;
+    }
+
     let (a, b) = match name {
         "prefix_direct" | "prefix_named" => {
-            let common = mixed();
+            let common = "Aé界🙂".repeat(size / 4);
             (format!("{common}x"), format!("{common}y"))
         }
         "prefix_early" => {
-            let common = mixed();
-            (format!("ax{common}"), format!("ay{common}"))
+            let suffix = "Aé界🙂".repeat(size / 4);
+            (format!("ax{suffix}"), format!("ay{suffix}"))
         }
         "prefix_short" => {
             let path = "src/".repeat(size / 4);
             (format!("{path}a.py"), format!("{path}b.py"))
         }
         "prefix_empty" => (String::new(), String::from("🙂")),
-        "prefix_skipped" => ("🙂".repeat(size), "界".repeat(size)),
         _ => panic!("unknown workload {name}"),
     };
-    let mut total = 0;
-    if name == "prefix_skipped" {
-        let selected = vec![false; size];
-        for _ in 0..rounds {
-            let mut left = a.chars();
-            let mut right = b.chars();
-            let mut consumed = 0;
-            let selected = black_box(selected.as_slice());
-            let diff = selected.iter().enumerate().position(|(i, &read)| {
-                if !read {
-                    return false;
-                }
-                let skip = i - consumed;
-                consumed = i + 1;
-                left.nth(skip) != right.nth(skip)
-            });
-            total += diff.unwrap_or(size);
-        }
-    } else {
-        for _ in 0..rounds {
-            let (a, b) = black_box((a.as_str(), b.as_str()));
-            total += a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count();
-        }
+    for _ in 0..rounds {
+        let (a, b) = black_box((a.as_str(), b.as_str()));
+        total += a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count();
     }
     total as u64
 }

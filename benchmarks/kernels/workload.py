@@ -214,32 +214,32 @@ def first_selected_diff(a: str, b: str, selected: list[bool]) -> int:
     return n
 
 
-def prefix_inputs(name: str, size: int) -> tuple[str, str]:
-    if name == "prefix_empty":
-        return "", "🙂"
-    if name == "prefix_short":
-        path = "src/" * (size // 4)
-        return path + "a.py", path + "b.py"
-    if name == "prefix_skipped":
-        return "🙂" * size, "界" * size
-    common = "Aé界🙂" * (size // 4)
-    if name == "prefix_early":
-        return "ax" + common, "ay" + common
-    if name == "prefix_direct" or name == "prefix_named":
-        return common + "x", common + "y"
-    raise ValueError(name)
-
-
 def compare_prefixes(name: str, size: int, rounds: int) -> int:
-    a, b = prefix_inputs(name, size)
     total = 0
-    if name == "prefix_named":
-        for _ in range(rounds):
-            total += first_diff_named(a, b)
-    elif name == "prefix_skipped":
+    if name == "prefix_skipped":
+        a, b = "🙂" * size, "界" * size
         selected = [False] * size
         for _ in range(rounds):
             total += first_selected_diff(a, b, selected)
+        return total
+
+    if name in ("prefix_direct", "prefix_named"):
+        common = "Aé界🙂" * (size // 4)
+        a, b = common + "x", common + "y"
+    elif name == "prefix_early":
+        suffix = "Aé界🙂" * (size // 4)
+        a, b = "ax" + suffix, "ay" + suffix
+    elif name == "prefix_short":
+        path = "src/" * (size // 4)
+        a, b = path + "a.py", path + "b.py"
+    elif name == "prefix_empty":
+        a, b = "", "🙂"
+    else:
+        raise ValueError(name)
+
+    if name == "prefix_named":
+        for _ in range(rounds):
+            total += first_diff_named(a, b)
     else:
         for _ in range(rounds):
             total += first_diff(a, b)

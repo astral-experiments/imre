@@ -16,6 +16,8 @@ def visit(text: str, skip: int, stop: int) -> tuple[int, int]:
 def replace_source(text: str, replacement: str) -> int:
     score = 0
     for i in range(len(text)):
+        if text[i] != replacement[i]:
+            score += 1
         score += ord(text[i])
         text = replacement
     return score
@@ -182,39 +184,37 @@ direct_prefixes("")
 direct_prefixes("é\0界🦊" * 1025)
 
 
-def compare_prefix(left: str, right: str, limit: int) -> None:
+def compare_prefix(left: str, right: str) -> None:
+    n = min(len(left), len(right))
     i = -1
-    for bound in [0, limit, -1, limit]:
+    for _ in range(2):
         try:
-            for i in range(bound):
+            for i in range(n):
                 if left[i] != right[i]:
                     print("different", i)
                     break
             else:
-                print("equal", i)
+                print("matched prefix", i)
         except IndexError as error:
             print(str(error), i)
+        n += 1  # The second scan can overrun the shorter string.
 
 
 prefix = "e\u0301é\0界🦊" * 1025
-compare_prefix(prefix, prefix, len(prefix))
-compare_prefix(prefix + "x", prefix + "y", len(prefix) + 2)
-compare_prefix(prefix + "x", prefix, len(prefix) + 1)
-compare_prefix("", "x", 1)
+compare_prefix(prefix, prefix)
+compare_prefix(prefix + "x", prefix + "y")
+compare_prefix("", "x")
 
 
 def ordered(left: str, middle: str, right: str) -> None:
-    hits: list[int] = []
     n = min(len(left), len(middle))
     try:
         for i in range(n):
             if left[i] > middle[i]:
                 continue
-            if "é" <= middle[i] <= right[i] > left[i]:
-                hits.append(i)
+            print(i, "é" <= middle[i] <= right[i] > left[i])
     except IndexError as error:
         print(str(error))
-    print(hits)
 
 
 # Skip right[0], read right[1], then either skip or require the missing right[2].
@@ -224,40 +224,17 @@ limits = "\0\ud7ff\ue000"
 ordered(limits, limits, "\0\ue000\U0010ffff")
 
 
-def replace_right(left: str, right: str) -> None:
-    for i in range(len(left)):
-        if left[i] == right[i]:
-            right = "🦊界é"
-        else:
-            print(ord(left[i]))
-
-
-replace_right("aé界", "aé界")
-
-
-def stale_bounds(left: str, right: str, shorten_left: bool) -> None:
-    i = -1
-    n = min(len(left), len(right))
+def stale_lengths(left: str, right: str) -> None:
+    # Trim left during min() and right afterward. Both saved lengths can be stale.
+    n = min(len(left), len(right), len(left := left.rstrip()) + 1)
     try:
-        if shorten_left:
-            left = left[:-1]
-        else:
-            right = right[:-1]
+        right = right.rstrip()
         for i in range(n):
-            if left[i] != right[i]:
-                break
-    except IndexError:
-        print("shorter string", i)
-
-    n = min(len(left), len(right))
-    n += 1
-    try:
-        for i in range(n):
-            if left[i] != right[i]:
-                break
-    except IndexError:
-        print("longer range", i)
+            same = left[i] == right[i]
+            print(same)
+    except IndexError as error:
+        print(str(error))
 
 
-stale_bounds("é界🦊", "é界🦊", True)
-stale_bounds("é界🦊", "é界🦊", False)
+stale_lengths("é界 ", "é界🦊")
+stale_lengths("é界🦊", "é界 ")

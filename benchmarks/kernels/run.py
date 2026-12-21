@@ -47,13 +47,13 @@ def groups(smoke):
     yield ("sparse_edits",), 256 if smoke else 1_048_576, 8 if smoke else 4096
     for bins in (1, 256):
         yield ("histogram",), bins, 2 if smoke else 512
+    scan_size = 128 if smoke else 65_536
     for kernels in SCANS:
-        yield kernels, 128 if smoke else 65_536, 2 if smoke else 64
+        yield kernels, scan_size, 2 if smoke else 64
     yield SCANS[0], 256 if smoke else 4_194_304, 1
-    long = 128 if smoke else 65_536
-    yield ("prefix_direct", "prefix_named"), long, 2 if smoke else 32
+    yield ("prefix_direct", "prefix_named"), scan_size, 2 if smoke else 32
     yield ("prefix_short",), 32, 2 if smoke else 65_536
-    yield ("prefix_early",), long, 2 if smoke else 262_144
+    yield ("prefix_early",), scan_size, 2 if smoke else 262_144
     yield ("prefix_empty",), 0, 2 if smoke else 262_144
     yield ("prefix_skipped",), 512, 2 if smoke else 8192
     for kernels in (MASKED, ("masked_xor", "masked_xor_split")):

@@ -156,8 +156,8 @@ def main():
         return
     print(
         "Every workload should be at least as fast as CPython. Arithmetic and single-string scans "
-        "target ≥10× CPython speed and ≤2× Rust time. Long prefix comparisons target "
-        "≥5× CPython speed and ≤2× Rust time. Applications target ≤1.5× Rust time. "
+        "target ≥10× CPython speed. Long prefix comparisons target ≥5×. "
+        "Both target ≤2× Rust time. Applications target ≤1.5× Rust time. "
         "Million-entry dictionary fills target ≥2× CPython speed. "
         "Churn, window and mixed mutation target ≥3× CPython speed and ≤1.3× Rust time. "
         "Sparse edits primarily measure construction. "
