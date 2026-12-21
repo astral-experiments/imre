@@ -67,7 +67,9 @@ def summary(values):
     }
 
 
-def measure_group(commands, group, samples, stdin=b"", expected=None, *, argv=None):
+def measure_group(
+    commands, group, samples, stdin=b"", expected=None, *, argv=None, timed=True
+):
     kernels, size, rounds = group
     wall = {k: {name: [] for name in commands} for k in kernels}
     execution = {k: {name: [] for name in commands} for k in kernels}
@@ -88,8 +90,8 @@ def measure_group(commands, group, samples, stdin=b"", expected=None, *, argv=No
             for name in order:
                 result = shared.run(commands[name] + args, stdin, timeout=120)
                 actual = result["stdout"]
-                if not app:
-                    actual, duration = actual.splitlines()
+                if timed:
+                    actual, duration = actual.removesuffix("\n").rsplit("\n", 1)
                     ns = int(duration)
                     if not 0 <= ns <= result["elapsed_ns"]:
                         raise ValueError(
@@ -115,7 +117,9 @@ def measure_group(commands, group, samples, stdin=b"", expected=None, *, argv=No
         }
         if len(kernels) > 1:
             row["equivalent"] = kernels[0]
-        if not app and kernel != "startup":
+        if app:
+            row["input_sha256"] = sha256(stdin).hexdigest()
+        if timed and kernel != "startup":
             row["execution"] = summary(execution[kernel])
         for label, stats in (("wall", row), ("execution", row.get("execution"))):
             if stats:
@@ -130,7 +134,11 @@ def measure_group(commands, group, samples, stdin=b"", expected=None, *, argv=No
 def measure(commands, case, samples, stdin=b"", expected=None, *, argv=None):
     name, size, rounds = case
     group = ((name,), size, rounds)
-    return next(measure_group(commands, group, samples, stdin, expected, argv=argv))
+    return next(
+        measure_group(
+            commands, group, samples, stdin, expected, argv=argv, timed=expected is None
+        )
+    )
 
 
 def peak_rss(commands, case):
@@ -185,7 +193,6 @@ def planner(args):
     case["sources"] = {
         str(p.relative_to(shared.ROOT)): shared.sha256(p) for p in sources
     }
-    case["input_sha256"] = sha256(stdin).hexdigest()
     case["binaries"] = {"imre": shared.sha256(imre), "rust": shared.sha256(rust)}
     return case
 
@@ -201,6 +208,11 @@ def main():
         "--runtime", type=Path, default="target/release/libimre_runtime.a"
     )
     parser.add_argument("--clang", default="clang-18")
+    parser.add_argument(
+        "--markdown",
+        action="store_true",
+        help="replay Markdown escaping instead of the default kernels",
+    )
     parser.add_argument(
         "--planner",
         type=Path,
@@ -253,8 +265,6 @@ def main():
         "sha256": {
             "compiler": shared.sha256(Path(compiler)),
             "runtime": shared.sha256(runtime),
-            "python_source": shared.sha256(PY),
-            "rust_source": shared.sha256(RS),
             "harness": shared.sha256(Path(__file__)),
             "timer": shared.sha256(HERE.parent / "benchmark.py"),
         },
@@ -265,13 +275,25 @@ def main():
         "sample_orders": ORDERS * (args.samples // len(ORDERS)),
     }
     with tempfile.TemporaryDirectory() as tmp:
+        if args.markdown:
+            replay = runpy.run_path(str(HERE / "markdown" / "replay.py"))
+            py, rs = Path(tmp) / "escape.py", HERE / "markdown" / "reference.rs"
+            runs = replay["capture"](shared.ROOT, py, args.smoke)
+            report["markdown_revision"] = replay["REVISION"]
+            report["execution"] = "Escaping and joining preloaded tokens"
+        else:
+            py, rs = PY, RS
+            runs = ({"group": group} for group in groups(args.smoke))
+        report["sha256"].update(
+            python_source=shared.sha256(py), rust_source=shared.sha256(rs)
+        )
         native = str(Path(tmp) / "native")
         rust = str(Path(tmp) / "rust")
         subprocess.run(
             [
                 compiler,
                 "build",
-                PY,
+                py,
                 "--opt-level",
                 "3",
                 "--no-cache",
@@ -284,16 +306,16 @@ def main():
             ],
             check=True,
         )
-        subprocess.run(["rustc", "--edition=2024", "-O", RS, "-o", rust], check=True)
+        subprocess.run(["rustc", "--edition=2024", "-O", rs, "-o", rust], check=True)
         commands = {
-            "cpython": [sys.executable, "-I", str(PY)],
+            "cpython": [sys.executable, "-I", str(py)],
             "imre": [native],
             "rust": [rust],
         }
         report["cases"] = [
             row
-            for group in groups(args.smoke)
-            for row in measure_group(commands, group, args.samples)
+            for run in runs
+            for row in measure_group(commands, samples=args.samples, **run)
         ]
         for case in report["cases"]:
             if case.get("equivalent") == "populate" or case["kernel"] in (

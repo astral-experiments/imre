@@ -2,7 +2,7 @@
 
 These probes track the cost of common operations in Imre. CPython runs the
 same [Python source](workload.py) that Imre compiles. The [Rust program](workload.rs)
-uses the standard library. There are no Python package dependencies.
+uses the standard library. The default suite has no Python package dependencies.
 
 From the repository root on Linux, build the compiler and runtime and run the
 suite with the reference CPython interpreter.
@@ -122,3 +122,24 @@ quadruples the bytes it hashes. `frequency` uses Rust's entry API and exercises
 equality between different objects. These comparisons depend on the key
 representation and hash strategy. Use the [application suite](../applications/README.md)
 to assess performance across larger programs.
+
+## Markdown escaping replay
+
+With a Python virtual environment active and commit `eb4fdaf77` available locally, run
+
+```sh
+python -m pip install markdown-it-py==3.0.0 mdurl==0.1.2
+python benchmarks/kernels/run.py --markdown --output benchmarks/local/markdown.json
+python benchmarks/kernels/report.py benchmarks/local/markdown.json
+```
+
+The runner renders every tracked Markdown document at that commit and records
+all 13,347 calls to `escapeHtml` in order. Only 208 calls change their input.
+Imre compiles the function extracted from the installed package. The Rust
+reference escapes UTF-8 bytes in one pass. Every launch must reproduce all
+recorded return values, including empty tokens.
+
+`markdown_all` replays every call 32 times. For escaping and joining the
+preloaded tokens, the goal is at least 2× CPython's speed and at most twice
+Rust's time. Rendering and I/O are outside this timer. The `markdown_fence`
+control replays the 159 calls from fenced code blocks 256 times.
