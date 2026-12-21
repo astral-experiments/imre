@@ -13491,6 +13491,17 @@ print(show("x"))
     }
 
     #[test]
+    fn fixed_len_callback_reads_the_item_length_directly() {
+        for callback in ["len", "ord"] {
+            let body = function_body(&format!(
+                "def total(items: list[str]):\n    return sum(map({callback}, items))\nord = len\nprint(total(['é']))"
+            ));
+            assert!(body.contains("call i64 @imre_str_len("));
+            assert!(!body.contains("call i64 %"));
+        }
+    }
+
+    #[test]
     fn integer_list_literals_batch_pairs_and_append_the_odd_element() {
         let body = function_body(
             "def make(value: int) -> list[int]:\n    return [value, value + 1, value - 1]\nprint(len(make(3)))",

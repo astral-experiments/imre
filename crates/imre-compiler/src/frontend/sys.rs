@@ -14,6 +14,30 @@ pub(super) fn displayable(ty: Type) -> bool {
             | Type::ObjectValue
     )
 }
+pub(super) fn native_len(ty: Type) -> Option<Builtin> {
+    match ty {
+        Type::Context => Some(Builtin::ContextVar(ir::ContextOperation::Len)),
+        Type::JsonRoot | Type::JsonValue | Type::JsonObject => Some(Builtin::JsonLen),
+        Type::Str
+        | Type::Bytes
+        | Type::ByteArray
+        | Type::CsvRow
+        | Type::StringIterable
+        | Type::ListInt
+        | Type::List(_)
+        | Type::Dict(_)
+        | Type::Set(_)
+        | Type::Deque(_)
+        | Type::FrozenStrings
+        | Type::StringKeys
+        | Type::CodecInfo
+        | Type::Tuple(_)
+        | Type::VarTuple(_)
+        | Type::ReadOnlyObjectMapping => Some(Builtin::Len),
+        _ => None,
+    }
+}
+
 impl Checker<'_> {
     /// Return the callable currently bound in the native builtins namespace.
     pub(super) fn builtin_len(&self) -> Expr {

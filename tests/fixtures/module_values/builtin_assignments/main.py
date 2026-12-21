@@ -7,7 +7,7 @@ min = byte_count
 
 
 def report(text: str) -> None:
-    print(min(text), hash(text[-1]), [ord(c) for c in text])
+    print(min(text), hash(text[-1]), [ord(c) for c in text], list(map(ord, [text, ""])))
 
 
 # This comprehension runs before the assignments. The one in report runs after.

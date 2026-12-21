@@ -863,7 +863,7 @@ ordering stops at the first unequal field.
 
 You can name a variable or typed callback `len`. A local assignment to
 `len` hides the builtin throughout that function, even before the assignment.
-At module level, builtin type names such as `int` and `map` are reserved.
+Some names, including `int` and `map`, are reserved at module scope.
 
 A top-level call to `ord("A")` returns `65` before `ord = len`. A function
 that calls `ord("A")` after that assignment gets `1`, even if you defined

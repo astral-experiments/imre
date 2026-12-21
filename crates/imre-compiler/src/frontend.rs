@@ -14932,12 +14932,6 @@ impl<'a> Checker<'a> {
         {
             return self.mapping_length(value.clone(), call);
         }
-        if name == "len" && matches!(args.as_slice(), [m] if m.ty == Type::ReadOnlyObjectMapping) {
-            return Ok(Expr {
-                ty: Type::Int,
-                kind: ExprKind::Builtin(Builtin::Len, args),
-            });
-        }
         if name == "len"
             && let ([source], [set]) = (call.arguments.args.as_ref(), args.as_slice())
             && let Some(length) = self.short_set_len(source, set)
@@ -15088,40 +15082,11 @@ impl<'a> Checker<'a> {
                 let source = scope.hold(self, args.pop().unwrap());
                 return Ok(scope.finish(self.sequence_read(&source, item, None)));
             }
-            "len" if args.len() == 1 && args[0].ty == Type::Context => {
-                (Builtin::ContextVar(ir::ContextOperation::Len), Type::Int)
-            }
             "len"
-                if args.len() == 1
-                    && matches!(
-                        args[0].ty,
-                        Type::JsonRoot | Type::JsonValue | Type::JsonObject
-                    ) =>
+                if let [value] = args.as_slice()
+                    && let Some(op) = sys::native_len(value.ty) =>
             {
-                (Builtin::JsonLen, Type::Int)
-            }
-            "len"
-                if args.len() == 1
-                    && matches!(
-                        args[0].ty,
-                        Type::Str
-                            | Type::Bytes
-                            | Type::ByteArray
-                            | Type::CsvRow
-                            | Type::StringIterable
-                            | Type::ListInt
-                            | Type::List(_)
-                            | Type::Dict(_)
-                            | Type::Set(_)
-                            | Type::Deque(_)
-                            | Type::FrozenStrings
-                            | Type::StringKeys
-                            | Type::CodecInfo
-                            | Type::Tuple(_)
-                            | Type::VarTuple(_)
-                    ) =>
-            {
-                (Builtin::Len, Type::Int)
+                (op, Type::Int)
             }
             "print"
                 if (args.len() == 1 || call.arguments.keywords.is_empty())
