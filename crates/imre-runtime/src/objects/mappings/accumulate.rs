@@ -21,8 +21,8 @@ pub unsafe extern "C" fn imre_dict_add_float_default(
             let Tables::Str(table) = &mut mapping.tables else {
                 unreachable!()
             };
-            let add = |left: f64| (left + delta).to_bits() as usize;
-            let (_, inserted) = table.store_hashed(&key, add(default), |slot| {
+            let add = move |left: f64| (left + delta).to_bits() as usize;
+            let (_, inserted) = table.store_hashed(&key, add(default), move |slot, _| {
                 *slot = add(f64::from_bits(*slot as u64));
             })?;
             if inserted {

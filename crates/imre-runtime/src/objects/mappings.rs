@@ -874,7 +874,7 @@ impl<K: ScalarKey, V: Copy> Table<K, V> {
                 false,
             ));
         }
-        self.store_hashed(&key, value, |slot| {
+        self.store_hashed(&key, value, |slot, value| {
             if REPLACE {
                 *slot = value;
             }
@@ -887,7 +887,7 @@ impl<K: ScalarKey, V: Copy> Table<K, V> {
         &mut self,
         key: &K,
         value: V,
-        modify: impl FnOnce(&mut V),
+        modify: impl FnOnce(&mut V, V),
     ) -> Result<(V, bool), Error> {
         let hash = key.try_hash().map_err(TableKeyError::into_error)?;
         // Probe once when neither array needs to grow. HashTable::entry can
@@ -926,7 +926,7 @@ impl<K: ScalarKey, V: Copy> Table<K, V> {
         };
         let slot = &mut self.entries[position].as_mut().unwrap().value;
         let old = *slot;
-        modify(slot);
+        modify(slot, value);
         Ok((old, false))
     }
 
