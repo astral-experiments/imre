@@ -134,3 +134,24 @@ try:
     a, b = map(int, "1 2 3 4 invalid".split(" "))
 except ValueError as error:
     print(str(error))
+
+
+def mapped_row(row: str) -> None:
+    a, b, c = -1, -2, -3
+    try:
+        a, b, c = map(int, row.split())
+    except ValueError as error:
+        print(error)
+    print(a, b, c)
+
+
+for row in [
+    "",
+    "2 3",
+    "2 bad",
+    "bad 3 4 bad2",
+    "2 3 4 bad",
+    "2 3 4 5 bad",
+    "  +１２\u2003-1_0\x1c" + str(1 << 100) + "\n",
+]:
+    mapped_row(row)

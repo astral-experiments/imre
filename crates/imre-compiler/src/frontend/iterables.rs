@@ -11,7 +11,8 @@ impl Checker<'_> {
         &mut self,
         expression: &ast::Expr,
         limit: Option<usize>,
-    ) -> Result<Option<Expr>, String> {
+        target: &ast::Expr,
+    ) -> Result<Option<(Expr, unpacking::Row)>, String> {
         let Some(call) = expression.as_call_expr() else {
             return Ok(None);
         };
@@ -37,10 +38,17 @@ impl Checker<'_> {
         ) {
             return Err(self.unsupported_builtin("map", call));
         }
+        if !self.graph.plain_native
+            && matches!(limit, Some(1..=8))
+            && matches!(source.kind, ExprKind::Builtin(Builtin::Split, _))
+        {
+            return Ok(Some((source, unpacking::Row::MappedSplit)));
+        }
         let input = self.iteration_value(source, false, mapped.unwrap_or(expression))?;
         let (body, result) =
             self.collect_list_body(input, Type::Int, call, |checker, result, item| {
-                let item = checker.consumer_value(item, true, call)?;
+                let site = checker.fixed_origin(target.range(), None);
+                let item = checker.consumer_int(item, call, Some(Box::new(site)))?;
                 let mut element = Some(Type::Int);
                 let mut body = checker.expansion_insert(result, &mut element, item, false, call)?;
                 if let Some(limit) = limit {
@@ -62,7 +70,10 @@ impl Checker<'_> {
                 }
                 Ok(body)
             })?;
-        Ok(Some(Expr::scope(body, self.local(result), vec![result])))
+        Ok(Some((
+            Expr::scope(body, self.local(result), vec![result]),
+            unpacking::Row::Mapped,
+        )))
     }
 
     pub(super) fn list_call(
@@ -661,6 +672,15 @@ impl Checker<'_> {
         if !convert {
             return Ok(value);
         }
+        self.consumer_int(value, node, None)
+    }
+
+    fn consumer_int(
+        &self,
+        value: Expr,
+        node: &impl Ranged,
+        origin: Option<Box<ir::FixedOrigin>>,
+    ) -> Result<Expr, String> {
         if value.ty == Type::Unrepresented
             && self.missing_operation(&self.unsupported_builtin("int", node))
         {
@@ -678,7 +698,7 @@ impl Checker<'_> {
         }
         Ok(Expr {
             ty: Type::Int,
-            kind: ExprKind::Builtin(Builtin::Int(None), vec![value]),
+            kind: ExprKind::Builtin(Builtin::Int(origin), vec![value]),
         })
     }
 

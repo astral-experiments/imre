@@ -128,6 +128,10 @@ TRACEBACK_ERRORS = {
         "a, b = 'bad|1'.split('|')\na = int(a)\n",
         "ValueError",
     ),
+    "mapped_extra_field": (
+        "a, b = map(int, '1 2 bad 4'.split())\n",
+        "ValueError",
+    ),
     "joined_conversion": (
         "row = ['1', 'bad']\nprint(','.join(str(int(s)) for s in row))\n",
         "ValueError",

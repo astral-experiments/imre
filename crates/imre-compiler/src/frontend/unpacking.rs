@@ -148,6 +148,46 @@ impl PatternSnapshot {
         self.body.push(Statement::Assign(slot, item));
         self.clear.push(slot);
     }
+
+    fn pull_split_ints(
+        &mut self,
+        checker: &mut Checker<'_>,
+        captured: usize,
+        length: usize,
+        fixed: usize,
+        origin: ir::FixedOrigin,
+    ) {
+        // Pull all available items through the first extra one before
+        // checking arity. Literal reads let split-field analysis borrow
+        // the original string without constructing either list.
+        for i in 0..=fixed {
+            let field = builtin(
+                Type::Str,
+                Builtin::ListGet(None),
+                vec![checker.local(captured), Expr::integer(i)],
+            );
+            let number = builtin(
+                Type::Int,
+                Builtin::Int(Some(Box::new(origin.clone()))),
+                vec![field],
+            );
+            // The placeholder cannot reach a target after the arity check.
+            let present = comparison(checker.local(length), Compare::Greater, Expr::integer(i));
+            let pull = Expr {
+                ty: Type::Int,
+                kind: ExprKind::Conditional(
+                    Box::new(present),
+                    Box::new(number),
+                    Box::new(Expr::integer(0)),
+                ),
+            };
+            if i == fixed {
+                self.body.push(Statement::Expr(pull));
+            } else {
+                self.capture(checker, pull);
+            }
+        }
+    }
 }
 
 pub(super) fn take_pattern_temporary(value: Expr, slot: usize) -> Expr {
@@ -197,6 +237,8 @@ pub(super) enum Row {
     Pulled(calls::ArgumentScope),
     /// The temporary list contains a prefix and cannot report the map's length.
     Mapped,
+    /// Whitespace fields whose conversions are deferred to the fixed unpack.
+    MappedSplit,
 }
 
 /// Only the expression consuming the pull can release its source temporaries.
@@ -560,8 +602,8 @@ impl Checker<'_> {
                     .iter()
                     .any(|element| matches!(element, ast::Expr::Starred(_))))
                 .then_some(elements.len());
-                let (value, row) = match self.mapped_unpack(rhs, limit)? {
-                    Some(value) => (value, Some(Row::Mapped)),
+                let (value, row) = match self.mapped_unpack(rhs, limit, target)? {
+                    Some((value, row)) => (value, Some(row)),
                     None => (self.unpacking_value(target, rhs)?, None),
                 };
                 bind_input(self, target, value, row, output)?;
@@ -1386,8 +1428,8 @@ impl PatternBinder for Checker<'_> {
                 .and_then(|(_, [_, _, limit])| limit.tagged_integer_literal())
                 .and_then(|limit| usize::try_from(limit).ok())
                 .is_some_and(|limit| limit < fixed);
-        let list =
-            matches!(value.ty, Type::ListInt | Type::List(_)) && !matches!(row, Some(Row::Mapped));
+        let list = matches!(value.ty, Type::ListInt | Type::List(_))
+            && !matches!(row, Some(Row::Mapped | Row::MappedSplit));
         let window = if list && row.is_none() && star.is_none() && !self.graph.plain_native {
             take_fixed_slice(&mut value, fixed)
         } else {
@@ -1467,6 +1509,7 @@ impl PatternBinder for Checker<'_> {
         }
         let mut body = Vec::new();
         let mut clear = Vec::new();
+        let mapped_split = matches!(row, Some(Row::MappedSplit));
         let captured = if let Some(Row::Projected(captured)) = row {
             clear.push(captured);
             captured
@@ -1489,6 +1532,13 @@ impl PatternBinder for Checker<'_> {
                 length,
                 builtin(Type::Int, Builtin::Len, vec![self.local(captured)]),
             ));
+            if mapped_split {
+                let mut snapshot = PatternSnapshot { body, clear };
+                let origin = self.fixed_origin(target.range(), None);
+                snapshot.pull_split_ints(self, captured, length, fixed, origin);
+                unpack_guards(self, &mut snapshot.body, length);
+                return Ok(snapshot);
+            }
             unpack_guards(self, &mut body, length);
         }
         let mut snapshot = PatternSnapshot { body, clear };
@@ -1784,6 +1834,14 @@ mod tests {
                     && line.ends_with("i32 3, i32 0, i32 0, i32 0)")
             }));
         }
+    }
+
+    #[test]
+    fn mapped_whitespace_fields_borrow_the_prefix_and_one_extra() {
+        let source = "def parse(line: str) -> int:\n    a, b, c = map(int, line.split())\n    return a + b + c\n";
+        let llvm = crate::compile(source, &CompileOptions::default()).unwrap();
+        assert!(llvm.contains("call void @imre_str_field_spans("));
+        assert_eq!(llvm.matches("call i64 @imre_str_field_int(").count(), 4);
     }
 
     #[test]

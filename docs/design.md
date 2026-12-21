@@ -70,6 +70,13 @@ splits with a constant zero offset. Programs that use both forms
 link two scanner bodies. Ordinary splits retain their original native
 call signature and make no decisions about trimming.
 
+In `a, b = map(int, line.split())`, Python converts a third field
+before raising an arity error. It never converts a fourth. For a
+short fixed unpack, Imre captures those first conversions in locals.
+Split-field analysis can then borrow the words from the line. A bad
+number among the fields that would be pulled still fails at the
+unpack, before assigning either destination.
+
 In `",".join(str(n) for n in values)`, the
 [join analysis](../crates/imre-compiler/src/frontend/decimal_join.rs)
 checks the resolved conversion and its argument. For an unfiltered
