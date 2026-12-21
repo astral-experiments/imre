@@ -50,6 +50,12 @@ def groups(smoke):
     for kernels in SCANS:
         yield kernels, 128 if smoke else 65_536, 2 if smoke else 64
     yield SCANS[0], 256 if smoke else 4_194_304, 1
+    long = 128 if smoke else 65_536
+    yield ("prefix_direct", "prefix_named"), long, 2 if smoke else 32
+    yield ("prefix_short",), 32, 2 if smoke else 65_536
+    yield ("prefix_early",), long, 2 if smoke else 262_144
+    yield ("prefix_empty",), 0, 2 if smoke else 262_144
+    yield ("prefix_skipped",), 512, 2 if smoke else 8192
     for kernels in (MASKED, ("masked_xor", "masked_xor_split")):
         yield kernels, 12345, 37 if smoke else 4_194_304
 
@@ -70,6 +76,8 @@ def measure_group(commands, group, samples, stdin=b"", expected=None, *, argv=No
         expected = str(size * (size - 1) // 2)
     elif kernels[0] == "sparse_edits":
         expected = str(size * (size - 1) // 2 + rounds)
+    elif kernels[0].startswith("prefix_"):
+        expected = str(rounds if kernels[0] == "prefix_early" else size * rounds)
     # Where there is no independent oracle, use the first CPython warmup
     # for every spelling. Alternate directions to balance variant order.
     for n in range(-1, samples):

@@ -2,6 +2,8 @@
 
 use std::collections::BTreeMap;
 
+use ruff_python_ast::CmpOp;
+
 use super::{Builtin, Expr, ExprKind, Function, IterNextKind, Statement, Type, ir, one_character};
 
 fn source(value: &Expr, target: usize) -> Option<usize> {
@@ -39,6 +41,30 @@ fn scalar_source(value: &Expr, target: usize) -> Option<usize> {
     }
 }
 
+/// Range cursors decode on every iteration. Expose both scalar reads where
+/// the comparison executes unconditionally, outside guards and boolean chains.
+fn scalarize_pairs(body: &mut [Statement], target: usize) {
+    for stmt in body {
+        let (value, last) = match stmt {
+            Statement::Assign(_, value) | Statement::Expr(value) => (value, false),
+            Statement::If(value, ..) | Statement::Return(value) => (value, true),
+            _ => break,
+        };
+        if let ExprKind::Compare(values, ops) = &mut value.kind
+            && !ir::Compare::has_identity_or_membership(ops)
+            && let [a, b] = values.as_mut_slice()
+            && source(a, target).is_some()
+            && source(b, target).is_some()
+        {
+            super::take_ordinal(a);
+            super::take_ordinal(b);
+        }
+        if last {
+            break;
+        }
+    }
+}
+
 fn length_of(bound: &Expr) -> Option<usize> {
     if let ExprKind::Builtin(Builtin::Len, args) = &bound.kind
         && let [
@@ -54,7 +80,7 @@ fn length_of(bound: &Expr) -> Option<usize> {
     }
 }
 
-/// Cursor setup can run even for an empty range or an unreachable read.
+/// Cursor setup can run even for an unreachable read.
 /// Only hoist a source that the range already reads, or one rooted by a
 /// parameter or dominating assignment with no intervening clears or moves.
 pub(super) fn specialize(function: &mut Function) {
@@ -104,6 +130,7 @@ fn specialize_loop(statement: &mut Statement, locals: &mut Vec<Type>, rooted: &[
         return;
     }
     let target = *target;
+    scalarize_pairs(body, target);
     let mut sources = BTreeMap::new();
     ir::walk_expressions(body, &mut |value| {
         if let Some(text) = scalar_source(value, target)
@@ -195,8 +222,22 @@ fn specialize_loop(statement: &mut Statement, locals: &mut Vec<Type>, rooted: &[
         }
     });
     body.splice(0..0, advance);
-    setup.push(std::mem::replace(statement, Statement::Clear(clear[0])));
-    *statement = Statement::Scope { body: setup, clear };
+    // Restart after a full scan can decode the entire string. Skip setup
+    // for empty ranges, testing string truth to avoid repeating len().
+    let nonempty = Expr {
+        ty: Type::Bool,
+        kind: match exact {
+            Some(text) => ExprKind::Builtin(Builtin::Bool, vec![Expr::local(text, Type::Str)]),
+            None => ExprKind::Compare(vec![bound.clone(), Expr::integer(0)], vec![CmpOp::Gt]),
+        },
+    };
+    *statement = Statement::Scope {
+        body: vec![
+            Statement::If(nonempty, setup, vec![]),
+            std::mem::replace(statement, Statement::Clear(clear[0])),
+        ],
+        clear,
+    };
 }
 
 #[cfg(test)]
@@ -222,6 +263,27 @@ mod tests {
                 "{source}"
             );
             assert!(!llvm.contains("call i64 @imre_ord("), "{source}");
+        }
+    }
+
+    #[test]
+    fn paired_reads_stream_once_per_source_only_when_unconditional() {
+        for (test, pulls) in [
+            ("a[i] != b[i]", 2),
+            ("b[i] <= a[i]", 2),
+            ("a[i] != a[i]", 1),
+            ("flag and a[i] != b[i]", 0),
+            ("'x' == a[i] == b[i]", 0),
+        ] {
+            let source = format!(
+                "def scan(a: str, b: str, flag: bool) -> int:\n    for i in range(len(a)):\n        if {test}:\n            return i\n    return -1\n"
+            );
+            let llvm = compile(&source, &CompileOptions::default()).unwrap();
+            assert_eq!(
+                llvm.matches("call i64 @next_utf8_value(").count(),
+                pulls,
+                "{test}"
+            );
         }
     }
 

@@ -180,3 +180,55 @@ def direct_prefixes(text: str) -> None:
 
 direct_prefixes("")
 direct_prefixes("é\0界🦊" * 1025)
+
+
+def compare_prefix(left: str, right: str, limit: int) -> None:
+    i = -1
+    for bound in [0, limit, -1, limit]:
+        try:
+            for i in range(bound):
+                if left[i] != right[i]:
+                    print("different", i)
+                    break
+            else:
+                print("equal", i)
+        except IndexError as error:
+            print(str(error), i)
+
+
+prefix = "e\u0301é\0界🦊" * 1025
+compare_prefix(prefix, prefix, len(prefix))
+compare_prefix(prefix + "x", prefix + "y", len(prefix) + 2)
+compare_prefix(prefix + "x", prefix, len(prefix) + 1)
+compare_prefix("", "x", 1)
+
+
+def ordered(left: str, middle: str, right: str) -> None:
+    hits: list[int] = []
+    try:
+        for i in range(len(left)):
+            if left[i] > middle[i]:
+                continue
+            if "é" <= middle[i] <= right[i] > left[i]:
+                hits.append(i)
+    except IndexError as error:
+        print(str(error))
+    print(hits)
+
+
+# Skip right[0], read right[1], then either skip or require the missing right[2].
+ordered("🦊éa", "a界a", "\0🦊")
+ordered("🦊éa", "a界界", "\0🦊")
+limits = "\0\ud7ff\ue000"
+ordered(limits, limits, "\0\ue000\U0010ffff")
+
+
+def replace_right(left: str, right: str) -> None:
+    for i in range(len(left)):
+        if left[i] == right[i]:
+            right = "🦊界é"
+        else:
+            print(ord(left[i]))
+
+
+replace_right("aé界", "aé界")

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::hint::black_box;
 use std::time::Instant;
 
 fn long_keys(width: usize, rounds: usize) -> u64 {
@@ -151,6 +152,52 @@ fn count(size: usize, rounds: usize) -> u64 {
     total
 }
 
+fn prefix(name: &str, size: usize, rounds: usize) -> u64 {
+    let mixed = || "Aé界🙂".repeat(size / 4);
+    let (a, b) = match name {
+        "prefix_direct" | "prefix_named" => {
+            let common = mixed();
+            (format!("{common}x"), format!("{common}y"))
+        }
+        "prefix_early" => {
+            let common = mixed();
+            (format!("ax{common}"), format!("ay{common}"))
+        }
+        "prefix_short" => {
+            let path = "src/".repeat(size / 4);
+            (format!("{path}a.py"), format!("{path}b.py"))
+        }
+        "prefix_empty" => (String::new(), String::from("🙂")),
+        "prefix_skipped" => ("🙂".repeat(size), "界".repeat(size)),
+        _ => panic!("unknown workload {name}"),
+    };
+    let mut total = 0;
+    if name == "prefix_skipped" {
+        let selected = vec![false; size];
+        for _ in 0..rounds {
+            let mut left = a.chars();
+            let mut right = b.chars();
+            let mut consumed = 0;
+            let selected = black_box(selected.as_slice());
+            let diff = selected.iter().enumerate().position(|(i, &read)| {
+                if !read {
+                    return false;
+                }
+                let skip = i - consumed;
+                consumed = i + 1;
+                left.nth(skip) != right.nth(skip)
+            });
+            total += diff.unwrap_or(size);
+        }
+    } else {
+        for _ in 0..rounds {
+            let (a, b) = black_box((a.as_str(), b.as_str()));
+            total += a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count();
+        }
+    }
+    total as u64
+}
+
 fn masked(seed: usize, rounds: usize) -> u64 {
     let mut state = seed as u32;
     for _ in 0..rounds {
@@ -189,12 +236,13 @@ fn main() {
         "indexed" | "indexed_len" => indexed(size, rounds),
         "iterated" => iterated(size, rounds),
         "count_indexed" | "count_iterated" => count(size, rounds),
+        name if name.starts_with("prefix_") => prefix(name, size, rounds),
         "masked" | "masked_commuted" => masked(size, rounds),
         "masked_xor" | "masked_xor_split" => masked_xor(size, rounds),
         "startup" => 0,
         _ => panic!("unknown workload {name}"),
     };
-    std::hint::black_box(result);
+    black_box(result);
     let elapsed = start.elapsed().as_nanos();
     println!("{result}\n{elapsed}");
     if args.next().is_some() {
