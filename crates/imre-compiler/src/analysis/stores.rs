@@ -1,13 +1,16 @@
-//! Recover written contracts from the selected source bindings. Inferred locals
-//! and fields have no such contract, even when ty gives them a concrete type.
+//! Select native storage for source bindings and recover their written type contracts.
+
+use std::collections::{HashMap, HashSet};
 
 use super::{
-    Session, annotation_type, concrete_scalar, contract_initializer, resolved_name_definition,
-    with_alias_value,
+    NameLookup, Session, annotation_type, concrete_scalar, contract_initializer, is_builtin_name,
+    name_lookup, resolved_name_definition, with_alias_value,
 };
 use crate::frontend::phase::Diagnostic;
 use ruff_db::{files::File, parsed::ParsedModuleRef};
-use ruff_python_ast::{AnyNodeRef, Expr, ExprSubscript, find_node::covering_node};
+use ruff_python_ast::{
+    AnyNodeRef, Expr, ExprSubscript, Stmt, find_node::covering_node, name::Name,
+};
 use ruff_text_size::{Ranged, TextRange};
 use ty_python_core::{
     SemanticIndex,
@@ -491,4 +494,149 @@ pub(super) fn implicit_cell(name: &str) -> bool {
         name,
         "__class__" | "__classdict__" | "__conditional_annotations__"
     )
+}
+
+#[derive(Clone, Copy, Default, Eq, PartialEq, salsa::SalsaValue)]
+pub(super) struct Uses {
+    pub(super) implicit: bool,
+    pub(super) shadowed: bool,
+    pub(super) nested_write: bool,
+    deferred_module_read: bool,
+}
+
+/// Find names with initial values and globals that must survive the entry script's frame.
+#[salsa::tracked(returns(ref))]
+pub(super) fn module_uses(db: &dyn Db, file: File) -> HashMap<Name, Uses> {
+    let index = ty_python_core::semantic_index(db, db.program_file(file));
+    let globals = index.place_table(FileScopeId::global());
+    let mut result = HashMap::<Name, Uses>::new();
+    for scope in index.scope_ids() {
+        let scope = scope.file_scope_id(db);
+        let table = index.place_table(scope);
+        // A generator local to the script is consumed in its entry frame.
+        // Only a separately lowered body needs longer-lived storage.
+        let separate_body = separate_frame(index, scope);
+        for symbol in table.symbols() {
+            let implicit = is_builtin_name(symbol.name())
+                || matches!(symbol.name().as_str(), "__package__" | "__doc__");
+            let module_read = separate_body
+                && symbol.is_used()
+                && globals
+                    .symbol_by_name(symbol.name())
+                    .is_some_and(|s| s.is_bound())
+                && name_lookup::lookup(index, scope, table.symbol_id(symbol.name()).unwrap())
+                    != NameLookup::Slot;
+            let nested_write = !scope.is_global() && symbol.is_global() && symbol.is_bound();
+            if !implicit && !module_read && !nested_write {
+                continue;
+            }
+            let uses = result.entry(symbol.name().clone()).or_default();
+            uses.implicit = implicit;
+            uses.shadowed |= symbol.is_bound() || symbol.is_declared();
+            uses.nested_write |= nested_write;
+            uses.deferred_module_read |= module_read;
+        }
+    }
+    result
+}
+
+fn separate_frame(index: &SemanticIndex<'_>, scope: FileScopeId) -> bool {
+    index.ancestor_scopes(scope).any(|(_, s)| !s.is_eager())
+}
+
+impl Session {
+    /// Keep a name local to the entry frame if any of its writes (such as a
+    /// loop target) can't update a shared slot. Immediate callers can still
+    /// capture the local. An out-of-frame reader would require a slot.
+    pub(crate) fn local_only_stores(
+        &self,
+        module: usize,
+        parsed: &ParsedModuleRef,
+        start: usize,
+    ) -> HashSet<Name> {
+        let tail = &parsed.suite()[start..];
+        let mut locals = HashSet::new();
+        let mut shared = HashSet::new();
+        for write in crate::modules::value_writes(tail) {
+            // Deletions don't define a value, so ty doesn't list them below.
+            if let Stmt::Delete(delete) = write {
+                for target in &delete.targets {
+                    ruff_python_ast::helpers::any_over_expr(target, |e| {
+                        if let Expr::Name(n) = e
+                            && n.ctx.is_del()
+                        {
+                            locals.insert(n.id.clone());
+                        }
+                        false
+                    });
+                }
+            } else if let Some(target) = crate::modules::write_target(write) {
+                shared.insert(target.range());
+            }
+        }
+        let db = &self.db;
+        let index = ty_python_core::semantic_index(db, db.program_file(self.files[module]));
+        let start = tail[0].start();
+        for scope in index.scope_ids() {
+            let scope = scope.file_scope_id(db);
+            if separate_frame(index, scope) {
+                continue;
+            }
+            let table = index.place_table(scope);
+            for (_, def, _) in index.use_def_map(scope).definitions_with_usage() {
+                let Some(id) = def.place(db).as_symbol() else {
+                    continue;
+                };
+                let kind = def.kind(db);
+                if matches!(
+                    kind,
+                    DefinitionKind::LoopHeader(_) | DefinitionKind::NestedBindings(_)
+                ) || !index.symbol_resolves_to_global_scope(id, scope)
+                {
+                    continue;
+                }
+                let target = kind.target_range(parsed);
+                if target.start() >= start && !shared.contains(&target) {
+                    locals.insert(table.symbol(id).name().clone());
+                }
+            }
+        }
+        locals
+    }
+
+    /// Determine if an entry assignment needs storage visible to later calls.
+    pub(crate) fn needs_module_slot(&self, module: usize, name: &str) -> bool {
+        module_uses(&self.db, self.files[module])
+            .get(name)
+            .is_some_and(|u| u.deferred_module_read || u.nested_write)
+    }
+
+    pub(crate) fn has_nested_write(&self, module: usize, name: &str) -> bool {
+        module_uses(&self.db, self.files[module])
+            .get(name)
+            .is_some_and(|u| u.nested_write)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::Session;
+
+    #[test]
+    fn slot_requirements_refresh_after_edits() {
+        let root = Path::new("/project");
+        let mut session = Session::new(root, &[]).unwrap();
+        let body = "def copy():\n    global right\n    right = left\n";
+        let path = root.join("main.py");
+        session
+            .add(&path, &format!("{body}left = 1\n"), crate::SourceKind::File)
+            .unwrap();
+        assert!(session.needs_module_slot(0, "left"));
+        assert!(session.needs_module_slot(0, "right"));
+        session.write_file(path.to_str().unwrap(), body).unwrap();
+        assert!(!session.needs_module_slot(0, "left"));
+        assert!(session.needs_module_slot(0, "right"));
+    }
 }

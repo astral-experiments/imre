@@ -6,15 +6,8 @@ use ty_python_core::definition::DefinitionKind;
 use ty_python_core::scope::{NodeWithScopeKind, ScopeKind};
 use ty_python_core::symbol::ScopedSymbolId;
 
+use super::stores::module_uses;
 use super::*;
-
-#[derive(Clone, Copy, Default, Eq, PartialEq, salsa::SalsaValue)]
-struct Uses {
-    implicit: bool,
-    shadowed: bool,
-    nested_write: bool,
-    deferred_module_read: bool,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NameLookup {
@@ -94,42 +87,6 @@ pub(crate) fn is_builtin_name(name: &str) -> bool {
         && !matches!(name, "__name__" | "__doc__" | "__spec__" | "__package__" | "__loader__")
 }
 
-/// Find names with initial values and globals that must survive the entry script's frame.
-#[salsa::tracked(returns(ref))]
-fn module_uses(db: &dyn Db, file: File) -> HashMap<Name, Uses> {
-    let index = ty_python_core::semantic_index(db, db.program_file(file));
-    let globals = index.place_table(FileScopeId::global());
-    let mut result = HashMap::<Name, Uses>::new();
-    for scope in index.scope_ids() {
-        let scope = scope.file_scope_id(db);
-        let table = index.place_table(scope);
-        // A generator local to the script is consumed in its entry frame.
-        // Only a separately lowered body needs longer-lived storage.
-        let separate_body = index.ancestor_scopes(scope).any(|(_, s)| !s.is_eager());
-        for symbol in table.symbols() {
-            let implicit = is_builtin_name(symbol.name())
-                || matches!(symbol.name().as_str(), "__package__" | "__doc__");
-            let module_read = separate_body
-                && symbol.is_used()
-                && globals
-                    .symbol_by_name(symbol.name())
-                    .is_some_and(|s| s.is_bound())
-                && lookup(index, scope, table.symbol_id(symbol.name()).unwrap())
-                    != NameLookup::Slot;
-            let nested_write = !scope.is_global() && symbol.is_global() && symbol.is_bound();
-            if !implicit && !module_read && !nested_write {
-                continue;
-            }
-            let uses = result.entry(symbol.name().clone()).or_default();
-            uses.implicit = implicit;
-            uses.shadowed |= symbol.is_bound() || symbol.is_declared();
-            uses.nested_write |= nested_write;
-            uses.deferred_module_read |= module_read;
-        }
-    }
-    result
-}
-
 /// Places where an eager read can precede a store without a control-flow
 /// proof. Inside a compound statement the store might be loop-carried,
 /// including through a finally suite.
@@ -157,6 +114,20 @@ fn precedes_stores(
     })
 }
 
+pub(super) fn stores_to<'db>(
+    db: &'db dyn Db,
+    index: &'db SemanticIndex<'db>,
+    scope: FileScopeId,
+    id: ScopedSymbolId,
+) -> impl Iterator<Item = &'db DefinitionKind<'db>> {
+    index
+        .use_def_map(scope)
+        .definitions_with_usage()
+        .filter(move |(_, def, _)| def.place(db) == id.into())
+        .map(move |(_, def, _)| def.kind(db))
+        .filter(|kind| !matches!(kind, DefinitionKind::AnnotatedAssignment(a) if !a.has_value()))
+}
+
 #[salsa::tracked(returns(ref))]
 fn writes(db: &dyn Db, file: File, scope: FileScopeId, name: Name) -> Option<Vec<Write>> {
     let index = ty_python_core::semantic_index(db, db.program_file(file));
@@ -174,14 +145,7 @@ fn writes(db: &dyn Db, file: File, scope: FileScopeId, name: Name) -> Option<Vec
         _ => return None,
     };
     let mut result = Vec::new();
-    for (_, def, _) in index.use_def_map(scope).definitions_with_usage() {
-        if def.place(db) != id.into() {
-            continue;
-        }
-        let kind = def.kind(db);
-        if matches!(kind, DefinitionKind::AnnotatedAssignment(a) if !a.has_value()) {
-            continue;
-        }
+    for kind in stores_to(db, index, scope, id) {
         let target = kind.target_range(&parsed);
         let n = suite.partition_point(|s| s.end() <= target.start());
         let stmt = suite.get(n).filter(|s| s.range().contains_range(target))?;
@@ -215,59 +179,6 @@ fn writes(db: &dyn Db, file: File, scope: FileScopeId, name: Name) -> Option<Vec
 }
 
 impl Session {
-    /// Keep a name local to the entry frame if any of its writes (such as a
-    /// loop target) can't update a shared slot. Immediate callers can still
-    /// capture the local. An out-of-frame reader would require a slot.
-    pub(crate) fn local_only_stores(
-        &self,
-        module: usize,
-        parsed: &ParsedModuleRef,
-        start: usize,
-    ) -> HashSet<Name> {
-        let tail = &parsed.suite()[start..];
-        let mut locals = HashSet::new();
-        let mut shared = HashSet::new();
-        for write in crate::modules::value_writes(tail) {
-            // Deletions don't define a value, so ty doesn't list them below.
-            if let Stmt::Delete(delete) = write {
-                for target in &delete.targets {
-                    ruff_python_ast::helpers::any_over_expr(target, |e| {
-                        if let Expr::Name(n) = e
-                            && n.ctx.is_del()
-                        {
-                            locals.insert(n.id.clone());
-                        }
-                        false
-                    });
-                }
-            } else if let Some(target) = crate::modules::write_target(write) {
-                shared.insert(target.range());
-            }
-        }
-        let db = &self.db;
-        let index = ty_python_core::semantic_index(db, db.program_file(self.files[module]));
-        let scope = FileScopeId::global();
-        let globals = index.place_table(scope);
-        let start = tail[0].start();
-        for (_, def, _) in index.use_def_map(scope).definitions_with_usage() {
-            let Some(id) = def.place(db).as_symbol() else {
-                continue;
-            };
-            let kind = def.kind(db);
-            if matches!(
-                kind,
-                DefinitionKind::LoopHeader(_) | DefinitionKind::NestedBindings(_)
-            ) {
-                continue;
-            }
-            let target = kind.target_range(parsed);
-            if target.start() >= start && !shared.contains(&target) {
-                locals.insert(globals.symbol(id).name().clone());
-            }
-        }
-        locals
-    }
-
     /// Zero-argument super also reads the class cell, along with the
     /// first argument of its own frame.
     pub(crate) fn class_cell(&self, module: usize, expression: &Expr) -> Option<TextRange> {
@@ -345,37 +256,27 @@ impl Session {
         })
     }
 
-    /// Determine if an entry assignment needs storage visible to later calls.
-    pub(crate) fn needs_module_slot(&self, module: usize, name: &str) -> bool {
-        module_uses(&self.db, self.files[module])
-            .get(name)
-            .is_some_and(|u| u.deferred_module_read || u.nested_write)
-    }
-
-    pub(crate) fn has_nested_write(&self, module: usize, name: &str) -> bool {
-        module_uses(&self.db, self.files[module])
-            .get(name)
-            .is_some_and(|u| u.nested_write)
-    }
-
-    /// A top-level relative import reads __package__ before it binds any aliases.
-    pub(crate) fn import_uses_loader_package(
+    /// Can an import still rely on the namespace as the loader created it?
+    pub(crate) fn import_precedes_stores(
         &self,
         module: usize,
-        import: TextSize,
+        name: &str,
+        at: TextSize,
         type_guards: &[usize],
     ) -> bool {
-        let file = self.files[module];
-        let name = "__package__";
-        module_uses(&self.db, file).get(name).is_none_or(|uses| {
-            !uses.nested_write
-                && precedes_stores(
-                    TextRange::empty(import),
-                    writes(&self.db, file, FileScopeId::global(), name.into()).as_deref(),
-                    false,
-                    type_guards,
+        !self.has_nested_write(module, name)
+            && precedes_stores(
+                TextRange::empty(at),
+                writes(
+                    &self.db,
+                    self.files[module],
+                    FileScopeId::global(),
+                    name.into(),
                 )
-        })
+                .as_deref(),
+                false,
+                type_guards,
+            )
     }
 }
 
@@ -442,22 +343,6 @@ mod tests {
                 .unwrap();
             assert_eq!(answers(&session, module), *expected, "{src}");
         }
-    }
-
-    #[test]
-    fn slot_requirements_refresh_after_edits() {
-        let root = Path::new("/project");
-        let mut session = Session::new(root, &[]).unwrap();
-        let body = "def copy():\n    global right\n    right = left\n";
-        let path = root.join("main.py");
-        session
-            .add(&path, &format!("{body}left = 1\n"), crate::SourceKind::File)
-            .unwrap();
-        assert!(session.needs_module_slot(0, "left"));
-        assert!(session.needs_module_slot(0, "right"));
-        session.write_file(path.to_str().unwrap(), body).unwrap();
-        assert!(!session.needs_module_slot(0, "left"));
-        assert!(session.needs_module_slot(0, "right"));
     }
 
     #[test]

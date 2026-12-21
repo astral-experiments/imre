@@ -965,8 +965,7 @@ impl ModuleBlock {
         if checker.unrepresented.get_mut().is_some() {
             self.checkpoints = None;
         }
-        let emit = self.checkpoints.is_some();
-        if !emit {
+        if self.checkpoints.is_none() {
             body.clear();
         }
         let statement = &module.parsed.syntax().body[index];
@@ -985,15 +984,11 @@ impl ModuleBlock {
         }
         let initialized = checker.globals.types.borrow().len();
         let start = body.len();
-        checker.initialize_statement(
-            definition,
-            imported_main,
-            &mut self.pending,
-            body,
-            self.checkpoints.as_mut(),
-        )?;
+        let reachable = checker.reachable;
+        self.lower_statement(checker, definition, body)?;
         if imported_main {
             // Check the body for diagnostics even though it never executes.
+            checker.reachable = reachable;
             checker.binding_reads.get_mut().clear();
             body.truncate(start);
             return Ok(());
@@ -1009,6 +1004,177 @@ impl ModuleBlock {
             start
         };
         self.record(checker, index, start..body.len(), initialized);
+        Ok(())
+    }
+
+    fn lower_statement(
+        &mut self,
+        checker: &mut Checker<'_>,
+        definition: DefinitionId,
+        body: &mut Vec<Statement>,
+    ) -> Result<(), String> {
+        let index = definition.statement;
+        let module = &checker.graph.modules[checker.module];
+        let statement = &module.parsed.syntax().body[index];
+        let erased = module.type_guards.binary_search(&index).is_ok();
+        let emit = self.checkpoints.is_some();
+        // Module-level PEP 695 alias bodies are lazy. Annotations use
+        // their resolved type, and reading an alias object stays unsupported.
+        if matches!(statement, ast::Stmt::TypeAlias(a) if a.type_params.is_none())
+            || erased
+            || local_functions::type_variable(checker.graph, checker.module, statement)
+        {
+            return Ok(());
+        }
+
+        match statement {
+            ast::Stmt::ClassDef(_) => {
+                let declarations = &checker.classes.declarations;
+                if let Some(&class) = declarations.ids.get(&definition) {
+                    for field in &declarations.definitions[class].fields {
+                        if field.module == checker.module
+                            && let Some(crate::classes::FieldDefault::Record {
+                                lambda: Some(ref lambda),
+                                ..
+                            }) = field.default
+                        {
+                            checker.outlined.insert(lambda.range());
+                        }
+                    }
+                    body.extend(checker.globals.initialize_class_tuples(
+                        definition,
+                        &declarations.definitions[class],
+                        checker.types,
+                    ));
+                    checker.initialize_class_values(
+                        definition,
+                        class,
+                        emit.then_some(body),
+                        self.checkpoints.as_mut(),
+                    )?;
+                }
+                return Ok(());
+            }
+            ast::Stmt::FunctionDef(function) => {
+                if let Some(first) = module.function_binding(checker.module, function) {
+                    let Some(signature) = checker.functions.get(&definition) else {
+                        return Ok(());
+                    };
+                    let value = checker.callable_value(signature, None, None, statement)?;
+                    let slot = if first == definition {
+                        checker.globals.insert(first, value.ty)
+                    } else {
+                        let slot = checker.globals.slot(first, 0).ok_or_else(|| {
+                            error(
+                                checker.source,
+                                statement,
+                                "the preceding declaration is unavailable",
+                            )
+                        })?;
+                        if checker.globals.types.borrow()[slot] != value.ty {
+                            return Err(error(
+                                checker.source,
+                                statement,
+                                "repeated definitions require a common fixed callable signature",
+                            ));
+                        }
+                        slot
+                    };
+                    checker.globals.publish_function(slot, signature.id);
+                    if emit {
+                        body.push(Statement::store_global(slot, value));
+                    }
+                }
+                if inspect::marks_function(checker.graph, checker.module, function)
+                    && let Some(signature) = checker.functions.get(&definition)
+                {
+                    let original = checker.callable_value(signature, None, None, statement)?;
+                    body.push(Statement::Expr(Expr {
+                        ty: original.ty,
+                        kind: ExprKind::Builtin(
+                            Builtin::MarkCoroutine(signature.id),
+                            vec![original],
+                        ),
+                    }));
+                }
+                if module.overloads.contains(&index) {
+                    let signature = &checker.functions[&definition];
+                    let original = checker.callable_value(signature, None, None, statement)?;
+                    body.push(Statement::Expr(Expr {
+                        ty: Type::OverloadStub,
+                        kind: ExprKind::Builtin(
+                            Builtin::Typing(ir::TypingOperation::Register),
+                            vec![original],
+                        ),
+                    }));
+                }
+                return Ok(());
+            }
+            ast::Stmt::ImportFrom(import) if crate::modules::errno_import(statement).is_some() => {
+                body.extend(import.names.iter().map(|alias| {
+                    checker.graph
+                        .checked_builtin_import(checker.module, alias.range());
+                    checker.check_errno_import(alias.name.as_str())
+                }));
+                return Ok(());
+            }
+            ast::Stmt::Import(_) | ast::Stmt::ImportFrom(_)
+                if !module.snapshots.contains_key(&index) =>
+            {
+                return Ok(());
+            }
+            _ if crate::modules::value_name(statement).is_some_and(|name| {
+                module.bindings.get(name) == Some(&Binding::Definition(definition))
+            }) =>
+            {
+                // A statically declared class factory binds a definition, not a
+                // stored module value. Its source position still controls use.
+                return Ok(());
+            }
+            _ => {}
+        }
+        if checker.module == checker.graph.entry
+            && !module.snapshots.contains_key(&index)
+            && module.entry_globals.binary_search(&index).is_err()
+        {
+            return Ok(());
+        }
+        if module.snapshots.contains_key(&index) || module.value_name_at(definition).is_some() {
+            let captured = match module.snapshots.get(&index) {
+                Some(crate::modules::ImportSnapshot::Values(sources)) => Some(sources),
+                _ => None,
+            };
+            match checker.initialize_global(statement, definition, emit.then_some(body)) {
+                Ok(()) => {}
+                Err(wait @ Failure::Pending { .. }) => {
+                    checker.globals
+                        .waiting
+                        .borrow_mut()
+                        .insert(definition, wait.clone());
+                    self.pending.get_or_insert(wait);
+                }
+                // Leave a placeholder while checking later references.
+                // Preserve a real use-before-initialization error for unreached stores.
+                Err(error) if checker.missing_operation(&error) => {
+                    if checker.globals.slot(definition, 0).is_none() {
+                        let ty = if module.rebound_values.contains(&index) {
+                            checker.types.list(Type::Unrepresented)
+                        } else {
+                            Type::Unrepresented
+                        };
+                        for member in 0..captured.map_or(1, Vec::len) {
+                            checker.globals.insert_member(definition, member, ty);
+                        }
+                    }
+                }
+                Err(error) => {
+                    return Err(error);
+                }
+            }
+        } else {
+            let falls_through = checker.statement(statement, Some(body))?;
+            checker.reachable &= falls_through;
+        }
         Ok(())
     }
 
@@ -1106,182 +1272,6 @@ impl Initialization {
     }
 }
 
-impl Checker<'_> {
-    fn initialize_statement(
-        &mut self,
-        definition: DefinitionId,
-        imported_main: bool,
-        pending: &mut Option<Failure>,
-        body: &mut Vec<Statement>,
-        checkpoints: Option<&mut Vec<Checkpoint>>,
-    ) -> Result<(), String> {
-        let index = definition.statement;
-        let module = &self.graph.modules[self.module];
-        let statement = &module.parsed.syntax().body[index];
-        let erased = module.type_guards.binary_search(&index).is_ok();
-        let emit = checkpoints.is_some();
-        // Module-level PEP 695 alias bodies are lazy. Annotations use
-        // their resolved type, and reading an alias object stays unsupported.
-        if matches!(statement, ast::Stmt::TypeAlias(a) if a.type_params.is_none())
-            || erased
-            || local_functions::type_variable(self.graph, self.module, statement)
-        {
-            return Ok(());
-        }
-
-        match statement {
-            ast::Stmt::ClassDef(_) => {
-                let declarations = &self.classes.declarations;
-                if let Some(&class) = declarations.ids.get(&definition) {
-                    for field in &declarations.definitions[class].fields {
-                        if field.module == self.module
-                            && let Some(crate::classes::FieldDefault::Record {
-                                lambda: Some(ref lambda),
-                                ..
-                            }) = field.default
-                        {
-                            self.outlined.insert(lambda.range());
-                        }
-                    }
-                    body.extend(self.globals.initialize_class_tuples(
-                        definition,
-                        &declarations.definitions[class],
-                        self.types,
-                    ));
-                    self.initialize_class_values(
-                        definition,
-                        class,
-                        emit.then_some(body),
-                        checkpoints,
-                    )?;
-                }
-                return Ok(());
-            }
-            ast::Stmt::FunctionDef(function) => {
-                if let Some(first) = module.function_binding(self.module, function) {
-                    let Some(signature) = self.functions.get(&definition) else {
-                        return Ok(());
-                    };
-                    let value = self.callable_value(signature, None, None, statement)?;
-                    let slot = if first == definition {
-                        self.globals.insert(first, value.ty)
-                    } else {
-                        let slot = self.globals.slot(first, 0).ok_or_else(|| {
-                            error(
-                                self.source,
-                                statement,
-                                "the preceding declaration is unavailable",
-                            )
-                        })?;
-                        if self.globals.types.borrow()[slot] != value.ty {
-                            return Err(error(
-                                self.source,
-                                statement,
-                                "repeated definitions require a common fixed callable signature",
-                            ));
-                        }
-                        slot
-                    };
-                    self.globals.publish_function(slot, signature.id);
-                    if emit {
-                        body.push(Statement::store_global(slot, value));
-                    }
-                }
-                if inspect::marks_function(self.graph, self.module, function)
-                    && let Some(signature) = self.functions.get(&definition)
-                {
-                    let original = self.callable_value(signature, None, None, statement)?;
-                    body.push(Statement::Expr(Expr {
-                        ty: original.ty,
-                        kind: ExprKind::Builtin(
-                            Builtin::MarkCoroutine(signature.id),
-                            vec![original],
-                        ),
-                    }));
-                }
-                if module.overloads.contains(&index) {
-                    let signature = &self.functions[&definition];
-                    let original = self.callable_value(signature, None, None, statement)?;
-                    body.push(Statement::Expr(Expr {
-                        ty: Type::OverloadStub,
-                        kind: ExprKind::Builtin(
-                            Builtin::Typing(ir::TypingOperation::Register),
-                            vec![original],
-                        ),
-                    }));
-                }
-                return Ok(());
-            }
-            ast::Stmt::ImportFrom(import) if crate::modules::errno_import(statement).is_some() => {
-                body.extend(import.names.iter().map(|alias| {
-                    self.graph
-                        .checked_builtin_import(self.module, alias.range());
-                    self.check_errno_import(alias.name.as_str())
-                }));
-                return Ok(());
-            }
-            ast::Stmt::Import(_) | ast::Stmt::ImportFrom(_)
-                if !module.snapshots.contains_key(&index) =>
-            {
-                return Ok(());
-            }
-            _ if crate::modules::value_name(statement).is_some_and(|name| {
-                module.bindings.get(name) == Some(&Binding::Definition(definition))
-            }) =>
-            {
-                // A statically declared class factory binds a definition, not a
-                // stored module value. Its source position still controls use.
-                return Ok(());
-            }
-            _ => {}
-        }
-        if self.module == self.graph.entry
-            && !module.snapshots.contains_key(&index)
-            && module.entry_globals.binary_search(&index).is_err()
-        {
-            return Ok(());
-        }
-        if module.snapshots.contains_key(&index) || module.value_name_at(definition).is_some() {
-            let captured = match module.snapshots.get(&index) {
-                Some(crate::modules::ImportSnapshot::Values(sources)) => Some(sources),
-                _ => None,
-            };
-            match self.initialize_global(statement, definition, emit.then_some(body)) {
-                Ok(()) => {}
-                Err(wait @ Failure::Pending { .. }) => {
-                    self.globals
-                        .waiting
-                        .borrow_mut()
-                        .insert(definition, wait.clone());
-                    pending.get_or_insert(wait);
-                }
-                // Leave a placeholder while checking later references.
-                // Preserve a real use-before-initialization error for unreached stores.
-                Err(error) if self.missing_operation(&error) => {
-                    if self.globals.slot(definition, 0).is_none() {
-                        let ty = if module.rebound_values.contains(&index) {
-                            self.types.list(Type::Unrepresented)
-                        } else {
-                            Type::Unrepresented
-                        };
-                        for member in 0..captured.map_or(1, Vec::len) {
-                            self.globals.insert_member(definition, member, ty);
-                        }
-                    }
-                }
-                Err(error) => {
-                    return Err(error);
-                }
-            }
-        } else {
-            let falls_through = self.statement(statement, Some(body))?;
-            if !imported_main {
-                self.reachable &= falls_through;
-            }
-        }
-        Ok(())
-    }
-}
 
 impl ModuleValues {
     /// Rejects early direct and transitive reads, including hidden comprehensions.

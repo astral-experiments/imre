@@ -2396,7 +2396,16 @@ pub(crate) struct SourceModule {
     pub(crate) archive: Option<NativeArchive>,
 }
 
+pub(crate) fn immutable_loader_binding(name: &str) -> String {
+    format!("native modules cannot change {name}")
+}
+
 impl SourceModule {
+    pub(crate) fn fixed_loader_binding(&self, name: &str) -> bool {
+        matches!(name, "__builtins__" | "__name__" | "__spec__")
+            || self.is_package && name == "__path__"
+    }
+
     pub(crate) fn is_program_source(&self) -> bool {
         !self.bundled
             && self.archive.is_none()
@@ -2847,7 +2856,7 @@ impl SourceGraph {
                 .as_ref()
                 .map_or(&[][..], |r| r.skipped[id].as_slice());
             self.session
-                .check_name_collisions(id, skipped)
+                .check_name_collisions(id, module, skipped)
                 .map_err(|(at, message)| module.diagnostic(&at, &message))?;
         }
         Ok(())
@@ -4884,10 +4893,38 @@ impl<'a> Loader<'a> {
         source_exports: bool,
     ) -> Result<Binding, String> {
         let name = format!("{}.{member}", self.modules[parent].name);
+        let source = &self.modules[parent];
+        let next = self
+            .initialization
+            .iter()
+            .rev()
+            .find(|(id, _)| *id == parent)
+            .map_or(0, |(_, range)| range.end);
+        let at = source
+            .parsed
+            .suite()
+            .get(next)
+            .map_or(source.parsed.syntax().end(), Ranged::start);
+        if source.bindings.contains_key("__getattr__")
+            || !self
+                .session
+                .import_precedes_stores(parent, "__getattr__", at, &source.type_guards)
+        {
+            return Err(format!(
+                "cannot resolve {name:?} without calling the package's __getattr__"
+            ));
+        }
+        if self.session.initial_module_member(parent, member)
+            == Some(crate::analysis::ModuleMember::Method)
+        {
+            return Err(format!(
+                "{member:?} is a builtin module attribute of {:?}, so this from-import cannot select {name:?}",
+                self.modules[parent].name
+            ));
+        }
         if let Some(&child) = self.by_name.get(&name)
             && self.loading.contains(&child)
             && self.partial_source(child)
-            && !self.modules[parent].bindings.contains_key("__getattr__")
         {
             // A fromlist can find the loading child before its parent publishes it.
             self.ordered_imports = true;
@@ -4959,8 +4996,9 @@ impl<'a> Loader<'a> {
                 if import.level > 0 {
                     let module = &self.modules[id];
                     if module.bindings.contains_key("__package__")
-                        || !self.session.import_uses_loader_package(
+                        || !self.session.import_precedes_stores(
                             id,
+                            "__package__",
                             import.start(),
                             &module.type_guards,
                         )
@@ -6175,6 +6213,14 @@ impl<'a> Loader<'a> {
         parent: Option<(ModuleId, &str)>,
     ) -> Result<(), String> {
         if let Some((parent, child)) = parent {
+            if self.session.initial_module_member(parent, child)
+                == Some(crate::analysis::ModuleMember::Data)
+            {
+                return Err(format!(
+                    "{} by importing {name:?}",
+                    immutable_loader_binding(child)
+                ));
+            }
             let binding = Binding::Module(id);
             if let Some(previous) = self.modules[parent].bindings.get(child)
                 && *previous != binding

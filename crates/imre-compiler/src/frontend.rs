@@ -3169,13 +3169,6 @@ impl<'a> Checker<'a> {
         bound && ty == Type::Unrepresented && !self.module_scope && self.names.contains_key(name)
             || self.mapping_class_import(name)
             || match self.graph.modules[self.module].bindings.get(name) {
-                Some(Binding::Value(definition))
-                    if self.graph.modules[definition.module]
-                        .implicit_value_name(definition.statement)
-                        .is_some() =>
-                {
-                    true
-                }
                 Some(Binding::Value(_) | Binding::ImportedValue(..) | Binding::TypeAlias(..)) => {
                     bound && !self.module_scope
                 }
@@ -3346,16 +3339,40 @@ impl<'a> Checker<'a> {
                 || self.parameter_shadows_binding(name, ty, bound)
                 || default.is_some_and(Expr::is_unrepresented)
         };
-        if self.module_scope
-            && self.graph.modules[self.module].bindings.get(name)
-                == Some(&Binding::ConditionalValue)
-        {
+        let binding = self.graph.modules[self.module].bindings.get(name);
+        if self.module_scope && binding == Some(&Binding::ConditionalValue) {
             return Err(self.unsupported_builtin("conditional module binding", node));
         }
+        let conflicts = if let Some(&Binding::Value(site)) = binding {
+            let source = &self.graph.modules[site.module];
+            if source.value_name_at(site).is_none() {
+                true
+            } else if self.module_scope && !local {
+                // Only the entry frame can shadow its own unshared initial docstring.
+                let private = source.implicit_value_name(site.statement).is_some()
+                    && site.module == self.module
+                    && self.module == self.graph.entry
+                    && !self.graph.session.needs_module_slot(self.module, name);
+                if !private {
+                    return Err(error(
+                        self.source,
+                        node,
+                        &format!(
+                            "this target cannot update shared global {name:?}. Bind a local here and update the global with a separate `{name} = ...` assignment"
+                        ),
+                    ));
+                }
+                false
+            } else {
+                // A function local may reuse the spelling. Refuse unsupported
+                // targets if they could be writing through a global statement.
+                !local && self.graph.session.has_nested_write(self.module, name)
+            }
+        } else {
+            binding.is_some()
+        };
         if reserved(name) && !BUILTIN_FUNCTIONS.contains(&name) && !local
-            || (self.graph.modules[self.module].bindings.get(name).is_some_and(|binding| {
-                    !matches!(binding, Binding::Value(def) if self.graph.modules[def.module].implicit_value_name(def.statement).is_some())
-                })
+            || (conflicts
                 && (self.module_scope
                     || !shadows()
                     || (self.block_depth != 0 && !self.names.contains_key(name))))
@@ -3369,8 +3386,12 @@ impl<'a> Checker<'a> {
                 "rebinding a builtin, definition, or imported module is unsupported",
             );
             if self.module_scope
-                && let Some(Binding::Definition(owner)) = self.graph.modules[self.module].bindings.get(name)
-                && self.functions.get(owner).is_some_and(|signature| signature.returns == Type::Unrepresented)
+                && let Some(Binding::Definition(owner)) =
+                    self.graph.modules[self.module].bindings.get(name)
+                && self
+                    .functions
+                    .get(owner)
+                    .is_some_and(|signature| signature.returns == Type::Unrepresented)
             {
                 return Err(failure.classify(Kind::UnsupportedRepresentation));
             }

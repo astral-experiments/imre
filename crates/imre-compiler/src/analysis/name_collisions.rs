@@ -1,8 +1,9 @@
 //! When source spellings alone cannot identify a Python binding.
 
+use crate::modules::SourceModule;
 use ruff_python_ast as ast;
 use ruff_python_ast::visitor::source_order::{SourceOrderVisitor, TraversalSignal};
-use ty_python_core::scope::NodeWithScopeKind;
+use ty_python_core::scope::{NodeWithScopeKind, ScopeKind};
 
 use super::*;
 
@@ -10,6 +11,7 @@ use super::*;
 struct Locations<'a, 'db> {
     names: HashMap<&'a str, Vec<TextRange>>,
     annotated: HashSet<Option<FileScopeId>>,
+    deletes: HashMap<(FileScopeId, &'a str), Vec<TextRange>>,
     skipped: &'a [TextRange],
     index: &'db ty_python_core::SemanticIndex<'db>,
 }
@@ -38,6 +40,15 @@ impl<'a> SourceOrderVisitor<'a> for Locations<'a, '_> {
             && name.contains("__")
             && !self.skipped.iter().any(|r| r.contains_range(node.range()))
         {
+            if let ast::AnyNodeRef::ExprName(n) = node
+                && n.ctx.is_del()
+                && let Some(scope) = self.index.try_expression_scope_id(&ExprRef::Name(n))
+            {
+                self.deletes
+                    .entry((scope, name))
+                    .or_default()
+                    .push(n.range());
+            }
             self.names.entry(name).or_default().push(node.range());
         }
         TraversalSignal::Skip
@@ -48,14 +59,16 @@ impl Session {
     pub(crate) fn check_name_collisions(
         &self,
         module: usize,
+        source: &SourceModule,
         skipped: &[TextRange],
     ) -> Result<(), (TextRange, String)> {
         let file = self.files[module];
-        let parsed = self.parsed(file);
+        let parsed = &source.parsed;
         let index = ty_python_core::semantic_index(&self.db, self.db.program_file(file));
         let locations = std::cell::LazyCell::new(|| {
             let mut names = Locations {
                 names: HashMap::new(),
+                deletes: HashMap::new(),
                 annotated: HashSet::new(),
                 skipped,
                 index,
@@ -71,10 +84,10 @@ impl Session {
                     .ancestor_scopes(scope)
                     .find_map(|(_, s)| match s.node() {
                         NodeWithScopeKind::Class(c) => {
-                            let c = c.node(&parsed);
+                            let c = c.node(parsed);
                             Some(TextRange::new(c.body[0].start(), c.end()))
                         }
-                        NodeWithScopeKind::Function(f) => Some(f.node(&parsed).range()),
+                        NodeWithScopeKind::Function(f) => Some(f.node(parsed).range()),
                         _ => None,
                     })
                     .unwrap_or_else(|| parsed.syntax().range())
@@ -84,26 +97,53 @@ impl Session {
                 let first = ranges.partition_point(|r| r.start() < region.start());
                 ranges.get(first).filter(|&&r| region.contains_range(r))
             };
-            for key in table.symbols().map(|s| s.name().as_str()) {
-                let runtime_cell = key != "__class__"
-                    && stores::implicit_cell(key)
-                    && name_lookup::class_closure(index, scope, key).is_some();
-                // Python creates annotation state on entry to the namespace,
-                // even when the annotated statement itself never executes.
-                let annotation_state =
-                    matches!(
-                        key,
-                        "__conditional_annotations__" | "__annotate__" | "__annotations__"
-                    ) && name_lookup::lookup(index, scope, table.symbol_id(key).unwrap())
-                        != NameLookup::Slot
-                        && (locations.annotated.contains(&Some(FileScopeId::global()))
-                            || locations.annotated.contains(&None)
-                            || index.scope(scope).kind()
-                                == ty_python_core::scope::ScopeKind::Class
-                                && locations.annotated.contains(&Some(scope)));
-                if (runtime_cell || annotation_state)
-                    && let Some(at) = site(key)
+            for symbol in table.symbols() {
+                let key = symbol.name().as_str();
+                if source.fixed_loader_binding(key)
+                    && symbol.is_bound()
+                    && (scope.is_global() || symbol.is_global())
                 {
+                    let id = table.symbol_id(key).unwrap();
+                    let stores = name_lookup::stores_to(&self.db, index, scope, id)
+                        .map(|kind| kind.target_range(parsed));
+                    // Ty records that a deletion unbinds the symbol, without
+                    // retaining the syntax as a definition.
+                    let deletes = locations
+                        .deletes
+                        .get(&(scope, key))
+                        .into_iter()
+                        .flatten()
+                        .copied();
+                    if let Some(at) = stores.chain(deletes).find(|&range| {
+                        !skipped.iter().any(|r| r.contains_range(range))
+                            && !source.type_guards.iter().any(|&i| {
+                                let stmt = &parsed.suite()[i];
+                                stmt.is_if_stmt() && stmt.range().contains_range(range)
+                            })
+                    }) {
+                        return Err((at, crate::modules::immutable_loader_binding(key)));
+                    }
+                }
+                let lookup = || name_lookup::lookup(index, scope, table.symbol_id(key).unwrap());
+                let generated = match key {
+                    "__classdict__" | "__conditional_annotations__"
+                        if name_lookup::class_closure(index, scope, key).is_some() =>
+                    {
+                        true
+                    }
+                    // Python creates annotation state when entering the namespace.
+                    "__conditional_annotations__" | "__annotate__" | "__annotations__"
+                        if lookup() != NameLookup::Slot =>
+                    {
+                        let annotated = &locations.annotated;
+                        annotated.contains(&Some(FileScopeId::global()))
+                            || annotated.contains(&None)
+                            || (index.scope(scope).kind() == ScopeKind::Class
+                                && annotated.contains(&Some(scope)))
+                    }
+                    _ => false,
+                };
+                if generated && let Some(at) = site(key) {
                     return Err((
                         *at,
                         format!(
@@ -117,9 +157,7 @@ impl Session {
                 let Some(at) = site(raw) else {
                     continue;
                 };
-                if name_lookup::lookup(index, scope, table.symbol_id(key).unwrap())
-                    != NameLookup::Slot
-                {
+                if lookup() != NameLookup::Slot {
                     let message = format!(
                         "class-private name '{raw}' requires lookup as '{key}', which Imre cannot represent"
                     );
