@@ -64,14 +64,9 @@ fn value_type(
             _ => return None,
         },
         ast::Expr::Call(c)
-            if c.func.as_name_expr().is_some_and(|n| n.id == "dict")
+            if graph.reads_builtin(module, &c.func, "dict")
                 && c.arguments.keywords.is_empty()
                 && let [env @ ast::Expr::Attribute(mapping)] = c.arguments.args.as_slice()
-                && graph.session.is_known_class(
-                    module,
-                    &c.func,
-                    ty_python_semantic::types::KnownClass::Dict,
-                )
                 && graph.session.is_stdlib_module(module, &mapping.value, "os") =>
         {
             let item = match graph.resolve(module, env) {

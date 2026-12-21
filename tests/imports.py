@@ -684,6 +684,26 @@ REJECTED = {
             "show()\n"
         ),
     }, 'may read "ord" before its module assignment runs'),
+    "class_method_hides_import": ({
+        "helper.py": "def ord(s: str) -> int: return 1\n",
+        "main.py": (
+            "from helper import ord\n"
+            "class C:\n"
+            "    @staticmethod\n"
+            "    def ord(s: str) -> int: return 2\n"
+            "    value = ord('B')\n"
+            "print(C.value)\n"
+        ),
+    }, "cannot determine which binding of 'ord' this read uses"),
+    "class_method_hides_builtin_type": ({
+        "main.py": (
+            "class C:\n"
+            "    @staticmethod\n"
+            "    def int(): return 2\n"
+            "    origin = int.__module__\n"
+            "print(C.origin)\n"
+        ),
+    }, "cannot determine which binding of 'int' this read uses"),
     "normalized_reserved_alias": ({"main.py": "from helper import f as ℕone\n", "helper.py": HELPER}, "reserved"),
     "stdlib_shadow": ({"main.py": "import sys\n", "sys.py": HELPER}, "standard-library"),
     "operator_provider_shadow": ({

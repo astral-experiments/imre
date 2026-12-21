@@ -10,7 +10,7 @@ use ruff_db::parsed::ParsedModuleRef;
 use ruff_python_ast::{self as ast, name::Name};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
-use crate::analysis::{CheckedDiagnostic, Session, is_builtin_name};
+use crate::analysis::{CheckedDiagnostic, NameLookup, Session, is_builtin_name};
 use crate::frontend::phase::Diagnostic;
 use crate::ir::{
     Builtin, CopyOperation, CsvRows, FnmatchOperation, PosixPathOperation, SysEncoding,
@@ -3464,15 +3464,25 @@ impl SourceGraph {
         let binding = resolve_binding(&self.modules, module, expression)?;
         let root = namespace_root(expression);
         let name = root.as_name_expr()?.id.as_str();
-        if is_builtin_name(name) && !self.may_read_module_binding(module, root, name) {
+        // Keep explicit bindings on compiler-generated namespace paths,
+        // whose roots may have no source index.
+        if is_builtin_name(name)
+            && self
+                .name_lookup(module, root, name)
+                .is_some_and(|read| read != NameLookup::Global)
+        {
             return None;
         }
         Some(binding)
     }
 
     fn may_read_module_binding(&self, module: ModuleId, expr: &ast::Expr, name: &str) -> bool {
-        !self.reads_builtin(module, expr, name)
-            && self.session.may_read_module_binding(module, expr)
+        // A class local can fall back to globals. A synthetic operand
+        // without lexical evidence could also depend on the module binding.
+        !matches!(
+            self.name_lookup(module, expr, name),
+            Some(NameLookup::Slot | NameLookup::Builtin)
+        )
     }
 
     fn is_package_child(&self, parent: ModuleId, name: &str, child: ModuleId) -> bool {
@@ -3480,17 +3490,26 @@ impl SourceGraph {
             == Some((self.modules[parent].name.as_str(), name))
     }
 
-    pub(crate) fn reads_builtin(&self, module: ModuleId, expr: &ast::Expr, name: &str) -> bool {
+    fn name_lookup(&self, module: ModuleId, expr: &ast::Expr, name: &str) -> Option<NameLookup> {
         // Importing pkg.name creates a global in pkg even without a lexical store there.
         let source = &self.modules[module];
-        if source.is_package
+        let read = self
+            .session
+            .name_lookup(module, expr, &source.type_guards)?;
+        if read == NameLookup::Builtin
+            && source.is_package
             && let Some(&Binding::Module(child)) = source.bindings.get(name)
             && self.is_package_child(module, name, child)
         {
-            return false;
+            return Some(NameLookup::Global);
         }
-        self.session
-            .reads_builtin(module, expr, name, &source.type_guards)
+        Some(read)
+    }
+
+    pub(crate) fn reads_builtin(&self, module: ModuleId, expr: &ast::Expr, name: &str) -> bool {
+        expr.as_name_expr().is_some_and(|n| n.id == name)
+            && is_builtin_name(name)
+            && self.name_lookup(module, expr, name) == Some(NameLookup::Builtin)
     }
 
     pub(crate) fn builtin_function_shadow(

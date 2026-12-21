@@ -1,7 +1,7 @@
 from collections.abc import Callable
 
 # Importing this module binds the name "format" in labels.
-from labels.format import byte_count
+from labels.format import Labels, byte_count
 
 min = byte_count
 
@@ -35,3 +35,5 @@ def max(word: str) -> int:
 
 
 print(divmod, max(words[0]))
+labels = Labels(word.upper() for word in words)
+print(labels.words)

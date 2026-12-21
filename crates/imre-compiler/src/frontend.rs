@@ -3235,6 +3235,18 @@ impl<'a> Checker<'a> {
         self.unshadowed_builtin(expression, name).then_some(name)
     }
 
+    fn require_builtin(&self, expression: &ast::Expr, name: &str) -> Result<(), String> {
+        if self.unshadowed_builtin(expression, name) {
+            Ok(())
+        } else {
+            Err(error(
+                self.source,
+                expression,
+                &format!("cannot determine which binding of '{name}' this read uses"),
+            ))
+        }
+    }
+
     fn parameter_shadows_builtin(&self, name: &str) -> bool {
         (RESERVED.contains(&name) || BUILTIN_FUNCTIONS.contains(&name))
             && name.starts_with(|c: char| c.is_ascii_lowercase())
@@ -9145,6 +9157,7 @@ impl<'a> Checker<'a> {
                             return Ok(Expr::none());
                         }
                         if let Some(value) = annotations::builtin_type(name) {
+                            self.require_builtin(expression, name)?;
                             return Ok(value);
                         }
                     }
@@ -14171,16 +14184,10 @@ impl<'a> Checker<'a> {
             ));
         };
         let name = name.id.as_str();
-        if !self.unshadowed_builtin(&call.func, name) {
-            if !crate::analysis::is_builtin_name(name) {
-                return Err(self.unsupported_call(call));
-            }
-            return Err(error(
-                self.source,
-                &*call.func,
-                &format!("cannot determine which binding of '{name}' this call uses"),
-            ));
+        if !crate::analysis::is_builtin_name(name) {
+            return Err(self.unsupported_call(call));
         }
+        self.require_builtin(&call.func, name)?;
         self.named_builtin_call(call, name)
     }
 

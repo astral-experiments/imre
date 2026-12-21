@@ -1053,6 +1053,12 @@ impl Checker<'_> {
         is_set: bool,
         node: &impl Ranged,
     ) -> Result<Expr, String> {
+        if !is_set
+            && let [ast::Expr::Starred(starred)] = values
+            && let Some(list) = self.collect_lazy_list(&starred.value, element)?
+        {
+            return Ok(list);
+        }
         let mut result = is_set.then(|| self.hidden(Type::None));
         let mut prefix = Vec::new();
         let mut body = Vec::new();
