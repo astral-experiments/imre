@@ -525,6 +525,9 @@ impl Emitter<'_, '_> {
         {
             return;
         }
+        if !self.plain_native && self.guarded_read(test, yes, no) {
+            return;
+        }
         let facts = self.if_facts(test, yes);
         super::join::choose(
             self,

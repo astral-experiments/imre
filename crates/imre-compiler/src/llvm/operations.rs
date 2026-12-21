@@ -708,7 +708,7 @@ impl Emitter<'_, '_> {
             && let [statement, next, ..] = remaining
             && (self.move_cleared_local(statement, next)
                 || self.append_pair(statement, next)
-                || self.insert_set_member(statement, next))
+                || self.guarded_dict_update(statement, next))
         {
             2
         } else {

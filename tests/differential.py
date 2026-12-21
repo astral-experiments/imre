@@ -20,6 +20,7 @@ SPECIALIZATIONS = (
     "iterator_pipelines/split_matches.py",
     "iterator_pipelines/ownership.py",
     "containers/dictionaries.py",
+    "containers/guarded_lookups.py",
     "containers/packed_pair_table.py",
     "containers/index_proofs.py",
     "dataclasses/copy_readers.py",
