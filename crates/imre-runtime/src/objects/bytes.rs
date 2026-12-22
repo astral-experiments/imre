@@ -2,6 +2,7 @@
 
 mod decimal;
 mod output_window;
+mod prepend;
 
 pub(super) use decimal::DecimalRow;
 
