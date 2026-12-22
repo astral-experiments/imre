@@ -489,6 +489,7 @@ impl Builtin {
             ),
             Self::BytesGet
             | Self::BytesSplit
+            | Self::BytesStrip(_)
             | Self::SplitByteIter(_)
             | Self::SortedSplitByteIter(_)
             | Self::WrapperAttributes(_)

@@ -49,8 +49,9 @@ pub(super) struct SliceIndices {
 }
 
 impl SliceIndices {
-    pub(super) fn is_full_forward(&self, length: usize) -> bool {
-        !self.reverse && self.remaining == length
+    pub(super) fn contiguous_range(&self) -> Option<std::ops::Range<usize>> {
+        (self.remaining == 0 || (!self.reverse && self.stride == 1))
+            .then(|| self.at..self.at + self.remaining)
     }
 
     /// Maps an original slot to its position in this slice without walking skipped slots.

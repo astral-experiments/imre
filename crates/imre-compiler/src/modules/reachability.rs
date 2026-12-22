@@ -371,6 +371,33 @@ impl<'a> Visitor<'a> for References<'_> {
     }
 }
 
+pub(super) fn version_condition(
+    expr: &ast::Expr,
+    resolve: impl Fn(&ast::Expr) -> Option<Binding>,
+) -> Option<bool> {
+    let test = expr.as_compare_expr()?;
+    let [op @ (ast::CmpOp::Eq | ast::CmpOp::NotEq)] = test.ops.as_ref() else {
+        return None;
+    };
+    let (version, expected) = match test.operands.as_ref() {
+        [ast::Expr::Subscript(version), expected] | [expected, ast::Expr::Subscript(version)] => {
+            (version, expected)
+        }
+        _ => return None,
+    };
+    if resolve(&version.value) != Some(Binding::Intrinsic(Intrinsic::SysVersionInfo)) {
+        return None;
+    }
+    let integer = |value: &ast::Expr| match &value.as_number_literal_expr()?.value {
+        ast::Number::Int(n) => n.as_i64(),
+        _ => None,
+    };
+    let index = usize::try_from(integer(&version.slice)?).ok()?;
+    let actual = *crate::version::components(false).get(index)?;
+    let equal = i64::from(actual) == integer(expected)?;
+    Some(equal == (*op == ast::CmpOp::Eq))
+}
+
 impl SourceGraph {
     /// Only fold tests whose operands are fixed by the resolved native modules.
     fn target_condition(&self, module: ModuleId, expr: &ast::Expr) -> Option<bool> {
@@ -406,6 +433,7 @@ impl SourceGraph {
                 let equal = text.value.to_str() == crate::version::IMPLEMENTATION_NAME;
                 Some(equal == (*op == ast::CmpOp::Eq))
             }
+            ast::Expr::Compare(_) => version_condition(expr, |v| self.resolve(module, v)),
             _ => None,
         }
     }
@@ -1024,6 +1052,53 @@ fn builtin_descriptor(graph: &SourceGraph, module: ModuleId, expr: &ast::Expr) -
 }
 
 impl SourceGraph {
+    pub(crate) fn fixed_branch_initializer<'a>(
+        &self,
+        module: ModuleId,
+        statement: &'a ast::Stmt,
+    ) -> Option<&'a ast::Expr> {
+        let ast::Stmt::If(guard) = statement else {
+            return None;
+        };
+        let (_, yes, no) = super::branch_initializer(statement)?;
+        Some(if self.target_condition(module, &guard.test)? {
+            yes
+        } else {
+            no
+        })
+    }
+
+    /// A direct call can return its argument without constructing a callable.
+    /// Defaults, additional parameters and rebinding all require a real value.
+    pub(crate) fn identity_lambda(&self, id: DefinitionId) -> bool {
+        let source = &self.modules[id.module];
+        if !self.reachable_only() || source.rebound_values.contains(&id.statement) {
+            return false;
+        }
+        let statement = &source.parsed.syntax().body[id.statement];
+        let value = match statement {
+            ast::Stmt::Assign(_) => super::module_value(statement),
+            ast::Stmt::If(_) => self.fixed_branch_initializer(id.module, statement),
+            _ => None,
+        };
+        let Some(ast::Expr::Lambda(lambda)) = value else {
+            return false;
+        };
+        let Some(params) = lambda.parameters.as_deref() else {
+            return false;
+        };
+        let (Some(parameter), Some(name)) = (params.args.first(), lambda.body.as_name_expr())
+        else {
+            return false;
+        };
+        params.len() == 1
+            && parameter.default.is_none()
+            && name.id == parameter.name().as_str()
+            && source
+                .value_name_at(id)
+                .is_some_and(|name| source.bindings.get(name) == Some(&Binding::Value(id)))
+    }
+
     /// Look up an earlier, unconditional module assignment that cannot be replaced.
     pub(crate) fn earlier_initializer(
         &self,
@@ -1031,21 +1106,10 @@ impl SourceGraph {
         expr: &ast::Expr,
     ) -> Option<&ast::Expr> {
         let name = expr.as_name_expr()?;
-        let source = &self.modules[module];
-        let Binding::Value(id) = *source.bindings.get(name.id.as_str())? else {
-            return None;
-        };
-        if id.module != module
-            || source.rebound_values.contains(&id.statement)
-            || self.name_lookup(module, expr, name.id.as_str()) != Some(super::NameLookup::Global)
-        {
+        if self.name_lookup(module, expr, name.id.as_str()) != Some(super::NameLookup::Global) {
             return None;
         }
-        let statement = source.parsed.syntax().body.get(id.statement)?;
-        if statement.end() > expr.start() {
-            return None;
-        }
-        super::module_value(statement)
+        self.modules[module].earlier_initializer(module, expr)
     }
 }
 
@@ -1608,6 +1672,56 @@ run()
             };
             assert_eq!(graph.includes(other), retained, "{source}");
         }
+    }
+
+    #[test]
+    fn version_guards_need_the_resolved_module_and_a_literal_index() {
+        let source = r#"import sys as runtime
+def run():
+    if 3 != runtime.version_info[0]:
+        print(globals())
+run()
+"#;
+        reachable(source).unwrap();
+        assert!(reachable(&source.replace("3 !=", "3 ==")).is_err());
+        assert!(reachable(&source.replace("[0]", "[9]")).is_err());
+        let shadow = source
+            .replace("def run():", "def run(runtime):")
+            .replace("run()\n", "run(3)\n");
+        assert!(reachable(&shadow).is_err());
+    }
+
+    #[test]
+    fn module_identity_lambda_requires_a_fixed_unary_call() {
+        let source = r#"convert = lambda x: x
+def run() -> int:
+    return convert(42)
+print(run())
+"#;
+        reachable(source).unwrap();
+        for call in ["convert()", "convert(1, 2)", "convert(x=1)"] {
+            let error = reachable(&source.replace("convert(42)", call)).unwrap_err();
+            assert!(error.contains("one positional argument"), "{error}");
+        }
+        assert!(reachable(&format!("{source}print(convert)\n")).is_err());
+        assert!(
+            reachable(&source.replace("return convert", "convert = 2\n    return convert"))
+                .is_err()
+        );
+        for replacement in [
+            "convert = lambda x=print(1): x",
+            "convert = lambda x: globals()",
+            "convert = lambda x: x\nconvert = ord",
+        ] {
+            assert!(
+                reachable(&source.replace("convert = lambda x: x", replacement)).is_err(),
+                "{replacement}"
+            );
+        }
+        let early =
+            "def read(): return convert(1)\nFIRST = read()\nconvert = lambda x: x\nprint(FIRST)";
+        let error = reachable(early).unwrap_err();
+        assert!(error.contains("before its module assignment"), "{error}");
     }
 
     #[test]

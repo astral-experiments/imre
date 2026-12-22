@@ -6,7 +6,7 @@ examples by hand, including both working and previously rejected calls. The scor
 counts packages with at least one working example. It doesn't measure how much of
 each package works or predict compatibility across PyPI.
 
-Run from the repository root with CPython 3.14 and pip.
+Run from the repository root with CPython 3.14, pip and `rustc`.
 
 ```sh
 cargo build --workspace --release --locked
@@ -34,8 +34,16 @@ Imre checks reachable definitions and builds standalone executables at `-O3`.
 A compiler crash, missing diagnostic location, failed build after a successful
 check or incorrect output fails the run even with `--baseline`.
 
-Timing starts after one untimed run per engine. The runner alternates the order
+Timing starts after one untimed run per engine. The runner rotates the order
 of fresh processes and checks every result. The JSON report includes all wall times
 in milliseconds and the ratio of CPython's median to Imre's. Use `--samples N`
 to change the number of runs per engine (default 4). Timings include startup and
 imports and exclude compilation. Single-call examples mainly measure startup.
+
+The byte workloads read a 256 KiB file generated with `Random(0).randbytes`
+before timing. Base58 encodes 16,384 separate 16-byte identifiers. FNV-1a
+hashes 8 MiB in 32 passes, using each result as the next seed. Its
+[Rust reference](fnv1a.rs) runs on the same bytes and must match the same output.
+The runner builds it with `rustc -O` and reports `imre_over_rust`, the ratio of
+median Imre time to median Rust time. Both include reading the input file.
+Timings are informational and do not gate CI.

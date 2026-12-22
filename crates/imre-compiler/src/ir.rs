@@ -1996,6 +1996,7 @@ pub(crate) enum Builtin {
     },
     BytesHex,
     BytesSplit,
+    BytesStrip(u32),
     /// Separator, bytes or bytearray, and optional start and stop bounds.
     JoinDecimalBytes,
     JoinInts(Arc<JoinOrigins>),

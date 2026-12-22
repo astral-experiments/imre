@@ -384,6 +384,9 @@ impl Emitter<'_, '_> {
                 });
                 this.emit_block(body);
                 this.loops.pop();
+                if !this.plain_native && !this.body.terminated {
+                    this.masked_bytes(test, body);
+                }
             },
             (!otherwise.is_empty()).then_some(|this: &mut Self| this.emit_block(otherwise)),
         );

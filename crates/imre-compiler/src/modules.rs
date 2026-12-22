@@ -2529,6 +2529,21 @@ impl SourceModule {
             })
     }
 
+    fn earlier_initializer(&self, module: ModuleId, expr: &ast::Expr) -> Option<&ast::Expr> {
+        let name = expr.as_name_expr()?;
+        let Binding::Value(id) = *self.bindings.get(name.id.as_str())? else {
+            return None;
+        };
+        if id.module != module || self.rebound_values.contains(&id.statement) {
+            return None;
+        }
+        let statement = self.parsed.syntax().body.get(id.statement)?;
+        if statement.end() > expr.start() {
+            return None;
+        }
+        module_value(statement)
+    }
+
     fn local_value(&self, id: ModuleId, statement: &ast::Stmt) -> Option<DefinitionId> {
         let name = write_target(statement)?.as_name_expr()?.id.as_str();
         let Binding::Value(first) = *self.bindings.get(name)? else {
@@ -4594,6 +4609,14 @@ impl<'a> Loader<'a> {
                         // Emit accepted prefixes before the dependency starts:
                         // a literal can fail to allocate, and a guard can raise.
                         let module = &self.modules[id];
+                        // An alias of an earlier scalar literal has no dependency on
+                        // the next import. Keep emitting the read in source order.
+                        let closed_export = |value: &ast::Expr| {
+                            literal_export(value)
+                                || module
+                                    .earlier_initializer(id, value)
+                                    .is_some_and(ast::Expr::is_literal_expr)
+                        };
                         let prefix = module
                             .executable
                             .iter()
@@ -4605,7 +4628,7 @@ impl<'a> Loader<'a> {
                                 || conditional_imports(&self.modules, id, stmt).is_some()
                                 || (module.is_package
                                     && value_name(stmt).is_some()
-                                    && module_value(stmt).is_some_and(literal_export))
+                                    && module_value(stmt).is_some_and(closed_export))
                         });
                         let nested_source = module.name.contains('.') && !module.bundled;
                         let ordered = (!module.is_package
@@ -4616,7 +4639,7 @@ impl<'a> Loader<'a> {
                                     || value_name(stmt).is_some()
                                         && module_value(stmt).is_some_and(|value| {
                                             nested_source
-                                                || literal_export(value)
+                                                || closed_export(value)
                                                     && module.rebound_target(id, stmt).is_none()
                                         })
                                     || self.partial_source(id) && matches!(stmt, ast::Stmt::Expr(_))
@@ -4634,7 +4657,7 @@ impl<'a> Loader<'a> {
                                         let stmt = &suite[at];
                                         matches!(stmt, ast::Stmt::Assign(_))
                                             && value_name(stmt).is_some()
-                                            && module_value(stmt).is_some_and(literal_export)
+                                            && module_value(stmt).is_some_and(closed_export)
                                             && module.rebound_target(id, stmt).is_none()
                                     });
                         if !entry_prefix || !simple && !ordered {
@@ -4758,8 +4781,17 @@ impl<'a> Loader<'a> {
                     {
                         entry_global = true;
                     }
+                    let fixed_branch = !is_entry
+                        && self.reachable_only
+                        && statement.as_if_stmt().is_some_and(|guard| {
+                            reachability::version_condition(&guard.test, |expr| {
+                                resolve_binding(&self.modules, id, expr)
+                            })
+                            .is_some()
+                        });
                     let initializer = branch.filter(|(name, _, _)| {
-                        entry_global && !self.modules[id].bindings.contains_key(*name)
+                        (entry_global || fixed_branch)
+                            && !self.modules[id].bindings.contains_key(*name)
                     });
                     if let ast::Stmt::If(guard) = statement
                         && initializer.is_none()
