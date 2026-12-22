@@ -172,7 +172,7 @@ impl Checker<'_> {
                         Builtin::StringIntList(self.call_origin(call)),
                     )
                 } else {
-                    (iterable.ty, Builtin::StringListCopy)
+                    (self.types.list(Type::Str), Builtin::StringListCopy)
                 };
                 Ok(Expr {
                     ty,

@@ -102,6 +102,8 @@ pub struct CompileOptions {
     pub plain_native: bool,
     /// Marks generated functions for LLVM's AddressSanitizer pass.
     pub address_sanitizer: bool,
+    /// Installation paths for the launcher, including sites that do not exist yet.
+    pub python_layout: Option<std::sync::Arc<imre_ast::layout::InterpreterLayout>>,
     /// The base interpreter's installed filesystem standard library, when present.
     pub stdlib_dir: Option<PathBuf>,
     /// Existing user and prefix package directories in the launcher's search order.

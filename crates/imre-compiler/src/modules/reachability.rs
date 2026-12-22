@@ -37,14 +37,35 @@ struct References<'a> {
 
 impl<'a> Visitor<'a> for References<'_> {
     fn visit_stmt(&mut self, stmt: &'a ast::Stmt) {
-        if !self
+        if self
             .graph
             .entry_profile
             .ranges(self.module)
             .any(|range| range.contains_range(stmt.range()))
         {
-            walk_stmt(self, stmt);
+            return;
         }
+        if let ast::Stmt::If(branch) = stmt {
+            for (test, body, taken) in self.graph.if_clauses(self.module, branch, true) {
+                if let Some(test) = test {
+                    if taken.is_some() {
+                        self.found.skipped[self.module].push(test.range());
+                    } else {
+                        self.visit_expr(test);
+                    }
+                }
+                if taken == Some(false) {
+                    if let (Some(first), Some(last)) = (body.first(), body.last()) {
+                        self.found.skipped[self.module]
+                            .push(TextRange::new(first.start(), last.end()));
+                    }
+                } else {
+                    self.visit_body(body);
+                }
+            }
+            return;
+        }
+        walk_stmt(self, stmt);
     }
 
     fn visit_f_string(&mut self, string: &'a ast::FString) {
@@ -351,6 +372,73 @@ impl<'a> Visitor<'a> for References<'_> {
 }
 
 impl SourceGraph {
+    /// Only fold tests whose operands are fixed by the resolved native modules.
+    fn target_condition(&self, module: ModuleId, expr: &ast::Expr) -> Option<bool> {
+        match expr {
+            ast::Expr::Call(call)
+                if self.reads_builtin(module, &call.func, "hasattr")
+                    && call.arguments.keywords.is_empty()
+                    && super::has_sys_attribute(call, |expr| self.resolve(module, expr)) =>
+            {
+                Some(true)
+            }
+            ast::Expr::UnaryOp(op) if op.op == ast::UnaryOp::Not => {
+                Some(!self.target_condition(module, &op.operand)?)
+            }
+            ast::Expr::BoolOp(op) => {
+                let and = op.op == ast::BoolOp::And;
+                for value in &op.values {
+                    if self.target_condition(module, value)? != and {
+                        return Some(!and);
+                    }
+                }
+                Some(and)
+            }
+            ast::Expr::Compare(test)
+                if let [op @ (ast::CmpOp::Eq | ast::CmpOp::NotEq)] = test.ops.as_ref()
+                    && let [ast::Expr::Attribute(attr), ast::Expr::StringLiteral(text)]
+                    | [ast::Expr::StringLiteral(text), ast::Expr::Attribute(attr)] =
+                        test.operands.as_ref()
+                    && attr.attr.as_str() == "name"
+                    && self.resolve(module, &attr.value)
+                        == Some(Binding::Intrinsic(Intrinsic::SysImplementation)) =>
+            {
+                let equal = text.value.to_str() == crate::version::IMPLEMENTATION_NAME;
+                Some(equal == (*op == ast::CmpOp::Eq))
+            }
+            _ => None,
+        }
+    }
+
+    /// After a fixed true guard, neither the following tests nor their bodies run.
+    pub(crate) fn if_clauses<'a>(
+        &self,
+        module: ModuleId,
+        branch: &'a ast::StmtIf,
+        fold: bool,
+    ) -> impl Iterator<Item = (Option<&'a ast::Expr>, &'a [ast::Stmt], Option<bool>)> {
+        let mut done = false;
+        std::iter::once((Some(branch.test.as_ref()), branch.body.as_slice()))
+            .chain(
+                branch
+                    .elif_else_clauses
+                    .iter()
+                    .map(|clause| (clause.test.as_ref(), clause.body.as_slice())),
+            )
+            .map(move |(test, body)| {
+                if done {
+                    return (test, body, Some(false));
+                }
+                let known = match test {
+                    Some(test) if fold => self.target_condition(module, test),
+                    Some(_) => None,
+                    None => Some(true),
+                };
+                done = known == Some(true);
+                (test, body, known)
+            })
+    }
+
     /// A direct comparison of the module name with the main namespace.
     pub(crate) fn imported_main_guard(&self, module: ModuleId, stmt: &ast::Stmt) -> bool {
         module != self.entry && self.main_guard(module, stmt)
@@ -499,7 +587,10 @@ impl Reachable {
         graph: &SourceGraph,
         implicit_methods: &HashSet<MethodId>,
     ) -> Self {
-        let mut found = Self::default();
+        let mut found = Self {
+            skipped: vec![Vec::new(); graph.modules.len()],
+            ..Self::default()
+        };
         for (module, source) in graph.modules.iter().enumerate() {
             for (statement, node) in source.parsed.syntax().body.iter().enumerate() {
                 let id = DefinitionId { module, statement };
@@ -768,7 +859,8 @@ impl Reachable {
             }
         }
         for (module, source) in graph.modules.iter().enumerate() {
-            let mut skipped = graph.entry_profile.ranges(module).collect::<Vec<_>>();
+            let skipped = &mut found.skipped[module];
+            skipped.extend(graph.entry_profile.ranges(module));
             for (statement, node) in source.parsed.syntax().body.iter().enumerate() {
                 let id = DefinitionId { module, statement };
                 if graph.imported_main_guard(module, node) {
@@ -807,7 +899,6 @@ impl Reachable {
                     _ => {}
                 }
             }
-            found.skipped.push(skipped);
         }
         found
     }
@@ -1181,6 +1272,66 @@ mod tests {
                 ..Default::default()
             },
         )
+    }
+
+    #[test]
+    fn implementation_guards_require_the_resolved_sys_module() {
+        let source = r#"
+import sys as runtime
+
+def other() -> None:
+    print(globals())
+
+def run() -> None:
+    if hasattr(runtime, "implementation") and runtime.implementation.name == "imre":
+        print("native")
+    else:
+        other()
+    if "imre" != runtime.implementation.name:
+        other()
+
+run()
+"#;
+        reachable(source).unwrap();
+        assert!(compile(source, &CompileOptions::default()).is_err());
+        let live = source.replace("== \"imre\"", "== \"cpython\"");
+        assert!(reachable(&live).is_err());
+
+        for (source, retained) in [
+            (source.to_owned(), false),
+            (source.replace("def run()", "def run(runtime)"), true),
+            (source.replace("def run()", "def run(hasattr)"), true),
+        ] {
+            let graph = super::SourceGraph::single_with_mode(&source, true).unwrap();
+            assert_eq!(graph.entry_profile.ranges(graph.entry).count(), 0);
+            let other = super::DefinitionId {
+                module: graph.entry,
+                statement: 1,
+            };
+            assert_eq!(graph.includes(other), retained, "{source}");
+        }
+    }
+
+    #[test]
+    fn implementation_guards_preserve_dynamic_elif() {
+        let source = r#"import sys
+def other() -> None:
+    print(globals())
+
+def run(value: bool) -> None:
+    if sys.implementation.name == "cpython":
+        other()
+    elif value:
+        print("dynamic")
+    elif sys.implementation.name == "imre" or other():
+        print("native")
+    elif other():
+        other()
+
+run(True)
+"#;
+        reachable(source).unwrap();
+        assert!(reachable(&source.replace("print(\"dynamic\")", "other()")).is_err());
     }
 
     #[test]

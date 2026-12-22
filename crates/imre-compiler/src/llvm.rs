@@ -6658,6 +6658,7 @@ impl Emitter<'_, '_> {
                 self.call(function, returns, &[])
             }
             Builtin::SysPlatform => self.call("imre_sys_platform", returns, &[]),
+            Builtin::PlatformText(symbol) => self.call(symbol, returns, &[]),
             Builtin::SysMaxSize => self.call("imre_sys_maxsize", Type::Int, &[]),
             Builtin::SysIntern => {
                 self.uses_string_interning = true;
@@ -12372,6 +12373,14 @@ declare i64 @imre_sys_getframemodulename(i64)
 declare i64 @imre_sys_getrecursionlimit()
 declare void @imre_sys_setrecursionlimit(i64)
 declare ptr @imre_sys_platform()
+declare ptr @imre_platform_machine()
+declare ptr @imre_platform_release()
+declare ptr @imre_platform_system()
+declare ptr @imre_platform_version()
+declare ptr @imre_platform_libc_name()
+declare ptr @imre_platform_libc_version()
+declare ptr @imre_platform_mac_release()
+declare ptr @imre_platform_mac_machine()
 declare i64 @imre_sys_maxsize()
 declare ptr @imre_frozenset_strings(ptr)
 declare i1 @imre_str_tuple_contains(ptr, ptr)
