@@ -1882,7 +1882,7 @@ def present_after_exhaustion(value: int | None) -> int:
         let entry = project.path().join("main.py");
         std::fs::write(&entry, "from helper import read\nread(0)\n").unwrap();
         let options = CompileOptions {
-            site_dirs: vec![site.path().to_owned()],
+            extension_paths: vec![site.path().to_owned()],
             reachable_only: true,
             ..CompileOptions::default()
         };

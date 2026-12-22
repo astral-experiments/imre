@@ -102,7 +102,7 @@ fn third_party_names_require_real_source() {
     let site = tempfile::tempdir().unwrap();
     let entry = project.path().join("main.py");
     let options = CompileOptions {
-        site_dirs: vec![site.path().to_owned()],
+        extension_paths: vec![site.path().to_owned()],
         reachable_only: true,
         ..CompileOptions::default()
     };
