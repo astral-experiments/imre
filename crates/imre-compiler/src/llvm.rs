@@ -30,6 +30,7 @@ mod conditionals;
 mod contextvars;
 mod decimal_rows;
 mod disabled_logging;
+mod extensions;
 mod finally;
 mod int_buffers;
 mod integer_regions;
@@ -377,15 +378,10 @@ pub(crate) fn emit(
 
 const BRANCH_WEIGHTS: &str = "\n!0 = !{!\"branch_weights\", i32 1, i32 2000}\n!1 = !{!\"branch_weights\", i32 2000, i32 1}\n";
 
-fn export_names(module: &str, method: &str, kinds: &[u8], result: u8) -> (String, String) {
+fn export_names(module: &str, method: &str, argc: usize, result: u8) -> (String, String) {
     // Quoting also admits Python identifiers outside LLVM's ASCII alphabet.
-    let mut name = format!("\"extension.export.{module}.{method}.r{result}");
-    for kind in kinds {
-        write!(name, ".{kind}").unwrap();
-    }
-    let cell = format!("{name}.binding\"");
-    name.push('"');
-    (name, cell)
+    let name = format!("extension.export.{module}.{method}.{argc}.{result}");
+    (format!("\"{name}\""), format!("\"{name}.binding\""))
 }
 
 fn emit_program(
@@ -430,7 +426,7 @@ fn emit_program(
                     result_kind,
                     ..
                 } => {
-                    extension_calls.insert((module, method, kinds, *result_kind));
+                    extension_calls.insert((module, method, kinds.len(), *result_kind as u8));
                 }
                 Builtin::GlobalGet(slot)
                 | Builtin::MutableGlobalGet(slot)
@@ -661,31 +657,21 @@ fn emit_program(
     }
     // All units share a descriptor and a TLS binding per exact signature.
     // Matches extensions::Export in the runtime.
-    for (slot, (module, method, kinds, result_kind)) in extension_calls.into_iter().enumerate() {
+    for (slot, (module, method, argc, result_kind)) in extension_calls.into_iter().enumerate() {
         let output = &mut emitter.output;
-        let (name, tags) = (
-            format!("extension.name.{slot}"),
-            format!("extension.tags.{slot}"),
-        );
+        let name = format!("extension.name.{slot}");
         output.byte_constant(
             output.entry,
             &name,
             &method.bytes().chain([0]).collect::<Vec<_>>(),
         );
-        output.byte_constant(output.entry, &tags, kinds);
-        let (export, cell) = export_names(module, method, kinds, result_kind);
+        let (export, cell) = export_names(module, method, argc, result_kind);
         output
             .global(output.entry, &cell, "thread_local global", "ptr")
             .push_str("null\n");
         writeln!(
-            output.global(
-                output.entry,
-                &export,
-                "constant",
-                "{ ptr, ptr, ptr, i32, i32 }"
-            ),
-            "{{ ptr @PyInit_{module}, ptr @{name}, ptr @{tags}, i32 {}, i32 {result_kind} }}",
-            kinds.len(),
+            output.global(output.entry, &export, "constant", "{ ptr, ptr, i32, i32 }"),
+            "{{ ptr @PyInit_{module}, ptr @{name}, i32 {argc}, i32 {result_kind} }}",
         )
         .unwrap();
     }
@@ -5116,13 +5102,21 @@ impl Emitter<'_, '_> {
                 result_kind,
                 origin,
             } => {
-                let (export, cell) = export_names(module, method, kinds, *result_kind);
+                let (export, cell) = export_names(module, method, kinds.len(), *result_kind as u8);
                 let export = self.output.global_ref(export);
                 let cell = self.output.global_ref(cell);
-                let words = self.argument_words(&args);
+                let mut callbacks = Vec::new();
+                let words = self.mapped_argument_words(&args, |out, i, word| {
+                    out.extension_handle(word, kinds[i], &mut callbacks)
+                });
                 let word = self.instruction(format!(
                     "call i64 @imre_extension_invoke(ptr @{export}, ptr @{cell}, ptr {words})"
                 ));
+                // Vector construction is infallible. Release our temporary C
+                // references before branching on success or failure.
+                for handle in callbacks {
+                    self.line(format!("call void @imre_py_decref(ptr {handle})"));
+                }
                 // Every supported result except None has a nonzero native word.
                 // Invoke already checked C's return and pending exception together.
                 if returns == Type::None {
@@ -9961,9 +9955,18 @@ impl Emitter<'_, '_> {
 
     /// Store evaluated operands in their native word representations for a borrowed ABI call.
     fn argument_words(&mut self, args: &[Operand]) -> String {
+        self.mapped_argument_words(args, |_, _, value| value)
+    }
+
+    fn mapped_argument_words(
+        &mut self,
+        args: &[Operand],
+        mut map: impl FnMut(&mut Self, usize, String) -> String,
+    ) -> String {
         let words = self.entry_alloca(format!("[{} x i64]", args.len()));
         for (i, arg) in args.iter().enumerate() {
             let word = self.word(&arg.value);
+            let word = map(self, i, word);
             let slot = self.instruction(format!("getelementptr i64, ptr {words}, i64 {i}"));
             self.line(format!("store i64 {word}, ptr {slot}"));
         }
@@ -11323,6 +11326,8 @@ declare ptr @imre_format_object(i32, i64, ptr)
 declare i1 @imre_extension_enter()
 declare void @imre_extension_import(ptr)
 declare void @imre_extension_clear()
+declare ptr @imre_extension_callback(i64)
+declare void @imre_py_decref(ptr)
 declare i64 @imre_extension_invoke(ptr, ptr, ptr)
 declare void @imre_byte_output_reserve_window(ptr, i64, i64, i64, i64, ptr)
 declare i32 @imre_byte_output_grow_window(ptr, i64, i64, i64, ptr)

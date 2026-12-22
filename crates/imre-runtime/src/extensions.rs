@@ -9,8 +9,7 @@ mod tests;
 use crate::objects::exceptions::{imre_error_pending, imre_error_set, imre_error_take};
 use crate::objects::imre_object_release;
 use crate::{Error, Kind};
-use handles::{Boxed, CallArg, Owned, argument_tuple, clear_argument_caches, release_arguments};
-use smallvec::SmallVec;
+use handles::{Boxed, Owned, argument_tuple, clear_argument_caches, release_arguments};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_int, c_void};
@@ -39,7 +38,6 @@ enum Convention {
 struct Export {
     init: Init,
     name: *const c_char,
-    kinds: *const u8,
     argc: u32,
     returns: u32,
 }
@@ -356,12 +354,12 @@ unsafe fn acquire_binding(export: &Export, cell: *mut *const Binding) -> Option<
 
 /// Borrows exact native arguments and transfers an owned native result.
 /// Export is static. Its tags describe the live words rooted by the caller.
-/// The pairwise distinct word slots are scratch space for the argument vector.
+/// The vector holds one borrowed Py handle per argument.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn imre_extension_invoke(
     export: &Export,
     cell: *mut *const Binding,
-    words: *mut usize,
+    args: *const Py,
 ) -> usize {
     // SAFETY: the compiler supplied a matching descriptor and TLS cell.
     let Some(binding) = (unsafe { acquire_binding(export, cell) }) else {
@@ -371,10 +369,8 @@ unsafe extern "C" fn imre_extension_invoke(
     let module = binding.module.as_py();
     let result = match binding.method {
         Convention::VarArgs(f) => {
-            // SAFETY: the export describes all argc rooted native words.
-            let Some(args) = (unsafe { argument_tuple(export.kinds, words, argc) }) else {
-                return 0;
-            };
+            // SAFETY: all argc handles borrow live roots in the caller.
+            let args = unsafe { argument_tuple(args, argc) };
             let tuple = Py(Rc::as_ptr(&args).cast_mut().cast());
             // SAFETY: method accepts borrowed module and tuple and transfers its result.
             let result = unsafe { f(module, tuple) };
@@ -382,27 +378,8 @@ unsafe extern "C" fn imre_extension_invoke(
             result
         }
         Convention::FastCall(f) => {
-            let mut temps = SmallVec::<[Owned; 2]>::new();
-            for index in 0..argc {
-                // SAFETY: both arrays have argc entries and exactly matching types.
-                let Some(value) =
-                    (unsafe { CallArg::from_native(*export.kinds.add(index), *words.add(index)) })
-                else {
-                    return 0;
-                };
-                let py = match value {
-                    CallArg::Borrowed(py) => py,
-                    CallArg::Temporary(owner) => {
-                        let py = owner.as_py();
-                        temps.push(owner);
-                        py
-                    }
-                };
-                // SAFETY: the local word slot has pointer size and alignment.
-                unsafe { words.add(index).cast::<Py>().write(py) };
-            }
-            // SAFETY: all slots now contain handles rooted by caller or temps.
-            unsafe { f(module, words.cast(), argc as isize) }
+            // SAFETY: caller built and rooted the argument vector.
+            unsafe { f(module, args, argc as isize) }
         }
     };
     drop(binding);

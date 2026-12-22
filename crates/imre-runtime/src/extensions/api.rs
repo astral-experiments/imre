@@ -227,6 +227,32 @@ unsafe extern "C" fn imre_py_parse_bytes_at(
 }
 
 #[unsafe(no_mangle)]
+unsafe extern "C" fn imre_py_unicode_as_utf8_and_size(
+    value: Py,
+    size: *mut isize,
+) -> *const c_char {
+    let error = if let Some(text) = value.text() {
+        // SAFETY: C holds the native string alive, including any view we attach.
+        let owner = std::mem::ManuallyDrop::new(unsafe { crate::StrOwner::from_raw(text) });
+        if let Ok(data) = owner.terminated_utf8() {
+            if !size.is_null() {
+                // SAFETY: a non-null size points to a writable Py_ssize_t.
+                unsafe { size.write(owner.len() as isize) };
+            }
+            return data.cast();
+        }
+        Error::memory_error()
+    } else {
+        Error::new(Kind::TypeError, "bad argument type for built-in operation")
+    };
+    if !size.is_null() {
+        // SAFETY: the same size slot also reports failure.
+        unsafe { size.write(-1) };
+    }
+    error.returning(std::ptr::null())
+}
+
+#[unsafe(no_mangle)]
 unsafe extern "C" fn imre_py_bytes_as_string_and_size(
     value: Py,
     data: *mut *mut c_char,
@@ -367,17 +393,16 @@ unsafe extern "C" fn imre_py_call_one_arg(callable: Py, argument: Py) -> Py {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::BytesOwner;
     use crate::extensions::{argument_tuple, release_arguments};
     use std::{ptr, rc::Rc};
 
     #[test]
     fn both_imre1_parsers_read_a_native_span_after_c_retains_the_tuple() {
-        let bytes = BytesOwner::new(b"\0a\xff".to_vec());
-        let expected = bytes.as_slice().as_ptr().cast();
-        let words = [BytesOwner::as_ptr(&bytes) as usize];
-        // SAFETY: kind 2 describes one rooted native bytes pointer.
-        let tuple = unsafe { argument_tuple([2].as_ptr(), words.as_ptr(), 1) }.unwrap();
+        let bytes = Owned::try_bytes(b"\0a\xff".to_vec()).unwrap();
+        // SAFETY: the handle owns the native bytes.
+        let expected = unsafe { &*bytes.as_py().bytes().unwrap() }.as_ptr().cast();
+        // SAFETY: one borrowed handle rooted by bytes.
+        let tuple = unsafe { argument_tuple(&bytes.as_py(), 1) };
         let retained = tuple.clone();
         drop(bytes);
         release_arguments(tuple);

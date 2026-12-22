@@ -4,7 +4,6 @@ use crate::objects::exceptions::{imre_exception_cause, imre_exception_matches};
 const EXPORT: Export = Export {
     init,
     name: c"noop".as_ptr(),
-    kinds: std::ptr::null(),
     argc: 0,
     returns: 0,
 };
@@ -218,7 +217,7 @@ fn c_results_obey_the_pending_exception_contract() {
 #[test]
 fn only_unobserved_argument_tuples_are_reused() {
     // SAFETY: both arrays are empty.
-    let empty = || unsafe { argument_tuple(std::ptr::null(), std::ptr::null(), 0) }.unwrap();
+    let empty = || unsafe { argument_tuple(std::ptr::null(), 0) };
     clear_argument_caches();
     let args = empty();
     let retained = Rc::clone(&args);

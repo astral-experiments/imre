@@ -5,19 +5,29 @@ use crate::ir::{Builtin, ExprKind, Module, Statement, Type, walk_expressions_mut
 use std::collections::HashMap;
 
 // Wire tags consumed by the runtime's extension handle conversions.
-const BYTES: u8 = 2;
-const TEXT: u8 = 5;
-const TEXT_OR_BYTES: u8 = 6;
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+pub(crate) enum Kind {
+    None = 0,
+    Int = 1,
+    Bytes = 2,
+    ListInt = 3,
+    Callback = 4,
+    Text = 5,
+    TextOrBytes = 6,
+}
 
-pub(crate) fn kind(types: &crate::types::Types, ty: Type) -> Option<u8> {
+pub(crate) fn kind(types: &crate::types::Types, ty: Type) -> Option<Kind> {
     match ty {
-        Type::None => Some(0),
-        Type::Int => Some(1),
-        Type::Bytes => Some(BYTES),
-        Type::ListInt => Some(3),
-        Type::Callable(_) if types.signature(ty) == Some((vec![Type::Int], Type::Int)) => Some(4),
-        Type::Str => Some(TEXT),
-        ty if Some(ty) == types.union(&[Type::Str, Type::Bytes]) => Some(TEXT_OR_BYTES),
+        Type::None => Some(Kind::None),
+        Type::Int => Some(Kind::Int),
+        Type::Bytes => Some(Kind::Bytes),
+        Type::ListInt => Some(Kind::ListInt),
+        Type::Callable(_) if types.signature(ty) == Some((vec![Type::Int], Type::Int)) => {
+            Some(Kind::Callback)
+        }
+        Type::Str => Some(Kind::Text),
+        ty if Some(ty) == types.union(&[Type::Str, Type::Bytes]) => Some(Kind::TextOrBytes),
         _ => None,
     }
 }
@@ -56,12 +66,12 @@ pub(crate) fn specialize(module: &mut Module) -> bool {
             if let Builtin::ExtensionCall { kinds, origin, .. } = &mut call {
                 *origin = args.site.fixed().cloned().map(Box::new);
                 for (kind, value) in kinds.iter_mut().zip(&mut args.values) {
-                    if *kind == TEXT_OR_BYTES
+                    if *kind == Kind::TextOrBytes
                         && let ExprKind::Builtin(Builtin::UnionInject, inner) = &mut value.kind
                     {
                         *kind = match inner[0].ty {
-                            Type::Str => TEXT,
-                            Type::Bytes => BYTES,
+                            Type::Str => Kind::Text,
+                            Type::Bytes => Kind::Bytes,
                             _ => continue,
                         };
                         *value = inner.pop().unwrap();

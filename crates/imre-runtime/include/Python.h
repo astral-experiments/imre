@@ -56,6 +56,7 @@ PyObject *imre_py_long_from_long(long);
 PyObject *imre_py_long_from_unsigned_long_long(unsigned long long);
 PyObject *imre_py_bytes_from_string_and_size(const char *, Py_ssize_t);
 int imre_py_bytes_as_string_and_size(PyObject *, char **, Py_ssize_t *);
+const char *imre_py_unicode_as_utf8_and_size(PyObject *, Py_ssize_t *);
 PyObject *imre_py_list_get_item(PyObject *, Py_ssize_t);
 int imre_py_list_set_item(PyObject *, Py_ssize_t, PyObject *);
 int imre_py_list_append(PyObject *, PyObject *);
@@ -89,6 +90,7 @@ static inline void imre_py_clear(PyObject **slot) {
 #define PyLong_FromUnsignedLongLong imre_py_long_from_unsigned_long_long
 #define PyBytes_FromStringAndSize imre_py_bytes_from_string_and_size
 #define PyBytes_AsStringAndSize imre_py_bytes_as_string_and_size
+#define PyUnicode_AsUTF8AndSize imre_py_unicode_as_utf8_and_size
 #define PyList_GetItem imre_py_list_get_item
 #define PyList_SetItem imre_py_list_set_item
 #define PyList_Append imre_py_list_append
@@ -101,13 +103,9 @@ static inline void imre_py_clear(PyObject **slot) {
 #define PyErr_SetString imre_py_set_error
 #define PyErr_Format imre_py_err_format
 
-/* The v2 create symbol guarantees these handle tags and the read-only UTF-8
-   prefix. A bytes tag with no payload denotes None. */
+/* The v2 create symbol guarantees these handle tags.
+   A bytes tag with no payload denotes None. */
 enum { IMRE_HANDLE_MASK = 7, IMRE_BYTES_TAG = 2, IMRE_BOX_MASK = 15, IMRE_TEXT_TAG = 8 };
-typedef struct {
-    const char *data;
-    Py_ssize_t len;
-} imre_utf8_span;
 
 static inline int PyBytes_Check(PyObject *obj) {
     uintptr_t bits = (uintptr_t)obj;
@@ -115,20 +113,7 @@ static inline int PyBytes_Check(PyObject *obj) {
 }
 
 static inline int PyUnicode_Check(PyObject *obj) {
-    uintptr_t bits = (uintptr_t)obj;
-    return (bits & IMRE_BOX_MASK) == IMRE_TEXT_TAG;
-}
-
-static inline const char *PyUnicode_AsUTF8AndSize(PyObject *obj, Py_ssize_t *len) {
-    if (PyUnicode_Check(obj)) {
-        const imre_utf8_span *span =
-            (const imre_utf8_span *)((const char *)obj - IMRE_TEXT_TAG);
-        if (len) *len = span->len;
-        return span->data;
-    }
-    if (len) *len = -1;
-    PyErr_SetString(PyExc_TypeError, "bad argument type for built-in operation");
-    return NULL;
+    return ((uintptr_t)obj & IMRE_BOX_MASK) == IMRE_TEXT_TAG;
 }
 
 /* Consume varargs using the C compiler's own va_list convention. */

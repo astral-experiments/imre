@@ -1575,8 +1575,8 @@ pub(crate) enum Builtin {
     ExtensionCall {
         module: String,
         method: String,
-        kinds: Vec<u8>,
-        result_kind: u8,
+        kinds: Vec<crate::extension_calls::Kind>,
+        result_kind: crate::extension_calls::Kind,
         origin: Option<Box<FixedOrigin>>,
     },
     StrEnumMember {

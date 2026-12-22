@@ -115,7 +115,7 @@ Imre searches this ABI-tagged name first. Both filenames use the same
 
 Current Imre can link archives built with earlier `imre1` headers. If your
 linker reports a missing `imre_py_module_create_v2`, update the runtime to
-match your SDK. Archives built with inline UTF-8 accessors require that symbol.
+match your SDK. Archives built with inline type checks require that symbol.
 
 ## Install and use it
 
@@ -155,8 +155,9 @@ full list of C operations.
 
 A borrowed data pointer remains valid for the lifetime of its object.
 Use `Py_INCREF` if your extension needs to keep that object alive.
-A string’s first C call prepares its terminated UTF-8 view. A single
-allocation holds the data and a 64-byte header on supported 64-bit targets.
+Passing a string to C or retaining it does not copy its contents. The first
+`PyUnicode_AsUTF8AndSize` call prepares a terminated copy. A single
+allocation holds the data and a 24-byte header on supported 64-bit targets.
 Later calls reuse it for the string’s lifetime. The calling thread can
 keep one empty view with a data capacity of up to 256 bytes.
 

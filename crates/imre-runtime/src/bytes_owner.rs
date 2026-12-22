@@ -15,6 +15,8 @@ struct Storage {
     view: AtomicPtr<u8>,
 }
 
+const _: () = assert!(size_of::<Storage>() == 32 && align_of::<Storage>() == 8);
+
 impl Storage {
     fn new(bytes: Bytes) -> Self {
         Self {

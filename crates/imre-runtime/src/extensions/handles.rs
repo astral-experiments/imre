@@ -3,10 +3,9 @@
 
 use super::{ModuleDef, Py, extensions_error};
 use crate::objects::records::{imre_record_release, imre_record_retain};
-use crate::shared::Utf8View;
 use crate::{
-    Bytes, BytesOwner, Error, Int, Kind, List, StrOwner, imre_int_release, imre_int_retain,
-    imre_list_release, imre_list_retain,
+    Bytes, BytesOwner, Int, Kind, List, Str, imre_int_release, imre_int_retain, imre_list_release,
+    imre_list_retain,
 };
 use num_bigint::BigInt;
 use smallvec::SmallVec;
@@ -16,16 +15,15 @@ use std::rc::{Rc, Weak};
 
 const BYTES: usize = 2;
 const TEXT: usize = 8;
-const TEXT_MASK: usize = MASK | TEXT;
+const BOX_MASK: usize = MASK | TEXT;
 const LIST: usize = 4;
 const BIG_INT: usize = 6;
 const MASK: usize = 7;
 const _: () = assert!(
     align_of::<BigInt>() >= 8
         && align_of::<List>() >= 8
-        && align_of::<Utf8View>() >= 16
-        && align_of::<Boxed>() >= 16
         && align_of::<Bytes>() >= 8
+        && align_of::<Boxed>() >= 16
 );
 
 #[repr(align(16))]
@@ -42,12 +40,8 @@ thread_local! {
     static EMPTY_TUPLE: Cell<Option<Rc<Boxed>>> = const { Cell::new(None) };
 }
 
-/// The compiler supplies one kind and one matching rooted word per argument.
-pub(super) unsafe fn argument_tuple(
-    kinds: *const u8,
-    words: *const usize,
-    argc: usize,
-) -> Option<Rc<Boxed>> {
+/// The caller roots all argc handles for the duration of the call.
+pub(super) unsafe fn argument_tuple(args: *const Py, argc: usize) -> Rc<Boxed> {
     let mut tuple = EMPTY_TUPLE
         .take()
         .unwrap_or_else(|| Rc::new(Boxed::Tuple(SmallVec::new())));
@@ -56,13 +50,14 @@ pub(super) unsafe fn argument_tuple(
     };
     items.reserve(argc);
     for i in 0..argc {
-        // SAFETY: both arrays have argc entries. Take one reference
-        // per native argument in case C retains the tuple.
+        // SAFETY: each handle borrows a live root. Acquire for the tuple.
         unsafe {
-            items.push(CallArg::from_native(*kinds.add(i), *words.add(i))?.into_owned());
+            let value = *args.add(i);
+            value.retain();
+            items.push(Owned(value));
         }
     }
-    Some(tuple)
+    tuple
 }
 
 /// A tuple retained or returned by C keeps its original arguments and identity.
@@ -107,31 +102,24 @@ impl Drop for Boxed {
 #[repr(transparent)]
 pub(super) struct Owned(Py);
 
-// The native str | bytes union tags bytes in the pointer's low bit.
-fn unpack(kind: u8, word: usize) -> (u8, usize) {
-    if kind == 6 {
-        (if word & 1 == 0 { 5 } else { 2 }, word & !1)
-    } else {
-        (kind, word)
-    }
+/// The caller supplies a rooted native callable. Only callbacks need an
+/// owned C handle. Generated code drops that handle on both return paths.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn imre_extension_callback(word: usize) -> Py {
+    let object = CALLBACKS.with_borrow_mut(|cache| {
+        if let Some(existing) = cache.get(&word).and_then(Weak::upgrade) {
+            return existing;
+        }
+        // SAFETY: the exact callable word points to a rooted native record.
+        unsafe { imre_record_retain(word as *const usize) };
+        let object = Rc::new(Boxed::IntCallback(word as *const usize));
+        cache.insert(word, Rc::downgrade(&object));
+        object
+    });
+    Py(Rc::into_raw(object).cast_mut().cast())
 }
 
 impl Owned {
-    #[inline(never)]
-    unsafe fn callback(word: usize) -> Self {
-        let object = CALLBACKS.with_borrow_mut(|cache| {
-            if let Some(existing) = cache.get(&word).and_then(Weak::upgrade) {
-                return existing;
-            }
-            // SAFETY: the exact callable word points to a rooted native record.
-            unsafe { imre_record_retain(word as *const usize) };
-            let object = Rc::new(Boxed::IntCallback(word as *const usize));
-            cache.insert(word, Rc::downgrade(&object));
-            object
-        });
-        Self(Py(Rc::into_raw(object).cast_mut().cast()))
-    }
-
     pub(super) fn new(object: Boxed) -> Self {
         Self(Py(Rc::into_raw(Rc::new(object)).cast_mut().cast()))
     }
@@ -173,10 +161,9 @@ impl Owned {
                     std::mem::forget(self);
                     Some(bytes as usize | usize::from(kind == 6))
                 }
-                5 | 6 if let Some(view) = value.text() => {
-                    let ptr = (*view).owner;
+                5 | 6 if let Some(text) = value.text() => {
                     std::mem::forget(self);
-                    Some(ptr as usize)
+                    Some(text as usize)
                 }
                 3 if let Some(list) = value.list() => {
                     std::mem::forget(self);
@@ -193,63 +180,6 @@ impl Owned {
                 ),
             }
         }
-    }
-}
-
-/// A vector argument can borrow a native value or materialize a C handle.
-/// A retaining METH_VARARGS tuple also takes ownership of native values.
-pub(super) enum CallArg {
-    Borrowed(Py),
-    Temporary(Owned),
-}
-
-impl CallArg {
-    /// Acquire the argument before its native root goes away.
-    unsafe fn into_owned(self) -> Owned {
-        match self {
-            Self::Temporary(value) => value,
-            Self::Borrowed(value) => {
-                // SAFETY: value still borrows a live native root.
-                unsafe { value.retain() };
-                Owned(value)
-            }
-        }
-    }
-
-    unsafe fn text(word: usize) -> Option<Py> {
-        // SAFETY: the caller supplies a rooted string.
-        let owner = std::mem::ManuallyDrop::new(unsafe { StrOwner::from_raw(word as *const _) });
-        let Ok(view) = owner.extension_view() else {
-            return Error::memory_error().returning(None);
-        };
-        let ptr = view.map_addr(|addr| addr | TEXT);
-        Some(Py(ptr.cast_mut().cast()))
-    }
-
-    /// The compiler supplies a live word of the indicated exact native type.
-    #[inline]
-    pub(super) unsafe fn from_native(kind: u8, word: usize) -> Option<Self> {
-        let (kind, word) = unpack(kind, word);
-        let value = match kind {
-            0 => Py::NONE,
-            1 => Py::integer(word),
-            2 => Py::bits(word | BYTES),
-            // SAFETY: kind 5 carries one live native string.
-            5 => unsafe { Self::text(word)? },
-            3 => Py::bits(word | LIST),
-            4 => {
-                // SAFETY: kind 4 carries a rooted callable record.
-                return Some(Self::Temporary(unsafe { Owned::callback(word) }));
-            }
-            _ => {
-                return extensions_error(
-                    Kind::SystemError,
-                    "invalid extension parameter type",
-                    None,
-                );
-            }
-        };
-        Some(Self::Borrowed(value))
     }
 }
 
@@ -296,13 +226,10 @@ impl Py {
             .then(|| self.0.map_addr(|a| a & !MASK).cast_const().cast())
     }
 
-    pub(super) fn text(self) -> Option<*const Utf8View> {
-        (self.0.addr() & TEXT_MASK == TEXT).then(|| {
-            self.0
-                .map_addr(|address| address & !TEXT_MASK)
-                .cast_const()
-                .cast()
-        })
+    pub(super) fn text(self) -> Option<*const Str> {
+        // SlotAlloc guarantees 16-byte alignment for native strings.
+        (self.0.addr() & BOX_MASK == TEXT)
+            .then(|| self.0.map_addr(|a| a & !BOX_MASK).cast_const().cast())
     }
 
     pub(super) fn list(self) -> Option<*const List> {
@@ -316,7 +243,7 @@ impl Py {
 
     /// Caller roots this opaque PyObject for the entire returned reference.
     pub(super) unsafe fn boxed<'a>(self) -> Option<&'a Boxed> {
-        if self.0.is_null() || self.0.addr() & TEXT_MASK != 0 || self.exception_kind().is_some() {
+        if self.0.is_null() || self.0.addr() & BOX_MASK != 0 || self.exception_kind().is_some() {
             return None;
         }
         // SAFETY: all remaining valid untagged pointers are Rc<Boxed> payloads.
@@ -330,11 +257,9 @@ impl Py {
         } else if let Some(bytes) = self.bytes() {
             // SAFETY: C roots a native bytes reference.
             unsafe { crate::retain_bytes(bytes) };
-        } else if let Some(view) = self.text() {
-            // SAFETY: one existing C owner roots both allocations.
-            unsafe {
-                crate::imre_str_retain((*view).owner);
-            }
+        } else if let Some(text) = self.text() {
+            // SAFETY: C roots a native string reference.
+            unsafe { crate::imre_str_retain(text) };
         } else if let Some(list) = self.list() {
             // SAFETY: this tag carries the original list, with no copied backing storage.
             unsafe { imre_list_retain(list) };
@@ -351,11 +276,9 @@ impl Py {
         } else if let Some(bytes) = self.bytes() {
             // SAFETY: C transfers a native bytes reference.
             unsafe { crate::release_bytes(bytes) };
-        } else if let Some(view) = self.text() {
-            // SAFETY: C transfers the native count that roots the view.
-            unsafe {
-                crate::imre_str_release((*view).owner);
-            }
+        } else if let Some(text) = self.text() {
+            // SAFETY: C transfers a native string reference.
+            unsafe { crate::imre_str_release(text) };
         } else if let Some(list) = self.list() {
             // SAFETY: the caller transfers a reference to this exact native list.
             unsafe { imre_list_release(list) };

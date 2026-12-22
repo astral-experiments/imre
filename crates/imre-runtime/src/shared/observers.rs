@@ -12,26 +12,11 @@ use triomphe::{Arc, HeaderSlice, HeaderWithLength, ThinArc, UniqueArc};
 // The other two low bits record ASCII and cached-string metadata.
 const VIEW: usize = FLAGS + 1;
 const WEAK_UNIT: usize = VIEW << 1;
-const _: () = assert!(align_of::<Utf8View>() >= WEAK_UNIT);
-
-// Python.h reads this prefix. The owner and counts stay private.
-#[repr(C)]
-struct Utf8Span {
-    data: Cell<*const std::ffi::c_char>,
-    len: isize,
-}
-
-#[repr(C, align(16))]
-pub(crate) struct Utf8View {
-    span: Utf8Span,
-    pub(crate) owner: *const Str,
-    weak_count: Cell<usize>,
-}
-
-// One allocation holds the header and the terminated bytes immediately after it.
-type View = ThinArc<Utf8View, MaybeUninit<u8>>;
-
-type Buffer = UniqueArc<HeaderSlice<HeaderWithLength<Utf8View>, [MaybeUninit<u8>]>>;
+// One allocation holds the redirected weak count and the terminated bytes.
+type ViewHeader = Cell<usize>;
+type View = ThinArc<ViewHeader, MaybeUninit<u8>>;
+type Buffer = UniqueArc<HeaderSlice<HeaderWithLength<ViewHeader>, [MaybeUninit<u8>]>>;
+const _: () = assert!(align_of::<ViewHeader>() >= WEAK_UNIT);
 
 // Consecutive calls on short-lived strings can reuse a single block.
 // Large strings neither take nor replace it.
@@ -44,9 +29,8 @@ thread_local! {
 #[cold]
 fn recycle(view: View) {
     if view.slice.len() <= MAX_SPARE
-        && let Ok(mut buffer) = Arc::try_unique(Arc::from_thin(view))
+        && let Ok(buffer) = Arc::try_unique(Arc::from_thin(view))
     {
-        buffer.header.header.owner = std::ptr::null();
         let _ = SPARE.try_with(|slot| slot.set(Some(buffer)));
     }
 }
@@ -86,9 +70,7 @@ impl Observers {
     #[inline]
     fn count_after(&self, delta: i8) -> usize {
         let view = self.view();
-        let count = view
-            .as_ref()
-            .map_or(&self.0, |v| &v.header.header.weak_count);
+        let count = view.as_ref().map_or(&self.0, |v| &v.header.header);
         if delta != 0 {
             count.set(
                 count
@@ -123,8 +105,7 @@ impl Observers {
     #[inline]
     pub(super) fn detach_utf8(&self) {
         if let Some(view) = self.view() {
-            self.0
-                .set(view.header.header.weak_count.get() | self.flags());
+            self.0.set(view.header.header.get() | self.flags());
             recycle(ManuallyDrop::into_inner(view));
         }
     }
@@ -133,26 +114,18 @@ impl Observers {
 impl Shared<Str> {
     /// Valid as long as the caller retains this strong owner.
     #[inline]
-    pub(crate) fn extension_view(&self) -> Result<*const Utf8View, AllocError> {
+    pub(crate) fn terminated_utf8(&self) -> Result<*const u8, AllocError> {
         // SAFETY: this owner roots the allocation.
         let weak = &unsafe { self.0.as_ref() }.weak;
         if let Some(view) = weak.view() {
-            Ok(&view.header.header as *const _)
+            Ok(view.slice.as_ptr().cast())
         } else {
             self.attach_utf8(weak)
         }
     }
 
     #[cold]
-    fn attach_utf8(&self, weak: &Observers) -> Result<*const Utf8View, AllocError> {
-        let desc = Utf8View {
-            span: Utf8Span {
-                data: Cell::new(std::ptr::null()),
-                len: self.len() as isize,
-            },
-            owner: Self::as_ptr(self),
-            weak_count: Cell::new(0),
-        };
+    fn attach_utf8(&self, weak: &Observers) -> Result<*const u8, AllocError> {
         let n = self.len() + 1;
         let spare = if n <= MAX_SPARE {
             SPARE.try_with(Cell::take).unwrap_or_default()
@@ -160,20 +133,18 @@ impl Shared<Str> {
             None
         };
         let mut buffer = match spare {
-            Some(mut buffer) if buffer.slice.len() >= n => {
-                buffer.header.header = desc;
-                buffer
-            }
-            _ => UniqueArc::try_from_header_and_uninit_slice(HeaderWithLength::new(desc, n), n)
-                .map_err(|_| AllocError)?,
+            Some(buffer) if buffer.slice.len() >= n => buffer,
+            _ => UniqueArc::try_from_header_and_uninit_slice(
+                HeaderWithLength::new(Cell::new(0), n),
+                n,
+            )
+            .map_err(|_| AllocError)?,
         };
         buffer.slice[..self.len()].write_copy_of_slice(self.as_bytes());
         buffer.slice[self.len()].write(0);
         let view = Arc::into_thin(buffer.shareable());
-        let header = &view.header.header;
-        header.span.data.set(view.slice.as_ptr().cast());
-        header.weak_count.set(weak.0.get() & !FLAGS);
-        let result = std::ptr::from_ref(header);
+        view.header.header.set(weak.0.get() & !FLAGS);
+        let result = view.slice.as_ptr().cast();
         weak.0
             .set(view.into_raw().expose_provenance() | VIEW | weak.flags());
         Ok(result)
@@ -187,10 +158,7 @@ mod tests {
 
     fn c_bytes(owner: &Shared<Str>) -> &[u8] {
         // SAFETY: the borrowed owner keeps its view live and immutable.
-        unsafe {
-            let span = &(*owner.extension_view().unwrap()).span;
-            std::slice::from_raw_parts(span.data.get().cast(), span.len as usize + 1)
-        }
+        unsafe { std::slice::from_raw_parts(owner.terminated_utf8().unwrap(), owner.len() + 1) }
     }
 
     #[test]
@@ -199,13 +167,13 @@ mod tests {
         let before = Shared::downgrade(&owner);
         owner.mark_ascii();
         assert_eq!(table_hash(&owner, |_| 42), 42);
-        let view = owner.extension_view().unwrap();
+        let view = owner.terminated_utf8().unwrap();
         let after = before.clone();
         drop(before);
         assert!(Shared::get_mut(&mut owner).is_none());
         let alias = after.upgrade().unwrap();
         drop(owner);
-        assert_eq!(alias.extension_view().unwrap(), view);
+        assert_eq!(alias.terminated_utf8().unwrap(), view);
         assert!(alias.known_ascii());
         assert_eq!(table_hash(&alias, |_| unreachable!()), 42);
         assert_eq!(Shared::try_unwrap(alias).unwrap(), "x".repeat(80));

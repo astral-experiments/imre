@@ -9,12 +9,11 @@ use std::mem::{ManuallyDrop, MaybeUninit};
 use std::ops::Deref;
 use std::ptr::NonNull;
 
-use allocator_api2::alloc::AllocError;
+use allocator_api2::alloc::{AllocError, Allocator, Global};
 use allocator_api2::boxed::Box;
 
 mod observers;
 use observers::Observers;
-pub(crate) use observers::Utf8View;
 
 // Keep string metadata in the low bits of the weak count without enlarging
 // short strings. The ASCII bit lets scans that already know the character
@@ -60,7 +59,35 @@ fn increment(count: &Cell<usize>, additional: usize) {
     );
 }
 
-type Spare = Box<MaybeUninit<Allocation<crate::Str>>>;
+// The fourth low bit of a string pointer identifies text in Python.h.
+// Align slots eligible for the string pool without rounding up their size.
+const STRING_SLOT: Layout = Layout::new::<Allocation<crate::Str>>();
+struct SlotAlloc;
+
+#[inline]
+fn slot_layout(layout: Layout) -> Layout {
+    let minimum = if layout == STRING_SLOT { 16 } else { 1 };
+    layout.align_to(minimum).expect("valid shared slot")
+}
+
+// SAFETY: only alignment increases. Reporting the exact requested size
+// ensures every fitting deallocation layout maps to the same Global layout.
+unsafe impl Allocator for SlotAlloc {
+    #[inline]
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        let data = Global.allocate(slot_layout(layout))?;
+        Ok(NonNull::slice_from_raw_parts(data.cast(), layout.size()))
+    }
+
+    #[inline]
+    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+        // SAFETY: allocate used this same layout for the supplied block.
+        unsafe { Global.deallocate(ptr, slot_layout(layout)) }
+    }
+}
+
+type Slot<T> = Box<MaybeUninit<Allocation<T>>, SlotAlloc>;
+type Spare = Slot<crate::Str>;
 
 struct Spares {
     slots: [Cell<Option<Spare>>; 64],
@@ -93,31 +120,31 @@ impl Spares {
 }
 
 /// Reuses only storage with the same size and alignment as the original box.
-fn empty_slot<T>() -> Result<Box<MaybeUninit<Allocation<T>>>, AllocError> {
-    if Layout::new::<Allocation<T>>() == Layout::new::<Allocation<crate::Str>>()
+fn empty_slot<T>() -> Result<Slot<T>, AllocError> {
+    if Layout::new::<Allocation<T>>() == STRING_SLOT
         && let Ok(Some(slot)) = SPARES.try_with(Spares::pop)
     {
-        let pointer = Box::into_raw(slot);
+        let (pointer, alloc) = Box::into_raw_with_allocator(slot);
         // SAFETY: both uninitialized boxes have equal layout and the same allocator.
-        return Ok(unsafe { Box::from_raw(pointer.cast()) });
+        return Ok(unsafe { Box::from_raw_in(pointer.cast(), alloc) });
     }
-    Box::<Allocation<T>>::try_new_uninit()
+    Box::try_new_uninit_in(SlotAlloc)
 }
 
 fn release_weak<T>(pointer: NonNull<Allocation<T>>) {
     // SAFETY: the caller transfers a live weak count, including the implicit one.
     let allocation = unsafe { pointer.as_ref() };
     if allocation.weak.release() == 0 {
-        if Layout::new::<Allocation<T>>() == Layout::new::<Allocation<crate::Str>>() {
+        if Layout::new::<Allocation<T>>() == STRING_SLOT {
             // SAFETY: the value was dropped and every owner and observer is gone.
             // The uninitialized box has the original allocation's size and alignment.
-            let slot: Spare = unsafe { Box::from_raw(pointer.cast().as_ptr()) };
+            let slot: Spare = unsafe { Box::from_raw_in(pointer.cast().as_ptr(), SlotAlloc) };
             let _ = SPARES.try_with(|slots| slots.push(slot));
             return;
         }
         // SAFETY: the last strong owner already dropped value. The final weak
         // owner releases the original Box with its exact type and allocator.
-        drop(unsafe { Box::from_raw(pointer.as_ptr()) });
+        drop(unsafe { Box::from_raw_in(pointer.as_ptr(), SlotAlloc) });
     }
 }
 
@@ -447,6 +474,9 @@ mod tests {
         assert_eq!(crate::string_cursor::length(&first), 8);
         assert!(first.known_ascii());
         let address = Shared::as_ptr(&first);
+        let slot = slot_layout(STRING_SLOT);
+        assert_eq!((slot.size(), slot.align()), (40, 16));
+        assert_eq!(address.addr() & 15, 0);
         let weak = Shared::downgrade(&first);
         drop(first);
         assert!(weak.upgrade().is_none());
