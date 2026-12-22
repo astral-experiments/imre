@@ -672,6 +672,20 @@ pub unsafe extern "C" fn imre_bytes_len(value: *const Bytes) -> usize {
     Int::from_usize(unsafe { &*value }.len()).into_raw()
 }
 
+/// Borrow the contiguous buffer for a native loop over immutable bytes.
+///
+/// # Safety
+/// The caller roots `value` until the last byte read and provides a writable length.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn imre_bytes_span(value: *const Bytes, length: *mut usize) -> *const u8 {
+    // SAFETY: the caller keeps the immutable allocation alive and owns the output.
+    unsafe {
+        let bytes = &*value;
+        length.write(bytes.len());
+        bytes.c_span()
+    }
+}
+
 /// Tests emptiness without constructing a tagged length.
 ///
 /// # Safety
@@ -834,8 +848,11 @@ pub unsafe extern "C" fn imre_bytes_slice(
     let result = unsafe {
         let bytes = &*value;
         SliceIndices::new(bytes.len(), start, stop, step).and_then(|slice| {
-            if slice.is_full_forward(bytes.len()) {
-                return Ok(retained(value));
+            if let Some(range) = slice.contiguous_range() {
+                if range.len() == bytes.len() {
+                    return Ok(retained(value));
+                }
+                return try_copied_bytes(&bytes[range]).map(crate::BytesOwner::into_raw);
             }
             let mut result = allocate(slice.len())?;
             result.extend(slice.map(|at| bytes[at]));
@@ -1057,6 +1074,41 @@ fn split_bytes(source: &crate::BytesOwner, sep: Option<&[u8]>, limit: usize) -> 
         }
     }
     Ok(parts)
+}
+
+/// # Safety
+/// Both inputs stay rooted. Null chars selects Python's bytes whitespace.
+/// Mode is 0 for both ends, 1 for leading, or 2 for trailing.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn imre_bytes_strip(
+    value: *const Bytes,
+    chars: *const Bytes,
+    mode: u32,
+) -> *const Bytes {
+    // SAFETY: the caller holds both immutable inputs through the copy.
+    let (source, chars) = unsafe { (&*value, chars.as_ref()) };
+    let mut members = [false; 256];
+    for &byte in chars.map_or(&b" \t\n\x0b\x0c\r"[..], Bytes::as_slice) {
+        members[usize::from(byte)] = true;
+    }
+    let keep = |&byte: &u8| !members[usize::from(byte)];
+    let mut field = source.as_slice();
+    if mode != 2 {
+        let start = field.iter().position(keep).unwrap_or(field.len());
+        field = &field[start..];
+    }
+    if mode != 1 {
+        let end = field.iter().rposition(keep).map_or(0, |at| at + 1);
+        field = &field[..end];
+    }
+    if field.len() == source.len() {
+        // SAFETY: an unchanged result can share its caller's immutable input.
+        return unsafe { retained(value) };
+    }
+    finish(
+        try_copied_bytes(field).map(crate::BytesOwner::into_raw),
+        std::ptr::null(),
+    )
 }
 
 /// # Safety

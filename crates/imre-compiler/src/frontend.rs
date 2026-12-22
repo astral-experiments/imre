@@ -11374,6 +11374,22 @@ impl<'a> Checker<'a> {
         }
         let binding = self.resolve(&call.func);
         self.check_module_member(&call.func, binding, |receiver| self.resolve(receiver))?;
+        if let Some(Binding::Value(definition)) = binding
+            && self.graph.identity_lambda(definition)
+        {
+            if let [arg] = call.arguments.args.as_slice()
+                && !arg.is_starred_expr()
+                && call.arguments.keywords.is_empty()
+            {
+                self.binding_reads.get_mut().insert(definition);
+                return self.expr(arg);
+            }
+            return Err(error(
+                self.source,
+                call,
+                "a module identity lambda requires one positional argument",
+            ));
+        }
         if binding == Some(Binding::Intrinsic(Intrinsic::BuiltinsAscii)) {
             return self.ascii_call(call);
         }
@@ -13347,13 +13363,15 @@ impl<'a> Checker<'a> {
             }
             if attribute.attr.as_str() == "from_bytes"
                 && self.unshadowed_builtin(&attribute.value, "int")
-                && call.arguments.keywords.is_empty()
-                && let [input, order @ ..] = call.arguments.args.as_slice()
             {
-                let little = match order {
-                    [] => false,
-                    [ast::Expr::StringLiteral(s)] if s.value.to_str() == "big" => false,
-                    [ast::Expr::StringLiteral(s)] if s.value.to_str() == "little" => true,
+                let params = [
+                    parameter("bytes", Type::Bytes, None),
+                    parameter("byteorder", Type::Str, Some(unpacking::string("big"))),
+                ];
+                let mut args = self.arguments(call, &params, None)?.into_formal_order();
+                let little = match args.pop().unwrap().kind {
+                    ExprKind::Str(s) if s == "big" => false,
+                    ExprKind::Str(s) if s == "little" => true,
                     _ => {
                         return Err(error(
                             self.source,
@@ -13362,10 +13380,9 @@ impl<'a> Checker<'a> {
                         ));
                     }
                 };
-                let value = self.expr_expected(input, Type::Bytes)?;
                 return Ok(Expr {
                     ty: Type::Int,
-                    kind: ExprKind::Builtin(Builtin::IntFromBytes { little }, vec![value]),
+                    kind: ExprKind::Builtin(Builtin::IntFromBytes { little }, args),
                 });
             }
             if attribute.attr.as_str() == "__hash__"
@@ -13643,6 +13660,18 @@ impl<'a> Checker<'a> {
                 && attribute.attr.as_str() == "encode"
             {
                 return self.str_encode(Self::string_value(receiver), call);
+            }
+            if receiver.ty == Type::Bytes
+                && let Some(mode) = text::strip_mode(attribute.attr.as_str())
+            {
+                let chars = self.types.optional(Type::Bytes);
+                let params = [ParameterKind::PositionalOnly.parameter(
+                    "chars",
+                    chars,
+                    Some(Expr::absent(chars)),
+                )];
+                let args = self.arguments(call, &params, Some(receiver))?;
+                return Ok(self.ordered_builtin(Builtin::BytesStrip(mode), Type::Bytes, args));
             }
             if receiver.ty == Type::Bytes && attribute.attr.as_str() == "split" {
                 let params = text::split_parameters(self.types.optional(Type::Bytes));

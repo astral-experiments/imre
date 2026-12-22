@@ -1,8 +1,26 @@
 [base58.b58encode]
-output = "b'StV1DL6CwTryKyV'\n"
+required = "wheel"
+input_bytes = 262144
+output = """b''
+b'111'
+b'115Q'
+b'StV1DL6CwTryKyV'
+b'JEKNVnkbo3jma5nREBBJCDoXFVeKkD56V3xKrvRmWxFG'
+1795141
+"""
 source = '''
 from base58 import b58encode
-print(b58encode(b"hello world"))
+
+for value in [b"", b"\0\0\0", b"\0\0\xff", b"hello world", b"\xff" * 32]:
+    print(b58encode(value))
+
+with open("input.bin", "rb") as stream:
+    data = stream.read()
+total = 0
+for offset in range(0, len(data), 16):
+    encoded = b58encode(data[offset:offset + 16])
+    total += len(encoded) + encoded[-1]
+print(total)
 '''
 
 [base58.b58encode_int]
@@ -27,12 +45,23 @@ print(camel2under("TestHTTPStatus"))
 '''
 
 [fnvhash.fnv1a_32]
-output = "3582672807\n1854332357\n"
+required = "wheel"
+input_bytes = 262144
+rust = "fnv1a.rs"
+output = "3582672807\n0\n3212063842\n3585832056\n"
 source = '''
 from fnvhash import fnv1a_32
 
 print(fnv1a_32(b"hello world"))
-print(fnv1a_32(b"abc123" * 200_000))
+print(fnv1a_32(b"", 0))
+print(fnv1a_32(b"\x00\xff\x80", 0xffffffff))
+
+with open("input.bin", "rb") as stream:
+    data = stream.read()
+seed = 0x12345678
+for _ in range(32):
+    seed = fnv1a_32(data, seed)
+print(seed)
 '''
 
 [humanize.intcomma]

@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tomllib
 from pathlib import Path
+from random import Random
 from statistics import median
 from tempfile import TemporaryDirectory
 from time import perf_counter_ns
@@ -58,6 +59,8 @@ def refusal(command):
 def compare(args, case, work, site):
     script = work / "consumer.py"
     script.write_text(case["source"], encoding="utf-8")
+    if "input_bytes" in case:
+        (work / "input.bin").write_bytes(Random(0).randbytes(case["input_bytes"]))
     env = {"HOME": str(work), "PATH": os.defpath, "LC_ALL": "C.UTF-8"}
     if "LD_LIBRARY_PATH" in os.environ:
         env["LD_LIBRARY_PATH"] = os.environ["LD_LIBRARY_PATH"]
@@ -86,15 +89,28 @@ def compare(args, case, work, site):
     execute([binary], env, expected, work)
 
     commands = {"cpython": (python, py_env), "imre": ([binary], env)}
+    if "rust" in case:
+        reference = work / "reference"
+        subprocess.run(
+            ["rustc", "-O", HERE / case["rust"], "-o", reference], check=True, timeout=120
+        )
+        execute([reference], env, expected, work)
+        commands["rust"] = ([reference], env)
+
     times = {key: [] for key in commands}
-    for index in range(args.samples):
-        for key in reversed(commands) if index % 2 else commands:
+    order = list(commands)
+    for _ in range(args.samples):
+        for key in order:
             times[key].append(execute(*commands[key], expected, work))
-    return {
+        order.append(order.pop(0))
+    result = {
         "status": status,
         "ms": times,
         "speedup": median(times["cpython"]) / median(times["imre"]),
     }
+    if "rust" in times:
+        result["imre_over_rust"] = median(times["imre"]) / median(times["rust"])
+    return result
 
 
 def main():
@@ -145,11 +161,12 @@ def main():
                     not args.baseline and case.get("required", status) != status
                 ):
                     failures.append(name)
-                detail = (
-                    f"{result['speedup']:.2f}x"
-                    if "speedup" in result
-                    else result["diagnostic"]
-                )
+                if "speedup" in result:
+                    detail = f"{result['speedup']:.2f}x"
+                    if "imre_over_rust" in result:
+                        detail += f", Imre/Rust time {result['imre_over_rust']:.2f}x"
+                else:
+                    detail = result["diagnostic"]
                 print(f"{name}: {status} {detail}", flush=True)
     print(f"Compiled wheel sources: {len(matched)}/{len(catalog)}")
     if args.output:

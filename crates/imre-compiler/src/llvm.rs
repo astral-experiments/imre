@@ -7140,6 +7140,17 @@ impl Emitter<'_, '_> {
                     small_integer: false,
                 }
             }
+            Builtin::BytesStrip(mode) => {
+                let chars = self.optional_object_pointer(&args[1].value);
+                Value {
+                    ty: returns,
+                    operand: self.checked_instruction(format!(
+                        "call ptr @imre_bytes_strip(ptr {}, ptr {chars}, i32 {mode})",
+                        args[0].value.operand,
+                    )),
+                    small_integer: false,
+                }
+            }
             Builtin::BytesHex => self.call("imre_bytes_hex", Type::Str, &[&args[0].value]),
             Builtin::Decode => self.call("imre_bytes_decode", Type::Str, &[&args[0].value]),
             Builtin::CsvWriter { delimiter, quote } => Value {
@@ -11741,6 +11752,7 @@ declare void @imre_bytes_release(ptr)
 declare ptr @imre_bytes_str(ptr)
 declare void @imre_print_bytes(ptr)
 declare i64 @imre_bytes_len(ptr)
+declare ptr @imre_bytes_span(ptr, ptr)
 declare i32 @imre_bytes_compare(ptr, ptr)
 declare i1 @imre_bytes_affix(ptr, ptr, i1)
 declare i32 @imre_bytes_contains(ptr, ptr)
@@ -11779,6 +11791,7 @@ declare ptr @imre_bytes_hex(ptr)
 declare ptr @imre_join_decimal_bytes_slice(ptr, ptr, i64, i64)
 declare ptr @imre_join_decimal_bytearray_slice(ptr, ptr, i64, i64)
 declare ptr @imre_bytes_split(ptr, ptr, i64)
+declare ptr @imre_bytes_strip(ptr, ptr, i32)
 declare ptr @imre_bytes_decode(ptr)
 declare ptr @imre_bytes_decode_ascii(ptr)
 declare ptr @imre_bytes_decode_latin1(ptr)

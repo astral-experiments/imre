@@ -5,6 +5,15 @@ use super::*;
 use crate::ir::TextOperation;
 use ruff_python_ast::CmpOp;
 
+pub(super) fn strip_mode(name: &str) -> Option<u32> {
+    match name {
+        "strip" => Some(0),
+        "lstrip" => Some(1),
+        "rstrip" => Some(2),
+        _ => None,
+    }
+}
+
 pub(super) fn split_parameters(optional_sep: Type) -> Vec<Parameter> {
     vec![
         parameter("sep", optional_sep, Some(Expr::absent(optional_sep))),
@@ -789,12 +798,8 @@ impl Checker<'_> {
                 self.types.list(Type::Str),
                 split_parameters(optional_string),
             ),
-            "strip" | "lstrip" | "rstrip" => (
-                TextOperation::Strip(match name {
-                    "lstrip" => 1,
-                    "rstrip" => 2,
-                    _ => 0,
-                }),
+            _ if let Some(mode) = strip_mode(name) => (
+                TextOperation::Strip(mode),
                 Type::Str,
                 if call.arguments.is_empty() {
                     vec![]
