@@ -202,11 +202,18 @@ def main() -> None:
         for definitions in ((formatter, invalid), (invalid, formatter)):
             script = temporary / "format_contract.py"
             script.write_text("\n".join((*definitions, "print(version(3))\n")))
-            result = run([compiler, "-B", str(script)], temporary)
+            result = run([compiler, "check", str(script), "--all-definitions"], temporary)
             assert result.returncode == 1 and not result.stdout, result
             line = 5 if definitions[0] == formatter else 2
             assert f"format_contract.py:{line}:12" in result.stderr, result
             assert "invalid-return-type" in result.stderr or "expected int, got str" in result.stderr, result
+            checks += 1
+
+            result = run([compiler, "check", str(script), "--reachable-only"], temporary)
+            assert result.returncode == 1 and not result.stdout, result
+            line = 2 if definitions[0] == formatter else 5
+            assert f"format_contract.py:{line}:12" in result.stderr, result
+            assert "bytes percent formatting" in result.stderr, result
             checks += 1
 
         rejected = {name: {"main.py": source} for name, source in REJECTED.items()}
