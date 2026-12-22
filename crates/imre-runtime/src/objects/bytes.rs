@@ -1007,6 +1007,14 @@ pub(crate) fn owned_input(value: &[u8]) -> Result<crate::BytesOwner> {
     crate::BytesOwner::try_new(bytes).map_err(|_| Error::memory_error())
 }
 
+pub(super) fn split_field(source: &crate::BytesOwner, field: &[u8]) -> Result<crate::BytesOwner> {
+    if field.len() == source.len() {
+        Ok(source.clone())
+    } else {
+        try_copied_bytes(field)
+    }
+}
+
 fn split_bytes(source: &crate::BytesOwner, sep: Option<&[u8]>, limit: usize) -> Result<Words> {
     let mut parts = Words::new(8);
     let mut push = |field: &[u8]| -> Result<()> {
@@ -1014,11 +1022,7 @@ fn split_bytes(source: &crate::BytesOwner, sep: Option<&[u8]>, limit: usize) -> 
             .values
             .try_reserve(1)
             .map_err(|_| Error::memory_error())?;
-        let part = if field.len() == source.len() {
-            source.clone()
-        } else {
-            try_copied_bytes(field)?
-        };
+        let part = split_field(source, field)?;
         parts
             .values
             .push(crate::BytesOwner::into_raw(part) as usize);

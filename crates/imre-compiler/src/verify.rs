@@ -309,9 +309,16 @@ impl Verifier<'_> {
                 ready,
                 kind,
             } => {
+                let ty = self.local(*iterator)?;
+                let element = self.module.types.cursor_element(ty);
                 let item_type = match kind {
-                    crate::ir::IterNextKind::String | crate::ir::IterNextKind::SplitField => {
-                        Some(Type::Str)
+                    crate::ir::IterNextKind::String => Some(Type::Str),
+                    crate::ir::IterNextKind::SplitField => {
+                        require(
+                            matches!(element, Some(Type::Str | Type::Bytes)),
+                            "expected a split field cursor",
+                        )?;
+                        None
                     }
                     crate::ir::IterNextKind::CodePoint | crate::ir::IterNextKind::Utf8Byte => {
                         Some(Type::Int)
@@ -322,8 +329,7 @@ impl Verifier<'_> {
                     same(self.local(*key)?, ty)?;
                     require(value.is_none(), "a string cursor yields one item")?;
                 }
-                let ty = self.local(*iterator)?;
-                if let Some(element) = self.module.types.cursor_element(ty) {
+                if let Some(element) = element {
                     same(self.local(*key)?, element)?;
                     require(value.is_none(), "a typed cursor yields one item")?;
                 } else {

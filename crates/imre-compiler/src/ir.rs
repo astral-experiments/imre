@@ -888,21 +888,34 @@ impl Expr {
         Some((*reverse, args.as_slice().try_into().ok()?))
     }
 
-    /// The immutable input and the exact byte consumed by the field cursor.
+    /// A text split usable by optimizations that require UTF-8 fields.
     pub(crate) fn byte_split(&self) -> Option<(&Expr, u8)> {
-        let (false, [text, separator, limit]) = self.split_operands()? else {
+        self.split_cursor_source()
+            .filter(|(input, _)| input.ty == Type::Str)
+    }
+
+    /// Only a literal separator and an unlimited split can discard both operands.
+    pub(crate) fn split_cursor_source(&self) -> Option<(&Expr, u8)> {
+        let ExprKind::Builtin(
+            Builtin::Text(TextOperation::Split { reverse: false, .. }) | Builtin::BytesSplit,
+            args,
+        ) = &self.kind
+        else {
+            return None;
+        };
+        let [input, separator, limit] = args.as_slice() else {
             return None;
         };
         let ExprKind::Present(separator) = &separator.kind else {
             return None;
         };
-        let ExprKind::Str(separator) = &separator.kind else {
-            return None;
+        let bytes = match &separator.kind {
+            ExprKind::Str(s) => s.as_bytes(),
+            ExprKind::Bytes(b) => b.as_slice(),
+            _ => return None,
         };
-        let [byte] = *separator.as_bytes() else {
-            return None;
-        };
-        matches!(&limit.kind, ExprKind::Int(n) if n == "-1").then_some((text, byte))
+        let [byte] = *bytes else { return None };
+        matches!(&limit.kind, ExprKind::Int(n) if n == "-1").then_some((input, byte))
     }
 
     /// Let a split scan the original string when trimming has no other operands to evaluate.

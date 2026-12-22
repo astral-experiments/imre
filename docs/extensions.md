@@ -155,6 +155,11 @@ full list of C operations.
 
 A borrowed data pointer remains valid for the lifetime of its object.
 Use `Py_INCREF` if your extension needs to keep that object alive.
+For example, in `[f(x) for x in data.split(b"\n")]`, a field’s
+lifetime can end at its last use. A later field may occupy the same
+address. To compare buffer addresses across calls, keep both objects
+alive until the comparison.
+
 Passing a string to C or retaining it does not copy its contents. The first
 `PyUnicode_AsUTF8AndSize` call prepares a terminated copy. A single
 allocation holds the data and a 24-byte header on supported 64-bit targets.

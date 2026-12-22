@@ -21,6 +21,7 @@ SPECIALIZATIONS = (
     "text/joined_rows.py",
     "unpacking/list_slices.py",
     "iterator_pipelines/mapped_fields.py",
+    "iterator_pipelines/split_bytes.py",
     "iterator_pipelines/split_matches.py",
     "iterator_pipelines/ownership.py",
     "containers/dictionaries.py",
