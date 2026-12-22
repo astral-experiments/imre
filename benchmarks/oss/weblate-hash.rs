@@ -29,6 +29,13 @@ fn main() -> io::Result<()> {
             ids.clear();
             ids.push(raw_hash(&data).to_le_bytes());
         }
+    } else if mode == "fresh" {
+        for _ in 0..passes {
+            ids.clear();
+            // Keep UTF-8 validation inside the loop even though data is unchanged.
+            let text = str::from_utf8(std::hint::black_box(&data)).unwrap();
+            ids.extend(text.split('\0').map(calculate_hash));
+        }
     } else {
         let fields: Vec<_> = str::from_utf8(&data).unwrap().split('\0').collect();
         let mut joined = String::new();

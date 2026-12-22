@@ -20,7 +20,9 @@ def build_siphashc(compiler, pin, work, cache):
     includes = dict.fromkeys(Path(p) for p in candidates if p)
     for header in ("Python.h", "pyconfig.h"):
         if not any((p / header).is_file() for p in includes):
-            raise SystemExit(f"Missing {header}. Install development headers for {sys.executable}")
+            raise SystemExit(
+                f"Missing {header}. Install development headers for {sys.executable}"
+            )
 
     src = work / "extension"
     for name, digest in pin["files"].items():

@@ -14,6 +14,10 @@ def hashes(mode: str, path: Path, passes: int) -> list[int]:
         for _ in range(passes):
             ids = [siphash(b"Weblate Sip Hash", data)]
         return ids
+    if mode == "fresh":
+        for _ in range(passes):
+            ids = [calculate_hash(text) for text in data.decode().split("\0")]
+        return ids
 
     fields = data.decode().split("\0")
     if mode == "single":
@@ -42,7 +46,7 @@ if mode == "edges":
             print(str(error))
 else:
     ids = hashes(mode, Path(sys.argv[2]), int(sys.argv[3]))
-    signed = mode in ("single", "content")
+    signed = mode in ("single", "content", "fresh")
     with open("ids", "wb") as output:
         for value in ids:
             output.write(value.to_bytes(8, "little", signed=signed))

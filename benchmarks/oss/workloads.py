@@ -727,7 +727,12 @@ def weblate_hash(spec, work, cache):
                 repetitions=repeats if mode != "raw" else None,
             )
 
-        yield replace(stage(catalog["single"]), checks=(stage("raw"),))
+        single = stage(catalog["single"])
+        yield replace(single, checks=(stage("raw"),))
+        if catalog["single"] == "target":
+            yield replace(
+                single, name=single.name + "-fresh", calls=[["fresh", single.name]]
+            )
         yield stage("content")
         if "with-context" in catalog:
             yield stage("with-context")

@@ -524,21 +524,23 @@ def report(result):
     if loops:
         print("\n### Extension call loops\n")
         print(
-            "Estimated ns per call after subtracting a matched one-pass run. "
-            "Includes the caller and storing its result.\n"
+            "Median ns per hash after subtracting a matched one-pass run. "
+            "Warm jobs reuse the input. Fresh catalogs include decoding and splitting "
+            "on every pass. Both include storing the IDs.\n"
         )
         print(
-            "| Job | CPython | Imre | Rust | CPython / Imre | Imre / Rust | CPython goal |"
+            "| Job | Input | CPython | Imre | Rust | CPython / Imre | Imre / Rust | CPython goal |"
         )
-        print("|---|---:|---:|---:|---:|---:|---:|")
+        print("|---|---|---:|---:|---:|---:|---:|---:|")
         for job in loops:
             loop = job["loop"]
             cp, im, rs = (loop["ns_per_call"][k] for k in ("cpython", "imre", "rust"))
             speed = f"{cp / im:.2f}×" if min(cp, im) > 0 else "unresolved"
             ratio = f"{im / rs:.2f}×" if min(im, rs) > 0 else "unresolved"
             goal = "met" if loop["goal_met"] else "**missed**"
+            inputs = "Fresh" if job["name"].endswith("-fresh") else "Warm"
             print(
-                f"| {job['name']} | {cp:.1f} | {im:.1f} | {rs:.1f} | {speed} | "
+                f"| {job['name']} | {inputs} | {cp:.1f} | {im:.1f} | {rs:.1f} | {speed} | "
                 f"{ratio} | {job['speedup_goal']}× {goal} |"
             )
         print()

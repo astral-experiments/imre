@@ -136,6 +136,7 @@ You'll need the reference CPython's development headers and `ar`.
 | Job | Argument passed to the hash function |
 |---|---|
 | French targets | Each of the 6,338 translations, including empty ones |
+| French targets, fresh | The same translations, decoded and split anew on each pass |
 | French content | Each source and its context as two separate arguments |
 | French content with context | The 322 French entries whose context is nonempty |
 | libvirt message IDs | Each of 11,275 source messages from libvirt’s release template |
@@ -148,13 +149,26 @@ Each target or content run must reproduce the full ordered vector of signed IDs.
 checks cover the unsigned hashes of the singular message IDs, zero and three
 parts, mixed text and bytes, embedded NULs, and invalid key lengths.
 
-Each catalog program reads its fields once and computes the vector 32 times.
+Each program reads its input bytes once. A catalog run computes the vector 32 times.
 The 322-entry subset uses 640 passes to keep the call count comparable.
 The bulk job hashes its input 256 times. To estimate time per call, each sample
 also runs one pass with the same startup, input, and output. The runner
 alternates which process runs first, subtracts the paired times, and divides
-by the number of additional calls. Throughput counts the prepared input once
-per pass. Compile time and payback assume the extension is already installed.
+by the number of additional calls.
+
+Use the **fresh** result to estimate the cost of hashing a catalog once
+from bytes in memory. Each pass decodes UTF-8, splits the catalog, hashes
+each target once and stores the IDs. Imre pays for creating and releasing
+the C string views on each pass. Rust validates UTF-8 each time and hashes
+borrowed slices. Both the warm and fresh runs must produce the same 6,338 IDs.
+
+The **warm** jobs reuse their inputs. For single-part hashes and bulk bytes,
+the subtraction removes any first-pass cost of making a NUL-terminated copy.
+For two-part hashes it includes joining the strings and preparing the result
+for C on every call.
+
+Throughput counts the prepared input once per pass.
+Compile time and payback assume the extension is already installed.
 The loop goals are 2× CPython's speed for catalog hashes and at least CPython’s
 throughput for the bulk job. Rust ratios are reported alongside both.
 
