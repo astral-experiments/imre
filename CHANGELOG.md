@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.2.2
+
+Released on 2026-12-22.
+
+Python tools can now query Imre with `-I -B -c` to find the active virtual
+environment, installation paths, platform, and native extension suffixes.
+
+- Like `imre run`, `imre -c` skips unused functions. Imre also skips branches
+  it can rule out by checking `sys.implementation.name`. Use `imre check`
+  to check every definition.
+- A command can prepend directories to `sys.path` before importing a module.
+  Imre resolves the paths at compile time and rejects runtime changes.
+- `json.dumps` and `json.dump` can encode a local dictionary with different
+  field types when it has fixed string keys and is used only for serialization.
+
+[Full history for 0.2.2](https://github.com/astral-experiments/imre/compare/0.2.1...0.2.2)
+
 ## 0.2.1
 
 Released on 2026-12-22.
