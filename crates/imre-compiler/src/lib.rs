@@ -658,8 +658,9 @@ fn specialize(module: &mut ir::Module) -> Result<Vec<usize>, String> {
     verify_after(module, "producer-consumer loop fusion")?;
     sorted_rows::specialize(module);
     verify_after(module, "sorted record rows")?;
-    let reader_origins = record_copies::scalarize(module);
+    let mut reader_origins = record_copies::scalarize(module);
     verify_after(module, "record copy scalarization")?;
+    reader_origins.extend(tuples::scalarize_arguments(module));
     tuples::scalarize(module);
     verify_after(module, "tuple scalarization")?;
     integer_updates::specialize(module);

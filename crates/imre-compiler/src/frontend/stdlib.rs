@@ -973,12 +973,7 @@ impl Checker<'_> {
             Iteration::Container {
                 iterable,
                 items: false,
-            } if style == JoinStyle::Plain
-                && matches!(
-                    self.types.element(iterable.ty),
-                    Some(Type::Str | Type::StrLiteral(_))
-                ) =>
-            {
+            } if style == JoinStyle::Plain && self.types.is_string_sequence(iterable.ty) => {
                 (receiver, iterable)
             }
             input => {

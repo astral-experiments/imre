@@ -1295,6 +1295,16 @@ impl Emitter<'_, '_> {
     /// Earlier operands of a call or operator must survive a later `:=` write.
     /// Stable caller roots also protect projections in edge-preserving functions.
     fn operand(&mut self, expression: &Expr) -> Operand {
+        self.operand_preserving(expression, |_| false)
+    }
+
+    /// A consumer can also borrow a locally rebound slot if it proves no
+    /// writer runs between loading the slot and consuming this operand.
+    fn operand_preserving(
+        &mut self,
+        expression: &Expr,
+        preserves: impl FnOnce(usize) -> bool,
+    ) -> Operand {
         if self.plain_native {
             return Operand {
                 value: self.expr(expression),
@@ -1308,7 +1318,7 @@ impl Emitter<'_, '_> {
                 ownership: Ownership::Borrowed,
             }
         } else if let ExprKind::Local(slot) = &expression.kind
-            && !self.expression_rebound[*slot]
+            && (!self.expression_rebound[*slot] || preserves(*slot))
         {
             let mut value = self.borrow_slot(*slot);
             value.small_integer |= self.ranges.integer(expression).is_some();
@@ -12217,6 +12227,7 @@ declare ptr @imre_heap_select(ptr, i32, i64, i32)
 declare ptr @imre_heap_merge(ptr, i64, i32, i32)
 declare void @imre_sort_keys_by_comparator(ptr, i32, ptr, i32, ptr, ptr, i32, i32, i32)
 declare ptr @imre_str_join(ptr, ptr)
+declare ptr @imre_str_join_tuple(ptr, ptr)
 declare ptr @imre_str_join_ints(ptr, ptr)
 declare ptr @imre_str_join_int_range(ptr, i64, i64, i64)
 declare ptr @imre_join_buffer_new(ptr)

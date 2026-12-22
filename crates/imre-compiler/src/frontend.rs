@@ -2037,8 +2037,15 @@ annotation_in_class(value, graph,module,classes,types,owner)
         // call can instead determine the exact (possibly heterogeneous) tuple.
         let ty = if let Some(annotation) = pack.annotation() {
             let element = pack_element(annotation)?;
-            sequences::check_pack_reads(function, pack.name.as_str(), graph, module, source)?;
-            Some(types.list(element))
+            Some(sequences::pack_layout(
+                function,
+                pack.name.as_str(),
+                element,
+                types,
+                graph,
+                module,
+                source,
+            )?)
         } else {
             None
         };
@@ -3868,6 +3875,7 @@ impl<'a> Checker<'a> {
         }
         if expected == Type::StringIterable
             && (self.types.element(value.ty) == Some(Type::Str)
+                || self.types.var_tuple_element(value.ty) == Some(Type::Str)
                 || self
                     .types
                     .fields(value.ty)

@@ -274,8 +274,20 @@ impl Checker<'_> {
             ));
         };
         let ty = self.types.list(Type::Str);
-        let before = self.expr_expected(before, ty)?;
-        let after = self.expr_expected(after, ty)?;
+        let mut lines = |source: &ast::Expr| -> Result<Expr, String> {
+            let mut value = self.expr_expected(source, Type::StringIterable)?;
+            if let ExprKind::Builtin(Builtin::UnionInject, args) = &mut value.kind
+                && args[0].ty == ty
+            {
+                return Ok(args.remove(0));
+            }
+            Ok(Expr {
+                ty,
+                kind: ExprKind::Builtin(Builtin::StringIterationList, vec![value]),
+            })
+        };
+        let before = lines(before)?;
+        let after = lines(after)?;
         if let Some(element) = element {
             self.expect(element, Type::Str, source)?;
         }

@@ -1110,6 +1110,12 @@ impl Types {
         }
     }
 
+    pub(crate) fn is_string_sequence(&self, ty: Type) -> bool {
+        matches!(self.element(ty), Some(Type::Str | Type::StrLiteral(_)))
+            || self.var_tuple_element(ty) == Some(Type::Str)
+            || self.is_plain_tuple(ty) && self.homogeneous_tuple_element(ty) == Some(Type::Str)
+    }
+
     /// Homogeneous displays share the ordinary `tuple[T, ...]` type. Heterogeneous
     /// ones retain their guaranteed fixed positions on either side of a spread.
     pub(crate) fn display_tuple(&self, parts: Vec<(Type, bool)>) -> Type {

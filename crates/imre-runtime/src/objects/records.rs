@@ -300,7 +300,7 @@ pub unsafe extern "C" fn imre_record_is_exact_tuple(tuple: *const usize) -> bool
 /// # Safety
 /// `scratch` contains two header words followed by `descriptor.length` writable
 /// words. The caller initializes and roots every field before probing. The
-/// payload may be hashed and compared, and must never be retained or released.
+/// payload may be read and must never be retained or released.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn imre_tuple_probe(
     scratch: *mut usize,

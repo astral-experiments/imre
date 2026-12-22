@@ -2437,10 +2437,10 @@ impl Builtin {
         )
     }
 
-    /// Position of a read-only key that can borrow a stack tuple for the call.
+    /// Position of a tuple that a builtin can read from caller-owned scratch.
     pub(crate) fn tuple_probe_index(&self) -> Option<usize> {
         match self {
-            Self::DictGetDefault | Self::DictTryGet(_) => Some(1),
+            Self::DictGetDefault | Self::DictTryGet(_) | Self::StringJoin => Some(1),
             Self::DictContains | Self::SetContains => Some(0),
             _ => None,
         }

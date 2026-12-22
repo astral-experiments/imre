@@ -1,4 +1,4 @@
-//! A direct join can render checked integer fields without collecting strings.
+//! Join a sequence or render its integer fields without collecting another list.
 
 use super::*;
 
@@ -12,6 +12,7 @@ pub(super) struct RowJoin<'a> {
 pub(super) enum JoinSource {
     Bytes(Expr),
     Ints(Expr),
+    Strings(Expr),
     Range(Vec<Expr>),
     Fixed(Vec<Expr>),
 }
@@ -90,6 +91,7 @@ impl Checker<'_> {
         match iterable.ty {
             Type::Bytes | Type::ByteArray => Some(JoinSource::Bytes(iterable.clone())),
             Type::ListInt => Some(JoinSource::Ints(iterable.clone())),
+            ty if self.types.is_string_sequence(ty) => Some(JoinSource::Strings(iterable.clone())),
             _ if let ExprKind::List(items) = &iterable.kind
                 && (2..=ir::STACK_USE_GUIDELINE).contains(&items.len())
                 && self.types.element(iterable.ty) == Some(self.types.string_or_int()) =>
@@ -146,6 +148,19 @@ impl RowJoin<'_> {
         target: usize,
         yielded: &mut Expr,
     ) {
+        if let Some(JoinSource::Strings(values)) = source {
+            // With no intervening code, iteration preserves the exact strings.
+            if matches!(yielded.kind, ExprKind::Local(i) if i == target) {
+                self.result = Some(Expr {
+                    ty: Type::Str,
+                    kind: ExprKind::Builtin(
+                        Builtin::StringJoin,
+                        vec![self.separator.clone(), values],
+                    ),
+                });
+            }
+            return;
+        }
         let ExprKind::Builtin(op @ Builtin::Str(_), args) = &mut yielded.kind else {
             return;
         };

@@ -1,0 +1,230 @@
+//! Pass the fields of a short tuple straight to a reader when all observations
+//! can use those fields. Keep the original callee if the tuple could escape.
+
+use std::collections::HashMap;
+
+use crate::ir::{self, Builtin, CallArgs, Expr, ExprKind, Function, Module, TUPLE_PROBE_ARITY};
+
+const REQUEST_LIMIT: usize = 32;
+
+/// Local operands need no evaluation between field reads or cleanup on failure.
+/// Tuple literals already share storage, including the identity of heap numbers.
+fn dynamic_fields(args: &CallArgs) -> Option<&[Expr]> {
+    if let [value] = &*args.values
+        && let ExprKind::Builtin(Builtin::RecordView, view) = &value.kind
+        && let [tuple] = &**view
+        && let ExprKind::Tuple(fields) = &tuple.kind
+        && TUPLE_PROBE_ARITY.contains(&fields.len())
+        && fields.iter().all(|e| matches!(e.kind, ExprKind::Local(_)))
+    {
+        Some(fields)
+    } else {
+        None
+    }
+}
+
+fn unpack(args: &mut CallArgs, fields: Vec<Expr>) {
+    args.order = (0..fields.len()).collect();
+    args.values = fields;
+}
+
+#[derive(Default)]
+struct Readers {
+    /// A failed or in-progress request has no variant. Recursive forwarding
+    /// therefore keeps its original signature.
+    ids: HashMap<(usize, usize), Option<usize>>,
+    variants: Vec<(usize, Function)>,
+}
+
+impl Readers {
+    fn request(&mut self, module: &Module, id: usize, arity: usize) -> Option<usize> {
+        if let Some(&variant) = self.ids.get(&(id, arity)) {
+            return variant;
+        }
+        let original = module.functions.get(id)?;
+        let &[pack] = original.params.as_slice() else {
+            return None;
+        };
+        let item = module.types.var_tuple_element(original.locals[pack])?;
+        // Bound total code growth and recursion through forwarding. Preserve
+        // the ordinary order of final drops for resource-bearing fields.
+        if self.ids.len() >= REQUEST_LIMIT || !module.types.asdict_scalar(item) {
+            return None;
+        }
+        self.ids.insert((id, arity), None);
+        let mut remaining = 256;
+        // A tuple display has its own literal root. Cloning its site, or
+        // making its last operand constant, can change tuple identity.
+        if !ir::all_nodes(&original.body, &mut |node, _| {
+            remaining -= 1;
+            remaining >= 0
+                && !matches!(node,
+                ir::Node::Expression(Expr { kind: ExprKind::Tuple(items), .. }) if !items.is_empty())
+        }) || original.local_uses().1[pack] != 1
+        {
+            return None;
+        }
+        let mut f = original.clone();
+        f.params = (f.locals.len()..f.locals.len() + arity).collect();
+        f.locals.resize(f.locals.len() + arity, item);
+        let fields: Vec<_> = f.params.iter().map(|&s| Expr::local(s, item)).collect();
+        let is_pack = |e: &Expr| matches!(e.kind, ExprKind::Local(i) if i == pack);
+        ir::walk_expressions_mut(&mut f.body, &mut |e| match &mut e.kind {
+            ExprKind::Builtin(Builtin::Bool, args) if is_pack(&args[0]) => {
+                e.kind = ExprKind::Bool(arity != 0);
+            }
+            ExprKind::Builtin(Builtin::Len, args) if is_pack(&args[0]) => *e = Expr::integer(arity),
+            ExprKind::Builtin(Builtin::TupleIndex, args)
+                if is_pack(&args[0])
+                    && let Some(i) = args[1].tagged_integer_literal() =>
+            {
+                let index = if i < 0 { arity as i64 + i } else { i };
+                if let Some(field) = usize::try_from(index).ok().and_then(|i| fields.get(i)) {
+                    *e = field.clone();
+                }
+            }
+            ExprKind::Builtin(Builtin::StringJoin, args) if is_pack(&args[1]) => {
+                // The existing join borrows small fixed tuples on the stack.
+                args[1] = Expr {
+                    ty: module.types.tuple(vec![item; arity]),
+                    kind: ExprKind::Tuple(fields.clone()),
+                };
+            }
+            ExprKind::Call(target, args)
+                if let [arg] = &*args.values
+                    && is_pack(arg)
+                    && let Some(variant) = self.request(module, *target, arity) =>
+            {
+                *target = variant;
+                unpack(args, fields.clone());
+            }
+            _ => {}
+        });
+        if f.local_uses().0[pack] != 0 {
+            return None;
+        }
+
+        let variant = module.functions.len() + self.variants.len();
+        self.variants.push((id, f));
+        self.ids.insert((id, arity), Some(variant));
+        Some(variant)
+    }
+}
+
+pub(crate) fn scalarize_arguments(module: &mut Module) -> Vec<usize> {
+    if !module.functions.iter().any(|f| {
+        matches!(*f.params, [s]
+        if module.types.var_tuple_element(f.locals[s]).is_some())
+    }) {
+        return vec![];
+    }
+    let mut readers = Readers::default();
+    for f in module.functions.iter().chain([&module.entry]) {
+        ir::walk_expressions(&f.body, &mut |e| {
+            if let ExprKind::Call(target, args) = &e.kind
+                && let Some(fields) = dynamic_fields(args)
+            {
+                readers.request(module, *target, fields.len());
+            }
+        });
+    }
+    if readers.variants.is_empty() {
+        return vec![];
+    }
+    let mut origins = Vec::new();
+    for (id, f) in readers.variants {
+        module.functions.push(f);
+        origins.push(id);
+    }
+    for f in module.functions.iter_mut().chain([&mut module.entry]) {
+        ir::walk_expressions_mut(&mut f.body, &mut |e| {
+            if let ExprKind::Call(target, args) = &mut e.kind
+                && let Some(fields) = dynamic_fields(args)
+                && let Some(&Some(id)) = readers.ids.get(&(*target, fields.len()))
+            {
+                *target = id;
+                let fields = fields.to_vec();
+                unpack(args, fields);
+            }
+        });
+    }
+    origins
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{Node, Type};
+
+    fn lower(source: &str) -> Module {
+        let graph = crate::modules::SourceGraph::single(source).unwrap();
+        crate::frontend::lower(&graph).unwrap()
+    }
+
+    #[test]
+    fn forwarding_fields_only_reconstructs_a_tuple_for_a_borrowed_join() {
+        let mut module = lower(include_str!(
+            "../../../../tests/fixtures/calls/pack_reads.py"
+        ));
+        let count = module.functions.len();
+        assert_eq!(scalarize_arguments(&mut module).len(), 4);
+        crate::verify::module(&module).unwrap();
+        for function in &module.functions[count..] {
+            assert!(
+                function
+                    .params
+                    .iter()
+                    .all(|&p| function.locals[p] == Type::Str)
+            );
+            ir::walk_nodes(&function.body, &mut |node, parent| {
+                if let Node::Expression(e) = node {
+                    assert!(!matches!(e.ty, Type::VarTuple(_)));
+                    if matches!(e.ty, Type::Tuple(_)) {
+                        assert!(matches!(
+                            parent.map(|e| &e.kind),
+                            Some(ExprKind::Builtin(Builtin::StringJoin, _))
+                        ));
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn unproven_reads_and_tuple_identity_keep_the_original_call() {
+        for (ty, result) in [
+            ("tuple[str, ...]", "items"),
+            ("str", "items[1]"),
+            ("str", "items[len(items[0])]"),
+            ("tuple[str]", "('literal',)"),
+            ("tuple[int]", "(len(items),)"),
+        ] {
+            let mut module = lower(&format!(
+                "def read(items: tuple[str, ...]) -> {ty}:\n    return {result}\n\
+                 def entry(x: str) -> {ty}:\n    return read((x,))\nentry('one')\n"
+            ));
+            assert!(scalarize_arguments(&mut module).is_empty());
+        }
+    }
+
+    #[test]
+    fn code_growth_is_bounded_across_many_small_readers() {
+        use std::fmt::Write as _;
+        let mut source = String::new();
+        for i in 0..=REQUEST_LIMIT {
+            writeln!(
+                source,
+                "def count{i}(*items: str) -> int:\n    return len(items)"
+            )
+            .unwrap();
+        }
+        source.push_str("def entry(x: str) -> None:\n");
+        for i in 0..=REQUEST_LIMIT {
+            writeln!(source, "    print(count{i}(x))").unwrap();
+        }
+        source.push_str("entry('one')\n");
+        let mut module = lower(&source);
+        assert_eq!(scalarize_arguments(&mut module).len(), REQUEST_LIMIT);
+        crate::verify::module(&module).unwrap();
+    }
+}

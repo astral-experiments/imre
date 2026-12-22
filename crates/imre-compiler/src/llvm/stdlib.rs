@@ -181,7 +181,11 @@ impl Emitter<'_, '_> {
                 }
             }
             Builtin::StringJoin => self.call(
-                "imre_str_join",
+                if matches!(args[1].value.ty, Type::Tuple(_) | Type::VarTuple(_)) {
+                    "imre_str_join_tuple"
+                } else {
+                    "imre_str_join"
+                },
                 Type::Str,
                 &[&args[0].value, &args[1].value],
             ),

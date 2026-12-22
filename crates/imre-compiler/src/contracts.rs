@@ -971,6 +971,8 @@ impl Builtin {
             _ => false,
         };
         let valid = match self {
+            Self::StringJoin => matches!(args, [sep, sequence]
+                if text(sep.ty) && types.is_string_sequence(sequence.ty) && result == Type::Str),
             Self::JoinInts(_) => matches!(args, [sep, list]
                 if text(sep.ty) && list.ty == Type::ListInt && result == Type::Str),
             Self::JoinFixedRow(_) => matches!(args, [sep, fields @ ..]
