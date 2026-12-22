@@ -393,7 +393,11 @@ def measure(args, spec, work, cache):
             metadata["rustc"] = rustc
             metadata["rust_compile_ns"] = rust_compile_ns
             if spec["name"] == "weblate-hash":
-                metadata["speedup_goal"] = 1 if job.name.endswith("-bulk") else 2
+                direct = job.calls[0][0] in ("bulk", "fresh-bytes")
+                metadata.update(
+                    speedup_goal=1 if direct else 2,
+                    timed_function="siphashc.siphash" if direct else "calculate_hash",
+                )
             elif spec["name"] == "verkko-coverage" or job.name in (
                 "galaxy-fastq-64x",
                 "galaxy-fastq-150bp",
@@ -533,9 +537,14 @@ def report(result):
                 speed = f"**{speed} (slower than CPython)**"
             elif cp / native < job.get("speedup_goal", 1):
                 speed = f"**{speed} (below {job['speedup_goal']}× goal)**"
-            label = job["name"] + (" (imported module)" if "driver" in job else "")
+            label, source = job["name"], job["source"]
+            if job.get("timed_function") == "siphashc.siphash":
+                label += " (direct extension call)"
+                source = job["extension"]["source"] + "/siphashc.c"
+            elif "driver" in job:
+                label += " (imported module)"
             print(
-                f"| {link(job['source'], label)} | {job['calls']} | "
+                f"| {link(source, label)} | {job['calls']} | "
                 f"{cp / 1e6:.2f} | {native / 1e6:.2f} | {speed} | {cost / 1e6:.0f} | {payback} |"
             )
     loops = [job for job in result["jobs"] if "loop" in job]
@@ -543,12 +552,12 @@ def report(result):
         print("\n### Extension call loops\n")
         print(
             "Median ns per hash after subtracting a matched one-pass run. "
-            "Warm jobs reuse the input. Fresh catalogs include decoding and splitting "
-            "on every pass. Both include storing the IDs. "
+            "Warm jobs reuse the input. Fresh jobs split it on every pass. "
+            "All jobs store the results. "
             "The range shows the middle half of paired CPython / Imre speedups.\n"
         )
         print(
-            "| Job | Input | CPython | Imre | Rust | CPython / Imre | Middle half | Imre / Rust | CPython goal |"
+            "| Job | Function and input | CPython | Imre | Rust | CPython / Imre | Middle half | Imre / Rust | CPython goal |"
         )
         print("|---|---|---:|---:|---:|---:|---:|---:|---:|")
         for job in loops:
@@ -558,6 +567,8 @@ def report(result):
             ratio = f"{im / rs:.2f}×" if min(im, rs) > 0 else "unresolved"
             goal = "met" if loop["goal_met"] else "**missed**"
             inputs = "Fresh" if job["name"].endswith("-fresh") else "Warm"
+            if function := job.get("timed_function"):
+                inputs = f"`{function}` ({inputs.lower()})"
             spread = format_speedup_spread(job["wall_ns"], loop["control_wall_ns"])
             print(
                 f"| {job['name']} | {inputs} | {cp:.1f} | {im:.1f} | {rs:.1f} | {speed} | "

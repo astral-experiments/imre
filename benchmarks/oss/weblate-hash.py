@@ -1,4 +1,4 @@
-"""Compute the target and content hashes used by Weblate's Unit model."""
+"""Hash catalogs with Weblate's checksum functions or call siphashc directly."""
 
 import sys
 from pathlib import Path
@@ -13,6 +13,10 @@ def hashes(mode: str, path: Path, passes: int) -> list[int]:
     if mode == "bulk":
         for _ in range(passes):
             ids = [siphash(b"Weblate Sip Hash", data)]
+        return ids
+    if mode == "fresh-bytes":
+        for _ in range(passes):
+            ids = [siphash(b"Weblate Sip Hash", field) for field in data.split(b"\0")]
         return ids
     if mode == "fresh":
         for _ in range(passes):
