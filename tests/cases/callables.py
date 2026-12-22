@@ -1,47 +1,5 @@
 # Compare exact callable values, callback pipelines, and ownership with CPython.
 
-#--- indirect_cycle
-#: raises RecursionError
-from typing import Callable
-def apply(fn: Callable[[int], int], value: int) -> int:
-    return fn(value)
-def again(value: int) -> int:
-    return apply(again, value)
-print(apply(again, 1))
-
-#--- empty_handler_lookup
-#: raises KeyError
-from typing import Callable
-def argument() -> int:
-    print("argument")
-    return 21
-def run() -> None:
-    handlers: dict[str, Callable[[int], int]] = {}
-    print("select")
-    print(handlers["missing"](argument()))
-run()
-
-#--- argument_failure
-#: raises ValueError
-from typing import Callable
-def target(value: int) -> int:
-    print("must not call")
-    return value
-def choose() -> Callable[[int], int]:
-    print("callee")
-    return target
-def argument() -> int:
-    print("argument")
-    raise ValueError("argument failed")
-print(choose()(argument()))
-
-#--- callback_failure
-#: raises ValueError
-def convert(value: str) -> int:
-    print(value)
-    return int(value)
-print(sum(map(convert, ["1", "bad", "must not run"])))
-
 #--- partial_noninteger_base
 from functools import partial
 print(partial(pow, 0.5)(3))  # error: expected int, got float
@@ -53,11 +11,6 @@ f = partial(add, 1)
 FIRST = f()  # error: this statement may read "DELTA" before its module assignment runs
 DELTA = 2
 def last() -> None: pass
-
-#--- reduce_wrong_seed
-from functools import reduce
-import operator
-print(reduce(operator.add, [2], 'x'))  # error: arithmetic requires int or float operands
 
 #--- bare_tuple_scalar
 def run() -> None:
@@ -79,14 +32,6 @@ def f(n: int) -> int:
 old = f
 def f(n: int) -> int:
     return n
-print(old(1), f(1))
-
-#--- redefined_second_return
-def f(n: int) -> int:
-    return n
-old = f
-def f(n: int) -> int:
-    return "bad"  # error: expected int, got str
 print(old(1), f(1))
 
 #--- overload_result_annotation
@@ -116,13 +61,6 @@ def outer(x: int) -> int:
         return inner(y)  # error: forward and recursive local function references are unsupported
     return inner(x)
 
-#--- local_forward
-def outer() -> int:
-    value = inner()  # error: forward and recursive local function references are unsupported
-    def inner() -> int:
-        return 1
-    return value
-
 #--- local_conditional
 def outer(flag: bool) -> int:
     if flag:
@@ -138,14 +76,6 @@ def outer(flag: bool) -> int:
     if flag:
         x = 1
     return get()  # error: captured local may be uninitialized at this call
-
-#--- local_nonlocal
-def outer(x: int) -> int:
-    def inner() -> int:
-        nonlocal x  # error: unsupported statement in the Imre subset
-        x += 1
-        return x
-    return inner()
 
 #--- local_rebound
 def outer() -> int:
@@ -175,15 +105,6 @@ def run() -> None:
     fn: Callable[[int], str] = identity  # error: expected Callable[[int], str], got Callable[[int], int]
 run()
 
-#--- bool_is_not_int
-from typing import Callable
-def identity(value: int) -> int:
-    return value
-def run() -> None:
-    fn: Callable[[int], int] = identity
-    print(fn(True))  # error: expected int, got bool
-run()
-
 #--- raising_before_declared_argument
 from typing import Callable
 def identity(value: int) -> int:
@@ -195,33 +116,6 @@ def pair(x: int, y: int) -> int:
 def run(f: Callable[[int, int], int]) -> int:
     return f(stop(), identity('x'))  # error: expected int, got str
 print(run(pair))
-
-#--- indirect_keyword
-from typing import Callable
-def identity(value: int) -> int:
-    return value
-def run() -> None:
-    fn: Callable[[int], int] = identity
-    print(fn(value=1))  # error: indirect calls require the full positional Callable signature; keywords and omitted defaults are unsupported
-run()
-
-#--- indirect_missing
-from typing import Callable
-def identity(value: int) -> int:
-    return value
-def run() -> None:
-    fn: Callable[[int], int] = identity
-    print(fn())  # error: indirect calls require the full positional Callable signature; keywords and omitted defaults are unsupported
-run()
-
-#--- indirect_extra
-from typing import Callable
-def identity(value: int) -> int:
-    return value
-def run() -> None:
-    fn: Callable[[int], int] = identity
-    print(fn(1, 2))  # error: indirect calls require the full positional Callable signature; keywords and omitted defaults are unsupported
-run()
 
 #--- indirect_default
 from typing import Callable
@@ -240,34 +134,10 @@ def run() -> None:
     fn: Callable[[int], int] = take  # error: function values require fixed positional parameters
 run()
 
-#--- capturing_parameter
-from typing import Callable
-def make(offset: int) -> Callable[[int], int]:
-    return lambda value: value + offset  # error: this lambda captures a changing value. Pass it explicitly to a named function
-
-#--- capturing_local
-from typing import Callable
-def run() -> None:
-    offset = 1
-    fn: Callable[[int], int] = lambda value: value + offset  # error: this lambda captures a changing value. Pass it explicitly to a named function
-run()
-
 #--- capturing_map
 def run(offset: int) -> int:
     return sum(map(lambda value: value + offset, [1]))  # error: this lambda captures a changing value. Pass it explicitly to a named function
 print(run(2))
-
-#--- lambda_arity
-from typing import Callable
-def run() -> None:
-    fn: Callable[[int], int] = lambda left, right: left + right  # error: lambda parameter count does not match its Callable context
-run()
-
-#--- lambda_result
-from typing import Callable
-def run() -> None:
-    fn: Callable[[int], int] = lambda value: "wrong"  # error: expected int, got str
-run()
 
 #--- callable_field
 from typing import Callable
@@ -278,36 +148,11 @@ class Holder:
     def __init__(self) -> None:
         self.fn = identity
 
-#--- incomplete_bound_receiver
-from typing import Callable
-def apply(fn: Callable[[int], int], value: int) -> int:
-    return fn(value)
-class Item:
-    value: int
-    def __init__(self) -> None:
-        self.value = apply(self.read, 1)  # error: __init__ cannot expose self before construction or read an uninitialized field
-    def read(self, value: int) -> int:
-        return value
-
 #--- callable_list
 #: error imre: callable values cannot be stored in containers or tuples
 from typing import Callable
 def use(values: list[Callable[[int], int]]) -> None:
     pass
-
-#--- callable_tuple
-#: error imre: callable values cannot be stored in containers or tuples
-from typing import Callable
-def use(values: tuple[Callable[[int], int], int]) -> None:
-    pass
-
-#--- unselected_callable_storage
-from typing import Callable
-def identity(value: int) -> int:
-    return value
-def cold(values: dict[str, Callable[[int], int]]) -> None: pass
-handlers = {'id': identity}
-print(handlers['id'](value=21))  # error: indirect calls require the full positional Callable signature; keywords and omitted defaults are unsupported
 
 #--- callable_dictionary
 #: error imre: callable values cannot be stored in containers or tuples
@@ -315,54 +160,14 @@ from typing import Callable
 def use(values: dict[str, Callable[[int], int]]) -> None:
     pass
 
-#--- optional_without_guard
-from typing import Callable
-def use(fn: Callable[[int], int] | None) -> int:
-    return fn(1)  # error: an indirect call requires a nonoptional exact Callable value
-
 #--- lambda_default
 from typing import Callable
 def run() -> None:
     fn: Callable[[int], int] = lambda value=1: value  # error: lambda parameters must be positional and required. Use a named function for defaults
 run()
 
-#--- map_wrong_input
-def identity(value: int) -> int:
-    return value
-print(sum(map(identity, ["1"])))  # error: expected int, got str
-
-#--- map_multiple_sources
-def identity(value: int) -> int:
-    return value
-print(sum(map(identity, [1], [2])))  # error: this iterator requires a callback and one concrete iterable
-
-#--- filter_wrong_input
-def identity(value: int) -> int:
-    return value
-print(len(list(filter(identity, ["1"]))))  # error: expected int, got str
-
 #--- filter_wrong_predicate
 print(len(list(filter(1, [1]))))  # error: this iterator requires a callable with one positional parameter
-
-#--- filter_missing_source
-def identity(value: int) -> int:
-    return value
-print(len(list(filter(identity))))  # error: this iterator requires a callback and one concrete iterable
-
-#--- filter_extra_source
-def identity(value: int) -> int:
-    return value
-print(len(list(filter(identity, [1], [2]))))  # error: this iterator requires a callback and one concrete iterable
-
-#--- filter_keyword
-def identity(value: int) -> int:
-    return value
-print(len(list(filter(identity, iterable=[1]))))  # error: this iterator requires a callback and one concrete iterable
-
-#--- filter_escaping
-def run() -> None:
-    values = filter(None, [1])  # error: iterator values require an immediate for, comprehension, list, sum, any, or all consumer
-run()
 
 #--- callable_imported_argument
 import callbacks

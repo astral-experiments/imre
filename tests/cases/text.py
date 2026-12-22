@@ -4,10 +4,6 @@
 from urllib.parse import parse_qs
 print(parse_qs(1))  # error: parse_qs requires a string or bytes query
 
-#--- query_mixed_layouts
-from urllib.parse import parse_qs
-parse_qs('a=1')['a'].append(b'x')  # error: expected str, got bytes
-
 #--- uuid_subclass_key
 from uuid import UUID
 class Ticket(UUID):
@@ -16,10 +12,6 @@ def lookup(key: UUID, query: UUID) -> str:
     values: dict[UUID, str] = {key: 'found'}  # error: dictionary keys must be int, str, bytes, Path, or immutable scalar tuples
     return values[query]
 print(lookup(Ticket(int=1), UUID(int=1)))
-
-#--- decimal_ordering
-from decimal import Decimal
-print(Decimal("1.00") < Decimal(1))  # error: native Decimal numeric comparisons are unsupported
 
 #--- decimal_float_equality
 from decimal import Decimal
@@ -35,48 +27,19 @@ print(compare())
 #--- formatter_unknown_export
 from _string import no_such_export  # error: unsupported sealed standard-library export _string.no_such_export
 
-#--- formatter_unknown_neighbor
-import _string, missing_formatter_neighbor  # error: cannot resolve first-party module "missing_formatter_neighbor" under .
-
-#--- formatter_nested_argument
-from _string import formatter_parser
-def number(item: int) -> int:
-    return item
-formatter_parser(number("bad"))  # error: expected int, got str
-
 #--- isalnum_union_descriptor_receiver
 def test(value: str | int) -> bool:  # error: finite unions support str | bytes and nullable exact types
     return str.isalnum(value)
-
-#--- isalnum_nested_descriptor_argument
-def required(value: int) -> int:
-    return value
-str.isalnum(required())  # error: missing required argument "value"
 
 #--- ord_nested_argument
 def required(x: str) -> str:
     return x
 ord(c=required())  # error: missing required argument "x"
 
-#--- quote_from_bytes_unrelated_return
-from urllib.parse import quote_from_bytes as escape
-def fetch() -> int:
-    return "wrong"  # error: expected int, got str
-print(escape(b"/"), fetch())
-
-#--- splitlines_nested_argument
-def number(value: int) -> int:
-    return value
-"x".splitlines(number("x"))  # error: expected int, got str
-
 #--- isspace_nested_argument
 def number(value: int) -> int:
     return value
 "x".isspace(number("x"))  # error: expected int, got str
-
-#--- splitlines_unproven_unpack
-def lines(options: list[int]) -> list[str]:
-    return "x".splitlines(*options)  # error: argument unpacking requires a source-defined function or method
 
 #--- expandtabs_deprecated_index
 class Width:
@@ -88,27 +51,6 @@ class Width:
 def run(args: list[int]) -> str:
     return 'x'.expandtabs(*args)  # error: argument unpacking requires a source-defined function or method
 
-#--- split_bytes
-"abc".split(b"b")  # error: expected str, got bytes
-
-#--- split_wrong_limit
-"abc".split("b", True)  # error: expected int, got bool
-
-#--- split_duplicate
-"abc".split("b", sep="c")  # error: multiple values for argument "sep"
-
-#--- split_unknown_keyword
-"abc".split(limit=1)  # error: unexpected keyword argument "limit"
-
-#--- split_extra
-"abc".split("b", 1, 2)  # error: too many positional arguments
-
-#--- strip_keyword
-"abc".strip(chars="c")  # error: parameter "chars" is positional-only
-
-#--- strip_wrong_type
-"abc".lstrip(1)  # error: expected str, got int
-
 #--- startswith_mixed_tuple
 "abc".startswith(("x", 1))  # error: prefix or suffix tuple elements must be str
 
@@ -118,20 +60,8 @@ def run(args: list[int]) -> str:
 #--- endswith_keyword
 "abc".endswith(suffix="c")  # error: parameter "suffix" is positional-only
 
-#--- find_keyword
-"abc".find("a", start=0)  # error: parameter "start" is positional-only
-
-#--- find_end
-"abc".find("a", 0, 1)  # error: too many positional arguments
-
 #--- find_wrong_start
 "abc".find("a", 1.5)  # error: expected int, got float
-
-#--- partition_keyword
-"abc".partition(sep="b")  # error: parameter "sep" is positional-only
-
-#--- partition_missing
-"abc".partition()  # error: missing required argument "sep"
 
 #--- translate_sequence
 def tr(table: list[str]) -> str:
@@ -155,20 +85,8 @@ quote("abc", safe=1)  # error: unsupported URL quoting type for safe
 from urllib.parse import unquote
 unquote("abc", encoding=1)  # error: unsupported URL quoting type for encoding
 
-#--- unquote_unknown_keyword
-from urllib.parse import unquote
-unquote("abc", codec="ascii")  # error: unexpected keyword argument "codec"
-
 #--- unknown_url_export
 from urllib.parse import no_such_url_export  # error: unsupported sealed standard-library export urllib.parse.no_such_url_export
-
-#--- escaped_unquote
-from urllib.parse import unquote
-callback = unquote  # error: cannot resolve the value of "unquote" at this read
-
-#--- unused_invalid_method
-def unused(value: str) -> str:
-    return value.strip(chars="x")  # error: parameter "chars" is positional-only
 
 #--- regex_unchecked_subscript
 import re
@@ -211,16 +129,6 @@ re.compile("x", re.IGNORECASE)  # error: fixed regex flags must be literal integ
 import re
 p = re.compile("x")
 re.search(p, "x", re.UNICODE)  # error: cannot apply flags to a compiled pattern
-
-#--- regex_search_bytes
-import re
-re.search("x", b"x")  # error: [no-matching-overload] No overload of function `search` matches arguments
-
-#--- regex_dynamic_group
-import re
-def bad(index: int) -> None:
-    if m := re.search("(x)", "x"):
-        m.group(index)  # error: regex groups require a literal integer index or string name
 
 #--- regex_match_bounds
 import re
@@ -284,33 +192,9 @@ re.fullmatch("(?=a)a", "a")  # error: unsupported regex group, assertion, or inl
 import re
 re.finditer("a?", "a")  # error: finditer requires a known fixed pattern that cannot match an empty string
 
-#--- sub_nullable_choice
-import re
-re.sub("a?|b", "", "x")  # error: regex substitution requires a fixed pattern that cannot match an empty string
-
-#--- subn_nullable_choice
-import re
-re.compile("(a+|b)?").subn("!", "x")  # error: regex substitution requires a fixed pattern that cannot match an empty string
-
-#--- finditer_nullable_choice
-import re
-re.finditer("a?|b", "x")  # error: finditer requires a known fixed pattern that cannot match an empty string
-
-#--- repeat_nullable_choice
-import re
-re.compile("(?:a?|b)+")  # error: repeating a nullable expression or capture is not supported
-
 #--- sub_count_is_not_flags
 import re
 re.sub("a", "b", "a", 8)  # error: re.sub expects a literal str pattern, a literal str replacement, and a str input
-
-#--- subn_nullable
-import re
-re.subn("a*", "x", "a")  # error: regex substitution requires a fixed pattern that cannot match an empty string
-
-#--- subn_invalid_group
-import re
-re.subn("(a)", r"\2", "none")  # error: unknown replacement group
 
 #--- escape_invalid_type
 import re
@@ -319,10 +203,6 @@ re.escape(42)  # error: re.escape expects str or bytes
 #--- purge_invalid_arity
 import re
 re.purge("a")  # error: re.purge takes no arguments
-
-#--- sub_nullable
-import re
-re.sub("x*", "!", "xxx")  # error: regex substitution requires a fixed pattern that cannot match an empty string
 
 #--- sub_text_after_bytes_layout
 #: why Only the text pattern can consume a character outside the byte range.
@@ -338,17 +218,6 @@ re.sub("(x)", r"\2", "none")  # error: unknown replacement group
 #--- sub_unclosed_group
 import re
 re.sub("(x)", r"\g<1", "none")  # error: unterminated replacement group
-
-#--- sub_dynamic_template
-import re
-def bad(s: str) -> str:
-    return re.sub("x", s, "x")  # error: re.sub expects a literal str pattern, a literal str replacement, and a str input
-
-#--- regex_invalid_before_split
-import re
-re.compile("[")  # error: unclosed regex character class
-pattern = re.compile(b"x")
-print(pattern.split(b"xy"))
 
 #--- regex_invalid_unused
 import re

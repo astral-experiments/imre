@@ -453,8 +453,7 @@ class Harness:
                            "--emit-llvm", str(ir), "--clang", "/bin/false")
                 if not ir.is_file():
                     return None
-                # Case files live in a new directory on every run.
-                key.update(ir.read_bytes().replace(os.fsencode(self.scratch), b""))
+                key.update(ir.read_bytes())
         return self.passed / key.hexdigest()
 
     def script(self, name: str) -> str | None:
@@ -583,7 +582,15 @@ def main() -> int:
     if version.stdout.split() != [b"cpython", b"3", b"14"]:
         raise SystemExit(f"--python must be CPython 3.14, not {version.stdout.decode().strip()}")
 
-    with tempfile.TemporaryDirectory(prefix="imre-native-") as scratch:
+    with ExitStack() as cleanup:
+        if options.changed:
+            # Generated code contains source paths, so a repeated run needs the same ones.
+            scratch = options.changed_dir / "scratch"
+            shutil.rmtree(scratch, ignore_errors=True)
+            scratch.mkdir(parents=True)
+            cleanup.callback(shutil.rmtree, scratch, ignore_errors=True)
+        else:
+            scratch = cleanup.enter_context(tempfile.TemporaryDirectory(prefix="imre-native-"))
         harness = Harness(options, Path(scratch).resolve())
         # Copy fixtures, so that nothing a program or CPython writes can reach the repository.
         for topic in {case.topic for case in cases if case.fixture}:

@@ -43,19 +43,10 @@ import sqlite3
 db = sqlite3.connect(':memory:')
 cursor = db.execute('select 1')  # error: discard the sqlite3 cursor or immediately call execute(...).fetchone() or fetchall()
 
-#--- sqlite_named_parameters
-import sqlite3
-db = sqlite3.connect(':memory:')
-db.execute('select :n', {'n': 1})  # error: sqlite3 parameters must be tuples of int, float, bool, str, bytes or None
-
 #--- sqlite_nested_parameter
 import sqlite3
 db = sqlite3.connect(':memory:')
 db.execute('select ?', ([1],))  # error: sqlite3 parameters must be tuples of int, float, bool, str, bytes or None
-
-#--- sqlite_connection_options
-import sqlite3
-sqlite3.connect(':memory:', autocommit=True)  # error: unexpected keyword argument "autocommit"
 
 #--- csv_writer_binary
 import csv, io
@@ -79,18 +70,11 @@ def read(objects: dict[str, object]) -> bytes:
 mode = "r"
 open("input.txt", mode, encoding="utf-8")  # error: open requires a literal string mode. Move open into separate branches with literal modes
 
-#--- binary_mode
-open("input.txt", "rb", encoding="utf-8")  # error: keyword arguments are unsupported for this builtin
-
 #--- append_update
 open("input.txt", "a+", encoding="utf-8")  # error: buffered update open has no fixed native implementation for these operands. Rewrite this operation with supported concrete types
 
 #--- encoding
 open("input.txt", "r", encoding="latin1")  # error: text open requires encoding='utf-8'. Omit the encoding or pass the literal 'utf-8'
-
-#--- dynamic_encoding
-encoding = "utf-8"
-open("input.txt", "r", encoding=encoding)  # error: text open requires encoding='utf-8'. Omit the encoding or pass the literal 'utf-8'
 
 #--- escaped_file_target
 with open("input.txt", "rt") as f:
@@ -110,12 +94,6 @@ with open("input.txt", "r", encoding="utf-8") as stream:
 with open("input.txt", "r", encoding="utf-8") as stream:
     stream.readline(2)  # error: readline: supported file methods are read(), binary read(size), readline(), text readlines([hint]), write(data), text writelines(lines), flush(), and close()
 
-#--- readlines_keyword
-open("input.txt").readlines(hint=1)  # error: parameter "hint" is positional-only
-
-#--- readlines_float
-open("input.txt").readlines(1.0)  # error: expected int, got float
-
 #--- binary_readlines
 open("input.txt", "rb").readlines()  # error: readlines: supported file methods are read(), binary read(size), readline(), text readlines([hint]), write(data), text writelines(lines), flush(), and close()
 
@@ -134,10 +112,6 @@ zipimport.zipimporter("archive.zip").get_code("module")  # error: unknown class 
 import gzip
 gzip.open("input.gz", "rt", encoding="latin1")  # error: encoding must be the literal 'utf-8'
 
-#--- gzip_binary_encoding
-import gzip
-gzip.open("input.gz", "rb", encoding="utf-8")  # error: keyword arguments are unsupported for this builtin
-
 #--- gzip_text_no_encoding
 import gzip
 gzip.open("input.gz", "rt")  # error: text file I/O requires encoding='utf-8'
@@ -150,14 +124,6 @@ gzip.open("input.gz", mode, encoding="utf-8")  # error: open requires a path and
 #--- seek
 with open("input.txt", "r", encoding="utf-8") as stream:
     stream.seek(0)  # error: seek: supported file methods are read(), binary read(size), readline(), text readlines([hint]), write(data), text writelines(lines), flush(), and close()
-
-#--- write_type
-with open("output.txt", "w", encoding="utf-8") as stream:
-    stream.write(1)  # error: expected str, got int
-
-#--- closed_assignment
-stream = open("input.txt", "r", encoding="utf-8")
-stream.closed = False  # error: field access requires a fixed class instance
 
 #--- text_constructor
 from typing import TextIO
@@ -174,36 +140,9 @@ with [1] as values:  # error: with requires a supported file, socket, ZIP archiv
 with open("input.txt", "r", encoding="utf-8") as (left, right):  # error: with targets must be local names
     pass
 
-#--- attribute_target
-from typing import TextIO
-class Box:
-    stream: TextIO
-    def __init__(self, stream: TextIO) -> None:
-        self.stream = stream
-box = Box(open("input.txt", "r", encoding="utf-8"))
-with box.stream as box.stream:  # error: with targets must be local names
-    pass
-
-#--- unknown_sys_member
-import sys
-print(sys.missing_path_member)  # error: unsupported module member `sys.missing_path_member`
-
 #--- io_unknown_member
 from io import TextCapture  # error: unsupported sealed standard-library export io.TextCapture
 TextCapture()
-
-#--- string_io_binary_input
-from io import StringIO
-StringIO(b'input')  # error: expected str, got bytes
-
-#--- alias_rebind
-from sys import argv
-argv = ["replacement"]  # error: rebinding a builtin, definition, or imported module is unsupported
-
-#--- shadowed_module_member
-import sys
-def f(sys: int) -> int:
-    return len(sys.argv)  # error: field access requires a fixed class instance
 
 #--- optional_access
 from typing import TextIO

@@ -35,7 +35,7 @@ def check(args, directory):
     passed = 0
     for level in args.opt_levels:
         exe = directory / f"deferred-diff-O{level}"
-        subprocess.run([args.compiler.resolve(), "build", source, "--no-cache",
+        subprocess.run([args.compiler.resolve(), "build", source, "--quiet", "--no-cache",
                         "--runtime", args.runtime.resolve(), "--clang", args.clang,
                         "--opt-level", level, "-o", exe, *link], check=True)
         for argv in cases:
