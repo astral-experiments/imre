@@ -8,7 +8,43 @@ from collections import Counter
 from itertools import pairwise, permutations, product
 from unittest.mock import patch
 
-from run import engine_order, run_timed
+from run import engine_order, ns_per_call, run_timed
+from weblate import hash_inputs, messages
+
+
+class WeblateTests(unittest.TestCase):
+    def test_source_context_and_translations(self):
+        rows = list(
+            messages(r"""
+msgid ""
+msgstr "Language: fr\n"
+
+msgctxt "button"
+msgid "Next\n"
+"file"
+msgid_plural "Next files"
+msgstr[0] "Fichier suivant"
+msgstr[1] "Fichiers suivants"
+
+#~ msgid "Removed"
+#~ msgstr "Supprimé"
+
+msgid "New"
+msgstr ""
+""")
+        )
+        self.assertEqual(
+            list(hash_inputs(rows, "target")),
+            ["Fichier suivant\x1e\x1eFichiers suivants", ""],
+        )
+        self.assertEqual(
+            list(hash_inputs(rows, "content")),
+            ["Next\nfile\x1e\x1eNext files", "button", "New", ""],
+        )
+
+    def test_matched_controls(self):
+        # The median paired difference is 10. Subtracting medians would give 45.
+        self.assertEqual(ns_per_call([14, 100, 51], [4, 90, 6], 10), 1)
 
 
 class EngineOrderTests(unittest.TestCase):

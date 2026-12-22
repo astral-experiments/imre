@@ -559,6 +559,40 @@ source = "GNOME/libadwaita/50e4639160e8fa82d10c9dfd9219171f8c90318d/src/styleshe
 sha256 = "6111c85f92220d87d0e8ca9d105a11d6fcffca4cbb000b49bc5e9ebf36dc9da9"
 
 [[script]]
+name = "weblate-hash"
+source = "WeblateOrg/weblate/4e13717397dfb3ce3de0e4b2d2591e2cf2da9224/weblate/utils/hash.py"
+sha256 = "6a559a56f6c9b593f24a08c5981a584ee18986acf25f4dd5c06dc544ce1eb6a5"
+driver = "weblate-hash.py"
+edges = "61777829686c907c8c8782696f4b15440a71e8d0f09a2067b2a6477fb8d9670f"
+[script.extension]
+source = "WeblateOrg/siphashc/059f5cedf3d6c7d9376c969fac7e2fa66a8e4f63"
+[script.extension.files]
+"siphashc.c" = "1545469ff4b7bd965b992c014699d2ecf8714f4228853acade01b40fd208234a"
+"siphash/siphash.c" = "dd9a32e8d9ce47459f992f981c220289d4513ecd5ad8877a30112aaa7103ef0f"
+"siphash/siphash.h" = "a4030e5edcd6e0dc7b2b2e1edbbd8356eafbfff20a0712c5648dc836d0b592f8"
+"siphash/siphash_impl.h" = "85a341825c8d72f677ad5d00cdf49a389edb28afe2a40dfb33e568f8e0cd42b3"
+[[script.catalog]]
+name = "fr"
+source = "WeblateOrg/weblate/4e13717397dfb3ce3de0e4b2d2591e2cf2da9224/weblate/locale/fr/LC_MESSAGES/django.po"
+sha256 = "1f7e26bb819b0cd0c37ca922dc10aca31438d0dd5fb382fbc3d6c7b858a03f65"
+messages = 6338
+single = "target"
+target = "97bf32e3741c3ec9cc3c28a7e73412735c1255be20b5f0ac7634122d4771de9e"
+content = "1462aedd6e0701dd9fb2d8c66310eda1a5cc26003a99ac5b6cf981907cbee805"
+with-context = "8e2a5368cdc83659ba5b2a36327638084e11dee1b03898362f6b14bf46a90f2e"
+raw = "1bbddd70ae62aa6baaf2cb9d520fb677801acdc8de427cf39cc0df44e6b7a327"
+bulk = "7a65fb53ea9a68c284dbd37282cd73d69827580791809129cfa4215e10d8f329"
+[[script.catalog]]
+name = "libvirt"
+source = "libvirt/libvirt/1ee0aa4abda91f1d0f28be72c6a005552ffb031a/po/libvirt.pot"
+sha256 = "42d3bc0955366344002b33c3ebed60508922695f70364a90470eb2ba780fa813"
+messages = 11275
+single = "msgid"
+msgid = "fed63179bf4f0c95d8a61e95ef1206ef0fd6f1242d0cb71bf261b4f2e5af452c"
+content = "fed63179bf4f0c95d8a61e95ef1206ef0fd6f1242d0cb71bf261b4f2e5af452c"
+raw = "adae520a7eac553ca5fbc783d29b8cafef7e27aad0a4cd978f21f4e4e91012f0"
+
+[[script]]
 name = "libvirt-pot"
 source = "libvirt/libvirt/1ee0aa4abda91f1d0f28be72c6a005552ffb031a/scripts/check-pot.py"
 sha256 = "b5470dd2d8ab5bbb51443284236198b33b54857621c2ba81b8bb356bd758172d"
