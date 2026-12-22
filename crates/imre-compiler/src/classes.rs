@@ -7,6 +7,7 @@ use std::sync::Arc;
 use ruff_db::parsed::ParsedModuleRef;
 use ruff_python_ast as ast;
 use ruff_python_ast::visitor::{Visitor, walk_expr};
+use ruff_text_size::{Ranged, TextRange};
 use ty_python_core::ast_node_ref::AstNodeRef;
 
 use crate::frontend::phase::Diagnostic;
@@ -28,7 +29,7 @@ pub(crate) use constants::ClassValue;
 pub(crate) use dataclasses::{ContainerFactory, DataclassOptions, FieldDefault};
 pub(crate) use exception_forwarders::{ForwardingInitializer, mangle_fields, private_field};
 pub(crate) use exceptions::explicit_message_initializer;
-pub(crate) use inheritance::{direct_base_init, super_init, super_method};
+pub(crate) use inheritance::{direct_base_init, resolved_super_init, super_init, super_method};
 
 pub(crate) const EXCEPTION_ARGS_SLOT: &str = "<exception arguments>";
 
@@ -147,10 +148,14 @@ pub(crate) struct Class<'syntax> {
     pub(crate) storage_base: Option<usize>,
     /// Ancestors in Python method lookup order.
     pub(crate) bases: Vec<usize>,
+    /// Concrete descriptors participate in field lookup even when their body is pruned.
+    pub(crate) concrete_methods: HashSet<String>,
     pub(crate) abstract_methods: HashSet<String>,
     pub(crate) abc: bool,
     /// This layout inherits the collections.abc.Mapping primitives and mixins.
     pub(crate) mapping: bool,
+    /// A custom slot must agree with generated equality after field types resolve.
+    pub(crate) custom_eq: Option<MethodSource>,
     pub(crate) toml_hash: bool,
     pub(crate) dataclass: Option<DataclassOptions>,
     pub(crate) enum_members: Option<enums::Members>,
@@ -188,10 +193,32 @@ impl Class<'_> {
 }
 
 #[derive(Clone)]
+pub(crate) enum FieldType {
+    Annotation(Box<ast::Expr>),
+    /// Only this initializer target supplies the inferred field type.
+    InitialStore(TextRange),
+}
+
+impl From<ast::Expr> for FieldType {
+    fn from(annotation: ast::Expr) -> Self {
+        Self::Annotation(Box::new(annotation))
+    }
+}
+
+impl Ranged for FieldType {
+    fn range(&self) -> TextRange {
+        match self {
+            Self::Annotation(expr) => expr.range(),
+            Self::InitialStore(range) => *range,
+        }
+    }
+}
+
+#[derive(Clone)]
 pub(crate) struct Field {
     pub(crate) module: usize,
     pub(crate) name: String,
-    pub(crate) annotation: ast::Expr,
+    pub(crate) ty: FieldType,
     pub(crate) weak_proxy: bool,
     pub(crate) default: Option<FieldDefault>,
     pub(crate) kw_only: bool,
@@ -201,6 +228,12 @@ pub(crate) struct Field {
 
 fn context_method(name: &str) -> bool {
     matches!(name, "__enter__" | "__exit__")
+}
+
+/// Dataclasses look up defaults on the class. Outside the reserved dunder
+/// names, type.mro is the sole inherited attribute of an ordinary root class.
+pub(crate) fn inherited_dataclass_default(name: &str, field: &ast::StmtAnnAssign) -> bool {
+    name == "mro" && field.value.is_none()
 }
 
 fn empty_slots(name: &str, value: &ast::Expr) -> bool {
@@ -519,17 +552,10 @@ fn identity_skip_decorator(graph: &SourceGraph, module: usize, decorator: &ast::
             value
         }
         ast::Expr::Call(probe)
-            if probe
-                .func
-                .as_name_expr()
-                .is_some_and(|name| name.id == "hasattr")
-                && graph.resolve(module, &probe.func).is_none()
+            if graph.reads_builtin(module, &probe.func, "hasattr")
                 && probe.arguments.keywords.is_empty()
                 && let [object @ ast::Expr::Name(_), ast::Expr::StringLiteral(name)] =
                     probe.arguments.args.as_ref()
-                && graph
-                    .session
-                    .is_stdlib_function(module, &probe.func, "builtins", "hasattr")
                 && graph.session.is_stdlib_module(module, object, "os")
                 && graph.resolve(module, object)
                     == Some(Binding::IntrinsicModule(IntrinsicModule::Os))
@@ -687,7 +713,7 @@ fn collect_class<'syntax>(
         }
     }
     let forwarder = exception_layout
-        .then(|| ForwardingInitializer::collect(definition, node, base.map(|(_, c)| c), module))
+        .then(|| ForwardingInitializer::collect(graph, definition, node, base.map(|(_, c)| c)))
         .flatten();
     if base.is_some_and(|(_, c)| c.forwarder.is_some()) && forwarder.is_none() {
         return Err(module.diagnostic(
@@ -697,6 +723,11 @@ fn collect_class<'syntax>(
     }
     let mut names = HashSet::new();
     let mut class_bindings = HashSet::new();
+    let mut concrete_methods: HashSet<_> = parents
+        .iter()
+        .flatten()
+        .flat_map(|(_, parent)| parent.concrete_methods.iter().cloned())
+        .collect();
     let mut abstract_methods = base
         .map(|(_, parent)| parent.abstract_methods.clone())
         .unwrap_or_default();
@@ -713,9 +744,17 @@ fn collect_class<'syntax>(
         base.map_or_else(HashMap::new, |(_, b)| b.exception_aliases.clone());
     let mut static_bindings = base.map_or_else(HashMap::new, |(_, b)| b.static_bindings.clone());
     let mut hash = None;
+    let mut custom_eq = None;
     let mut fields = base
         .map(|(_, base)| base.fields.clone())
         .unwrap_or_default();
+    if dataclass.is_some()
+        && fields
+            .iter()
+            .any(|field| matches!(field.ty, FieldType::InitialStore(_)))
+    {
+        return Err(module.diagnostic(node, "dataclass fields require an explicit annotation"));
+    }
     if let Some((_, base)) = base
         && (base.enum_members.is_some()
             || base
@@ -727,13 +766,25 @@ fn collect_class<'syntax>(
     let mut methods: Vec<ClassMethod> = Vec::new();
     let mut method_kinds = Vec::new();
     let mut initializer = None;
-    let slot_root = !is_enum && dataclass.is_none() && !exception_layout && !abc && !mapping
+    let slot_root = !is_enum
+        && dataclass.is_none()
+        && !exception_layout
+        && !abc
+        && !mapping
         && parents.iter().all(Option::is_none)
         && node.arguments.as_ref().is_none_or(|args| {
-            args.keywords.is_empty() && (args.args.is_empty()
-                || matches!(args.args.as_ref(), [ast::Expr::Name(name)]
-                    if name.id == "object" && graph.resolve(definition.module, &args.args[0]).is_none()))
+            args.keywords.is_empty()
+                && (args.args.is_empty()
+                    || matches!(args.args.as_ref(), [base]
+                    if graph.reads_builtin(definition.module, base, "object")))
         });
+    let capture_method = |method: &ast::StmtFunctionDef| match source {
+        Cow::Borrowed(_) => MethodSource::Parsed(
+            module.parsed.clone(),
+            AstNodeRef::new(&module.parsed, method),
+        ),
+        Cow::Owned(_) => MethodSource::Owned(Arc::new(method.clone())),
+    };
     let marked_abstract = |method: &ast::StmtFunctionDef| {
         matches!(method.decorator_list.as_slice(), [decorator]
             if graph.resolve(definition.module, &decorator.expression) == Some(Binding::Intrinsic(Intrinsic::AbstractMethod)))
@@ -830,6 +881,12 @@ fn collect_class<'syntax>(
                     );
                 };
                 let name = name.id.as_str();
+                if dataclass.is_some() && inherited_dataclass_default(name, field) {
+                    return Err(module.diagnostic(
+                        field,
+                        "dataclass field 'mro' inherits a default from type.mro. Use dataclasses.field() for a required field",
+                    ));
+                }
                 if annotations_only && field.value.is_none() {
                     continue;
                 }
@@ -843,11 +900,17 @@ fn collect_class<'syntax>(
                         module.diagnostic(field, &format!("duplicate class member {name:?}"))
                     );
                 }
-                if base
-                    .is_some_and(|(_, base)| base.methods.iter().any(|m| m.name.as_str() == name))
-                {
-                    return Err(module
-                        .diagnostic(field, "a fixed field cannot replace an inherited method"));
+                if concrete_methods.contains(name) {
+                    return Err(module.diagnostic(
+                        field,
+                        &format!("a fixed field cannot replace method {name:?}"),
+                    ));
+                }
+                if dataclass.is_some() && field.value.is_none() && abstract_methods.contains(name) {
+                    return Err(module.diagnostic(
+                        field,
+                        "a dataclass field inherits a default from an abstract method. Use dataclasses.field() for a required field",
+                    ));
                 }
                 let declared_field = dataclasses::field(
                     graph,
@@ -892,18 +955,31 @@ fn collect_class<'syntax>(
                         && method.name.as_str() == "__repr__" => {}
             ast::Stmt::FunctionDef(method) => {
                 let abstract_method = marked_abstract(method);
-                if !abstract_method && !graph.includes_method(definition.module, method) {
-                    abstract_methods.remove(method.name.as_str());
+                let name = method.name.as_str();
+                if fields.iter().any(|field| field.name == name) {
+                    return Err(module.diagnostic(
+                        method,
+                        &format!("a method cannot replace fixed field {name:?}"),
+                    ));
+                }
+                if abstract_method && abc {
+                    concrete_methods.remove(name);
+                } else {
+                    concrete_methods.insert(name.to_owned());
+                }
+                let omitted = !abstract_method && !graph.includes_method(definition.module, method);
+                // A special method can affect operations that never spell out its name.
+                // Validate the slot on live source classes even if its body is unused.
+                if omitted
+                    && (!ruff_python_ast::helpers::is_dunder(name)
+                        || module.bundled
+                        || graph.initialization_only(definition))
+                {
+                    abstract_methods.remove(name);
                     continue;
                 }
                 if method.type_params.is_some() {
                     return Err(module.diagnostic(method, "method type parameters are unsupported"));
-                }
-                let name = method.name.as_str();
-                if base.is_some_and(|(_, base)| base.fields.iter().any(|field| field.name == name))
-                {
-                    return Err(module
-                        .diagnostic(method, "a method cannot replace an inherited fixed field"));
                 }
                 // Only ABCMeta enforces abstract methods. On an ordinary
                 // class the decorated function remains callable.
@@ -932,6 +1008,14 @@ fn collect_class<'syntax>(
                     continue;
                 } else {
                     abstract_methods.remove(name);
+                }
+                if omitted && name == "__eq__" && dataclass.is_some_and(|d| d.eq) {
+                    if !names.insert(name.to_owned()) {
+                        return Err(module.diagnostic(method, "duplicate __eq__ method"));
+                    }
+                    custom_eq = Some(capture_method(method));
+                    class_bindings.insert(name.to_owned());
+                    continue;
                 }
                 if name == "__hash__" {
                     if hash.is_some() || !dataclass.is_some_and(|d| d.frozen && d.eq) {
@@ -973,8 +1057,13 @@ fn collect_class<'syntax>(
                     && !(mapping && name == "__contains__")
                     && !(name == "__post_init__" && dataclass.is_some())
                 {
-                    return Err(module
-                        .diagnostic(method, "unsupported special method on a fixed-layout class"));
+                    return Err(module.diagnostic(
+                        method,
+                        &format!("unsupported special method on a fixed-layout class ({name})"),
+                    ));
+                }
+                if omitted {
+                    continue;
                 }
                 let kind = if abstract_method {
                     MethodKind::Instance
@@ -1083,16 +1172,9 @@ fn collect_class<'syntax>(
                     }
                     initializer = Some(methods.len());
                 }
-                let mut binding = if matches!(source, Cow::Borrowed(_)) {
-                    ClassMethod {
-                        name: method.name.clone(),
-                        function: MethodSource::Parsed(
-                            module.parsed.clone(),
-                            AstNodeRef::new(&module.parsed, method),
-                        ),
-                    }
-                } else {
-                    method.clone().into()
+                let mut binding = ClassMethod {
+                    name: method.name.clone(),
+                    function: capture_method(method),
                 };
                 if forwarder.is_some() {
                     mangle_fields(node.name.as_str(), binding.function.make_mut(), |_| true);
@@ -1110,6 +1192,7 @@ fn collect_class<'syntax>(
                 if !names.insert(name.id.to_string()) {
                     return Err(module.diagnostic(name, "duplicate property binding"));
                 }
+                concrete_methods.insert(name.id.to_string());
                 for (index, operand) in accessors.iter().enumerate() {
                     let Some(accessor) = operand.as_name_expr() else {
                         if index == 0 {
@@ -1200,7 +1283,7 @@ fn collect_class<'syntax>(
                     || (member.starts_with("__") && member != "__doc__" && !protocol && !slots)
                     || base.is_some_and(|(_, b)| {
                         b.fields.iter().any(|f| f.name == member)
-                            || (!protocol && b.methods.iter().any(|m| m.name.as_str() == member))
+                            || (!protocol && b.concrete_methods.contains(member))
                             || b.exception_aliases.contains_key(member)
                     })
                 {
@@ -1303,7 +1386,7 @@ fn collect_class<'syntax>(
                 fields.push(Field {
                     module: definition.module,
                     name: name.clone(),
-                    annotation: annotation.clone(),
+                    ty: annotation.clone().into(),
                     weak_proxy: false,
                     default: None,
                     kw_only: false,
@@ -1313,15 +1396,13 @@ fn collect_class<'syntax>(
             }
         }
     }
-    let mut open_parameter_field = false;
     let constructor_fields = !is_enum && dataclass.is_none();
     if constructor_fields && let Some(init) = initializer {
         let infer = fields.len() == inherited_fields.len();
         inheritance::annotated_fields(graph, definition.module, &methods[init], &mut fields);
         if infer {
             init_mappings::infer(graph, definition.module, init, &mut methods, &mut fields);
-            open_parameter_field =
-                inheritance::infer_fields(graph, definition.module, &methods[init], &mut fields);
+            inheritance::reserve_fields(definition.module, &methods[init], &mut fields);
             // A write to inherited or local class data creates an instance shadow.
             fields.retain(|f| {
                 !matches!(
@@ -1428,6 +1509,16 @@ fn collect_class<'syntax>(
             }
         }
     }
+    for field in &fields {
+        if matches!(field.ty, FieldType::InitialStore(_))
+            && (field.name.starts_with("__") || concrete_methods.contains(&field.name))
+        {
+            return Err(graph.modules[field.module].diagnostic(
+                &field.ty,
+                "an inferred field cannot use a reserved name or shadow a method",
+            ));
+        }
+    }
     // ABCMeta initializes a fresh registry, shadowing even an inherited class binding.
     if abc
         && (class_bindings.contains("_abc_impl")
@@ -1477,12 +1568,6 @@ fn collect_class<'syntax>(
         // A proven forwarding exception constructor writes each field through its plan.
         && forwarder.is_none()
     {
-        if open_parameter_field && fields.is_empty() && base.is_none() && !exception_layout {
-            return Err(module.diagnostic(
-                &*methods[initializer].function,
-                "cannot infer a fixed field type. Annotate the constructor parameter or declare a typed field",
-            ));
-        }
         init_exposes_self |= check_initializer(
             module,
             &methods[initializer],
@@ -1522,12 +1607,14 @@ fn collect_class<'syntax>(
         init_exposes_self,
         node: source.clone(),
         fields,
+        custom_eq,
         toml_hash: hash.is_some(),
         methods,
         method_kinds,
         method_origins,
         storage_base: base.map(|(id, _)| id),
         bases,
+        concrete_methods,
         abstract_methods,
         abc,
         mapping,
@@ -1549,10 +1636,7 @@ pub(crate) fn property_accessors<'a>(
     let ast::Expr::Call(call) = value else {
         return None;
     };
-    if !matches!(&*call.func, ast::Expr::Name(n) if n.id == "property")
-        || graph.resolve(module, &call.func).is_some()
-        || !call.arguments.keywords.is_empty()
-    {
+    if !graph.reads_builtin(module, &call.func, "property") || !call.arguments.keywords.is_empty() {
         return None;
     }
     let args = call.arguments.args.as_ref();
@@ -1572,9 +1656,8 @@ fn class_static_binding(
     locals: &HashSet<String>,
 ) -> Option<Binding> {
     let (value, wrapped) = if let ast::Expr::Call(c) = expr {
-        if !matches!(&*c.func, ast::Expr::Name(n) if n.id == "staticmethod")
+        if !graph.reads_builtin(module, &c.func, "staticmethod")
             || locals.contains("staticmethod")
-            || graph.resolve(module, &c.func).is_some()
             || !c.arguments.keywords.is_empty()
         {
             return None;
@@ -1661,7 +1744,7 @@ pub(crate) fn method_kind(
         return Ok(MethodKind::Instance);
     }
     if let ast::Expr::Name(name) = &decorator.expression
-        && graph.resolve(module_id, &decorator.expression).is_none()
+        && graph.reads_builtin(module_id, &decorator.expression, name.id.as_str())
         && !class_names.contains(name.id.as_str())
     {
         match name.id.as_str() {
@@ -1747,18 +1830,23 @@ fn check_initializer(
         .collect();
     let mut called_super = false;
     let mut called_exception_base = false;
+    let touches_layout = |expr: &ast::Expr| {
+        matches!(expr, ast::Expr::Attribute(attr) if attr.ctx != ast::ExprContext::Load || attr.attr.as_str() == "__init__")
+            || matches!(expr, ast::Expr::Name(name) if name.ctx != ast::ExprContext::Load && name.id == receiver)
+    };
     for (index, statement) in initializer.body.iter().enumerate() {
-        // A fully initialized receiver can run ordinary methods and conditional calls.
+        // Once initialized, no path through the remaining statements is
+        // responsible for establishing storage. This includes zero loop iterations.
         // Keep receiver writes and explicit initialization under the layout checks below.
         if !exception_layout
-            && (matches!(statement, ast::Stmt::If(_) | ast::Stmt::Try(_))
-                || init_hooks::called_method(statement, receiver).is_some())
+            && (matches!(
+                statement,
+                ast::Stmt::If(_) | ast::Stmt::Try(_) | ast::Stmt::For(_) | ast::Stmt::While(_)
+            ) || init_hooks::called_method(statement, receiver).is_some())
             && (inherited.is_empty() || called_super)
             && declared.is_subset(&initialized)
-            && !ruff_python_ast::helpers::any_over_body(&initializer.body[index..], |expr| {
-                matches!(expr, ast::Expr::Attribute(attr) if attr.ctx != ast::ExprContext::Load || attr.attr.as_str() == "__init__")
-                    || matches!(expr, ast::Expr::Name(name) if name.ctx != ast::ExprContext::Load && name.id == receiver)
-            })
+            && !crate::narrowing::assigned_names(&initializer.body[index..]).contains(receiver)
+            && !ruff_python_ast::helpers::any_over_body(&initializer.body[index..], touches_layout)
         {
             let mut exposed = SelfUse(receiver, None, &initialized);
             exposed.visit_body(&initializer.body[index..]);
@@ -1905,6 +1993,9 @@ fn check_initializer(
                 continue;
             }
             ast::Stmt::Pass(_) => continue,
+            ast::Stmt::For(_) | ast::Stmt::While(_) => {
+                return Err(module.error(statement, "initializer loops require all fields to be initialized before the loop, with no subsequent field initializer or receiver rebinding"));
+            }
             _ => {
                 return Err(module.error(
                     statement,
@@ -2051,7 +2142,12 @@ impl<'a> Visitor<'a> for SelfUse<'a, '_> {
             self.visit_expr(plan.outer);
             return;
         }
-        if matches!(expression, ast::Expr::Name(name) if name.id == self.0) {
+        // Zero-argument super can pass the receiver to a base method implicitly.
+        if matches!(expression, ast::Expr::Name(name) if name.id == self.0)
+            || matches!(expression, ast::Expr::Call(call)
+                if call.arguments.args.is_empty() && call.arguments.keywords.is_empty()
+                    && call.func.as_name_expr().is_some_and(|name| name.id == "super"))
+        {
             self.1 = Some(expression);
         } else {
             walk_expr(self, expression);
@@ -2062,6 +2158,52 @@ impl<'a> Visitor<'a> for SelfUse<'a, '_> {
 #[cfg(test)]
 mod fixed_slot_tests {
     use super::*;
+
+    #[test]
+    fn population_loops_cannot_initialize_slots_or_rebind_the_receiver() {
+        for body in [
+            "for self in range(n): print(n)",
+            "for self.values in range(n): print(n)",
+            "for i in range(n): self.values = [i]",
+            "for i in range(n): print([i for self.values in range(i)])",
+            "for i in range(n): print([i for self in range(i)])",
+            "while n: self = n",
+            "while n:\n            try: print(n)\n            except ValueError as self: pass",
+            "for i in range(n): self.__init__(i)",
+            "for i in range(n): self.values.append(i)\n        self.size = n",
+        ] {
+            let source = format!(
+                "class Buffer:\n    def __init__(self, n: int):\n        self.values = [0]\n        {body}\n"
+            );
+            let graph = SourceGraph::single(&source).unwrap();
+            let Err(error) = Classes::collect(&graph) else {
+                panic!("accepted {body}");
+            };
+            assert!(error.to_string().contains("initializer loops"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_base_loop_cannot_publish_an_incomplete_subclass() {
+        let source = r#"class Base:
+    def __init__(self):
+        for i in range(1): print(self)
+class Child(Base):
+    def __init__(self):
+        super().__init__()
+        self.x = 1
+"#;
+        let graph = SourceGraph::single(source).unwrap();
+        let Err(error) = Classes::collect(&graph) else {
+            panic!("base published a partially initialized subclass");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("initialize subclass fields before"),
+            "{error}"
+        );
+    }
 
     #[test]
     fn literal_slots_retain_tuple_and_exact_fixed_fields() {

@@ -101,6 +101,8 @@ pub struct CompileOptions {
     pub plain_native: bool,
     /// Marks generated functions for LLVM's AddressSanitizer pass.
     pub address_sanitizer: bool,
+    /// Installation paths for the launcher, including sites that do not exist yet.
+    pub python_layout: Option<std::sync::Arc<imre_ast::layout::InterpreterLayout>>,
     /// The base interpreter's installed filesystem standard library, when present.
     pub stdlib_dir: Option<PathBuf>,
     /// Existing user and prefix package directories in the launcher's search order.
@@ -999,7 +1001,7 @@ print(values)
             for (file, diagnostic) in [
                 (
                     "stalled_forwards.py",
-                    "14:12: Imre: name is not a local value; globals and first-class functions are unsupported",
+                    "14:12: Imre: cannot resolve the value of \"unknown\" at this read",
                 ),
                 (
                     "saved.py",
@@ -1226,7 +1228,7 @@ print(is_number(3))
 "#;
         let llvm = super::compile(source, &CompileOptions::default()).unwrap();
         assert!(llvm.contains("call i32 @imre_system_exit_code_kind("));
-        assert!(llvm.contains("call i64 @imre_document("));
+        assert!(llvm.contains("call i64 @imre_document_v2_ParseToml("));
     }
 
     #[test]
@@ -1292,11 +1294,15 @@ print(is_number(3))
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("subject.py");
         let mut compiler = super::IncrementalCompiler::default();
-        // Neither insertion declares a layout. Both reach the unsupported iterator.
-        for item in ["(a, b)", "a"] {
+        // Repeated insertions can ask for types from the same nonconvergent scope.
+        for writes in [
+            "rows.append((a, b))",
+            "rows.append(a)",
+            "rows.append(a)\n        rows.extend([b])",
+        ] {
             let expected = "iterator values require an immediate";
             let source = format!(
-                "def f():\n    rows = []\n    for a, b in zip([1], [2], strict=True):\n        rows.append({item})\n    nested = []\n    for _ in range(2):\n        nested = zip(nested)\nf()\n"
+                "def f():\n    rows = []\n    for a, b in zip([1], [2], strict=True):\n        {writes}\n    nested = []\n    for _ in range(2):\n        nested = zip(nested)\nf()\n"
             );
             std::fs::write(&path, source).unwrap();
             let error = compiler.check_file(&path, None).unwrap_err();

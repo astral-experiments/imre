@@ -688,7 +688,7 @@ dependencies = [
 
 [[package]]
 name = "imre-ast"
-version = "0.1.5"
+version = "0.2.2"
 dependencies = [
  "cc",
  "compact_str",
@@ -712,7 +712,7 @@ dependencies = [
 
 [[package]]
 name = "imre-compiler"
-version = "0.1.5"
+version = "0.2.2"
 dependencies = [
  "blake3",
  "imre-ast",
@@ -749,16 +749,17 @@ dependencies = [
 
 [[package]]
 name = "imre-regex"
-version = "0.1.5"
+version = "0.2.2"
 dependencies = [
  "regex",
+ "regex-automata",
  "regex-syntax",
  "unicode_names2",
 ]
 
 [[package]]
 name = "imre-runtime"
-version = "0.1.5"
+version = "0.2.2"
 dependencies = [
  "allocator-api2",
  "base64",
@@ -811,7 +812,7 @@ dependencies = [
 
 [[package]]
 name = "imre-runtime-jemalloc"
-version = "0.1.5"
+version = "0.2.2"
 dependencies = [
  "imre-runtime",
  "tikv-jemallocator",

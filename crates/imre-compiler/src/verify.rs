@@ -45,6 +45,7 @@ pub(crate) fn module(module: &Module) -> Result<(), String> {
         }
         verifier.distinct_slots(&function.params)?;
     }
+    let mut global_mutability = vec![None; module.globals.len()];
     for (index, function) in module.functions.iter().chain([&module.entry]).enumerate() {
         let verifier = Verifier { module, function };
         let result = (|| {
@@ -60,7 +61,22 @@ pub(crate) fn module(module: &Module) -> Result<(), String> {
                 verifier.expression_types(value)
             })?;
             verifier.block(&function.body)?;
-            expressions(&function.body, |value, _| verifier.expression(value))
+            expressions(&function.body, |value, _| {
+                verifier.expression(value)?;
+                // GlobalSet initializes both kinds. Only fixed reads may borrow across calls.
+                let (slot, mutable) = match value.kind {
+                    ExprKind::Builtin(Builtin::GlobalGet(slot), _) => (slot, false),
+                    ExprKind::Builtin(
+                        Builtin::MutableGlobalGet(slot) | Builtin::MutableGlobalSet(slot),
+                        _,
+                    ) => (slot, true),
+                    _ => return Ok(()),
+                };
+                require(
+                    *global_mutability[slot].get_or_insert(mutable) == mutable,
+                    "fixed read of a mutable global",
+                )
+            })
         })();
         result.map_err(|error| {
             let name = if index == module.functions.len() {
@@ -649,7 +665,7 @@ impl Verifier<'_> {
                             same(field.ty, *expected)?;
                         }
                     }
-                    Builtin::GlobalGet(slot) => {
+                    Builtin::GlobalGet(slot) | Builtin::MutableGlobalGet(slot) => {
                         let ty = *self
                             .module
                             .globals
@@ -658,7 +674,7 @@ impl Verifier<'_> {
                         require(args.is_empty(), "global read takes no arguments")?;
                         same(value.ty, ty)?;
                     }
-                    Builtin::GlobalSet(slot) => {
+                    Builtin::GlobalSet(slot) | Builtin::MutableGlobalSet(slot) => {
                         let ty = *self
                             .module
                             .globals
@@ -740,6 +756,32 @@ mod tests {
     fn reject(module: &Module, expected: &str) {
         let error = super::module(module).unwrap_err();
         assert!(error.contains(expected), "{error}");
+    }
+
+    #[test]
+    fn mutable_global_cannot_be_read_as_fixed() {
+        let mut module = empty();
+        module.globals.push(Type::Int);
+        module.functions.push(Function {
+            body: vec![Statement::Expr(Expr {
+                ty: Type::None,
+                kind: ExprKind::Builtin(Builtin::MutableGlobalSet(0), vec![Expr::integer(2)]),
+            })],
+            ..module.entry.clone()
+        });
+        let read = |op| {
+            Statement::Expr(Expr {
+                ty: Type::Int,
+                kind: ExprKind::Builtin(op, vec![]),
+            })
+        };
+        module.entry.body = vec![
+            Statement::store_global(0, Expr::integer(1)),
+            read(Builtin::GlobalGet(0)),
+        ];
+        reject(&module, "fixed read of a mutable global");
+        module.entry.body[1] = read(Builtin::MutableGlobalGet(0));
+        super::module(&module).unwrap();
     }
 
     #[test]

@@ -424,6 +424,39 @@ impl Checker<'_> {
         Ok(Expr::scope(body, self.local(result), clear))
     }
 
+    pub(super) fn mutation_receiver(
+        &self,
+        value: Expr,
+        node: &impl Ranged,
+    ) -> Result<Expr, String> {
+        if let Some(name) = self.types.static_list_name(value.ty) {
+            return Err(error(
+                self.source,
+                node,
+                &format!(
+                    "runtime mutation of {name} is unsupported. Use list({name}) to make a mutable copy"
+                ),
+            ));
+        }
+        // Only the original JSON root owns a mutable list. Nested views may be shared.
+        if self.types.element(value.ty) == Some(Type::JsonObject) {
+            return Err(error(
+                self.source,
+                node,
+                "lists of read-only document object views cannot be mutated",
+            ));
+        }
+        if value.ty == Type::JsonRoot {
+            return Ok(json::select(
+                value,
+                self.types.list(Type::JsonValue),
+                None,
+                None,
+            ));
+        }
+        Ok(value)
+    }
+
     /// Bind reverse on an instance or as a descriptor. The receiver and
     /// every argument are evaluated before a rejected call raises TypeError.
     pub(super) fn sequence_reverse(
@@ -446,7 +479,7 @@ impl Checker<'_> {
         let (owner, descriptor, builtin) = match sequence {
             ReverseSequence::List => {
                 if let Some(value) = receiver.take() {
-                    receiver = Some(self.json_mutation_receiver(value, call)?);
+                    receiver = Some(self.mutation_receiver(value, call)?);
                 }
                 ("list", "list", Builtin::ListReverse)
             }
@@ -824,7 +857,7 @@ impl Checker<'_> {
                     body: vec![Statement::Return(result)],
                 },
                 calls: helper.calls,
-                class_reads: helper.class_reads.into_inner(),
+                binding_reads: helper.binding_reads.into_inner(),
                 source_frame: false,
             },
         );
@@ -934,8 +967,20 @@ impl Checker<'_> {
                 iterable,
                 items: false,
             }
+        } else if style == JoinStyle::Plain {
+            let mut join = row_joins::RowJoin {
+                separator: &receiver,
+                source,
+                site: self.call_origin(call),
+                result: None,
+            };
+            let input = self.expansion_source(source, Some(Type::Str), Some(&mut join))?;
+            if let Some(result) = join.result {
+                return Ok(result);
+            }
+            input.into_iteration(self, source)?
         } else {
-            self.expansion_input(source, (style == JoinStyle::Plain).then_some(Type::Str))?
+            self.expansion_input(source, None)?
         };
         if style == JoinStyle::WindowsCommand
             && let Iteration::Container { iterable, .. } = &input
@@ -1203,8 +1248,8 @@ impl Checker<'_> {
             | Type::PlainObject
             | Type::StrDescriptor(_)
             | Type::Placeholder(_) => Builtin::Repr,
-            Type::Int
-            | Type::Float
+            Type::Int => self.checked_builtin_call(Builtin::Str, at, std::slice::from_ref(&value)),
+            Type::Float
             | Type::Bool
             | Type::Str
             | Type::Bytes
@@ -1216,7 +1261,7 @@ impl Checker<'_> {
             | Type::TimeoutExpired
             | Type::JsonRoot
             | Type::JsonObject
-            | Type::JsonValue => Builtin::Str,
+            | Type::JsonValue => Builtin::Str(None),
             _ => {
                 return match self.structured_display("str", &value, at)? {
                     Some(text) => Ok(text),
@@ -1241,7 +1286,7 @@ impl Checker<'_> {
             return Ok(Builtin::Repr);
         }
         let methods = self
-            .field_repr_methods(ty)
+            .field_repr_methods(ty, at)?
             .ok_or_else(|| error(self.source, at, diagnostic))?;
         self.calls.extend(&methods);
         Ok(Builtin::ReprWithMethods(methods))
@@ -1602,6 +1647,9 @@ impl Checker<'_> {
                 | Type::ObjectValue
                 | Type::ImportException
                 | Type::TimeoutExpired
+                | Type::JsonRoot
+                | Type::JsonObject
+                | Type::JsonValue
         ) {
             return Err(error(
                 self.source,
@@ -1614,7 +1662,7 @@ impl Checker<'_> {
         } else {
             Expr {
                 ty: Type::Str,
-                kind: ExprKind::Builtin(Builtin::Str, vec![value]),
+                kind: ExprKind::Builtin(Builtin::Str(None), vec![value]),
             }
         })
     }
@@ -1628,7 +1676,7 @@ impl Checker<'_> {
         }
         let digits = |value| Expr {
             ty: Type::Str,
-            kind: ExprKind::Builtin(Builtin::Str, vec![value]),
+            kind: ExprKind::Builtin(Builtin::Str(None), vec![value]),
         };
         if matches!(sign, "" | "-") {
             return digits(value);
@@ -1731,6 +1779,58 @@ fn numeric_format(specification: &str) -> Option<(u32, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decimal_join_requires_an_unfiltered_direct_byte_conversion() {
+        for (items, plain_native, fused) in [
+            ("str(b) for b in data", false, true),
+            ("str(b) for b in data", true, false),
+            ("str(b) for b in data[::-1]", false, true),
+            ("map(str, data[i:-1])", false, false),
+            ("str(b + 1) for b in data", false, false),
+            ("str(b) for b in data if b", false, false),
+            ("str(i) for b in data", false, false),
+            ("str(b) for b in data for j in data", false, false),
+        ] {
+            let src =
+                format!("def render(data: bytes, i: int) -> str:\n    return ', '.join({items})\n");
+            let opts = crate::CompileOptions {
+                plain_native,
+                ..Default::default()
+            };
+            let llvm = crate::compile(&src, &opts).unwrap();
+            assert_eq!(
+                llvm.contains("call ptr @imre_join_decimal_bytes_slice("),
+                fused,
+                "{items}"
+            );
+        }
+    }
+
+    #[test]
+    fn decimal_join_borrows_only_contiguous_slices() {
+        for ty in ["bytes", "bytearray"] {
+            for (item, bounds, copied) in [
+                ("str(b)", "i:-1", false),
+                ("f'{b}'", "i:-1", false),
+                ("str(cast(int, b))", "i:-1", false),
+                ("str(b)", ":i:1", false),
+                ("str(b)", "::i", true),
+                ("str(b)", "::-1", true),
+            ] {
+                let src = format!(
+                    "from typing import cast\n\ndef render(data: {ty}, i: int) -> str:\n    return ', '.join({item} for b in data[{bounds}])\n"
+                );
+                let llvm = crate::compile(&src, &Default::default()).unwrap();
+                assert!(llvm.contains(&format!("call ptr @imre_join_decimal_{ty}_slice(")));
+                assert_eq!(
+                    llvm.contains(&format!("call ptr @imre_{ty}_slice(")),
+                    copied,
+                    "{src}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn repeat_join_only_for_an_invariant_string_and_bounded_count() {

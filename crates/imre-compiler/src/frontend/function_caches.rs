@@ -46,7 +46,7 @@ fn decorator_policy(
     configuration(graph, module, call).map(Some)
 }
 
-fn configuration(
+pub(crate) fn configuration(
     graph: &SourceGraph,
     module: ModuleId,
     call: &ast::ExprCall,
@@ -408,7 +408,7 @@ impl Checker<'_> {
             comprehensions::Helper {
                 module: self.module,
                 calls: HashSet::new(),
-                class_reads: HashSet::new(),
+                binding_reads: HashSet::new(),
                 source_frame: false,
                 function: build_wrapper(
                     self.types,

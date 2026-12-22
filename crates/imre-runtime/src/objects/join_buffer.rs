@@ -1,7 +1,7 @@
 //! Builds a private string list's final join as its elements arrive.
 
 use super::{Object, Storage, StorageCell, Str, exceptions, object};
-use crate::{ObjectOwner, StrOwner};
+use crate::{MAX_STR_CAPACITY, ObjectOwner, StrOwner};
 use smallvec::SmallVec;
 use std::ptr;
 
@@ -13,6 +13,13 @@ pub(super) struct JoinBuffer {
     rest: SmallVec<[StrOwner; 2]>,
 }
 
+fn checked_append_len(len: usize, extra: usize) -> Option<usize> {
+    let total = len.checked_add(extra)?;
+    // CompactString may reserve 1.5 times the current length.
+    let capacity = total.max(len.saturating_add(len / 2));
+    (capacity <= MAX_STR_CAPACITY).then_some(total)
+}
+
 impl JoinBuffer {
     fn new(separator: StrOwner) -> Self {
         Self {
@@ -22,32 +29,48 @@ impl JoinBuffer {
         }
     }
 
-    fn push(&mut self, part: StrOwner) -> bool {
-        let Some(prefix) = &mut self.prefix else {
-            self.prefix = Some(part);
-            return true;
-        };
+    /// Speculatively extend the joined prefix. On failure it is unchanged,
+    /// so the caller can queue the part until the original join.
+    fn try_append(&mut self, len: usize, write: impl FnOnce(&mut Str)) -> bool {
         if self.rest.is_empty()
-            && let Some(extra) = self.separator.len().checked_add(part.len())
-            && let Some(total) = prefix.len().checked_add(extra)
+            && let Some(prefix) = &mut self.prefix
+            && let Some(extra) = self.separator.len().checked_add(len)
+            && let Some(total) = checked_append_len(prefix.len(), extra)
         {
             if total != 0
                 && let Some(text) = StrOwner::get_mut(prefix)
             {
                 if text.try_reserve(extra).is_ok() {
                     text.push_str(&self.separator);
-                    text.push_str(&part);
+                    write(text);
                     return true;
                 }
             } else if let Ok(mut text) = Str::try_with_capacity(total) {
                 text.push_str(prefix);
                 text.push_str(&self.separator);
-                text.push_str(&part);
+                write(&mut text);
                 if let Ok(owner) = super::stdlib::own_joined(text) {
                     *prefix = owner;
                     return true;
                 }
             }
+        }
+        false
+    }
+
+    fn push(&mut self, part: StrOwner) -> bool {
+        self.try_append(part.len(), |text| text.push_str(&part)) || self.queue(part)
+    }
+
+    fn push_row(&mut self, row: super::bytes::DecimalRow<'_>) -> bool {
+        self.try_append(row.len(), |text| row.append_to(text))
+            || row.materialize().is_ok_and(|part| self.queue(part))
+    }
+
+    fn queue(&mut self, part: StrOwner) -> bool {
+        if self.prefix.is_none() {
+            self.prefix = Some(part);
+            return true;
         }
         // Like ordinary list.append, only growing the list of owners is fallible here.
         if self.rest.try_reserve(1).is_err() {
@@ -113,6 +136,51 @@ pub unsafe extern "C" fn imre_join_buffer_append(buffer: *const Object, part: *c
     i32::from(ok)
 }
 
+/// Appends one row after all Python operands have been evaluated.
+///
+/// # Safety
+/// The buffer is private, and all inputs are rooted. Source points to exact Bytes
+/// when mutable_source is false, or a distinct ByteArray object otherwise.
+/// The slice bounds are rooted optional integer words.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn imre_join_buffer_append_decimal(
+    buffer: *const Object,
+    prefix: *const Str,
+    separator: *const Str,
+    source: *const (),
+    mutable_source: bool,
+    start: usize,
+    stop: usize,
+    suffix: *const Str,
+) -> i32 {
+    // SAFETY: bounds normalization and copying call no Python code. The
+    // compiler-internal collector cannot alias the bytearray it reads.
+    let ok = unsafe {
+        let append = |data: &[u8]| {
+            let data = super::sequences::decimal_slice(data, start, stop);
+            let Some(row) = super::bytes::DecimalRow::new(&*prefix, &*separator, data, &*suffix)
+            else {
+                return false;
+            };
+            object(buffer).0.with_mut(|storage| {
+                let Storage::JoinBuffer(buffer) = storage else {
+                    unreachable!()
+                };
+                buffer.push_row(row)
+            })
+        };
+        if mutable_source {
+            object(source.cast()).0.with(|s| append(s.bytearray()))
+        } else {
+            append(&*source.cast::<crate::Bytes>())
+        }
+    };
+    if !ok {
+        exceptions::sequence_allocation_failed();
+    }
+    i32::from(ok)
+}
+
 /// Transfers the joined string at the single final use of the collector.
 ///
 /// # Safety
@@ -129,10 +197,7 @@ pub unsafe extern "C" fn imre_join_buffer_finish(buffer: *const Object) -> *cons
         })
     };
     joined.map_or_else(
-        || {
-            exceptions::sequence_allocation_failed();
-            ptr::null()
-        },
+        || exceptions::Error::memory_error().returning(ptr::null()),
         StrOwner::into_raw,
     )
 }
@@ -140,6 +205,14 @@ pub unsafe extern "C" fn imre_join_buffer_finish(buffer: *const Object) -> *cons
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speculative_append_checks_both_exact_and_amortized_capacity() {
+        let max = MAX_STR_CAPACITY;
+        assert_eq!(checked_append_len(1, max - 1), Some(max));
+        assert_eq!(checked_append_len(1, max), None);
+        assert_eq!(checked_append_len(max - 1, 1), None);
+    }
 
     #[test]
     fn singleton_keeps_its_owner_and_later_appends_cannot_mutate_an_alias() {

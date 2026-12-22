@@ -41,7 +41,7 @@ pub(super) fn static_type(modules: &[SourceModule], module: ModuleId, value: &as
                             | Intrinsic::NominalClass("collections.abc.Sequence")
                             | Intrinsic::Mapping
                             | Intrinsic::TYPING_MAPPING
-                            | Intrinsic::Named("collections.abc.Collection")
+                            | Intrinsic::Declaration("collections.abc.Collection")
                             | Intrinsic::Literal
                     )
             )
@@ -55,20 +55,54 @@ pub(super) fn static_type(modules: &[SourceModule], module: ModuleId, value: &as
                 matches!(n.id.as_str(), "tuple" | "list" | "set" | "dict" | "type")
                     && !modules[module].bindings.contains_key(n.id.as_str())
             });
-            let sealed = matches!(
-                resolve_binding(modules, module, &s.value),
+            let binding = resolve_binding(modules, module, &s.value);
+            if binding == Some(Binding::Intrinsic(Intrinsic::Union)) {
+                // Unlike list[T], Union evaluates and validates its parameters.
+                // Limit aliases to concrete names and None. Avoid forward
+                // references, calls and invalid forms such as Union[()].
+                let ast::Expr::Tuple(items) = &*s.slice else {
+                    return false;
+                };
+                return items.elts.len() > 1
+                    && items.elts.iter().all(|value| {
+                        match resolve_binding(modules, module, value) {
+                            Some(Binding::Intrinsic(Intrinsic::Path)) => true,
+                            None => {
+                                value.is_none_literal_expr()
+                                    || value.is_name_expr() && static_type(modules, module, value)
+                            }
+                            _ => false,
+                        }
+                    });
+            }
+            if builtin || binding == Some(Binding::Intrinsic(Intrinsic::Literal)) {
+                return static_type(modules, module, &s.slice);
+            }
+            // typing generics check arity and parse forward references at
+            // subscription time, even if nobody later uses the alias.
+            let arity = match binding {
+                Some(Binding::Intrinsic(Intrinsic::Mapping | Intrinsic::TYPING_MAPPING)) => 2,
                 Some(Binding::Intrinsic(
                     Intrinsic::Iterable
-                        | Intrinsic::Iterator
-                        | Intrinsic::TYPING_SEQUENCE
-                        | Intrinsic::NominalClass("collections.abc.Sequence")
-                        | Intrinsic::Mapping
-                        | Intrinsic::TYPING_MAPPING
-                        | Intrinsic::Named("collections.abc.Collection")
-                        | Intrinsic::Literal
-                ))
-            );
-            (builtin || sealed) && static_type(modules, module, &s.slice)
+                    | Intrinsic::Iterator
+                    | Intrinsic::TYPING_SEQUENCE
+                    | Intrinsic::NominalClass("collections.abc.Sequence")
+                    | Intrinsic::Declaration("collections.abc.Collection"),
+                )) => 1,
+                _ => return false,
+            };
+            let arguments = match &*s.slice {
+                ast::Expr::Tuple(t) => t.elts.as_slice(),
+                arg => std::slice::from_ref(arg),
+            };
+            arguments.len() == arity
+                && arguments.iter().all(|arg| match arg {
+                    ast::Expr::Tuple(_) => false,
+                    ast::Expr::StringLiteral(text) => {
+                        ruff_python_stdlib::identifiers::is_identifier(text.value.to_str())
+                    }
+                    _ => static_type(modules, module, arg),
+                })
         }
         _ => false,
     }

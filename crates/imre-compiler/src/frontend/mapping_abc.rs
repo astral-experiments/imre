@@ -102,8 +102,7 @@ impl Checker<'_> {
         ) {
             true
         } else if let ast::Expr::Name(n) = child
-            && !self.names.contains_key(n.id.as_str())
-            && self.resolve(child).is_none()
+            && self.unshadowed_builtin(child, n.id.as_str())
             && matches!(
                 n.id.as_str(),
                 "dict"

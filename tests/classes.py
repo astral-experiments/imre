@@ -67,6 +67,40 @@ REJECTED = {
     "contextlib_dormant_bad_annotation": "from contextlib import ExitStack\ndef dormant():\n    status: int = True\n",
     "contextlib_wrong_instance": "from contextlib import ExitStack\ndef consume(stack: ExitStack): pass\nconsume(True)\n",
     "early_class_alias_default": "class Message: pass\ndef create(factory=Alias): return factory()\nAlias = Message\n",
+    "private_global_in_class": (
+        "__port = 80\n"
+        "_Net__port = 443\n"
+        "class Net:\n"
+        "    default = __port\n"
+        "print(Net.default)\n"
+    ),
+    "private_override": (
+        "class Defaults:\n"
+        "    @staticmethod\n"
+        "    def _Net__timeout(): return 30\n"
+        "class Net(Defaults):\n"
+        "    @staticmethod\n"
+        "    def __timeout(): return 1\n"
+        "print(Net._Net__timeout())\n"
+    ),
+    "super_with_global_class": (
+        "class Reader:\n"
+        "    def text(self): return 'ok'\n"
+        "__class__ = Reader\n"
+        "class Stream(Reader):\n"
+        "    def text(self):\n"
+        "        global __class__\n"
+        "        return super().text()\n"
+        "print(Stream().text())\n"
+    ),
+    "private_parameter_written_by_full_name": (
+        "class Net:\n"
+        "    @staticmethod\n"
+        "    def offset(__port: int) -> int:\n"
+        "        _Net__port = __port + 1\n"
+        "        return __port\n"
+        "print(Net.offset(80))\n"
+    ),
     "nested_class_bad_return": "class Outer:\n    class Inner:\n        def label(self) -> str:\n            return 42\n",
     "nested_class_with_invalid_sibling": "class Outer:\n    class Inner: pass\n    x: int\n    x: str\n",
     "nested_class_duplicate_name": "class Outer:\n    class Inner: pass\n    class Inner: pass\n",
@@ -82,10 +116,6 @@ REJECTED = {
     "inferred_field_invalid_format_arg": FORMAT_INIT.replace("v=1", "v=[1]"),
     "inferred_field_type_is_shadowed": "class str: pass\n" + FORMAT_INIT,
     "inferred_field_incompatible_store": FORMAT_INIT + "item = Formatted()\nitem.path = False\n",
-    "inferred_field_custom_format": (
-        "class Other:\n    def format(self) -> int: return 7\n"
-        "class C:\n    def __init__(self, other: Other): self.path = other.format()\n"
-    ),
     "partially_initialized_self_in_class_data_store": 'class C:\n    shared = [1]\n    n: int\n    def __init__(self):\n        self.shared = expose(self)\n        self.n = 0\ndef expose(v: C) -> list[int]: return [v.n]\nC()\n',
     "class_local_shadows_module_callable": 'def make() -> int: return 1\nclass C:\n    make = [1]\n    wrong = make()\n',
     "read_computed_class_data_before_definition": 'def get() -> list[int]: return Later.items\nvalue = get()\nclass Later:\n    items = [1]\n',
@@ -215,6 +245,16 @@ CHECKED = {
     "constructor_factory_recursion": CELL.replace("self.value = value", "self.value = construct_value(value)")
         + "def construct_value(value: int) -> int:\n    return Cell(value).value\n",
     "recursive_str": CELL + '    def __str__(self) -> str:\n        return str(self)\n',
+}
+
+EXPECTED_DIAGNOSTICS = {
+    **dict.fromkeys(INVALID_OBJECT_BASES, "the base must be a known fixed-layout class"),
+    "direct_field_cycle": "cyclic heap types are unsupported",
+    "mutual_field_cycle": "cyclic heap types are unsupported",
+    "private_global_in_class": "class-private name '__port' requires lookup as '_Net__port'",
+    "private_override": "unsupported special method on a fixed-layout class",
+    "super_with_global_class": "super() requires the defining method's __class__ cell",
+    "private_parameter_written_by_full_name": "two spellings of the same binding",
 }
 
 IMPORTED_REJECTIONS = {
@@ -347,12 +387,12 @@ def main() -> None:
                 command += build_flags
                 if args.sanitize:
                     command.append("--sanitize")
-                modes = (False, True) if relative == "weak_proxy.py" else (relative == "implicit_copy.py",)
-                for reachable in modes:
-                    require_success(run(command + (["--reachable-only"] if reachable else []), temporary))
+                modes = ([], ["--all-definitions"]) if relative == "weak_proxy.py" else ([],)
+                for flags in modes:
+                    require_success(run(command + flags, temporary))
                     actual = run([str(executable)], temporary)
                     require_success(actual)
-                    assert actual.stdout == reference.stdout, (relative, level, reachable, actual.stdout, reference.stdout)
+                    assert actual.stdout == reference.stdout, (relative, level, flags, actual.stdout, reference.stdout)
                     checks += 1
                 executable.unlink()
 
@@ -362,17 +402,18 @@ def main() -> None:
         for name, files in rejected.items():
             case = temporary / name
             write_files(case, files)
-            result = run([compiler, "check", str(case / "main.py")], temporary)
-            assert result.returncode == 1 and result.stderr, (name, result.stdout, result.stderr)
-            assert "panicked" not in result.stderr and "AddressSanitizer" not in result.stderr, (name, result.stderr)
             if name in INVALID_OBJECT_BASES:
                 reference = run([python, "-I", str(case / "main.py")], temporary)
                 assert reference.returncode and not reference.stdout and "TypeError:" in reference.stderr, name
-                reachable = run([compiler, "check", str(case / "main.py"), "--reachable-only"], temporary)
-                for rejection in (result, reachable):
-                    assert rejection.returncode and "the base must be a known fixed-layout class" in rejection.stderr, (name, rejection.stderr)
-            if name in {"direct_field_cycle", "mutual_field_cycle"}:
-                assert "cyclic heap types are unsupported" in result.stderr, (name, result.stderr)
+            modes = [[]]
+            if name in INVALID_OBJECT_BASES or name == "private_override":
+                modes.append(["--reachable-only"])
+            for flags in modes:
+                result = run([compiler, "check", str(case / "main.py"), *flags], temporary)
+                assert result.returncode == 1 and result.stderr, (name, flags, result.stdout, result.stderr)
+                assert "panicked" not in result.stderr and "AddressSanitizer" not in result.stderr, (name, flags, result.stderr)
+                if name in EXPECTED_DIAGNOSTICS:
+                    assert EXPECTED_DIAGNOSTICS[name] in result.stderr, (name, flags, result.stderr)
             checks += 1
     print(f"Passed {checks} class checks ({len(REJECTED) + len(IMPORTED_REJECTIONS)} rejections; optimization levels {args.opt_levels}; ASan={args.sanitize})")
 

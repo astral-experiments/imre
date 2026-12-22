@@ -1,10 +1,13 @@
 //! Resolve function signatures to native layouts.
 
+mod fields;
+
 use std::cell::{Cell, RefCell};
 use std::ops::ControlFlow;
 
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 
+use super::phase::Dependency;
 use super::*;
 
 /// An element inserted into a local container and its direct iteration source, when known.
@@ -181,29 +184,112 @@ impl Checker<'_> {
         )
     }
 
-    /// An unannotated helper's return can be unknown to ty even after Imre
-    /// has inferred its fields. Project a field from that native signature.
-    fn indexed_storage(&self, operand: &ast::Expr) -> Option<Type> {
-        let sub = operand.as_subscript_expr()?;
-        let owner = self.known_storage(&sub.value).or_else(|| {
-            let parsed = &self.graph.modules[self.module].parsed;
-            let call = self
-                .graph
-                .session
-                .assigned_call(self.module, &sub.value, parsed)?;
-            let Binding::Definition(id) = self.resolve(&call.func)? else {
-                return None;
-            };
-            Some(self.functions.get(&id)?.returns)
-        })?;
-        if let Some((_, value)) = self.types.mapping(owner) {
-            return Some(value);
+    fn iterated_layout(&self, ty: Type) -> Option<Type> {
+        self.types
+            .iteration_element(ty, false)
+            .or_else(|| self.types.homogeneous_tuple_element(ty))
+    }
+
+    /// Use a later write as context for an empty display. For example, in
+    /// `for row in rows(): out.extend(row)`, the element type comes from
+    /// iterating the native result of rows() twice. Neither call nor store
+    /// is lowered until its ordinary checked use.
+    fn insertion_value_layout(&self, value: &ast::Expr) -> Option<Type> {
+        use crate::analysis::StoredValue;
+        enum Projection<'a> {
+            Item,
+            Index(&'a ast::Expr),
+            Call(&'a str, &'a ast::ExprCall),
         }
-        let fields = self.types.fields(owner)?;
-        let ast::Number::Int(index) = &sub.slice.as_number_literal_expr()?.value else {
-            return None;
+
+        let session = &self.graph.session;
+        let parsed = &self.graph.modules[self.module].parsed;
+        let mut operand = value;
+        let mut path = Vec::new();
+        let source = loop {
+            if let Some(ty) = session.insertion_scalar(self.module, operand) {
+                break ty;
+            }
+            match operand {
+                ast::Expr::Name(_) => {
+                    let rhs = match session.stored_value(self.module, operand, parsed)? {
+                        StoredValue::Parameter => break self.known_storage(operand)?,
+                        StoredValue::Expression(rhs) => rhs,
+                        StoredValue::IterationItem(iter) => {
+                            path.push(Projection::Item);
+                            iter
+                        }
+                    };
+                    // A back edge needs loop inference and could close a cycle.
+                    if rhs.end() > operand.start() {
+                        return None;
+                    }
+                    operand = rhs;
+                }
+                ast::Expr::Call(call) => {
+                    if let Some(Binding::Definition(id)) = self.resolve(&call.func) {
+                        let signature = self.functions.get(&id)?;
+                        break match self.inference {
+                            Some(state) => state.pending.borrow()[signature.id].returns?,
+                            None => signature.returns,
+                        };
+                    }
+                    let method = call.func.as_attribute_expr()?;
+                    path.push(Projection::Call(method.attr.as_str(), call));
+                    operand = &method.value;
+                }
+                ast::Expr::List(items) => {
+                    let (first, rest) = items.elts.split_first()?;
+                    let ty = session.scalar_type(self.module, first)?;
+                    if rest
+                        .iter()
+                        .any(|e| session.scalar_type(self.module, e) != Some(ty))
+                    {
+                        return None;
+                    }
+                    break self.types.list(ty);
+                }
+                ast::Expr::Tuple(fields) => {
+                    let fields = fields
+                        .elts
+                        .iter()
+                        .map(|e| session.scalar_type(self.module, e))
+                        .collect::<Option<_>>()?;
+                    break self.types.tuple(fields);
+                }
+                ast::Expr::Subscript(sub) if !sub.slice.is_slice_expr() => {
+                    path.push(Projection::Index(&sub.slice));
+                    if let Some(ty) = self.known_storage(&sub.value) {
+                        break ty;
+                    }
+                    operand = &sub.value;
+                }
+                _ => return None,
+            }
         };
-        fields.get(usize::try_from(index.as_i64()?).ok()?).copied()
+        path.into_iter()
+            .rev()
+            .try_fold(source, |ty, projection| match projection {
+                Projection::Item => self.iterated_layout(ty),
+                Projection::Call(name, call) if ty == Type::Str => {
+                    let (_, returns, _) = self.text_signature(name, call)?;
+                    Some(returns)
+                }
+                Projection::Call(..) => None,
+                Projection::Index(index) => {
+                    if let Some((_, value)) = self.types.mapping(ty) {
+                        return Some(value);
+                    }
+                    if let Some(fields) = self.types.fields(ty) {
+                        let ast::Number::Int(i) = &index.as_number_literal_expr()?.value else {
+                            return None;
+                        };
+                        return fields.get(usize::try_from(i.as_i64()?).ok()?).copied();
+                    }
+                    self.types.indexed_element(ty)
+                }
+            })
+            .filter(|&ty| ty != Type::Unrepresented)
     }
 
     /// Use the first indexed store as context for an unannotated dictionary.
@@ -275,17 +361,7 @@ impl Checker<'_> {
         };
         uses.visit_body(later);
         let (key, value) = uses.store?;
-        let item = |expr: &ast::Expr| {
-            let session = &self.graph.session;
-            session
-                .scalar_type(self.module, expr)
-                .or_else(|| {
-                    session
-                        .has_string_layout(self.module, expr)
-                        .then_some(Type::Str)
-                })
-                .or_else(|| self.indexed_storage(expr))
-        };
+        let item = |expr: &ast::Expr| self.insertion_value_layout(expr);
         let hashable = |expr| item(expr).filter(|&ty| self.types.hashable_key(ty));
         let key = hashable(key)?;
         let value = if self.empty_constructor(value, "set") {
@@ -352,6 +428,18 @@ impl Checker<'_> {
         set: bool,
         later: &[ast::Stmt],
     ) -> Option<Type> {
+        if let Some(ty) = self.single_insertion(name, set, later) {
+            return Some(ty);
+        }
+        if set {
+            return None;
+        }
+        let source = first_insertion(self, name, "extend", false, later)?.value;
+        let ty = self.insertion_value_layout(source)?;
+        self.iterated_layout(ty)
+    }
+
+    fn single_insertion(&self, name: &str, set: bool, later: &[ast::Stmt]) -> Option<Type> {
         // A fresh list replaced by the result of a text read has no append
         // sites. The subsequent checked assignment still validates the layout.
         if !set
@@ -380,34 +468,18 @@ impl Checker<'_> {
         if let Some(class) = insertion.class {
             return Some(Type::Class(class));
         }
+        if !set {
+            return self
+                .insertion_value_layout(insertion.value)
+                .or_else(|| self.appended_groups(insertion.value, insertion.for_loop?));
+        }
         if let Some(ty) = self.graph.session.scalar_type(self.module, insertion.value) {
             return Some(ty);
         }
-        if set && let Some(element) = self.intersection_element(name, later) {
+        if let Some(element) = self.intersection_element(name, later) {
             return Some(element);
         }
-        if !set && let ast::Expr::List(items) = insertion.value {
-            let (first, rest) = items.elts.split_first()?;
-            let ty = self.graph.session.scalar_type(self.module, first)?;
-            if rest
-                .iter()
-                .all(|item| self.graph.session.scalar_type(self.module, item) == Some(ty))
-            {
-                return Some(self.types.list(ty));
-            }
-        }
-        if !set && let ast::Expr::Tuple(fields) = insertion.value {
-            let fields = fields
-                .elts
-                .iter()
-                .map(|e| self.graph.session.scalar_type(self.module, e))
-                .collect::<Option<Vec<_>>>()?;
-            return Some(self.types.tuple(fields));
-        }
         let for_loop = insertion.for_loop?;
-        if !set {
-            return self.appended_groups(insertion.value, for_loop);
-        }
         if self.returns == Type::Unrepresented {
             return None;
         }
@@ -854,22 +926,23 @@ impl Checker<'_> {
         {
             return Ok(());
         }
-        let mut arms: HashMap<&str, Vec<&ast::Expr>> = HashMap::new();
+        let mut arms = HashMap::new();
         for suite in std::iter::once(body).chain(clauses.iter().map(|c| c.body.as_slice())) {
             for stmt in suite {
                 if let ast::Stmt::Assign(a) = stmt
                     && let [ast::Expr::Name(n)] = a.targets.as_slice()
                     && !self.names.contains_key(n.id.as_str())
+                    && self.global_assignment(stmt).is_none()
                 {
-                    arms.entry(n.id.as_str()).or_default().push(&a.value);
+                    let (_, values) = arms.entry(n.id.as_str()).or_insert((n, Vec::new()));
+                    values.push(a.value.as_ref());
                 }
             }
         }
-        for (name, values) in arms {
+        for (name, (site, values)) in arms {
             if values.len() != clauses.len() + 1 {
                 continue;
             }
-            let site = values[0];
             if values.iter().all(|e| matches!(e, ast::Expr::List(_)))
                 && values
                     .iter()
@@ -998,6 +1071,11 @@ struct SequenceParameter {
     observed: Option<Type>,
 }
 
+enum MissingInput {
+    Uncalled,
+    NoneDefault,
+}
+
 /// Checked calls and function bodies supply missing parameter and return types.
 /// Once signatures settle, the final body check produces the operations for local callbacks.
 #[derive(Default)]
@@ -1005,10 +1083,13 @@ pub(super) struct Inference {
     pending: RefCell<Vec<Pending>>,
     /// A fully bound initializer call supplied this fixed callback to the physical formal.
     callback_arguments: RefCell<HashMap<(ModuleId, TextRange), Option<usize>>>,
+    /// An empty argument provides a container but no element evidence.
+    empty_list_arguments: RefCell<HashSet<(usize, usize)>>,
     /// An observed append that required wider storage for an incoming list.
     list_writes: RefCell<HashMap<(usize, usize), (Type, Type)>>,
     sequence_parameters: RefCell<HashMap<(usize, usize), SequenceParameter>>,
-    document_fields: RefCell<HashSet<(usize, usize)>>,
+    argument_conflicts: RefCell<HashMap<(usize, usize), (ModuleId, Failure)>>,
+    field_updates: RefCell<HashMap<(usize, usize), Type>>,
     revision: Cell<usize>,
     widened: Cell<bool>,
 }
@@ -1265,38 +1346,10 @@ impl Inference {
                 .position(|field| field.name == signature.params[index].name)
             && classes.fields[method.class][field] == Type::JsonObject
         {
-            self.document_field(method.class, field);
+            self.document_field(classes, method.class, field);
         }
         self.widen_parameter(id, index, ty);
         ty
-    }
-
-    pub(super) fn document_field(&self, class: usize, field: usize) {
-        self.document_fields.borrow_mut().insert((class, field));
-    }
-
-    fn apply_document_fields(&self, classes: &mut ClassInfo) {
-        let stores = self.document_fields.take();
-        if stores.is_empty() {
-            return;
-        }
-        // An inherited prefix has one storage layout for every concrete receiver.
-        let declarations = &classes.declarations.definitions;
-        for (mut owner, field) in stores {
-            while let Some(parent) = declarations[owner].storage_base
-                && field < declarations[parent].fields.len()
-            {
-                owner = parent;
-            }
-            for (id, layout) in classes.fields.iter_mut().enumerate() {
-                if std::iter::successors(Some(id), |&id| declarations[id].storage_base)
-                    .any(|base| base == owner)
-                {
-                    layout[field] = documents::MAP;
-                }
-            }
-        }
-        self.layout_changed();
     }
 
     pub(super) fn len(&self) -> usize {
@@ -1600,9 +1653,11 @@ impl Inference {
         candidate
             .returns
             .filter(|_| !missing_callable_parameters)
-            .ok_or(Failure::PendingSignature {
-                signature: signature.id,
-                missing_callable_parameters,
+            .ok_or(Failure::Pending {
+                dependency: Dependency::Signature {
+                    id: signature.id,
+                    missing_callable_parameters,
+                },
                 module: checker.module,
                 range,
             })
@@ -1625,15 +1680,27 @@ impl Inference {
         Ok(self.updated_signature(signature))
     }
 
-    /// Inherited copies of one method have distinct receivers but identical
-    /// source parameters. At a fixed point, a copy with no direct calls can use
-    /// a parameter type on which the called copies agree. Each body still has
-    /// to type-check for its own receiver, including overridden method calls.
-    fn infer_inherited_parameters(
+    fn argument_conflict(
         &self,
+        signature: &Signature,
+        name: &str,
+        graph: &SourceGraph,
+    ) -> Option<Diagnostic> {
+        let mut conflicts = self.argument_conflicts.borrow_mut();
+        signature.params.iter().enumerate()
+            .filter(|(_, param)| param.ty == Type::Unrepresented)
+            .find_map(|(i, param)| {
+                let (module, failure) = conflicts.remove(&(signature.id, i))?;
+                Some(failure.map_message(|detail| format!(
+                    "parameter '{}' of '{name}' needs one native type across calls ({detail}). Use the same type at every call or split the implementation", param.name
+                )).terminal_in(graph, module).classified(Kind::UnsupportedRepresentation))
+            })
+    }
+
+    fn inherited_methods(
         definitions: &[FunctionDefinition<'_>],
         classes: &ClassInfo,
-    ) -> bool {
+    ) -> Vec<Vec<usize>> {
         let mut copies = HashMap::new();
         for (_, function, signature) in definitions {
             if let Some(method) = signature.method
@@ -1651,17 +1718,31 @@ impl Inference {
                     .push(signature.id);
             }
         }
+        copies.into_values().filter(|ids| ids.len() > 1).collect()
+    }
+
+    /// At a fixed point, fill only missing inputs with evidence shared by
+    /// all called copies. Distinct receiver specializations stay independent.
+    fn infer_inherited_parameters(&self, copies: &[Vec<usize>], input: MissingInput) -> bool {
         let mut pending = self.pending.borrow_mut();
+        let defaults = matches!(input, MissingInput::NoneDefault);
+        let missing = defaults.then_some(Type::None);
         let mut changed = false;
-        for ids in copies.values().filter(|ids| ids.len() > 1) {
+        for ids in copies {
             for index in 1..pending[ids[0]].params.len() {
-                let mut known = ids.iter().filter_map(|&id| pending[id].params[index]);
+                if defaults && !pending[ids[0]].none_defaults.contains(&index) {
+                    continue;
+                }
+                let mut known = ids
+                    .iter()
+                    .filter_map(|&id| pending[id].params[index])
+                    .filter(|&ty| Some(ty) != missing);
                 let Some(first) = known.next() else { continue };
-                if known.any(|ty| ty != first) {
+                if defaults && !matches!(first, Type::Optional(_)) || known.any(|ty| ty != first) {
                     continue;
                 }
                 for &id in ids {
-                    if pending[id].params[index].is_none() {
+                    if pending[id].params[index] == missing {
                         pending[id].params[index] = Some(first);
                         changed = true;
                     }
@@ -1694,6 +1775,24 @@ impl Inference {
         {
             self.widened.set(true);
         }
+        // A subclass can supply the only payload for a defining initializer's
+        // None default. Wait for direct calls to settle before sharing it.
+        let inherited_defaults = if self.widened.get() && classes.pending_field().is_some() {
+            Self::inherited_methods(definitions, classes)
+                .into_iter()
+                .filter(|ids| {
+                    let method = definitions[ids[0]].2.method.unwrap();
+                    let class = &classes.declarations.definitions[method.class];
+                    class.initializer == Some(method.index)
+                        && !self.pending.borrow()[ids[0]].none_defaults.is_empty()
+                        && class.fields.iter().any(|field| {
+                            matches!(field.ty, crate::classes::FieldType::InitialStore(_))
+                        })
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         let sources = (|| {
             let pending = self.pending.borrow();
             let mut inputs = HashSet::new();
@@ -1782,7 +1881,16 @@ impl Inference {
         loop {
             let widened = self.widened.replace(false);
             let signatures_settled = !self.unresolved();
-            if !widened && signatures_settled {
+            let pending_field = classes.pending_field();
+            if pending_field.is_some() {
+                // A settled __init__ return does not imply settled stores.
+                first_open_return = None;
+            }
+            if !widened
+                && signatures_settled
+                && pending_field.is_none()
+                && inherited_defaults.is_empty()
+            {
                 break;
             }
             if widened {
@@ -1805,9 +1913,8 @@ impl Inference {
             }
             let before = self.revision.get();
             let class_globals = classes.declarations.has_class_values(graph.entry);
-            let helpers = Helpers::new(self.len() + graph.initializers(class_globals).count());
+            let helpers = Helpers::new(self.len() + graph.initializer_helpers(class_globals));
             let globals = ModuleValues::default();
-            let mut available = HashSet::new();
             let mut errors = Vec::new();
             let mut completed_calls = classes.nonreturning_functions.clone();
             let mut conflicting_returns = None;
@@ -1816,8 +1923,7 @@ impl Inference {
                     graph, module, signatures, classes, types, &helpers, &globals,
                 );
                 checker.inference = Some(self);
-                if let Err(diagnostic) = Initialization::lower(checker, &mut available, range, None)
-                {
+                if let Err(diagnostic) = Initialization::lower(checker, range, false) {
                     errors.push((module, diagnostic));
                 }
             }
@@ -1906,12 +2012,12 @@ impl Inference {
                     checker.bind_function_signature(function, signature, |_| {})?;
                     checker.collect_local_definitions(statements)?;
                     let falls_through =
-                        checker.lower_function_block(statements, None, Some(function))?;
+                        checker.lower_suite(statements, None, Suite::Function(function))?;
                     // An outstanding call cannot establish an implicit return, even
                     // when checking subsequent statements reached the end of the body.
                     if matches!(
                         *checker.unrepresented.borrow(),
-                        Some(Failure::PendingSignature { .. })
+                        Some(Failure::Pending { .. })
                     ) {
                         return Ok(());
                     }
@@ -1979,8 +2085,9 @@ impl Inference {
                     }
                 }
                 if let Err(diagnostic) = result {
-                    if let Failure::PendingSignature {
-                        signature: callee, ..
+                    if let Failure::Pending {
+                        dependency: Dependency::Signature { id: callee, .. },
+                        ..
                     } = &diagnostic
                         && infer_return
                         && settled_return_inputs
@@ -2006,7 +2113,7 @@ impl Inference {
                                 ty == Type::None || ty.builtin_scalar_name().is_some()
                             })
                         && checker.calls.is_empty()
-                        && checker.class_reads.borrow().is_empty()
+                        && checker.binding_reads.borrow().is_empty()
                         && graph.session.function_uses_fixed_names(
                             *module,
                             function,
@@ -2057,9 +2164,12 @@ impl Inference {
                 let result = checker.lower_block(entry_statements, None);
                 let result = checker.finish_region(result);
                 match result {
-                    Err(Failure::PendingSignature {
-                        signature,
-                        missing_callable_parameters: true,
+                    Err(Failure::Pending {
+                        dependency:
+                            Dependency::Signature {
+                                id: signature,
+                                missing_callable_parameters: true,
+                            },
                         ..
                     }) => Some(signature),
                     Err(diagnostic) => {
@@ -2069,7 +2179,13 @@ impl Inference {
                     Ok(_) => None,
                 }
             };
-            self.apply_document_fields(classes);
+            if self.revision.get() == before
+                && self.field_updates.borrow().is_empty()
+                && self.infer_inherited_parameters(&inherited_defaults, MissingInput::NoneDefault)
+            {
+                self.layout_changed();
+            }
+            self.apply_field_updates(classes, graph)?;
             if self.revision.get() == before {
                 // Reproduce the canonical diagnostic pass if discovery stalls.
                 if skipped && self.unresolved() {
@@ -2077,14 +2193,22 @@ impl Inference {
                     self.revisit_checked_returns();
                     continue;
                 }
-                if conflicting_returns.is_none() && !self.unresolved() {
+                if pending_field.is_none() && conflicting_returns.is_none() && !self.unresolved() {
                     break;
+                }
+                // Default only after concrete callers have had a chance to
+                // constrain these slots.
+                for (id, index) in self.empty_list_arguments.take() {
+                    self.learn_parameter(id, index, Type::ListInt);
+                }
+                if self.revision.get() != before {
+                    continue;
                 }
                 let mut reports = errors
                     .into_iter()
                     .filter_map(|(module, failure)| match failure {
                         Failure::Diagnostic(report) => Some(report.in_module(graph, module)),
-                        Failure::PendingSignature { .. } => None,
+                        Failure::Pending { .. } => None,
                     })
                     .collect::<Vec<_>>();
                 if let Some((module, range)) = conflicting_returns {
@@ -2105,12 +2229,26 @@ impl Inference {
                     let primary = reports.remove(index);
                     return Err(primary.with_following(reports.into_iter()));
                 }
-                if self.infer_inherited_parameters(definitions, classes) {
+                let inherited = Self::inherited_methods(definitions, classes);
+                if self.infer_inherited_parameters(&inherited, MissingInput::Uncalled) {
                     continue;
                 }
                 let mut reports = reports.into_iter();
                 if let Some(primary) = reports.next() {
                     return Err(primary.with_following(reports));
+                }
+                if let Some(slot) = pending_field {
+                    // A conflict explains why the defining store has no type.
+                    if let Some(init) = classes.methods[slot.0].get("__init__")
+                        && let Some(conflict) = self.argument_conflict(
+                            init,
+                            &classes.declarations.definitions[slot.0].name,
+                            graph,
+                        )
+                    {
+                        return Err(conflict);
+                    }
+                    return Err(classes.unresolved_field(graph, slot));
                 }
                 let pending = self.pending.borrow();
                 // The entry's callable read already resolved a declaration. Use its
@@ -2143,6 +2281,10 @@ impl Inference {
         for (module, function, signature) in definitions.iter() {
             for parameter in &signature.params {
                 if parameter.ty == Type::Unrepresented {
+                    if let Some(conflict) = self.argument_conflict(signature, &function.name, graph)
+                    {
+                        return Err(conflict);
+                    }
                     return Err(graph.modules[*module].diagnostic(&function.name, &format!(
                         "parameter '{}' of '{}' needs a single concrete type across calls. Use one type for all callers or split the function",
                         parameter.name, function.name
@@ -2454,6 +2596,9 @@ impl Checker<'_> {
                                         && expected.builtin_scalar_name().is_some()
                                         && inference.parameter(signature.id, index) == Some(expected)
                                     {
+                                        inference.argument_conflicts.borrow_mut().insert(
+                                            (signature.id, index), (checker.module, failure)
+                                        );
                                         inference.widen_parameter(signature.id, index, Type::Unrepresented);
                                     }
                                     Err(checker.unsupported_builtin("inferred argument storage", site))
@@ -2702,7 +2847,11 @@ impl Checker<'_> {
                     let value = argument.value(checker)?;
                     checker.keep_module_list_layout(&value);
                     if !can_stop || !checker.terminating_operand(&value) {
-                        inference.learn_parameter(signature.id, index, value.ty);
+                        if checker.defaulted_list(&value) {
+                            inference.empty_list_arguments.borrow_mut().insert((signature.id, index));
+                        } else {
+                            inference.learn_parameter(signature.id, index, value.ty);
+                        }
                     }
                     value
                 };
@@ -2710,11 +2859,130 @@ impl Checker<'_> {
             },
         )
     }
+
+    pub(super) fn defaulted_list(&self, value: &Expr) -> bool {
+        value.ty == Type::ListInt
+            && match &value.kind {
+                ExprKind::List(items) => items.is_empty(),
+                ExprKind::Local(slot) => self.defaulted_lists.contains(slot),
+                _ => false,
+            }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn imported_field_chains_do_not_require_recursive_member_lookup() {
+        use std::fmt::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let mut source = "class C:\n    def __init__(self, x):\n        self.f0 = x\n".to_owned();
+        for i in 1..=128 {
+            writeln!(source, "        self.f{i} = self.f{} + 1", i - 1).unwrap();
+        }
+        std::fs::write(dir.path().join("model.py"), source).unwrap();
+        let entry = dir.path().join("main.py");
+        std::fs::write(&entry, "from model import C\nprint(C(1).f128)\n").unwrap();
+        for reachable_only in [false, true] {
+            let options = crate::CompileOptions {
+                reachable_only,
+                ..Default::default()
+            };
+            crate::check_file_with_options(&entry, None, &options).unwrap();
+        }
+    }
+
+    #[test]
+    fn inferred_fields_preserve_exact_types_and_inherited_offsets() {
+        let source = include_str!("../../../../tests/fixtures/classes/inferred_fields.py");
+        let mut graph = SourceGraph::single(source).unwrap();
+        let fixed = crate::checked_lower(&mut graph).unwrap();
+        let module = &fixed.ir.0;
+        let id = |name: &str| {
+            module
+                .class_metadata
+                .iter()
+                .position(|class| class.name == name)
+                .unwrap()
+        };
+        let record = id("Record");
+        let names = module.types.list(Type::Str);
+        let layout = [Type::Str, Type::Int, Type::Int, names];
+        assert_eq!(module.class_fields[record], layout);
+        assert_eq!(module.class_fields[id("Special")], layout);
+        assert_eq!(module.class_fields[id("Holder")], [Type::Class(record)]);
+        let nullable = module.types.optional(Type::Str);
+        assert_eq!(
+            module.class_fields[id("Label")],
+            [nullable, module.types.list(nullable)]
+        );
+    }
+
+    #[test]
+    fn inferred_fields_learn_from_subclass_only_calls() {
+        crate::check(
+            "class Base:\n    def __init__(self, count): self.count = count\nclass Child(Base): pass\nprint(Child(count=4).count + 1)\n",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn inferred_fields_share_inherited_none_default_evidence() {
+        let base =
+            "class Base:\n    def __init__(self, x=None): self.x = x\nclass Child(Base): pass\n";
+        for usage in ["Base()\nChild('x')", "Base('x')\nChild()", "Child(x='x')"] {
+            crate::check(&format!("{base}{usage}\n")).unwrap();
+        }
+        let independent = base.replace("self.x = x", "self.x = 1");
+        crate::check(&format!("{independent}Base(1)\nChild('x')\n")).unwrap();
+        for usage in ["Base(1)\nChild('x')", "Child('x')\nBase(1)"] {
+            assert!(crate::check(&format!("{base}{usage}\n")).is_err());
+        }
+    }
+
+    #[test]
+    fn inferred_fields_require_consistent_constructor_and_store_types() {
+        let cell = "class Cell:\n    def __init__(self, value): self.value = value\n";
+        for (usage, location, detail) in [
+            (
+                "",
+                "2:32",
+                "cannot infer a fixed native type for 'Cell.value'",
+            ),
+            (
+                "Cell(1)\nCell(value='wrong')\n",
+                "4:12",
+                "one native type across calls (expected int, got str)",
+            ),
+            (
+                "obj = Cell(1)\nobj.value = 'wrong'\n",
+                "4:13",
+                "expected int, got str",
+            ),
+        ] {
+            let message = crate::check(&format!("{cell}{usage}")).unwrap_err();
+            assert!(
+                message.contains(location) && message.contains(detail),
+                "{message}"
+            );
+        }
+        for usage in [
+            "class Child(Cell): pass\nCell(1)\nChild('wrong')\n",
+            "obj = Cell([1])\nobj.value.append('wrong')\n",
+        ] {
+            let source = format!("{cell}{usage}");
+            assert!(crate::check(&source).is_err(), "{source}");
+        }
+    }
+
+    #[test]
+    fn inferred_fields_recheck_cycles_through_container_layouts() {
+        let source = "class Node:\n    def __init__(self): self.children = children()\ndef children() -> list[Node]: return []\nNode()\n";
+        let message = crate::check(source).unwrap_err();
+        assert!(message.contains("cyclic heap types"), "{message}");
+    }
 
     #[test]
     fn fresh_list_joins_direct_conditional_and_loop_constructors() {

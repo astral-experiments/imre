@@ -90,7 +90,7 @@ impl Checker<'_> {
             } else {
                 Expr {
                     ty: Type::Str,
-                    kind: ExprKind::Builtin(Builtin::Str, vec![value]),
+                    kind: ExprKind::Builtin(Builtin::Str(None), vec![value]),
                 }
             }
         };

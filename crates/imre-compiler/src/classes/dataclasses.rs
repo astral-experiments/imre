@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use ruff_python_ast as ast;
 use ruff_text_size::Ranged;
 
-use super::Field;
+use super::{Field, FieldType};
 use crate::frontend::phase::Diagnostic;
 use crate::modules::{Binding, DefinitionId, Intrinsic, SourceGraph, SourceModule};
 
@@ -24,7 +24,10 @@ pub(crate) struct DataclassOptions {
 pub(crate) enum FieldDefault {
     Scalar(ast::Expr),
     Factory(ContainerFactory),
-    Record(DefinitionId),
+    Record {
+        target: DefinitionId,
+        lambda: Option<ast::ExprLambda>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,7 +116,7 @@ pub(super) fn field(
     let mut field = Field {
         module: module_id,
         name: name.to_owned(),
-        annotation: (*node.annotation).clone(),
+        ty: FieldType::Annotation(node.annotation.clone()),
         default: None,
         weak_proxy: false,
         kw_only: options.is_some_and(|options| options.kw_only),
@@ -227,8 +230,8 @@ fn factory(
     } else {
         (!shadowed(value, class_names)).then_some(value)
     };
-    if let Some(Binding::Definition(id)) =
-        constructor.and_then(|target| graph.resolve(module_id, target))
+    if let Some(constructor) = constructor
+        && let Some(Binding::Definition(id)) = graph.resolve(module_id, constructor)
         && matches!(
             graph.modules[id.module].parsed.syntax().body[id.statement],
             ast::Stmt::ClassDef(_)
@@ -241,7 +244,10 @@ fn factory(
             return Err(graph.modules[module_id]
                 .diagnostic(value, "a direct default factory must already be defined"));
         }
-        return Ok(FieldDefault::Record(id));
+        return Ok(FieldDefault::Record {
+            target: id,
+            lambda: value.as_lambda_expr().cloned(),
+        });
     }
     if !shadowed(value, class_names)
         && graph.resolve(module_id, value) == Some(Binding::Intrinsic(Intrinsic::Counter))
@@ -322,16 +328,19 @@ pub(super) fn initializer(
     });
     let mut default_seen = false;
     for field in fields {
+        let FieldType::Annotation(annotation) = &field.ty else {
+            return Err(module.error(node, "dataclass fields require an explicit annotation"));
+        };
         if !field.kw_only {
             if default_seen && field.default.is_none() {
                 return Err(module.error(
-                    &field.annotation,
+                    &field.ty,
                     "a required positional dataclass field cannot follow a field with a default",
                 ));
             }
             default_seen |= field.default.is_some();
         }
-        let range = field.annotation.range();
+        let range = field.ty.range();
         let parameter = ast::ParameterWithDefault {
             range,
             node_index: ast::AtomicNodeIndex::NONE,
@@ -339,7 +348,7 @@ pub(super) fn initializer(
                 range,
                 node_index: ast::AtomicNodeIndex::NONE,
                 name: ast::Identifier::new(field.name.as_str(), range),
-                annotation: Some(Box::new(field.annotation.clone())),
+                annotation: Some(annotation.clone()),
             },
             // Factories become fresh-container defaults in the closed signature.
             default: match &field.default {
@@ -356,7 +365,7 @@ pub(super) fn initializer(
     let body = fields
         .iter()
         .map(|field| {
-            let range = field.annotation.range();
+            let range = field.ty.range();
             let name = |value: &str| {
                 ast::Expr::Name(ast::ExprName {
                     node_index: ast::AtomicNodeIndex::NONE,

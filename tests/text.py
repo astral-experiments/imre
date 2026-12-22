@@ -1,6 +1,7 @@
 """Compare native text parsing, fixed regexes and bounded URL decoding with CPython."""
 
 import argparse
+import os
 from pathlib import Path
 import resource
 import subprocess
@@ -72,6 +73,7 @@ REJECTED = {
     "regex_dynamic_subscript": 'import re\ndef bad(i: int):\n    if m := re.match("(x)", "x"):\n        print(m[i])',
     "regex_optional_rows": 'import re\nprint(re.findall("(yes|no)?:(.*)", ":"))',
     "regex_optional_subscript": 'import re\ndef bad() -> str:\n    for m in re.finditer("(x)?y", "y"):\n        return m[1]\n    return ""',
+    "regex_rebound_compile": 'import re\ndef f(new: str) -> None:\n    pattern = "(a)"\n    pattern = new\n    re.compile(pattern)\nf("b")',
     "regex_non_pattern": 'import re\nre.compile(17)',
     "regex_flags": 'import re\nre.compile("x", re.IGNORECASE)',
     "regex_compiled_flags": 'import re\np = re.compile("x")\nre.search(p, "x", re.UNICODE)',
@@ -122,7 +124,13 @@ def limit_address_space() -> None:
 
 def limited_output(command: list[str]) -> bytes:
     result = subprocess.run(
-        command, check=True, capture_output=True, preexec_fn=limit_address_space, timeout=60
+        command,
+        check=True,
+        capture_output=True,
+        preexec_fn=limit_address_space,
+        timeout=60,
+        # CPython runs in isolated mode and ignores this override.
+        env={k: v for k, v in os.environ.items() if k != "PYTHONINTMAXSTRDIGITS"},
     )
     assert not result.stderr and result.stdout.startswith(b"MemoryError()\n"), result
     return result.stdout

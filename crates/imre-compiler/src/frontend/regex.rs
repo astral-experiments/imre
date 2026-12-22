@@ -560,6 +560,12 @@ impl Checker<'_> {
                 });
             }
         }
+        if pattern.is_name_expr() {
+            let value = self.expr(pattern)?;
+            if let Some(literal) = self.local_pattern_literal(pattern, &value) {
+                return self.fixed_regex(&literal, bits);
+            }
+        }
         if ast::helpers::is_constant(pattern) {
             return self.fixed_regex(pattern, bits);
         }
@@ -761,6 +767,15 @@ impl Checker<'_> {
         })
     }
 
+    fn local_pattern_literal(&self, pattern: &ast::Expr, value: &Expr) -> Option<ast::Expr> {
+        if value.ty != Type::Str || !matches!(value.kind, ExprKind::Local(_)) {
+            return None;
+        }
+        self.graph
+            .session
+            .bound_string_literal(self.module, pattern)
+    }
+
     pub(super) fn search_regex(
         &mut self,
         call: &ast::ExprCall,
@@ -775,12 +790,7 @@ impl Checker<'_> {
             self.fixed_regex(pattern, flags)?
         } else {
             let value = self.expr(pattern)?;
-            if value.ty == Type::Str
-                && matches!(value.kind, ExprKind::Local(_))
-                && let Some(literal) = self
-                    .graph
-                    .session
-                    .bound_string_literal(self.module, pattern)
+            if let Some(literal) = self.local_pattern_literal(pattern, &value)
                 && let Ok(fixed) = self.fixed_regex(&literal, flags)
             {
                 fixed

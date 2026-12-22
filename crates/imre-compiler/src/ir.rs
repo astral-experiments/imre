@@ -6,6 +6,10 @@ pub(crate) mod control;
 use ruff_python_ast::CmpOp;
 use ruff_python_ast::UnaryOp;
 use std::collections::BTreeSet;
+use std::sync::Arc;
+
+/// Bound the width of sequence displays staged on the native stack.
+pub(crate) const STACK_USE_GUIDELINE: usize = 30;
 
 /// Return the exact value when it fits in the tagged integer representation.
 pub(crate) fn tagged_integer(value: i64) -> Option<i64> {
@@ -693,6 +697,16 @@ pub(crate) struct Expr {
 }
 
 impl Expr {
+    pub(crate) fn subscripted_dict_locals(&self) -> Option<(usize, usize)> {
+        if let ExprKind::Builtin(Builtin::DictGet, args) = &self.kind
+            && let [dict, key] = args.as_slice()
+            && let (ExprKind::Local(d), ExprKind::Local(k)) = (&dict.kind, &key.kind)
+        {
+            return Some((*d, *k));
+        }
+        None
+    }
+
     pub(crate) fn spread_operand(&self) -> Option<&Self> {
         match &self.kind {
             ExprKind::Builtin(Builtin::ListSpread, operands) => Some(&operands[0]),
@@ -890,6 +904,26 @@ impl Expr {
         matches!(&limit.kind, ExprKind::Int(n) if n == "-1").then_some((text, byte))
     }
 
+    /// Let a split scan the original string when trimming has no other operands to evaluate.
+    pub(crate) fn take_ascii_strip(&mut self) -> Option<AsciiStrip> {
+        if let ExprKind::Builtin(Builtin::Text(TextOperation::Strip(mode @ 0..=2)), args) =
+            &mut self.kind
+            && let [_, chars] = args.as_slice()
+            && let ExprKind::Present(chars) = &chars.kind
+            && let ExprKind::Str(chars) = &chars.kind
+            && let [byte] = *chars.as_bytes()
+        {
+            let strip = AsciiStrip {
+                byte,
+                mode: *mode as u8,
+            };
+            *self = args.swap_remove(0);
+            Some(strip)
+        } else {
+            None
+        }
+    }
+
     /// A single explicit split whose immediately selected field is its prefix
     /// (`split(sep, 1)[0]`) or its suffix (`rsplit(sep, 1)[-1]`).
     pub(crate) fn selected_split_args(&self, index: &Self) -> Option<(bool, [&Self; 2])> {
@@ -904,6 +938,19 @@ impl Expr {
         };
         (selected && matches!(&limit.kind, ExprKind::Int(n) if n == "1"))
             .then_some((reverse, [source, separator.as_ref()]))
+    }
+}
+
+/// The split ABI packs the strip mode above the ASCII byte and uses -1 for no trim.
+#[derive(Clone, Copy)]
+pub(crate) struct AsciiStrip {
+    byte: u8,
+    mode: u8,
+}
+
+impl From<AsciiStrip> for i32 {
+    fn from(strip: AsciiStrip) -> Self {
+        i32::from(strip.byte) | (i32::from(strip.mode) << 8)
     }
 }
 
@@ -951,6 +998,8 @@ fn negative_component(value: &Expr) -> Option<i64> {
 pub(crate) struct FixedFrame {
     pub filename: String,
     pub function: ruff_python_ast::name::Name,
+    /// A statically inlined frame unwinds through this site in its caller.
+    pub caller: Option<FixedOrigin>,
 }
 
 #[derive(Clone)]
@@ -972,6 +1021,20 @@ pub(crate) struct FieldFormat {
 pub(crate) struct SplitFieldOrigins {
     pub index: Option<Box<FixedOrigin>>,
     pub conversion: Option<Box<FixedOrigin>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct JoinOrigins {
+    pub join: FixedOrigin,
+    /// Generator frames include the join as their caller. Comprehensions
+    /// convert in the enclosing frame and builtin map has no conversion site.
+    pub conversion: Option<FixedOrigin>,
+}
+
+impl JoinOrigins {
+    pub(crate) fn item(&self) -> &FixedOrigin {
+        self.conversion.as_ref().unwrap_or(&self.join)
+    }
 }
 
 /// Traceback position of a checked call.
@@ -1570,10 +1633,14 @@ pub(crate) enum Builtin {
     BytesContains,
     /// Integer byte membership validates 0..=255 before searching.
     BytesContainsInt,
-    /// Reads an initialized module binding with an independent owned reference.
+    /// Reads a module binding that remains rooted across calls.
     GlobalGet(usize),
-    /// Publishes one fixed module binding after its initializer succeeds.
+    /// Publishes a module binding after its initializer succeeds.
     GlobalSet(usize),
+    /// Reads an initialized module binding that a callee may replace.
+    MutableGlobalGet(usize),
+    /// Replaces the current value of an initialized module binding.
+    MutableGlobalSet(usize),
     Print,
     PrintEnd,
     StrListRemove,
@@ -1585,6 +1652,7 @@ pub(crate) enum Builtin {
         stderr: bool,
     },
     SysPlatform,
+    PlatformText(&'static str),
     SysMaxSize,
     SysThreadInfo,
     SysThreadText {
@@ -1695,7 +1763,7 @@ pub(crate) enum Builtin {
     Statistic(imre_ast::statistics::Statistic),
     IntSignAsFloat,
     Bool,
-    Str,
+    Str(Option<Box<FixedOrigin>>),
     /// Wrap a fixed record after constructor/post-init, preserving exception identity.
     NamedException {
         kind: u32,
@@ -1881,6 +1949,14 @@ pub(crate) enum Builtin {
         suffix: bool,
     },
     BytesHex,
+    BytesSplit,
+    /// Separator, bytes or bytearray, and optional start and stop bounds.
+    JoinDecimalBytes,
+    JoinInts(Arc<JoinOrigins>),
+    /// Separator, start, stop, step for an exact integer range.
+    JoinIntRange(Arc<JoinOrigins>),
+    /// Separator followed by eagerly evaluated display fields with deferred conversions.
+    JoinFixedRow(Arc<JoinOrigins>),
     BytesInterpolate,
     FloatDivmod,
     UrlsafeB64encode,
@@ -1952,8 +2028,10 @@ pub(crate) enum Builtin {
     ZipImportIndex,
     ZipNamelist,
     ZipClose,
-    /// Read an unsigned big-endian integer from exact immutable bytes.
-    IntFromBytes,
+    /// Read an unsigned integer from exact immutable bytes.
+    IntFromBytes {
+        little: bool,
+    },
     /// Encodes an integer with an explicit width, byte order, and sign policy.
     IntToBytes,
     /// Validates complete UTF-8 at the decode evaluation point and returns a
@@ -1983,7 +2061,7 @@ pub(crate) enum Builtin {
     /// Eager base-ten conversion after an optional strip and an ASCII split.
     SplitIntList {
         sep: u8,
-        strip: Option<u8>,
+        strip: Option<AsciiStrip>,
         origin: Option<Box<FixedOrigin>>,
     },
     /// Prepare small decimal fields from one private immutable split source.
@@ -1992,8 +2070,15 @@ pub(crate) enum Builtin {
     SplitTextSource {
         fields: u8,
         byte: Option<u8>,
+        strip: Option<AsciiStrip>,
         count_all: bool,
     },
+    /// Private source of dynamically indexed fragments of a buffered write.
+    SplitRowSource {
+        byte: u8,
+        trim: bool,
+    },
+    SplitRowPart(Option<Box<FixedOrigin>>),
     SplitTextLen,
     SplitTextField(u8, Option<Box<FixedOrigin>>),
     /// Unchanged span between edited fields, consumed only by FormatJoin.
@@ -2094,9 +2179,9 @@ pub(crate) enum Builtin {
     HashBytes,
     HashRecord,
     FractionHash(usize, usize),
-    /// A dictionary with a read-only JSON receiver and a literal string key.
+    /// For a nonliteral key the second operand is its string owner.
     JsonGet {
-        key: String,
+        key: Option<String>,
         empty_list: bool,
     },
     JsonAdd,
@@ -2106,13 +2191,15 @@ pub(crate) enum Builtin {
     /// Both lookups borrow the same local JSON document and use literal integer defaults.
     JsonAddFields(String, String),
     JsonIsInt,
-    /// Bind the JSON object method before an effectful default is evaluated.
+    /// Bind the JSON object method before effectful arguments are evaluated.
     JsonGetReceiver,
+    /// Stores into a private parsed root used only for serialization.
+    JsonSetField(ruff_text_size::TextRange),
     JsonIndex,
     JsonIter,
     JsonSortedField(String),
     JsonLen,
-    /// A literal-key path rooted in a readonly JSON owner. The result type selects
+    /// A literal-key path rooted in a read-only document owner. The result type selects
     /// an owned view, an exact scalar, or comparison with a supplied string literal.
     JsonSelect(Vec<String>),
     /// Bind a private field of a stable JSON object, then check the
@@ -2408,41 +2495,7 @@ pub(crate) enum DocumentShape {
     List,
 }
 
-/// The opcode also selects the exact representation for each native argument and result.
-#[derive(Clone, Copy)]
-#[repr(u32)]
-pub(crate) enum DocumentOp {
-    Null,
-    EmptyMap,
-    EmptyList,
-    FromStr,
-    FromBool,
-    FromInt,
-    FromFloat,
-    FromJson,
-    WrapList,
-    WrapMap,
-    MapView,
-    ListView,
-    AsStr,
-    RequireMap,
-    RequireList,
-    IsNull,
-    IsMap,
-    IsList,
-    IsStr,
-    Repr,
-    Truth,
-    ParseToml,
-    DumpToml,
-    UpdateMap,
-    PopDefault,
-    ReplaceItems,
-    SetItem,
-    WriteToml,
-    BoxNullMap,
-    FreezeMap,
-}
+pub(crate) use imre_ast::document::DocumentOp;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum RegexCapture {
@@ -2699,7 +2752,13 @@ pub(crate) enum PathOperation {
     Info,
     InfoRepr,
     CheckStatPath,
-    Makedirs,
+    MakeDirectory {
+        parents: bool,
+    },
+    GlobNames {
+        recursive: bool,
+        hidden: bool,
+    },
     DiskUsage,
     Stat {
         lstat: bool,
@@ -2731,6 +2790,7 @@ pub(crate) enum PathOperation {
     ContextExit,
     UnionText,
     Iterdir,
+    ListDir,
     Walk,
     Glob {
         recursive: bool,
@@ -2755,10 +2815,12 @@ pub(crate) enum PosixPathOperation {
     Basename,
     Dirname,
     IsFile,
+    IsDir,
     Split,
     Splitext,
     Normpath,
     Abspath,
+    Realpath,
     Relpath,
 }
 

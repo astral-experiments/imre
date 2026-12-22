@@ -79,12 +79,13 @@ impl Builtin {
                 }
             }
             Self::SplitIntSource(_)
+            | Self::SplitRowSource { .. }
             | Self::SplitTextSource { .. }
             | Self::SplitTextGap(..)
             | Self::SplitTextLen
             | Self::CountAscii(_)
             | Self::StringSliceEqual => Contract::new(false, PreservesLists),
-            Self::SplitTextField(..) => Contract::new(true, PreservesLists),
+            Self::SplitRowPart(_) | Self::SplitTextField(..) => Contract::new(true, PreservesLists),
             Self::StringTupleContains => Contract::new(false, PreservesLists),
             Self::SplitIntField(..)
             | Self::SplitIntList { .. }
@@ -110,14 +111,14 @@ impl Builtin {
             Self::FunctionWrappedGet(_) => Contract::new(true, PreservesLists),
             Self::Repr | Self::ReprWithMethods(_) => Contract::new(true, Unknown),
             Self::BaseObjectRepr | Self::DefaultRecordRepr => Contract::new(true, PreservesLists),
-            Self::Str
+            Self::Str(_)
                 if args
                     .first()
                     .is_some_and(|e| matches!(e.ty, Type::Bytes | Type::ImportException)) =>
             {
                 Contract::new(true, PreservesLists)
             }
-            Self::Str
+            Self::Str(_)
                 if args.first().is_some_and(|e| {
                     matches!(
                         e.ty,
@@ -127,10 +128,10 @@ impl Builtin {
             {
                 Contract::new(true, Unknown)
             }
-            Self::Str if args.first().is_some_and(|e| e.ty == Type::Int) => {
+            Self::Str(_) if args.first().is_some_and(|e| e.ty == Type::Int) => {
                 Contract::new(true, PreservesOwners)
             }
-            Self::Str | Self::DecimalIntegerText => Contract::new(true, PreservesLists),
+            Self::Str(_) | Self::DecimalIntegerText => Contract::new(true, PreservesLists),
             Self::Linecache(..) | Self::CachePath(_) => Contract::new(true, Unknown),
             Self::Calendar(op) => Contract::new(
                 matches!(
@@ -282,7 +283,8 @@ impl Builtin {
                     | PathOperation::WriteUnion { .. }
                     | PathOperation::WriteTypeError
                     | PathOperation::WriteBytes
-                    | PathOperation::Makedirs
+                    | PathOperation::MakeDirectory { .. }
+                    | PathOperation::GlobNames { .. }
                     | PathOperation::DiskUsage
                     | PathOperation::Stat { .. }
                     | PathOperation::CheckStatPath
@@ -294,6 +296,7 @@ impl Builtin {
                     | PathOperation::TemporaryFile
                     | PathOperation::CleanupTemporaryDirectory
                     | PathOperation::Iterdir
+                    | PathOperation::ListDir
                     | PathOperation::Walk
                     | PathOperation::Glob { .. } => true,
                     PathOperation::ContextNew
@@ -484,6 +487,7 @@ impl Builtin {
                 PreservesLists,
             ),
             Self::BytesGet
+            | Self::BytesSplit
             | Self::WrapperAttributes(_)
             | Self::Chr
             | Self::UnicodePropertyOfOrdinal(_)
@@ -497,6 +501,10 @@ impl Builtin {
             | Self::DecodeAscii
             | Self::DecodeLatin1
             | Self::FloatDivmod
+            | Self::JoinDecimalBytes
+            | Self::JoinInts(_)
+            | Self::JoinIntRange(_)
+            | Self::JoinFixedRow(_)
             | Self::BytesHex
             | Self::BytesInterpolate
             | Self::UrlsafeB64encode
@@ -654,6 +662,7 @@ impl Builtin {
             | Self::ExceptionOrigin(_)
             | Self::ExceptionSuppressContext
             | Self::GlobalGet(_)
+            | Self::MutableGlobalGet(_)
             | Self::BoundedCursorValue { .. }
             | Self::IntBounded { .. }
             | Self::CanElideMapperFrames(_)
@@ -665,7 +674,7 @@ impl Builtin {
             | Self::IntBitCount
             | Self::IntBitLength
             | Self::IntHash
-            | Self::IntFromBytes
+            | Self::IntFromBytes { .. }
             | Self::FloatIsInteger
             | Self::FrexpMantissa
             | Self::FrexpExponent
@@ -739,6 +748,7 @@ impl Builtin {
             | Self::FinishListAppends(_)
             | Self::GetInAppendWindow(..)
             | Self::GetBoundedInAppendWindow { .. }
+            | Self::JsonSetField(_)
             | Self::JoinBufferAppend
             | Self::SortByKeys(_) => Contract::new(true, PreservesOwners),
             Self::ListSpread
@@ -854,6 +864,7 @@ impl Builtin {
             | Self::SysStdlibModuleNames
             | Self::SysVersionInfo { .. }
             | Self::SysPlatform
+            | Self::PlatformText(_)
             | Self::SysStreamText { .. }
             | Self::SysEncoding(_)
             | Self::OsName
@@ -908,6 +919,7 @@ impl Builtin {
             | Self::ListClear
             | Self::DictIter(_)
             | Self::GlobalSet(_)
+            | Self::MutableGlobalSet(_)
             | Self::ExactRecord(_)
             | Self::WeakProxyCallable
             | Self::RecordView
@@ -952,6 +964,7 @@ impl Builtin {
         let signature = |params: &[Type], returns| {
             result == returns && args.iter().map(|arg| arg.ty).eq(params.iter().copied())
         };
+        let text = |ty: Type| matches!(ty, Type::Str | Type::StrLiteral(_));
         let bounds = |min, max| min <= max && min >= -(1_i64 << 62) && max < (1_i64 << 62);
         let index = |value: &Expr| match &value.kind {
             ExprKind::Local(_) => true,
@@ -959,6 +972,16 @@ impl Builtin {
             _ => false,
         };
         let valid = match self {
+            Self::JoinInts(_) => matches!(args, [sep, list]
+                if text(sep.ty) && list.ty == Type::ListInt && result == Type::Str),
+            Self::JoinFixedRow(_) => matches!(args, [sep, fields @ ..]
+                if text(sep.ty) && result == Type::Str
+                && (2..=crate::ir::STACK_USE_GUIDELINE).contains(&fields.len())
+                && fields.iter().any(|f| f.ty == Type::Int)
+                && fields.iter().all(|f| text(f.ty) || f.ty == Type::Int)),
+            Self::JoinIntRange(_) => matches!(args, [sep, start, stop, step]
+                if text(sep.ty) && result == Type::Str
+                && start.ty == Type::Int && stop.ty == Type::Int && step.ty == Type::Int),
             Self::SortedIntSet => matches!(args, [source]
                 if types.set_element(source.ty) == Some(Type::Int) && result == Type::ListInt),
             Self::SetUpdate => matches!(args, [receiver, source]
@@ -991,6 +1014,9 @@ impl Builtin {
             }
             Self::TupleGet => {
                 matches!(args, [tuple, index] if index.ty == Type::Int && types.homogeneous_tuple_element(tuple.ty) == Some(result))
+            }
+            Self::JsonSetField(_) => {
+                signature(&[Type::JsonValue, Type::JsonRoot, Type::Str], Type::None)
             }
             Self::JoinBufferNew => {
                 types.element(result) == Some(Type::Str)
@@ -1103,7 +1129,7 @@ impl Builtin {
             Self::IntExtremum { .. } => {
                 result == Type::Int && args.len() >= 2 && args.iter().all(|arg| arg.ty == Type::Int)
             }
-            Self::IntFromBytes => signature(&[Type::Bytes], Type::Int),
+            Self::IntFromBytes { .. } => signature(&[Type::Bytes], Type::Int),
             Self::MathComb | Self::MathPerm => signature(&[Type::Int, Type::Int], Type::Int),
             Self::MathFactorial | Self::IntBitCount | Self::IntBitLength | Self::IntHash => {
                 signature(&[Type::Int], Type::Int)
@@ -1174,6 +1200,13 @@ impl Builtin {
                 result == Type::Bool
                     && matches!(args, [set, list] if types.set_element(set.ty) == Some(Type::Str) && types.element(list.ty) == Some(Type::Str))
             }
+            Self::SplitRowSource { byte, .. } => {
+                byte.is_ascii() && signature(&[Type::Str], Type::Str)
+            }
+            Self::SplitRowPart(_) => {
+                signature(&[Type::Str, Type::Int], Type::Str)
+                    && matches!(args[0].kind, ExprKind::Local(_))
+            }
             Self::SplitTextLen => {
                 matches!(
                     args,
@@ -1213,10 +1246,8 @@ impl Builtin {
                     && signature(&[Type::Str], Type::Int)
             }
             Self::SplitIntField(..) => signature(&[Type::Str], Type::Int),
-            Self::SplitIntList { sep, strip, .. } => {
-                sep.is_ascii()
-                    && strip.is_none_or(|b| b.is_ascii())
-                    && signature(&[Type::Str], Type::ListInt)
+            Self::SplitIntList { sep, .. } => {
+                sep.is_ascii() && signature(&[Type::Str], Type::ListInt)
             }
             Self::MatchingSplitIter(_) => {
                 signature(&[Type::Str, Type::Str, Type::Int], Type::Iterator)
@@ -1388,6 +1419,11 @@ pub(crate) const LIST_GET_INDEX: RuntimeCall<OwnedIntOrError, 2> = RuntimeCall {
     params: [INT_LIST, RuntimeParam::NativeIndex],
     result: OwnedIntOrError,
 };
+pub(crate) const LIST_BORROW: RuntimeCall<BorrowedIntOrError, 2> = RuntimeCall {
+    symbol: "imre_list_borrow",
+    params: [INT_LIST, TAGGED_INT],
+    result: BorrowedIntOrError,
+};
 pub(crate) const LIST_BORROW_INDEX: RuntimeCall<BorrowedIntOrError, 2> = RuntimeCall {
     symbol: "imre_list_borrow_index",
     params: [INT_LIST, RuntimeParam::NativeIndex],
@@ -1424,6 +1460,11 @@ pub(crate) const LIST_POP: RuntimeCall<OwnedIntOrError, 1> = RuntimeCall {
 };
 pub(crate) const LIST_SET: RuntimeCall<StatusOrError, 3> = RuntimeCall {
     symbol: "imre_list_set",
+    params: [INT_LIST, TAGGED_INT, TAGGED_INT],
+    result: StatusOrError,
+};
+pub(crate) const LIST_ADD_AT: RuntimeCall<StatusOrError, 3> = RuntimeCall {
+    symbol: "imre_list_add_at",
     params: [INT_LIST, TAGGED_INT, TAGGED_INT],
     result: StatusOrError,
 };
@@ -1495,6 +1536,7 @@ pub(crate) fn runtime_call_may_raise(name: &str) -> bool {
                 | "imre_json_index"
                 | "imre_json_key"
                 | "imre_json_subscript"
+                | "imre_json_int_parse_hex"
                 | "imre_json_text"
                 | "imre_json_slice"
                 | "imre_json_decoder_decode"
@@ -1588,6 +1630,11 @@ pub(crate) fn runtime_call_may_raise(name: &str) -> bool {
                 | "imre_url_unquote"
                 | "imre_string_iterable_list"
                 | "imre_str_join"
+                | "imre_str_join_ints"
+                | "imre_str_join_int_range"
+                | "imre_join_decimal_bytes_slice"
+                | "imre_join_decimal_bytearray_slice"
+                | "imre_scalar_str"
                 | "imre_join_buffer_new"
                 | "imre_join_buffer_finish"
                 | "imre_str_replace"

@@ -65,9 +65,11 @@ impl Emitter<'_, '_> {
             exception = self.attach_exception(exception, call);
             self.release_operand(&cause);
         }
-        if let Some(origin) = &raised.origin {
+        let mut site = raised.origin.as_deref();
+        while let Some(origin) = site {
             let call = self.exception_frame(&exception.value.operand, origin);
             exception = self.attach_exception(exception, call);
+            site = origin.frame.caller.as_ref();
         }
         self.void_call("imre_exception_raise", &[&exception.value]);
         self.release_operand(&exception);
@@ -197,8 +199,13 @@ impl Emitter<'_, '_> {
         {
             return value;
         }
-        let a = self.operand(left);
-        let b = self.operand(right);
+        let (a, b) = if !self.plain_native && left.ty == Type::Int && right.ty == Type::Int {
+            let a = self.integer_operand(left, Some(right));
+            let b = self.integer_operand(right, None);
+            (a, b)
+        } else {
+            (self.operand(left), self.operand(right))
+        };
         let result = self
             .bounded_binary(op, expr, (left, &a.value), (right, &b.value))
             .unwrap_or_else(|| self.binary(op, &a.value, &b.value));
@@ -231,7 +238,9 @@ impl Emitter<'_, '_> {
                 small_integer: false,
             },
             ExprKind::None => none(),
-            ExprKind::Builtin(Builtin::GlobalGet(slot), args) if args.is_empty() => {
+            ExprKind::Builtin(Builtin::GlobalGet(slot) | Builtin::MutableGlobalGet(slot), args)
+                if args.is_empty() =>
+            {
                 let value = self.borrow_global(*slot, expr.ty);
                 self.retain(&value);
                 value
@@ -303,22 +312,41 @@ impl Emitter<'_, '_> {
     }
 
     fn emit_builtin(&mut self, op: &Builtin, args: &[Expr], returns: Type) -> Value {
+        // A single bare %s applied to exact text has no conversion effects.
+        // Escapes, flags, packs and dynamic templates use the normal formatter.
+        if let (Builtin::PercentFormat, [template, text]) = (op, args)
+            && let ExprKind::Str(template) = &template.kind
+            && let Some((prefix, suffix)) = template.split_once("%s")
+            && !prefix.contains('%')
+            && !suffix.contains('%')
+            && let Some(result) = self.surround_literal(prefix, text, suffix)
+        {
+            return result;
+        }
         if self.unobserved_identity
-            && let (Builtin::Str, [arg]) = (op, args)
+            && let (Builtin::Str(origin), [arg]) = (op, args)
             && arg.ty == Type::Int
             && let ExprKind::Local(slot) = arg.kind
             && self.borrowed_params[slot]
         {
             let integer = self.operand(arg);
-            let text = self.call("imre_int_str_repeated", Type::Str, &[&integer.value]);
+            let text = self.call_at(
+                "imre_int_str_repeated",
+                Type::Str,
+                &[&integer.value],
+                origin.as_deref(),
+            );
             self.release_operand(&integer);
             return text;
         }
         if !self.plain_native
             && let (Builtin::Print, [line]) = (op, args)
-            && let ExprKind::Builtin(Builtin::FormatJoin, parts) = &line.kind
+            && (matches!(line.kind, ExprKind::Builtin(Builtin::FormatJoin, _))
+                || line
+                    .string_addends()
+                    .is_some_and(|(a, b)| a.is_string_concat() || b.is_string_concat()))
         {
-            let (scratch, count, owners) = self.concat_parts(parts.iter().collect());
+            let (scratch, count, owners) = self.concat_parts(super::concat_leaves(self, line));
             self.checked_status(format!(
                 "call i32 @imre_print_parts(ptr {scratch}, i64 {count})"
             ));
@@ -545,6 +573,18 @@ impl Emitter<'_, '_> {
             self.assign_forward_cursor(slot, expression, cursor);
             return None;
         }
+        if let ExprKind::Builtin(Builtin::SplitRowSource { byte, trim }, args) = &expression.kind {
+            let (data, len) = if self.line_slots[slot] {
+                self.assign_line(slot, expression);
+                self.line_data(slot)
+            } else {
+                let value = self.expr(&args[0]);
+                self.store(slot, &value);
+                (value.operand, "-1".to_owned())
+            };
+            self.line(format!("call void @imre_row_prepare(ptr {data}, i64 {len}, ptr %text_fields{slot}, i32 {byte}, i1 {trim})"));
+            return None;
+        }
         if self.line_slots[slot] {
             self.assign_line(slot, expression);
             return None;
@@ -559,16 +599,25 @@ impl Emitter<'_, '_> {
             Builtin::SplitTextSource {
                 fields,
                 byte,
+                strip,
                 count_all,
             },
             args,
         ) = &expression.kind
         {
             let value = self.expr(&args[0]);
-            self.line(format!(
-                "call void @imre_str_field_spans(ptr {}, ptr %text_fields{slot}, i32 {fields}, i32 {}, i1 {count_all})",
-                value.operand, byte.map_or(-1, i32::from)
-            ));
+            let operands = format!(
+                "ptr {}, ptr %text_fields{slot}, i32 {fields}, i32 {}, i1 {count_all}",
+                value.operand,
+                byte.map_or(-1, i32::from)
+            );
+            self.line(match strip {
+                Some(trim) => format!(
+                    "call void @imre_str_split_spans({operands}, i32 {})",
+                    i32::from(*trim)
+                ),
+                None => format!("call void @imre_str_field_spans({operands})"),
+            });
             self.store(slot, &value);
             return None;
         }
@@ -619,8 +668,8 @@ impl Emitter<'_, '_> {
     }
 
     fn consume_expression(&mut self, expression: &Expr) -> bool {
-        // A discarded scalar literal has no effects. In particular, a function
-        // docstring must not allocate on every call.
+        // Global reads have passed the initialization check by this point.
+        // Like literals (including docstrings), they're safe to discard.
         if matches!(
             expression.kind,
             ExprKind::Int(_)
@@ -629,6 +678,7 @@ impl Emitter<'_, '_> {
                 | ExprKind::Str(_)
                 | ExprKind::Bytes(_)
                 | ExprKind::None
+                | ExprKind::Builtin(Builtin::GlobalGet(_) | Builtin::MutableGlobalGet(_), _)
         ) {
             true
         } else if let ExprKind::Builtin(Builtin::TextWrite, args) = &expression.kind {
@@ -677,7 +727,7 @@ impl Emitter<'_, '_> {
             && let [statement, next, ..] = remaining
             && (self.move_cleared_local(statement, next)
                 || self.append_pair(statement, next)
-                || self.insert_set_member(statement, next))
+                || self.guarded_dict_update(statement, next))
         {
             2
         } else {

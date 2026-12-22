@@ -246,23 +246,31 @@ pub(super) fn validate(
         let Some(options) = &declaration.dataclass else {
             continue;
         };
+        if let Some(method) = declaration.custom_eq.as_deref()
+            && !field_equality(classes, graph, types, class, method)
+        {
+            return Err(graph.modules[declaration.definition.module].error(
+                method,
+                "unsupported __eq__ on a fixed-layout class: expected generated dataclass equality",
+            ));
+        }
         for (field, &ty) in declaration.fields.iter().zip(&classes.fields[class]) {
             let module = &graph.modules[field.module];
             if options.eq && field.compare && types.contains_module_spec(ty) {
                 return Err(module.error(
-                    &field.annotation,
+                    &field.ty,
                     "generated equality for ModuleSpec requires dynamic attribute protocol support",
                 ));
             }
             if options.eq && field.compare && has_container_float(ty, false, types) {
                 return Err(module.error(
-                    &field.annotation,
+                    &field.ty,
                     "generated dataclass equality cannot compare float-containing containers; use field(compare=False) or dataclass(eq=False)",
                 ));
             }
             if options.eq && field.compare && contains_opaque(ty, types) {
                 return Err(module.error(
-                    &field.annotation,
+                    &field.ty,
                     "generated dataclass equality cannot compare opaque standard-library objects; use field(compare=False) or dataclass(eq=False)",
                 ));
             }
@@ -276,13 +284,127 @@ pub(super) fn validate(
                 && !repr_supported(ty, types)
             {
                 return Err(module.error(
-                    &field.annotation,
+                    &field.ty,
                     "generated dataclass repr does not support resource or callable fields; use field(repr=False) or dataclass(repr=False)",
                 ));
             }
         }
     }
     Ok(())
+}
+
+/// A sealed dataclass can spell out the generated comparison. Require the same
+/// type guard, short-circuit order and reflexive fields.
+fn field_equality(
+    classes: &ClassInfo,
+    graph: &SourceGraph,
+    types: &Types,
+    class: usize,
+    method: &ast::StmtFunctionDef,
+) -> bool {
+    let decl = &classes.declarations.definitions[class];
+    let [left, right] = method.parameters.args.as_slice() else {
+        return false;
+    };
+    let [ast::Stmt::If(guard), ast::Stmt::Return(ret)] = method.body.as_slice() else {
+        return false;
+    };
+    let (lhs, rhs) = (left.name().as_str(), right.name().as_str());
+    if !decl.generated_initializer
+        || !decl.bases.is_empty()
+        || classes.has_concrete_subclasses(class)
+        || method.is_async
+        || !method.decorator_list.is_empty()
+        || method.parameters.len() != 2
+        || left.default.is_some()
+        || right.default.is_some()
+        || !equality_guard(graph, decl, guard, rhs)
+    {
+        return false;
+    }
+    let tests: &[ast::Expr] = match ret.value.as_deref() {
+        Some(ast::Expr::BoolOp(op)) if op.op == ast::BoolOp::And => &op.values,
+        Some(test) => std::slice::from_ref(test),
+        None => return false,
+    };
+    let mut tests = tests.iter();
+    for (field, &ty) in decl.fields.iter().zip(&classes.fields[class]) {
+        if field.compare
+            && (field.weak_proxy
+                || !reflexive(types.payload(ty).unwrap_or(ty), classes)
+                || !tests
+                    .next()
+                    .is_some_and(|test| compares_field(test, &field.name, lhs, rhs)))
+        {
+            return false;
+        }
+    }
+    tests.next().is_none()
+}
+
+/// if not isinstance(other, ThisClass): return NotImplemented
+fn equality_guard(
+    graph: &SourceGraph,
+    decl: &crate::classes::Class,
+    guard: &ast::StmtIf,
+    other: &str,
+) -> bool {
+    let [ast::Stmt::Return(ret)] = guard.body.as_slice() else {
+        return false;
+    };
+    let ast::Expr::UnaryOp(test) = &*guard.test else {
+        return false;
+    };
+    let ast::Expr::Call(check) = &*test.operand else {
+        return false;
+    };
+    let [ast::Expr::Name(arg), target @ ast::Expr::Name(name)] = check.arguments.args.as_slice()
+    else {
+        return false;
+    };
+    let class = decl.definition;
+    guard.elif_else_clauses.is_empty()
+        && test.op == ast::UnaryOp::Not
+        && graph.reads_builtin(class.module, &check.func, "isinstance")
+        && check.arguments.keywords.is_empty()
+        && arg.id == other
+        && name.id == decl.node.name.as_str()
+        && !name.id.starts_with("__")
+        && graph.resolve(class.module, target) == Some(Binding::Definition(class))
+        && ret
+            .value
+            .as_deref()
+            .is_some_and(|v| graph.reads_builtin(class.module, v, "NotImplemented"))
+}
+
+fn compares_field(test: &ast::Expr, field: &str, lhs: &str, rhs: &str) -> bool {
+    let ast::Expr::Compare(cmp) = test else {
+        return false;
+    };
+    let member = |expr: &ast::Expr, receiver: &str| {
+        matches!(expr,
+        ast::Expr::Attribute(attr) if attr.attr.as_str() == field
+            && attr.value.as_name_expr().is_some_and(|n| n.id == receiver))
+    };
+    matches!(cmp.ops.as_ref(), [ast::CmpOp::Eq])
+        && matches!(cmp.operands.as_ref(), [a,b] if member(a,lhs) && member(b,rhs))
+}
+
+/// Generated equality short-circuits on identity. A scalar NaN would change
+/// the answer for self == self. Nested generated records already have their
+/// own identity shortcut and their field comparisons are validated separately.
+fn reflexive(ty: Type, classes: &ClassInfo) -> bool {
+    match ty {
+        Type::None | Type::Str | Type::Bytes | Type::Int | Type::Bool => true,
+        Type::Class(id) => {
+            let nested = &classes.declarations.definitions[id];
+            nested.dataclass.is_some_and(|d| d.eq && !d.value_struct)
+                && nested.generated_initializer
+                && nested.bases.is_empty()
+                && !classes.has_concrete_subclasses(id)
+        }
+        _ => false,
+    }
 }
 
 fn contains_opaque(ty: Type, types: &Types) -> bool {

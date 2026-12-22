@@ -8,6 +8,8 @@ mod exact_calls;
 #[cfg(test)]
 mod incremental_tests;
 mod inferred_shapes;
+mod name_collisions;
+mod name_lookup;
 mod scalar_contracts;
 mod stores;
 mod tuple_displays;
@@ -17,6 +19,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+pub(crate) use bindings::ModuleMember;
+pub(crate) use name_lookup::{NameLookup, is_builtin_name};
 use ruff_db::diagnostic::{Diagnostic, DiagnosticId, DisplayDiagnosticConfig, Severity};
 use ruff_db::files::{File, Files, system_path_to_file};
 use ruff_db::parsed::ParsedModuleRef;
@@ -40,6 +44,18 @@ use ty_python_semantic::{
 use ty_site_packages::PythonVersionWithSource;
 
 #[salsa::input(singleton)]
+struct ProgramConfig {
+    settings: ProgramSettings,
+}
+
+// Reuse the resolver environment and file identity across expression lookups.
+// Source edits invalidate the parsed module and semantic index separately.
+#[salsa::tracked(returns(copy))]
+fn program_file(db: &dyn Db, file: File) -> ProgramFile<'_> {
+    Program::from_settings(db, ProgramConfig::get(db).settings(db)).program_file(db, file)
+}
+
+#[salsa::input(singleton)]
 struct DiagnosticRules {
     rules: Arc<RuleSelection>,
     profile_exclusions: Arc<HashMap<String, Vec<TextRange>>>,
@@ -60,7 +76,6 @@ struct Database {
     files: Files,
     system: InMemorySystem,
     vendored: VendoredFileSystem,
-    settings: ProgramSettings,
     analysis: Arc<AnalysisSettings>,
 }
 
@@ -90,6 +105,14 @@ pub(crate) struct Session {
     pub(crate) root: PathBuf,
     extension_roots: Vec<PathBuf>,
     hint_reads: Cell<usize>,
+    limited_hints_at: Cell<Option<salsa::Revision>>,
+}
+
+/// The value at a read with one reaching store.
+pub(crate) enum StoredValue<'a> {
+    Parameter,
+    Expression(&'a Expr),
+    IterationItem(&'a Expr),
 }
 
 /// Diagnostic inputs from lowering. Only a selected graph can consume these
@@ -124,6 +147,8 @@ impl SourceContract {
             }
             None
         };
+        let diagnostics = owner.as_deref().unwrap_or(&graph.session);
+        diagnostics.prepare_field_dependencies(graph);
         Ok(Self {
             skipped,
             overloads,
@@ -192,12 +217,6 @@ enum ScalarMatch {
 impl<'session> OperandTypes<'session> {
     pub(crate) fn parsed(self) -> ParsedModuleRef {
         self.session.parsed(self.session.files[self.module])
-    }
-
-    /// A forwarded operand can retain a source index while naming a different value.
-    pub(crate) fn is_original_operand(self, operand: &Expr) -> bool {
-        self.original_operand(&self.parsed(), operand.into())
-            .is_some()
     }
 
     pub(crate) fn scalar_type(self, operand: &Expr) -> Option<crate::ir::Type> {
@@ -341,41 +360,6 @@ impl<'session> OperandTypes<'session> {
             .inferred_scalar_layout(self.module, original, rule)
     }
 
-    /// Resolve a deferred physical name read to the binding in its module frame.
-    pub(crate) fn reads_deferred_global(self, expression: &Expr) -> bool {
-        let parsed = self.parsed();
-        let Some((Expr::Name(name), scope, _)) = self.original_operand(&parsed, expression.into())
-        else {
-            return false;
-        };
-        let session = self.session;
-        let file = session.files[self.module];
-        *deferred_global(&session.db, file, scope, name.id.clone())
-    }
-
-    /// A nested function can publish a name that has no assignment in the module body.
-    pub(crate) fn reads_nested_module_binding(self, expression: &Expr) -> bool {
-        let parsed = self.parsed();
-        let Some((original, scope, file)) = self.original_operand(&parsed, expression.into())
-        else {
-            return false;
-        };
-        if !scope.is_global() {
-            return false;
-        }
-        let db = &self.session.db;
-        let index = ty_python_core::semantic_index(db, file);
-        let Some(usage) = index.try_expression_use_id(original.into()) else {
-            return false;
-        };
-        index.use_def_map(scope).bindings_at_use(usage).any(|binding| {
-            binding.binding.definition().is_some_and(|definition| {
-                matches!(definition.kind(db), ty_python_core::definition::DefinitionKind::NestedBindings(bindings)
-                    if bindings.visible_binding_sources(index, scope).next().is_some())
-            })
-        })
-    }
-
     fn original_operand<'p>(
         self,
         parsed: &'p ParsedModuleRef,
@@ -401,27 +385,6 @@ impl<'session> OperandTypes<'session> {
         }
         Some((original, scope, file))
     }
-}
-
-#[salsa::tracked]
-fn deferred_global(
-    db: &dyn Db,
-    file: File,
-    scope: FileScopeId,
-    name: ruff_python_ast::name::Name,
-) -> bool {
-    let index = ty_python_core::semantic_index(db, db.program_file(file));
-    let Some(symbol) = index.place_table(scope).symbol_id(name.as_str()) else {
-        return false;
-    };
-    index.symbol_resolves_to_global_scope(symbol, scope)
-        && index
-            .place_table(FileScopeId::global())
-            .symbol_by_name(name.as_str())
-            .is_some_and(|symbol| symbol.is_bound())
-        && index
-            .ancestor_scopes(scope)
-            .any(|(_, scope)| !scope.is_eager())
 }
 
 impl Session {
@@ -1087,13 +1050,13 @@ impl Session {
             files: Files::default(),
             system,
             vendored,
-            settings,
             analysis: Arc::new(AnalysisSettings {
                 respect_type_ignore_comments: false,
                 ..AnalysisSettings::default()
             }),
         };
-        db.settings.search_paths.try_register_static_roots(&db);
+        settings.search_paths.try_register_static_roots(&db);
+        ProgramConfig::new(&db, settings);
         // Lowering queries types with lints disabled. Tracking the rules invalidates
         // these cached queries when the full check enables diagnostics.
         DiagnosticRules::new(&db, Arc::default(), Arc::default());
@@ -1106,6 +1069,7 @@ impl Session {
             root: PathBuf::from(root),
             extension_roots: extension_roots.to_vec(),
             hint_reads: Cell::new(0),
+            limited_hints_at: Cell::new(None),
         })
     }
 
@@ -1203,8 +1167,14 @@ impl Session {
         } else {
             HashMap::new()
         };
-        inferred_shapes::check(&parsed.syntax().body, parsed.tokens().len())
-            .map_err(|error| format!("{path}: {error}"))?;
+        inferred_shapes::check(&parsed.syntax().body, parsed.tokens()).map_err(
+            |(node, reason)| {
+                format!(
+                    "{path}:{}",
+                    crate::frontend::diagnostic_message(source, node, reason)
+                )
+            },
+        )?;
         Ok((parsed, spreads))
     }
 
@@ -1241,6 +1211,12 @@ impl Session {
     fn write_file(&mut self, path: &str, source: &str) -> Result<File, String> {
         self.seed_parser_input(Path::new(path), source)?;
         system_path_to_file(&self.db, path).map_err(|error| error.to_string())
+    }
+
+    pub(crate) fn prepare_field_dependencies(&self, graph: &crate::modules::SourceGraph) {
+        for (id, segment) in graph.initializers(true) {
+            infer_constructor_scopes(&self.db, self.files[id], segment.start, segment.end);
+        }
     }
 
     fn parsed(&self, file: File) -> ParsedModuleRef {
@@ -1567,27 +1543,6 @@ impl Session {
         candidates.into_iter().map(|(_, range)| range).collect()
     }
 
-    /// Only an assignment through an explicit global can replace the module's binding.
-    pub(crate) fn nested_global_writes(
-        &self,
-        module: usize,
-        tokens: &Tokens,
-    ) -> std::collections::HashSet<String> {
-        if !tokens.iter().any(|token| token.kind() == TokenKind::Global) {
-            return Default::default();
-        }
-        let index =
-            ty_python_core::semantic_index(&self.db, self.db.program_file(self.files[module]));
-        index
-            .scope_ids()
-            .map(|scope| scope.file_scope_id(&self.db))
-            .filter(|scope| !scope.is_global())
-            .flat_map(|scope| index.place_table(scope).symbols())
-            .filter(|symbol| symbol.is_global() && symbol.is_bound())
-            .map(|symbol| symbol.name().to_string())
-            .collect()
-    }
-
     /// An unused declaration in a top-level function cannot change a closure's binding.
     pub(crate) fn unused_global_declaration(
         &self,
@@ -1654,23 +1609,29 @@ impl Session {
             .is_some()
     }
 
-    /// The call that supplies a name at this particular use.
-    pub(crate) fn assigned_call<'a>(
+    pub(crate) fn stored_value<'a>(
         &self,
         module: usize,
-        expression: &Expr,
+        name: &Expr,
         parsed: &'a ParsedModuleRef,
-    ) -> Option<&'a ruff_python_ast::ExprCall> {
-        expression.as_name_expr()?;
-        let def = self.sole_binding(module, expression)?;
-        let ty_python_core::definition::DefinitionKind::Assignment(assign) = def.kind(&self.db)
-        else {
-            return None;
-        };
-        if assign.unpack().is_some() {
-            return None;
+    ) -> Option<StoredValue<'a>> {
+        use ty_python_core::definition::{DefinitionKind, TargetKind};
+        name.as_name_expr()?;
+        let def = self.sole_binding(module, name)?;
+        match def.kind(&self.db) {
+            DefinitionKind::Parameter(_) | DefinitionKind::LambdaParameter(_) => {
+                Some(StoredValue::Parameter)
+            }
+            DefinitionKind::Assignment(assign) if assign.unpack().is_none() => {
+                Some(StoredValue::Expression(assign.value(parsed)))
+            }
+            DefinitionKind::For(binding)
+                if !binding.is_async() && matches!(binding.target_kind(), TargetKind::Single) =>
+            {
+                Some(StoredValue::IterationItem(binding.iterable(parsed)))
+            }
+            _ => None,
         }
-        assign.value(parsed).as_call_expr()
     }
 
     /// The read must reach one assignment in this method's defining class.
@@ -2182,8 +2143,23 @@ impl Session {
         READING_LAYOUT_HINT.set(previous);
         match inferred {
             Ok(ty) => ty,
-            Err(payload) if payload.is::<LayoutHintLimit>() => None,
-            Err(payload) => std::panic::resume_unwind(payload),
+            Err(payload) => {
+                let revision = salsa::plumbing::current_revision(&self.db);
+                if payload.is::<LayoutHintLimit>() {
+                    self.limited_hints_at.set(Some(revision));
+                    None
+                } else if self.limited_hints_at.get() == Some(revision)
+                    && matches!(
+                        payload.downcast_ref(),
+                        Some(salsa::Cancelled::PropagatedPanic)
+                    )
+                {
+                    // A second hint can depend on the same cycle we just abandoned.
+                    None
+                } else {
+                    std::panic::resume_unwind(payload)
+                }
+            }
         }
     }
 
@@ -2259,19 +2235,20 @@ impl Session {
         .map(|(_, ty)| ty)
     }
 
-    /// A fixed field needs every possible result to fit its storage. Adding a proven
-    /// string subtype to `str` leaves `str`, including a truth-narrowed intersection.
-    pub(crate) fn has_string_layout(&self, module: usize, value: &Expr) -> bool {
+    pub(crate) fn insertion_scalar(&self, module: usize, value: &Expr) -> Option<crate::ir::Type> {
         use ty_python_semantic::types::{KnownClass, ProgramEnvironment, Type as Ty, UnionType};
-        let Some(ty) = self.inferred_layout_type(module, value) else {
-            return false;
-        };
+        let ty = self.inferred_layout_type(module, value)?;
         if matches!(ty, Ty::Never | Ty::Divergent(_)) {
-            return false;
+            return None;
         }
         let env = ProgramEnvironment::from_file(self.db.program_file(self.files[module]));
+        if let Some(ty) = Self::scalar_layout(&self.db, &env, ty, ScalarMatch::Assignable) {
+            return Some(ty);
+        }
+        // Truth-narrowed intersections can also have a fixed string layout.
         let text = KnownClass::Str.to_instance(&self.db, &env);
-        ty == text || UnionType::from_two_elements(&self.db, &env, ty, text) == text
+        (UnionType::from_two_elements(&self.db, &env, ty, text) == text)
+            .then_some(crate::ir::Type::Str)
     }
 
     /// Recognize the canonical tuple[str, ...] type across calls, attributes and names.
@@ -3231,6 +3208,43 @@ fn dormant_returns(
     })
 }
 
+/// A file check can start at the last field read in the entry module. For
+/// stores like `self.b = self.a + 1` this recursively requests every preceding
+/// field. Let ty check constructor bodies in definition order first so each
+/// lookup reuses the previous RHS. The file check still owns all diagnostics.
+#[salsa::tracked]
+fn infer_constructor_scopes(db: &dyn Db, file: File, start: usize, end: usize) {
+    struct Constructors<'db>(SemanticModel<'db>);
+    impl<'a> Visitor<'a> for Constructors<'_> {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            if let Stmt::FunctionDef(function) = stmt {
+                if function.name.as_str() == "__init__"
+                    && let Some(store) =
+                        function
+                            .body
+                            .iter()
+                            .filter_map(Stmt::as_assign_stmt)
+                            .find(|store| {
+                                ruff_python_ast::helpers::any_over_expr(
+                                    &store.value,
+                                    &Expr::is_attribute_expr,
+                                )
+                            })
+                {
+                    // An expression type query checks its entire enclosing scope.
+                    store.value.inferred_type(&self.0);
+                }
+                return;
+            }
+            walk_stmt(self, stmt);
+        }
+        fn visit_expr(&mut self, _: &'a Expr) {}
+    }
+    let source = db.program_file(file);
+    let parsed = ruff_db::parsed::parsed_module(db, source.python_file(db)).load(db);
+    Constructors(SemanticModel::new(db, source)).visit_body(&parsed.syntax().body[start..end]);
+}
+
 /// Fixed diagnostics and declaration diagnostics share one ty query and
 /// independently filter its results. Signature edits need not rerun ty on
 /// importers that did not read the changed declaration.
@@ -3258,6 +3272,11 @@ fn file_errors<'db>(db: &'db dyn Db, checked: CheckedFile<'db>) -> Vec<CheckedEr
     source_diagnostics(db, file)
         .iter()
         .filter(|diagnostic| {
+            // Python must be able to compile the entire module, including
+            // function bodies and profile branches we won't lower.
+            if diagnostic.id() == DiagnosticId::InvalidSyntax {
+                return checks == FileChecks::Full;
+            }
             let rule = diagnostic.id().as_str();
             if checks == FileChecks::Full
                 && matches!(
@@ -4788,11 +4807,11 @@ impl Db for Database {
     }
 
     fn program_file(&self, file: File) -> ProgramFile<'_> {
-        Program::from_settings(self, &self.settings).program_file(self, file)
+        program_file(self, file)
     }
 
     fn python_version_with_source(&self, _file: File) -> &PythonVersionWithSource {
-        &self.settings.python_version
+        &ProgramConfig::get(self).settings(self).python_version
     }
 
     fn rule_selection(&self, _file: File) -> &RuleSelection {
@@ -4827,32 +4846,6 @@ impl Db for Database {
 #[cfg(test)]
 mod diagnostic_mode_tests {
     use super::*;
-
-    #[test]
-    fn deferred_global_checks_physical_reads_and_refreshes_after_edits() {
-        let root = Path::new("/project");
-        let mut session = Session::new(root, &[]).unwrap();
-        let source = "def read():\n    left\n    right\nleft = 1\nright = 2\n";
-        let path = root.join("main.py");
-        let parsed = session.add(&path, source, crate::SourceKind::File).unwrap();
-        let body = &parsed.suite()[0].as_function_def_stmt().unwrap().body;
-        let left = body[0].as_expr_stmt().unwrap().value.as_ref();
-        let right = body[1].as_expr_stmt().unwrap().value.as_ref();
-        let reads = session.operand_types(0);
-        assert!(reads.reads_deferred_global(left));
-        assert!(reads.reads_deferred_global(right));
-
-        let mut forwarded = left.as_name_expr().unwrap().clone();
-        forwarded.id = right.as_name_expr().unwrap().id.clone();
-        assert!(!reads.reads_deferred_global(&Expr::Name(forwarded)));
-
-        session
-            .write_file(path.to_str().unwrap(), &source.replace("left = 1\n", ""))
-            .unwrap();
-        let reads = session.operand_types(0);
-        assert!(!reads.reads_deferred_global(left));
-        assert!(reads.reads_deferred_global(right));
-    }
 
     #[test]
     fn adding_a_package_child_refreshes_an_earlier_import_lookup() {

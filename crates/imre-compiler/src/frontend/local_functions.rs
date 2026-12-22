@@ -881,6 +881,7 @@ impl Checker<'_> {
         }
         helper.finish_region(Ok(()))?;
         if let Some(body) = body {
+            self.outlined.insert(definition.range());
             if bound_capture {
                 params.rotate_right(1);
             }
@@ -895,7 +896,7 @@ impl Checker<'_> {
                         body,
                     },
                     calls: helper.calls,
-                    class_reads: helper.class_reads.into_inner(),
+                    binding_reads: helper.binding_reads.into_inner(),
                     source_frame: true,
                 },
             );

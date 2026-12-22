@@ -3,11 +3,17 @@
 use super::*;
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 
+/// Indirect reads invalidate a local list's single-consumer proof.
+pub(super) fn may_observe_locals(expr: &ast::Expr) -> bool {
+    matches!(expr, ast::Expr::Lambda(_))
+        || matches!(expr, ast::Expr::Name(n) if matches!(n.id.as_str(), "locals" | "vars" | "eval" | "exec"))
+        || matches!(expr, ast::Expr::Attribute(a) if matches!(a.attr.as_str(), "_getframe" | "currentframe" | "f_locals"))
+}
+
 struct Candidate {
     init: (usize, TextRange),
     consume: Option<(usize, TextRange)>,
     split: bool,
-    sorted: bool,
     appended: bool,
     escaped: bool,
 }
@@ -52,7 +58,6 @@ fn record<'a>(
             init: (index, name.range()),
             consume: None,
             split,
-            sorted: false,
             appended: false,
             escaped: false,
         });
@@ -63,7 +68,6 @@ struct Uses<'a> {
     names: HashMap<&'a str, Candidate>,
     statement: usize,
     indirect: bool,
-    shadows_sorted: bool,
 }
 
 impl<'ast> Visitor<'ast> for Uses<'_> {
@@ -106,12 +110,7 @@ impl<'ast> Visitor<'ast> for Uses<'_> {
     }
 
     fn visit_expr(&mut self, expr: &'ast ast::Expr) {
-        self.shadows_sorted |= matches!(expr, ast::Expr::Name(name) if name.id.as_str() == "sorted" && name.ctx != ast::ExprContext::Load);
-
-        if matches!(expr, ast::Expr::Lambda(_))
-            || matches!(expr, ast::Expr::Name(n) if matches!(n.id.as_str(), "locals" | "vars" | "eval" | "exec"))
-            || matches!(expr, ast::Expr::Attribute(a) if matches!(a.attr.as_str(), "_getframe" | "currentframe" | "f_locals"))
-        {
+        if may_observe_locals(expr) {
             self.indirect = true;
         } else if let ast::Expr::Name(name) = expr
             && let Some(use_) = self.names.get_mut(name.id.as_str())
@@ -148,23 +147,22 @@ impl Plan {
 }
 
 /// A top-level consuming loop has no enclosing backedge that could reuse its input.
-pub(super) fn find(body: &[ast::Stmt], is_sorted: impl Fn(&ast::Expr) -> bool) -> Plan {
+pub(super) fn find(body: &[ast::Stmt], checker: &Checker<'_>) -> Plan {
     let mut uses = Uses {
         names: HashMap::new(),
         statement: 0,
         indirect: false,
-        shadows_sorted: false,
     };
     for (index, stmt) in body.iter().enumerate() {
         record(stmt, index, false, &mut uses.names);
         if let ast::Stmt::For(for_) = stmt {
             let (sources, sorted) = match &*for_.iter {
                 source @ ast::Expr::Name(_) => (std::slice::from_ref(source), false),
-                ast::Expr::Call(call) if matches!(&*call.func, ast::Expr::Name(n) if n.id.as_str()=="zip") => {
+                ast::Expr::Call(call) if checker.unshadowed_builtin(&call.func, "zip") => {
                     (call.arguments.args.as_ref(), false)
                 }
                 ast::Expr::Call(call)
-                    if is_sorted(&call.func)
+                    if checker.unshadowed_builtin(&call.func, "sorted")
                         && call.arguments.keywords.is_empty()
                         && call.arguments.args.len() == 1 =>
                 {
@@ -181,7 +179,6 @@ pub(super) fn find(body: &[ast::Stmt], is_sorted: impl Fn(&ast::Expr) -> bool) -
                         !use_.split || matches!(&*for_.iter, ast::Expr::Name(_))
                     }
                 {
-                    use_.sorted = sorted;
                     use_.escaped |= use_.consume.replace((index, name.range())).is_some();
                 }
             }
@@ -201,7 +198,7 @@ pub(super) fn find(body: &[ast::Stmt], is_sorted: impl Fn(&ast::Expr) -> bool) -
     let mut plan = Plan::default();
     for c in uses.names.into_values().filter(|c| !c.escaped) {
         if let Some((_, at)) = c.consume {
-            if c.split && !c.appended && !(c.sorted && uses.shadows_sorted) {
+            if c.split && !c.appended {
                 plan.split_sites.insert(c.init.1, at);
             } else if !c.split && c.appended {
                 plan.takes.insert(at);

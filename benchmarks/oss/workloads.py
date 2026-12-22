@@ -1,13 +1,15 @@
 """Stage real inputs and declare the complete outputs of each timed job."""
 
+import ast
 import csv
 import errno
 import gzip
 import json
+import os
 import re
 import shutil
 import subprocess
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from pathlib import Path
 
@@ -36,13 +38,20 @@ class Job:
     outputs: dict[str, str | None]  # None requires the input file to be removed.
     stdin: Path | None = None
     in_place: dict[str, bytes] = field(default_factory=dict)
-    rust_inputs: tuple[Path, ...] = ()
+    inputs: tuple[Path, ...] = ()
     env: dict[str, str] = field(default_factory=dict)
     cwd: Path | None = None
     stderr: str = ""
     status: int = 0
     absolute_path_output: str | None = None
+    absolute_path_count: int = 1
     creates_directory: Path | None = None
+    input_pins: dict[str, dict[str, str]] = field(default_factory=dict)
+    checks: tuple["Job", ...] = ()
+    python_only: bool = False  # Acceptance input outside the Rust reference's domain.
+    traceback: str = (
+        ""  # Untimed checks can require an exact traceback or the final line.
+    )
 
 
 def graph_inputs(work, name, cache):
@@ -51,6 +60,10 @@ def graph_inputs(work, name, cache):
     shutil.copyfile(cache.raw(*LPA), source)
     yield "small", name, graph_input(source, name)
     yield "large", f"{name}-64x", replicate_lpa(source, name, 64)
+    yield from pangenome_inputs(work, name, cache)
+
+
+def pangenome_inputs(work, name, cache):
     for key, pin in PANGENOMES.items():
         source = work / f"{key}.gfa"
         with gzip.open(cache.raw(*pin)) as inp, source.open("wb") as out:
@@ -68,6 +81,76 @@ def graph_input(source, name):
                 row = line.split("\t", 4)
                 print(row[1], row[3], file=out)
     return dest
+
+
+def merging_tables(spec, work, cache):
+    """Weight each MHC segment by its sequence length and merge linked segments."""
+    weights = []
+    links = []
+    with gzip.open(cache.raw(*PANGENOMES["mhc"]), "rt", encoding="ascii") as inp:
+        for line in inp:
+            if line.startswith("S\t"):
+                row = line.rstrip("\n").split("\t", 3)
+                if int(row[1]) != len(weights) + 1 or row[2] == "*":
+                    raise ValueError(
+                        "Expected consecutive MHC IDs and segment sequences"
+                    )
+                weights.append(str(len(row[2])))
+            elif line.startswith("L\t"):
+                row = line.split("\t", 4)
+                links.append(f"{row[1]} {row[3]}\n")
+    # The first link joins segments 1 and 2.
+    path = work / "tables.txt"
+    for label, counts, queries, outputs in (
+        (f"{spec['name']}-minimum", weights[:2], links[:1], spec["minimum"]),
+        (spec["name"], weights, links, {"stdout": spec["stdout"]}),
+    ):
+        with path.open("w", encoding="ascii") as out:
+            print(len(counts), len(queries), file=out)
+            print(" ".join(counts), file=out)
+            out.writelines(queries)
+        yield Job(label, [[]], outputs, stdin=path, inputs=(path,))
+
+
+def substring_equality(spec, work, cache):
+    """Test extensions of recurring eight-base seeds on the CHM13 MHC walk."""
+    segments = {}
+    with gzip.open(cache.raw(*PANGENOMES["mhc"])) as inp:
+        for line in inp:
+            if line.startswith(b"S\t"):
+                row = line.rstrip(b"\n").split(b"\t", 3)
+                segments[row[1]] = row[2]
+            elif line.startswith(b"W\tCHM13\t"):
+                walk = line.rstrip(b"\n").split(b"\t")[6]
+                if not walk.startswith(b">") or b"<" in walk:
+                    raise ValueError("Expected forward segments in CHM13 walk")
+                sequence = b"".join(segments[n] for n in walk[1:].split(b">"))[:250_000]
+                break
+        else:
+            raise ValueError("Missing CHM13 walk")
+
+    previous = {}
+    queries = []
+    expected = sha256()
+    lengths = (16, 32, 64)
+    for b in range(len(sequence) - max(lengths) + 1):
+        seed = sequence[b : b + 8]
+        a = previous.get(seed)
+        previous[seed] = b
+        if a is not None:
+            length = lengths[b % len(lengths)]
+            queries.append(f"{a} {b} {length}\n")
+            equal = sequence[a : a + length] == sequence[b : b + length]
+            expected.update(b"Yes\n" if equal else b"No\n")
+    if expected.hexdigest() != spec["stdout"]:
+        raise ValueError("Direct substring comparisons differ from pinned answers")
+    path = work / "queries.txt"
+    with path.open("w", encoding="ascii") as out:
+        print(sequence.decode("ascii"), len(queries), sep="\n", file=out)
+        out.writelines(queries)
+    return Job(
+        spec["name"], [[]], {"stdout": spec["stdout"]}, stdin=path, inputs=(path,)
+    )
 
 
 def replicate_lpa(source, name, copies):
@@ -184,6 +267,77 @@ def verkko_alignments(work, long_paths=False):
         out.writelines(gaf(i, walks[i % len(walks)], 19 + i % 5) for i in reads)
 
 
+def verkko_coverage(spec, work, cache):
+    def job(suffix, graph, gaf, expected):
+        return Job(
+            spec["name"] + suffix,
+            [[graph.name]],
+            {"stdout": expected},
+            stdin=gaf,
+            inputs=(graph, gaf),
+        )
+
+    def chain(file, count, sequence):
+        nodes = [f"v{i:06}" for i in range(count)]
+        with file.open("w") as f:
+            print("H\tVN:Z:1.0", file=f)
+            f.writelines(f"S\t{n}\t{sequence}\n" for n in nodes)
+            f.writelines(f"L\t{a}\t+\t{b}\t+\t0M\n" for a, b in zip(nodes, nodes[1:]))
+        return nodes
+
+    def row(name, path, size, start=0, clip=0):
+        end = size - clip
+        n = end - start
+        return f"{name}\t{n}\t0\t{n}\t+\t{path}\t{size}\t{start}\t{end}\t{n}\t{n}\t60\n"
+
+    # Overlapping read placements with exactly representable partial coverage.
+    graph, gaf = work / "reads.gfa", work / "reads.gaf"
+    nodes = chain(graph, 4096, "ACGT" * 1024)
+    with gaf.open("w") as f:
+        for i in range(8192):
+            count = 1 + i % 32
+            offset = (37 * i) % (len(nodes) - count + 1)
+            span = nodes[offset : offset + count]
+            path = "<" + "<".join(reversed(span)) if i & 32 else ">" + ">".join(span)
+            f.write(row(f"read{i}", path, count * 4096, 512, 1024))
+    yield job("", graph, gaf, spec["stdout"])
+
+    # Identical graph, visits and output. Vary only how the walk is partitioned.
+    graph = work / "chain.gfa"
+    nodes = chain(graph, 32768, "A")
+    for count in (16, len(nodes)):
+        gaf = work / f"{count}.gaf"
+        with gaf.open("w") as f:
+            for i in range(0, len(nodes), count):
+                path = ">" + ">".join(nodes[i : i + count])
+                f.write(row(f"path{i}", path, count))
+        yield job(f"-{count}", graph, gaf, spec["chain_stdout"])
+
+    # Full haplotype walks are an extreme path-length test.
+    graph, gaf = work / "mhc.gfa", work / "mhc.gaf"
+    with gzip.open(cache.raw(*PANGENOMES["mhc"])) as inp, graph.open("wb") as out:
+        shutil.copyfileobj(inp, out)
+    with graph.open() as inp, gaf.open("w") as out:
+        for line in inp:
+            if line.startswith("W\t"):
+                _, sample, hap, _, start, end, path = line.rstrip("\n").split("\t")[:7]
+                out.write(row(f"{sample}#{hap}", path, int(end) - int(start)))
+    yield job("-mhc", graph, gaf, spec["mhc_stdout"])
+
+
+def grpc_sources(work):
+    # banned_functions.py requires a tree with over 18,000 files. Hard
+    # links save disk space while exercising every read and check.
+    src = work / "src"
+    src.mkdir()
+    sample = src / "sample.cc"
+    sample.write_text(
+        "#include <grpcpp/grpcpp.h>\nvoid example() { absl::LogInfo(); }\n"
+    )
+    for i in range(18_000):
+        (src / f"example{i}.cc").hardlink_to(sample)
+
+
 def utterance_manifest(work):
     # Repeated durations exercise both sort-key and heap tie breaking.
     with (
@@ -196,14 +350,360 @@ def utterance_manifest(work):
             print(key, (i * 433 % 2017) / 8, file=lengths)
 
 
+DIGITS_AT_LIMIT = "9" * 4300
+
+
+def digit_limit_error(detail=""):
+    return (
+        f"ValueError: Exceeds the limit (4300 digits) for integer string conversion{detail}; "
+        "use sys.set_int_max_str_digits() to increase the limit\n"
+    )
+
+
+def bed_errors(work, prefix, outputs, *bad_rows):
+    """Each malformed row must preserve the output of all preceding rows."""
+    case = Job(
+        "malformed", [[]], outputs, status=1, traceback="exact", python_only=True
+    )
+    checks = []
+    for name, row, error in bad_rows:
+        path = work / (name + ".stdin")
+        path.write_text(prefix + row, encoding="utf-8")
+        checks.append(replace(case, name=name, stdin=path, stderr=error))
+    return tuple(checks)
+
+
+def vcflib_inputs(spec, work, cache):
+    pos = 2**128
+    good = f"chr1\t{pos}\tα\tCAT\n"
+    expected = f"chr1\t{pos - 1}\t{pos + 2}\tα\n"
+    checks = bed_errors(
+        work,
+        good,
+        {"stdout": sha256(expected.encode()).hexdigest()},
+        ("missing-allele", "chr1 2 n", "IndexError: list index out of range\n"),
+        (
+            "parse-limit",
+            f"chr1 {DIGITS_AT_LIMIT}1 n AAA",
+            digit_limit_error(": value has 4301 digits"),
+        ),
+        # Parsing succeeds, but adding the allele length gives end a 4301st digit.
+        ("format-limit", f"chr1 {DIGITS_AT_LIMIT} n AAA", digit_limit_error()),
+    )
+    for fixture in spec["input"]:
+        pin = {k: fixture[k] for k in ("source", "sha256")}
+        path = cache.raw(pin["source"], pin["sha256"])
+        if pin["source"].endswith(".gz"):
+            vcf = work / (fixture["name"] + ".vcf")
+            with gzip.open(path) as src, vcf.open("wb") as dst:
+                shutil.copyfileobj(src, dst)
+            path = vcf
+        yield Job(
+            f"{spec['name']}-{fixture['name']}",
+            [[]],
+            {"stdout": fixture["stdout"]},
+            stdin=path,
+            inputs=(path,),
+            input_pins={"vcf": pin},
+            checks=checks,
+        )
+        checks = ()
+
+
+def sized_inputs(spec, original):
+    """Reuse the input path across sizes. Run untimed checks at the original size."""
+    job = replace(original, checks=())
+    (path,) = job.inputs
+    block = path.read_bytes()
+    # Galaxy's id_only mode needs a FASTA title even without any sequence.
+    path.write_bytes(b">r\n" if job.name == "galaxy-length" else b"")
+    yield replace(job, name=f"{job.name}-minimum", outputs=spec["minimum"])
+    path.write_bytes(block)
+    yield original
+    path.write_bytes(block * 64)
+    yield replace(job, name=f"{job.name}-64x", outputs=spec["large"])
+    if job.name == "galaxy-fastq":
+        with path.open("w", encoding="ascii") as out:
+            seq = "ACGT" * 37 + "AG"
+            for i in range(262_144):
+                out.write(f"read{i}\t{seq}\t{'!' * 150}\n")
+            out.write("bad\n")
+        yield replace(job, name="galaxy-fastq-150bp", outputs=spec["long"])
+
+
+def executable_sidecars(dist, published, sums, expected):
+    """Write sidecars whose bytes match the GitHub release assets."""
+    manifest = json.loads(published)
+    checksums = {
+        file: digest
+        for digest, file in (
+            line.split(" *") for line in sums.decode().strip().splitlines()
+        )
+    }
+    dist.mkdir()
+    digests = []
+    for archive, entry in sorted(manifest["artifacts"].items()):
+        if entry["kind"] != "executable-zip":
+            continue
+        if not re.fullmatch(r"[\w.-]+\.(zip|tar\.gz)", archive):
+            raise ValueError(f"Unexpected release filename: {archive}")
+        checksum = checksums[archive]
+        if entry.pop("checksums") != {"sha256": checksum}:
+            raise ValueError(f"Manifest and sha256.sum disagree for {archive}")
+        raw = f"{checksum}  {archive}\n".encode()
+        digests.append(sha256(raw).digest())
+        (dist / f"{archive}.sha256").write_bytes(raw)
+        # Ruff tests is_file(); neither CLI opens the executable archive.
+        (dist / archive).touch()
+    if sha256(b"".join(digests)).hexdigest() != expected:
+        raise ValueError("Sidecars differ from GitHub release asset digests")
+    return (json.dumps(manifest, indent=2) + "\n").encode(), len(digests)
+
+
+def dist_checksums(spec, work, cache):
+    """Require the published manifest byte for byte and check the failure paths."""
+    name = spec["name"]
+    project = spec["source"].split("/")[1]
+    pins = {key: spec[key] for key in ("manifest", "sums")}
+    published, sums = (
+        cache.fetch(pin["source"], pin["sha256"]).read_bytes() for pin in pins.values()
+    )
+    dist = work / "dist"
+    original, count = executable_sidecars(
+        dist, published, sums, spec["sidecars_sha256"]
+    )
+    last = max(dist.glob("*.sha256")).name
+
+    def case(directory, output, stdout="", stderr="", status=0, traceback=""):
+        return Job(
+            name if directory == "dist" else f"{name}-{directory}",
+            [["--manifest", "manifest.json", "--artifacts-dir", directory]],
+            {
+                "stdout": sha256(stdout.encode()).hexdigest(),
+                "manifest.json": sha256(output).hexdigest(),
+            },
+            in_place={"manifest.json": original},
+            env={"CHECKSUM_PROJECT": project},
+            stderr=stderr,
+            status=status,
+            traceback=traceback,
+        )
+
+    def failure(directory, error, traceback="exact"):
+        return case(
+            directory, original, stderr=error + "\n", status=1, traceback=traceback
+        )
+
+    (work / "empty").mkdir()
+    shutil.copytree(dist, work / "malformed")
+    (work / "malformed" / last).write_bytes(b"bad\n")
+    if project == "uv":
+        report = f"patched {count} artifact checksum(s) in manifest.json"
+        job = case("dist", published, stderr=report + "\n")
+        shutil.copytree(dist, work / "warning")
+        (work / "warning/unmatched.sha256").touch()
+        warning = "warning: checksum file unmatched.sha256 does not match any artifact in manifest.json\n"
+        checks = [
+            case(
+                "warning",
+                published,
+                stderr=warning + report + " (1 checksum file(s) skipped)\n",
+            ),
+            failure(
+                "empty", "error: no artifact checksums were patched from empty", ""
+            ),
+        ]
+        reason = "unexpected sha256 length"
+    else:
+
+        def archive_report(n):
+            return f"patched {n} archive checksum(s) in manifest.json\n"
+
+        job = case("dist", published, stdout=archive_report(count))
+        shutil.copytree(dist, work / "omitted")
+        archive = last.removesuffix(".sha256")
+        (work / "omitted" / archive).unlink()
+        partial = json.loads(published)
+        del partial["artifacts"][archive]["checksums"]
+        shutil.copytree(dist, work / "missing")
+        (work / "missing" / last).unlink()
+        checks = [
+            case(
+                "omitted",
+                (json.dumps(partial, indent=2) + "\n").encode(),
+                stdout=archive_report(count - 1),
+            ),
+            failure("empty", "ValueError: no executable archives found in empty"),
+            failure(
+                "missing",
+                f"FileNotFoundError: [Errno 2] No such file or directory: 'missing/{last}'",
+                traceback="last-line",
+            ),
+        ]
+        reason = "invalid SHA-256 checksum"
+    checks.append(
+        failure("malformed", f"ValueError: {reason} in malformed/{last}: 'bad'")
+    )
+    # Also exercise setdefault on an existing object whose digest must change.
+    stale = json.loads(published)
+    stale["artifacts"][last.removesuffix(".sha256")]["checksums"]["sha256"] = "0" * 64
+    checks.append(
+        replace(
+            job,
+            name=name + "-stale",
+            in_place={"manifest.json": json.dumps(stale).encode()},
+        )
+    )
+    return replace(job, input_pins=pins, checks=tuple(checks))
+
+
+def uv_locks(spec, work, cache):
+    name = spec["name"]
+    pins = spec["input"]
+    locks = [cache.raw(item["source"], item["sha256"]) for item in pins]
+    if name == "uv-trampoline":
+        workspace, current, stale = locks
+        shutil.copyfile(workspace, work / "Cargo.lock")
+        trampoline = "crates/uv-trampoline/Cargo.lock"
+        (work / trampoline).parent.mkdir(parents=True)
+        yield Job(
+            name,
+            [[]],
+            {"stdout": spec["stdout"]},
+            in_place={trampoline: current.read_bytes()},
+            input_pins={"workspace": pins[0], "trampoline": pins[1]},
+        )
+        yield Job(
+            name + "-mismatch",
+            [[]],
+            {"stdout": spec["mismatch_stdout"]},
+            in_place={trampoline: stale.read_bytes()},
+            input_pins={"workspace": pins[0], "trampoline": pins[2]},
+            status=1,
+            stderr=spec["mismatch_stderr"],
+        )
+        return
+
+    # Recreate the two upstream lockfile diffs without a remote or user hooks.
+    env = {
+        "PATH": os.defpath,
+        "HOME": str(work),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_ATTR_NOSYSTEM": "1",
+        "GH_REPOSITORY": "astral-sh/uv",
+    }
+
+    def git(*args):
+        subprocess.run(["git", *args], cwd=work, env=env, check=True, timeout=30)
+
+    git("init", "-q", "--template=")
+    git("config", "user.name", "Benchmark")
+    git("config", "user.email", "benchmark@example.invalid")
+    for lock in locks:
+        shutil.copyfile(lock, work / "Cargo.lock")
+        git("add", "Cargo.lock")
+        git("commit", "-qm", "Cargo.lock")
+
+    refs = dict(zip(("HEAD~2", "HEAD^", "HEAD"), pins, strict=True))
+    for suffix, base, head, status in (
+        ("", "HEAD^", "HEAD", 0),
+        ("-unchanged", "HEAD", "HEAD", 0),
+        ("-rejected", "HEAD~2", "HEAD^", 1),
+    ):
+        yield Job(
+            name + suffix,
+            [[base, head]],
+            {"stdout": spec["rejected_stdout"] if status else sha256(b"").hexdigest()},
+            input_pins={"base": refs[base], "head": refs[head]},
+            status=status,
+            env=env,
+        )
+
+
+def scipy_boost(spec, work, cache):
+    """Convert two disjoint sets of Boost.Math tables using the same binary."""
+    dest = Path("scipy/special/tests/data/boost")
+
+    def stage(dataset, subdir=""):
+        cwd = work / subdir
+        src = cwd / "boostmath/test"
+        src.mkdir(parents=True)
+        outputs = {"stdout": dataset["stdout"]}
+        pins = {}
+        for item in dataset["input"]:
+            path = src / Path(item["source"]).name
+            pins[path.name] = {k: item[k] for k in ("source", "sha256")}
+            shutil.copyfile(cache.raw(item["source"], item["sha256"]), path)
+            table = dest / f"{path.stem}_ipp" / f"{path.stem}.txt"
+            outputs[str(Path(subdir) / table)] = item["output_sha256"]
+        return Job(
+            spec["name"] + ("-" + subdir if subdir else ""),
+            [[]],
+            outputs,
+            cwd=cwd,
+            creates_directory=cwd / dest,
+            inputs=tuple(src / name for name in pins),
+            input_pins=pins,
+        )
+
+    primary = stage(spec)
+    bad = work / "bad"
+    bad_src = shutil.copytree(work / "boostmath/test", bad / "boostmath/test")
+    broken = bad_src / "ibeta_large_data.ipp"
+    broken.write_bytes(broken.read_bytes().replace(b", 1210>", b", 1211>", 1))
+    # This basename must be skipped even though it sorts before the bad table.
+    shutil.copyfile(broken, bad_src / "beta_small_data.ipp")
+    partial = {"stdout": spec["bad_count_stdout"]}
+    for table, digest in primary.outputs.items():
+        if table != "stdout":
+            partial[f"bad/{table}"] = (
+                None if Path(table).stem == broken.stem else digest
+            )
+    case = Job(
+        "scipy-boost-bad-count",
+        [[]],
+        partial,
+        cwd=bad,
+        creates_directory=bad / dest,
+        status=1,
+        stderr="ValueError: parsed data: 1210, expected 1211\n",
+        traceback="exact",
+    )
+    yield replace(primary, checks=(case,))
+    yield stage(spec["larger"], "6200")
+
+
 def prepare(spec, work, cache):
     owner, project, rev, _ = spec["source"].split("/", 3)
     repo = f"{owner}/{project}"
     name = spec["name"]
+    if name == "scipy-boost":
+        yield from scipy_boost(spec, work, cache)
+        return
+    if name == "vcflib-bed":
+        yield from vcflib_inputs(spec, work, cache)
+        return
+    if name in ("uv-trampoline", "uv-lock-changes"):
+        yield from uv_locks(spec, work, cache)
+        return
+    if name in ("uv-checksums", "ruff-checksums"):
+        yield dist_checksums(spec, work, cache)
+        return
     if repo in gpu.ARCHIVES:
         calls, outputs = gpu.prepare(repo, rev, work, cache.fetch)
         outputs["stdout"] = sha256(b"").hexdigest()
         yield Job(name, calls, outputs)
+        return
+    if name == "merging-tables":
+        yield from merging_tables(spec, work, cache)
+        return
+    if name == "substring-equality":
+        yield substring_equality(spec, work, cache)
+        return
+    if name == "keon-crossings":
+        for key, label, path in pangenome_inputs(work, name, cache):
+            yield Job(label, [[path.name]], spec[key], inputs=(path,))
         return
     if name in ("graphaligner", "odgi"):
         for key, label, path in graph_inputs(work, name, cache):
@@ -213,12 +713,16 @@ def prepare(spec, work, cache):
                 else ["-a", path.name]
             )
             hashes = {"stdout": sha256(b"").hexdigest(), **spec[key]}
-            yield Job(label, [args], hashes, rust_inputs=(path,))
+            yield Job(label, [args], hashes, inputs=(path,))
         return
 
     for item in spec.get("input", []):
-        path = cache.raw(item["source"], item["sha256"])
-        shutil.copyfile(path, work / Path(item["source"]).name)
+        source = item["source"]
+        if source.startswith("https://repo.maven.apache.org/maven2/"):
+            path = cache.fetch(source, item["sha256"])
+        else:
+            path = cache.raw(source, item["sha256"])
+        shutil.copyfile(path, work / Path(source).name)
     outputs = {"stdout": spec.get("stdout", sha256(b"").hexdigest())}
     outputs.update(spec.get("files", {}))
     job = Job(
@@ -228,7 +732,65 @@ def prepare(spec, work, cache):
         status=spec.get("exit_status", 0),
         stderr=spec.get("stderr", ""),
     )
-    if name == "binaryen":
+    for key in ("minimum", "large", "long"):
+        if key in spec and spec[key].keys() != job.outputs.keys():
+            raise ValueError(f"{job.name}: inconsistent outputs for {key}")
+    if name == "godot-dotnet":
+        for project in ("cs/src", "cs/other", "cs/.hidden"):
+            root = work / project
+            root.mkdir(parents=True)
+            (root / "demo.csproj").touch()
+        # Print each argument separately so incorrectly splitting a path fails.
+        job.creates_directory = work / "modules"
+        job.env = {"PATH": str(work)}
+        stub = work / "dotnet"
+        stub.write_text('#!/bin/sh\nprintf "%s\\n" "$GodotSkipGenerated" "$@"\n')
+        stub.chmod(0o755)
+    elif name == "grpc-banned":
+        grpc_sources(work)
+        header = work / "include/grpc/support/log.h"
+        header.parent.mkdir(parents=True)
+        header.write_text("void grpc_absl_log(void);\n")
+    elif name == "grpc-deprecated":
+        source = work / spec["source"].split("/", 3)[3]
+        constants = {
+            item.targets[0].id: ast.literal_eval(item.value)
+            for item in ast.parse(source.read_text()).body
+            if isinstance(item, ast.Assign)
+            and item.targets[0].id in {"file_template", "expected_files"}
+        }
+        for path in constants["expected_files"]:
+            header = work / path
+            header.parent.mkdir(parents=True, exist_ok=True)
+            rel = path.removeprefix("include/grpc++/")
+            guard = re.sub(r"[./]", "_", rel.upper()).replace("+", "X")
+            header.write_text(
+                constants["file_template"]
+                .replace("FILE_PATH_NAME_LOWER", rel.replace("+", "p"))
+                .replace("FILE_PATH_NAME_UPPER", guard)
+            )
+            job.outputs[path + ".expected"] = None
+        grpc_sources(work)
+        (work / "src/demo.cc").write_text("#include <grpc++/grpc++.h>\n")
+    elif name == "meson-copy":
+        (work / "inputs/sub").mkdir(parents=True)
+        (work / "inputs/name.txt").write_text("name = café\n")
+        (work / "inputs/sub/π.bin").write_bytes(bytes(range(256)) * 256)
+        job.creates_directory = work / "out"
+    elif name == "openssl-helper":
+        (work / "corpora/probe-seed").mkdir(parents=True)
+        job.creates_directory = work / "corpora/probe"
+        stub = work / "probe"
+        stub.write_text(
+            "#!/bin/sh\n"
+            'test "$#" = 5 && test "$2" = "-artifact_prefix=$4/" &&\n'
+            'test -d "$3" && test -d "$4" && test -d "$5" &&\n'
+            'printf "%s\\n" "$1" > corpora/probe/called\n'
+        )
+        stub.chmod(0o755)
+        job.absolute_path_output = "stdout"
+        job.absolute_path_count = 5
+    elif name == "binaryen":
         job.calls = [["optimize-instructions-mvp.wast"]]
     elif name == "cpython-md5":
         job.calls = [[Path(spec["input"][0]["source"]).name]]
@@ -250,8 +812,43 @@ def prepare(spec, work, cache):
         paths = tuple(work / file for file in files)
         for label, key in [(name, "stdout"), (name + "-walks", "walks_stdout")]:
             verkko_alignments(work, long_paths=label != name)
-            yield Job(label, [[*files, "20"]], {"stdout": spec[key]}, rust_inputs=paths)
+            yield Job(label, [[*files, "20"]], {"stdout": spec[key]}, inputs=paths)
         return
+    elif name == "verkko-coverage":
+        yield from verkko_coverage(spec, work, cache)
+        return
+    elif name == "bazel-lock":
+        generated = work / "generated"
+        checked = work / "checked"
+        job.inputs = (generated, checked)
+        # A null or absent field must leave the generated field alone.
+        generated.write_text(
+            '{"facts":{"π":[1,true,null]},"factsVersions":{"β":-3}}', encoding="utf-8"
+        )
+        checked.write_text('{"facts":null}', encoding="ascii")
+        yield replace(job, name=f"{name}-minimum", outputs=spec["minimum"])
+        pin = work / "MODULE.bazel.lock"
+        shutil.copyfile(pin, checked)
+        lockfile = json.loads(pin.read_bytes())
+        fresh = lockfile | {"facts": {"obsolete": "remove me"}}
+        del fresh["factsVersions"]
+        fresh["registryFileHashes"] = lockfile["registryFileHashes"].copy()
+        fresh["registryFileHashes"].popitem()
+        generated.write_text(json.dumps(fresh, indent=2), encoding="utf-8")
+        yield job
+        # Keep each extension's facts intact and give each copy its own ID.
+        lockfile["facts"] = {
+            f"{key}_{i}": value
+            for i in range(32)
+            for key, value in lockfile["facts"].items()
+        }
+        checked.write_text(json.dumps(lockfile, indent=2), encoding="utf-8")
+        yield replace(job, name=f"{name}-32x", outputs=spec["large"])
+        return
+    elif name == "esp-rom":
+        job.env = {"ESP_ROM_ELF_DIR": "/tools/roms/π"}
+        targets = json.loads((work / "roms.json").read_bytes())
+        job.calls = [[target] for target in targets] + [["unknown-target"]]
     elif name == "bazel-sha256":
         job.calls = [[Path(spec["input"][0]["source"]).name, "digest"]]
     elif name == "blender-tabs":
@@ -388,6 +985,11 @@ def prepare(spec, work, cache):
             path = work / header
             path.parent.mkdir(parents=True)
             path.write_text("".join(rows), encoding="ascii")
+    elif name == "systemd-dns-gperf":
+        # Same extraction as systemd's generate-dns_type-list.sed.
+        header = (work / "dns-type.h").read_text(encoding="utf-8")
+        names = re.findall(r".* DNS_TYPE_(\w+)", header)
+        (work / "dns_type-list.txt").write_text("\n".join(names) + "\n", encoding="ascii")
     elif name == "systemd-gperf":
         (work / "names").write_text("".join(f"CODE_{i}\n" for i in range(1000)))
         job.calls = [["error", "ERR_", "names", "<stddef.h>", '"errors.h"']]
@@ -480,7 +1082,7 @@ def prepare(spec, work, cache):
     elif name == "duckdb-html":
         src = work / "src/common/tree_renderer"
         src.mkdir(parents=True)
-        (work / "html_template.html").rename(src / "html_template.html")
+        job.inputs = ((work / "html_template.html").rename(src / "html_template.html"),)
         (work / "src/include/duckdb/common/tree_renderer").mkdir(parents=True)
         job.absolute_path_output = "stdout"
     elif name == "esp-softfloat":
@@ -492,7 +1094,10 @@ def prepare(spec, work, cache):
         (work / "in").write_text(
             "".join(f">seq{i} test\nACGT\n{'A' * (i % 11)}\n" for i in range(8192))
         )
+        if name == "galaxy-length":
+            job.inputs = (work / "in",)
     elif name == "galaxy-fastq":
+        job.inputs = (work / "in",)
         (work / "in").write_text(
             "".join(f"read{i}\tGTCA\t!!!!\n" for i in range(8192)) + "bad\n"
         )
@@ -520,6 +1125,38 @@ def prepare(spec, work, cache):
         (work / "src/stylesheet").mkdir(parents=True)
         (work / "_palette.scss").rename(work / "src/stylesheet/_palette.scss")
         job.cwd = work / "doc/tools"
+    elif name == "libvirt-pot":
+        template = work / "libvirt.pot"
+        job.inputs = (template,)
+        job.input_pins = {template.name: spec["input"][0]}
+        # Break two continuation lines in one message and a separate msgid.
+        data = template.read_bytes()
+        for placeholder, suffix in (
+            (b"%1$s", b"/libvirt/virtlockd.conf"),
+            (b"%2$s", b"/libvirt/virtlockd-sock"),
+            (b"%1$s", b" (help keyword"),
+        ):
+            data = data.replace(placeholder + suffix, b"%s" + suffix, 1)
+        (work / "bad.pot").write_bytes(data)
+        expected = (
+            b"src/locking/lock_daemon.c:756\n"
+            b"        %s/libvirt/virtlockd.conf\\n\n"
+            b"        %s/libvirt/virtlockd-sock\\n\n"
+            b"tools/virsh.c:466\ntools/virt-admin.c:1242\n"
+            b"   %s (help keyword '%2$s')\\n\n"
+        )
+        # A message without a closing msgstr is never reported by the checker.
+        (work / "truncated.pot").write_bytes(b'#, c-format\nmsgid "%s"')
+        job.checks = (
+            Job(
+                "non-positional-formats",
+                [["bad.pot"]],
+                {"stdout": sha256(expected).hexdigest()},
+                status=1,
+                stderr="Found 2 messages without permutable format strings!\n",
+            ),
+            Job("truncated-message", [["truncated.pot"]], outputs),
+        )
     elif name == "libvirt-merge":
         (work / "base").write_text(
             "[Unit]\nDescription=Daemon\n[Service]\nExecStart=/usr/sbin/libvirtd\n"
@@ -539,6 +1176,11 @@ def prepare(spec, work, cache):
             folder.mkdir(parents=True)
             (folder / "z-1.co").write_bytes(bytes(range(256)) * 64)
             (folder / "a.co").write_bytes(bytes(range(17)))
+        job.inputs = tuple(sorted((work / "hsa").rglob("*.co")))
+        yield job
+        for path in job.inputs:
+            path.write_bytes(path.read_bytes() * 64)
+        job = replace(job, name="pytorch-hsa-64x", outputs=spec["large"])
     elif name == "pytorch-ref":
         job.env = {"GITHUB_REF": "refs/heads/dev/π", "GITHUB_OUTPUT": "output"}
         job.in_place["output"] = b"preexisting=yes\n"
@@ -553,12 +1195,47 @@ def prepare(spec, work, cache):
             job.in_place["include/" + path] = b"#pragma once\n// keep\r\n"
     elif name == "ucsc-bed12":
         job.stdin = work / "input"
-        job.stdin.write_text(
-            (
-                "chr1\t215\t1032\tBAC-A\t500\t+\t2\t215,1000,\t40,32,\n"
-                "chr2\t0\t1\tBAC-B\t0\t-\t1\t0\t1\n"
+        job.inputs = (job.stdin,)
+        rows = (
+            "chr1\t215\t1032\tBAC-A\t500\t+\t2\t215,1000,\t40,32,\n"
+            "chr2\t0\t1\tBAC-B\t0\t-\t1\t0\t1\n"
+        ) * 4096
+        job.stdin.write_text(rows)
+        # The block start fits the parse limit. Its offset from chromStart does not.
+        bad = f"chr1\t-{DIGITS_AT_LIMIT}\t1\tn\t0\t+\t1\t{DIGITS_AT_LIMIT}\t1"
+        job.checks = bed_errors(
+            work, rows, outputs, ("format-limit", bad, digit_limit_error())
+        )
+    elif name == "ucsc-variants":
+
+        def variant(gene, mutation_id, pathogenic, loss_of_function):
+            counts = [pathogenic] + ["0"] * 10 + [loss_of_function, ""]
+            return (
+                f"chr1\t42\t43\tA>G\t3\t.\t42\t43\t0\t{gene}\t{mutation_id}\t1-43-A-G\t"
+                + "\t".join(counts)
+                + "\told summary\n"
             )
-            * 4096
+
+        rows = (
+            variant("GENE1", "rs42", "0", "1")
+            + variant('A&B "α"', "5'<&lt;>", "2", "-1")
+        ) * 4096
+        job.stdin = work / "variants.bed"
+        job.stdin.write_text(rows, encoding="utf-8")
+
+        def malformed(label, row, message):
+            path = work / label
+            path.write_text(rows + row, encoding="utf-8")
+            # Keep the valid rows' expected stdout when the last row fails.
+            return replace(job, name=label, stdin=path, status=1, stderr=message)
+
+        job.checks = (
+            malformed("short-row", "chr1\n", "line 8193: 1 fields, expected 26\n"),
+            malformed(
+                "invalid-count",
+                variant("GENE2", "rs43", "?", "0"),
+                "line 8193: field 13 is not a count: ?\n",
+            ),
         )
     elif name == "wireshark-ignore":
         job.stdin = work / "paths"
@@ -570,4 +1247,28 @@ def prepare(spec, work, cache):
         )
     elif name in {"zephyr-strerror", "zephyr-strsignal"}:
         job.absolute_path_output = "build/out.h"
-    yield job
+    elif name == "numpy-release":
+        notes = work / "doc/source/release/2.3.2-notes.rst"
+        notes.parent.mkdir(parents=True)
+        notes.write_text("NumPy 2.3.2\n===========\n\nFix π.\n", encoding="utf-8")
+        job.creates_directory = work / "release"
+        # Keep the real cp. Require the copy to exist and capture Pandoc's arguments.
+        job.env = {"PATH": str(work) + os.pathsep + os.defpath}
+        stub = work / "pandoc"
+        stub.write_text(
+            '#!/bin/sh\ntest -f "$4" && printf "%s\\n" "$@" > release/README.md\n'
+        )
+        stub.chmod(0o755)
+    elif name == "scipy-submodules":
+        modules = work / ".gitmodules"
+        modules.write_text(
+            '[submodule "a"]\r\n\tpath = scipy/lib a\r\n'
+            '[submodule "b"]\n\tpath = vendor/π\n path = ignored\n',
+            encoding="utf-8",
+        )
+        job.absolute_path_output = "stdout"
+        job.absolute_path_count = 4
+    if "minimum" in spec:
+        yield from sized_inputs(spec, job)
+    else:
+        yield job

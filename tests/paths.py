@@ -29,11 +29,25 @@ REJECTED = {
     "open_dynamic_mode": "mode = 'r'\nPath('a').open(mode)",
     "open_other_errors": "open('a', errors='surrogateescape')",
     "open_binary_policy": "open('a', 'rb', errors='backslashreplace')",
+    "mkdir_descriptor": "import os\nos.mkdir('new', dir_fd=3)",
+    "glob_dynamic": "import glob, sys\nglob.glob(sys.argv[1])",
+    "glob_no_recursion": "import glob\nglob.glob('**/*.h')",
+    "glob_extra_wildcard": "import glob\nglob.glob('include/*/**/thing', recursive=True)",
+    "glob_root": "import glob\nglob.glob('*.h', root_dir='include')",
     "os_walk_bytes": "import os\nlist(os.walk(b'a'))",
+    "listdir_index": (
+        "import os\nclass FD:\n"
+        "    def __index__(self) -> int: return 3\n"
+        "    def __fspath__(self) -> str: return '.'\n"
+        "os.listdir(FD())"
+    ),
     "os_walk_error_handler": "import os\nlist(os.walk('.', onerror=print))",
     "chdir_fd": "import os\nos.chdir(3)",
     "disk_usage_fd": "import shutil\nshutil.disk_usage(1)",
     "open_repeated_mode": "Path('a').open('r', mode='w')",
+    "incorrect_union_alias": "from typing import Union\nTextPath = Union[Path, str]\ndef f(p: TextPath) -> None:\n    p = Path(p)\n    p = 12\nf('a')",
+    "path_narrowing_in_loop": "def f(p: Path | str) -> None:\n    p = Path(p)\n    for i in range(2):\n        print(p.name)\n        p = 'a'\nf('b')",
+    "invalid_union_member": "from typing import Union, Literal\nBad = Union[str, Literal]",
     "wrong_annotation": "value: Path = 'a'",
     "wrong_list_element": "values: list[Path] = [Path('a'), 'b']",
     "wrong_field_write": "class Item:\n    path: Path\n    def __init__(self, path: Path) -> None:\n        self.path = path\nitem = Item(Path('a'))\nitem.path = 'b'",
@@ -55,6 +69,7 @@ REJECTED = {
     "predicate_unknown_keyword": "print(Path('.').is_dir(follow_links=False))",
     "read_argument": "Path('a').read_text(1, encoding='utf-8')",
     "unsupported_method": "Path('.').expanduser()",
+    "realpath_bytes": "import os\nos.path.realpath(b'.')",
     "resolve_integer_strict": "Path('.').resolve(strict=1)",
     "resolve_optional_strict": "strict: bool | None = None\nPath('.').resolve(strict=strict)",
     "resolve_extra_argument": "Path('.').resolve(True, False)",
@@ -68,7 +83,14 @@ REJECTED = {
 # Native paths retain Imre's Unicode-scalar string domain. Unix surrogateescape
 # names cannot be represented; exercise the explicit boundary and retry cleanup.
 INVALID_NAMES = """from pathlib import Path
+import os
 for turn in range(4):
+    assert os.listdir(b'invalid-names')[0] == b'\\xff.json'
+    try:
+        os.listdir('invalid-names')
+        print('unexpected text name')
+    except UnicodeDecodeError:
+        pass
     try:
         for path in Path('invalid-names').iterdir():
             print('unexpected path')

@@ -36,14 +36,65 @@ pub(super) fn concat(left: Expr, right: Expr) -> Expr {
 }
 
 /// Uses the sealed ValueError category so ordinary handlers catch arity errors.
-fn unpack_error(message: Expr) -> Statement {
-    Statement::raise(Expr {
+fn unpack_error(message: Expr, origin: ir::FixedOrigin) -> Statement {
+    let error = Expr {
         ty: Type::Exception,
         kind: ExprKind::Exception {
             kind: exception_kind("ValueError").unwrap(),
             message: Some(Box::new(message)),
         },
-    })
+    };
+    Statement::raise_at(error, None, Some(origin))
+}
+
+/// A fixed, forward window can only be shorter than the target count.
+/// Replace the slice with its source only when every bound is effect-free.
+fn take_fixed_slice(value: &mut Expr, count: usize) -> Option<i64> {
+    let ExprKind::Builtin(Builtin::Slice, args) = &mut value.kind else {
+        return None;
+    };
+    let [_, start, stop, step] = args.as_slice() else {
+        return None;
+    };
+    let literal = |bound: &Expr| match &bound.kind {
+        ExprKind::Present(n) => n.tagged_integer_literal(),
+        _ => None,
+    };
+    let start = if ir::omitted(start) {
+        0
+    } else {
+        literal(start)?
+    };
+    if start < 0
+        || literal(stop)? - start != count as i64
+        || !(ir::omitted(step) || literal(step) == Some(1))
+    {
+        return None;
+    }
+    *value = args.swap_remove(0);
+    Some(start)
+}
+
+/// On underflow report the clipped slice length, including an empty
+/// window if the start lies beyond the end of the list.
+fn available_from(length: Expr, start: i64) -> Expr {
+    if start == 0 {
+        return length;
+    }
+    let start = Expr::integer(start);
+    let empty = comparison(length.clone(), Compare::Less, start.clone());
+    let remaining = Expr {
+        ty: Type::Int,
+        kind: ExprKind::Binary(Binary::Subtract, Box::new(length), Box::new(start)),
+    };
+    Expr {
+        ty: Type::Int,
+        kind: ExprKind::Conditional(
+            Box::new(empty),
+            Box::new(Expr::integer(0)),
+            Box::new(remaining),
+        ),
+    }
 }
 
 /// Target traversal and operand lifetimes are shared by checked and namespace suites.
@@ -97,6 +148,46 @@ impl PatternSnapshot {
         self.body.push(Statement::Assign(slot, item));
         self.clear.push(slot);
     }
+
+    fn pull_split_ints(
+        &mut self,
+        checker: &mut Checker<'_>,
+        captured: usize,
+        length: usize,
+        fixed: usize,
+        origin: ir::FixedOrigin,
+    ) {
+        // Pull all available items through the first extra one before
+        // checking arity. Literal reads let split-field analysis borrow
+        // the original string without constructing either list.
+        for i in 0..=fixed {
+            let field = builtin(
+                Type::Str,
+                Builtin::ListGet(None),
+                vec![checker.local(captured), Expr::integer(i)],
+            );
+            let number = builtin(
+                Type::Int,
+                Builtin::Int(Some(Box::new(origin.clone()))),
+                vec![field],
+            );
+            // The placeholder cannot reach a target after the arity check.
+            let present = comparison(checker.local(length), Compare::Greater, Expr::integer(i));
+            let pull = Expr {
+                ty: Type::Int,
+                kind: ExprKind::Conditional(
+                    Box::new(present),
+                    Box::new(number),
+                    Box::new(Expr::integer(0)),
+                ),
+            };
+            if i == fixed {
+                self.body.push(Statement::Expr(pull));
+            } else {
+                self.capture(checker, pull);
+            }
+        }
+    }
 }
 
 pub(super) fn take_pattern_temporary(value: Expr, slot: usize) -> Expr {
@@ -146,6 +237,8 @@ pub(super) enum Row {
     Pulled(calls::ArgumentScope),
     /// The temporary list contains a prefix and cannot report the map's length.
     Mapped,
+    /// Whitespace fields whose conversions are deferred to the fixed unpack.
+    MappedSplit,
 }
 
 /// Only the expression consuming the pull can release its source temporaries.
@@ -246,14 +339,21 @@ impl Checker<'_> {
         site: &impl Ranged,
         failure: Failure,
     ) -> Result<Expr> {
-        if !self.inferred_store_conflict(target, site, &failure) {
-            return Err(failure);
-        }
-        self.defer_layout_error(site);
-        if let Some(slot) = target
+        let Some(name) = target
             .as_name_expr()
-            .and_then(|name| self.stored_name(&name.id))
-        {
+            .filter(|_| self.inferred_store_conflict(target, site, &failure))
+        else {
+            return Err(failure);
+        };
+        let name = name.id.as_str();
+        self.unrepresented.borrow_mut().get_or_insert_with(|| {
+            failure
+                .classify(Kind::UnsupportedRepresentation)
+                .map_message(|detail| {
+                    format!("{detail}. Annotate {name:?} at its definition to allow both types, or use separate variables")
+                })
+        });
+        if let Some(slot) = self.stored_name(name) {
             self.locals[slot] = Type::Unrepresented;
         }
         Ok(Expr::unrepresented())
@@ -407,7 +507,7 @@ impl Checker<'_> {
         {
             return Ok(None);
         }
-        let mut value = self.expr(&assign.value)?;
+        let mut value = self.with_call_highlighting(statement, |cx| cx.expr(&assign.value))?;
         if self.graph.session.assigned_none(self.module, target) {
             value = self.coerce(value, self.types.optional(Type::Int), target)?;
         }
@@ -509,8 +609,8 @@ impl Checker<'_> {
                     .iter()
                     .any(|element| matches!(element, ast::Expr::Starred(_))))
                 .then_some(elements.len());
-                let (value, row) = match self.mapped_unpack(rhs, limit)? {
-                    Some(value) => (value, Some(Row::Mapped)),
+                let (value, row) = match self.mapped_unpack(rhs, limit, target)? {
+                    Some((value, row)) => (value, Some(row)),
                     None => (self.unpacking_value(target, rhs)?, None),
                 };
                 bind_input(self, target, value, row, output)?;
@@ -725,7 +825,36 @@ impl Checker<'_> {
                         vec![value, receiver, key],
                     ));
                 }
-                let receiver = self.json_mutation_receiver(receiver, subscript)?;
+                if matches!(receiver.ty, Type::JsonObject | Type::JsonValue) {
+                    return Err(error(
+                        self.source,
+                        subscript,
+                        "cannot assign a field or item of a read-only document view. Construct a typed dict or list",
+                    ));
+                }
+                let json_index =
+                    if receiver.ty == Type::JsonRoot && !subscript.slice.is_slice_expr() {
+                        let index = self.expr(&subscript.slice)?;
+                        if matches!(index.ty, Type::Str | Type::StrLiteral(_)) {
+                            if !matches!(receiver.kind, ExprKind::Local(_)) {
+                                return Err(error(self.source, subscript, json::UPDATE_TARGET));
+                            }
+                            let key = self.coerce(index, Type::Str, &*subscript.slice)?;
+                            let value =
+                                self.coerce(value, Type::JsonValue, value_site.unwrap_or(target))?;
+                            break 'place Statement::Expr(Expr {
+                                ty: Type::None,
+                                kind: ExprKind::Builtin(
+                                    Builtin::JsonSetField(subscript.range()),
+                                    vec![value, receiver, key],
+                                ),
+                            });
+                        }
+                        Some(index)
+                    } else {
+                        None
+                    };
+                let receiver = self.mutation_receiver(receiver, subscript)?;
                 if matches!(receiver.ty, Type::ListInt | Type::List(_))
                     && let ast::Expr::Slice(slice) = &*subscript.slice
                 {
@@ -759,7 +888,9 @@ impl Checker<'_> {
                 {
                     return Err(error);
                 }
-                let index = if matches!(receiver.ty, Type::Deque(_)) {
+                let index = if let Some(index) = json_index {
+                    self.coerce(index, Type::Int, &*subscript.slice)?
+                } else if matches!(receiver.ty, Type::Deque(_)) {
                     self.integer_index(&subscript.slice)?
                 } else if let Some(owner) = owner
                     && self.types.mapping(receiver.ty).is_some()
@@ -1056,13 +1187,8 @@ impl Checker<'_> {
                 let mock_effect = self.native_mock_instance(receiver.ty)
                     && attribute.attr.as_str() == "side_effect";
                 let (receiver, field, mut ty) = self.writable_field_value(attribute, receiver)?;
-                if let Some(inference) = self.inference
-                    && let Type::Class(class) = receiver.ty
-                    && ty == Type::JsonObject
-                    && matches!(value.ty, documents::ANY | documents::MAP)
-                {
-                    inference.document_field(class, field);
-                    ty = documents::MAP;
+                if let Type::Class(class) = receiver.ty {
+                    ty = self.field_store_type(class, field, attribute, value.ty)?;
                 }
                 let value = self.coerce(value, ty, target).map_err(|error| {
                     if mock_effect {
@@ -1265,7 +1391,7 @@ impl PatternBinder for Checker<'_> {
         target: &ast::Expr,
         targets: &[ast::Expr],
         star: Option<usize>,
-        value: Expr,
+        mut value: Expr,
         row: Option<Row>,
     ) -> StdResult<PatternSnapshot, Self::Error> {
         let fixed = targets.len() - usize::from(star.is_some());
@@ -1309,14 +1435,26 @@ impl PatternBinder for Checker<'_> {
                 .and_then(|(_, [_, _, limit])| limit.tagged_integer_literal())
                 .and_then(|limit| usize::try_from(limit).ok())
                 .is_some_and(|limit| limit < fixed);
-        let list =
-            matches!(value.ty, Type::ListInt | Type::List(_)) && !matches!(row, Some(Row::Mapped));
-        let unpack_guards = |body: &mut Vec<Statement>, length: Expr| {
+        let list = matches!(value.ty, Type::ListInt | Type::List(_))
+            && !matches!(row, Some(Row::Mapped | Row::MappedSplit));
+        let window = if list && row.is_none() && star.is_none() && !self.graph.plain_native {
+            take_fixed_slice(&mut value, fixed)
+        } else {
+            None
+        };
+        let start = window.unwrap_or(0);
+        let unpack_guards = |checker: &mut Self, body: &mut Vec<Statement>, length: usize| {
+            let origin = checker.fixed_origin(target.range(), None);
+            let length = checker.local(length);
             let with_length = |prefix: String| {
                 concat(
                     concat(
                         string(format!("{prefix}, got ")),
-                        builtin(Type::Str, Builtin::Str, vec![length.clone()]),
+                        builtin(
+                            Type::Str,
+                            Builtin::Str(None),
+                            vec![available_from(length.clone(), start)],
+                        ),
                     ),
                     string(")"),
                 )
@@ -1330,12 +1468,16 @@ impl PatternBinder for Checker<'_> {
                 let message =
                     with_length(format!("not enough values to unpack (expected {expected}"));
                 body.push(Statement::If(
-                    comparison(length.clone(), Compare::Less, Expr::integer(fixed)),
-                    vec![unpack_error(message)],
+                    comparison(
+                        length.clone(),
+                        Compare::Less,
+                        Expr::integer(start + fixed as i64),
+                    ),
+                    vec![unpack_error(message, origin.clone())],
                     Vec::new(),
                 ));
             }
-            if star.is_none() && !split_fits {
+            if star.is_none() && !split_fits && window.is_none() {
                 let prefix = format!("too many values to unpack (expected {fixed}");
                 let message = if list {
                     with_length(prefix)
@@ -1344,7 +1486,7 @@ impl PatternBinder for Checker<'_> {
                 };
                 body.push(Statement::If(
                     comparison(length.clone(), Compare::Greater, Expr::integer(fixed)),
-                    vec![unpack_error(message)],
+                    vec![unpack_error(message, origin)],
                     Vec::new(),
                 ));
             }
@@ -1353,6 +1495,7 @@ impl PatternBinder for Checker<'_> {
         // space and reuse the ordinary arity checks and ordered target stores.
         if star.is_none()
             && row.is_none()
+            && window.is_none()
             && (1..=8).contains(&fixed)
             && matches!(
                 value.kind,
@@ -1368,19 +1511,27 @@ impl PatternBinder for Checker<'_> {
                 length,
                 items,
             }];
-            unpack_guards(&mut body, self.local(length));
+            unpack_guards(self, &mut body, length);
             return Ok(PatternSnapshot { body, clear });
         }
-        let (captured, mut body) = if let Some(Row::Projected(captured)) = row {
-            (captured, Vec::new())
+        let mut body = Vec::new();
+        let mut clear = Vec::new();
+        let mapped_split = matches!(row, Some(Row::MappedSplit));
+        let captured = if let Some(Row::Projected(captured)) = row {
+            clear.push(captured);
+            captured
+        } else if window.is_some()
+            && let ExprKind::Local(slot) = value.kind
+        {
+            // Only length and exact list reads precede the snapshot. Leave
+            // these visible to split-field analysis and never clear the user's slot.
+            slot
         } else {
             let captured = self.hidden(value.ty);
-            (
-                captured,
-                vec![Statement::Assign(captured, consume_row(value, row))],
-            )
+            body.push(Statement::Assign(captured, consume_row(value, row)));
+            clear.push(captured);
+            captured
         };
-        let mut clear = vec![captured];
         if fields.is_none() && (fixed != 0 || star.is_none()) {
             let length = self.hidden(Type::Int);
             clear.push(length);
@@ -1388,7 +1539,14 @@ impl PatternBinder for Checker<'_> {
                 length,
                 builtin(Type::Int, Builtin::Len, vec![self.local(captured)]),
             ));
-            unpack_guards(&mut body, self.local(length));
+            if mapped_split {
+                let mut snapshot = PatternSnapshot { body, clear };
+                let origin = self.fixed_origin(target.range(), None);
+                snapshot.pull_split_ints(self, captured, length, fixed, origin);
+                unpack_guards(self, &mut snapshot.body, length);
+                return Ok(snapshot);
+            }
+            unpack_guards(self, &mut body, length);
         }
         let mut snapshot = PatternSnapshot { body, clear };
         for (index, target) in targets.iter().enumerate() {
@@ -1419,7 +1577,7 @@ impl PatternBinder for Checker<'_> {
                 let position = if star.is_some_and(|star| index > star) {
                     -(targets.len() as i64 - index as i64)
                 } else {
-                    index as i64
+                    start + index as i64
                 };
                 let kind = match self.locals[captured] {
                     Type::Str => Builtin::StringGet,
@@ -1668,6 +1826,105 @@ impl Checker<'_> {
 #[cfg(test)]
 mod tests {
     use crate::CompileOptions;
+
+    #[test]
+    fn conversion_of_fresh_text_retains_the_assignment_line_without_carets() {
+        let source = "def convert(line: str) -> int:\n    a, b = line.split('|')\n    a = int(a)\n    return a\n";
+        for plain_native in [false, true] {
+            let options = CompileOptions {
+                plain_native,
+                ..Default::default()
+            };
+            let llvm = crate::compile(source, &options).unwrap();
+            assert!(llvm.lines().any(|line| {
+                line.contains("call ptr @imre_exception_at_frame(ptr null")
+                    && line.ends_with("i32 3, i32 0, i32 0, i32 0)")
+            }));
+        }
+    }
+
+    #[test]
+    fn mapped_whitespace_fields_borrow_the_prefix_and_one_extra() {
+        let source = "def parse(line: str) -> int:\n    a, b, c = map(int, line.split())\n    return a + b + c\n";
+        let llvm = crate::compile(source, &CompileOptions::default()).unwrap();
+        assert!(llvm.contains("call void @imre_str_field_spans("));
+        assert_eq!(llvm.matches("call i64 @imre_str_field_int(").count(), 4);
+    }
+
+    #[test]
+    fn fixed_list_unpack_exposes_split_fields_without_a_slice() {
+        let source = "def row(line: str) -> str:\n    fields = line.split('|')\n    a, b = fields[0:2]\n    return a + b + fields[2]\n";
+        for plain_native in [false, true] {
+            let options = CompileOptions {
+                plain_native,
+                ..Default::default()
+            };
+            let llvm = crate::compile(source, &options).unwrap();
+            // Both lowering modes report the error at the unpack target.
+            assert!(llvm.lines().any(|line| {
+                line.contains("call ptr @imre_exception_at_frame(")
+                    && line.ends_with("i32 3, i32 4, i32 4, i32 8)")
+            }));
+            assert_eq!(llvm.contains("call ptr @imre_seq_slice("), plain_native);
+            assert_eq!(
+                llvm.contains("call void @imre_str_field_spans("),
+                !plain_native
+            );
+        }
+    }
+
+    #[test]
+    fn unpack_elides_only_an_immediate_literal_window_of_matching_width() {
+        for (assignment, elide) in [
+            ("a, b = xs[:2]", true),
+            ("a, b = xs[3:5:1]", true),
+            ("a, b = xs[:3]", false),
+            ("a, b = xs[-2:]", false),
+            ("a, b = xs[:2:0]", false),
+            ("a, b = xs[:4:2]", false),
+            ("a, b = xs[:n]", false),
+            ("a, *b = xs[:2]", false),
+            ("copy = a, b = xs[:2]", false),
+        ] {
+            let source = format!(
+                "def unpack(xs: list[int], n: int) -> None:\n    {assignment}\n    print(a, b)\n"
+            );
+            let llvm = crate::compile(&source, &CompileOptions::default()).unwrap();
+            assert_eq!(
+                llvm.contains("call ptr @imre_list_slice("),
+                !elide,
+                "{assignment}"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_json_assignment_names_the_read_only_view_and_the_store() {
+        let source = "import json\ndef write(doc):\n    doc['child']['key'] = doc['value']\nwrite(json.loads('{}'))\n";
+        let error = crate::check(source).unwrap_err();
+        assert!(
+            error.contains("cannot assign a field or item of a read-only document view"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn rebinding_an_inferred_global_reports_the_type_of_the_rhs() {
+        let source = r#"output_name = None
+def configure():
+    global output_name
+    output_name = "release.txt"
+configure()
+print(output_name)"#;
+        let error = crate::check(source).unwrap_err();
+        assert!(
+            error.contains("4:19: Imre: expected None, got str")
+                && error.contains("Annotate \"output_name\" at its definition"),
+            "{error}"
+        );
+        let annotated = source.replace("output_name = None", "output_name: str | None = None");
+        crate::check(&annotated).unwrap();
+    }
 
     #[test]
     fn annotated_list_parameter_keeps_its_element_contract() {

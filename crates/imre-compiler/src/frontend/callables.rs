@@ -3,6 +3,12 @@
 
 use super::*;
 
+pub(super) enum FixedLen {
+    Builtin,
+    /// Keep the global read so initializer ordering is checked.
+    Global,
+}
+
 impl Signature {
     pub(super) fn positional_declaration(
         &self,
@@ -73,16 +79,30 @@ impl Checker<'_> {
 
 /// A callable signature is not a storage edge, but a callable value may own a
 /// bound receiver. Such values cannot enter heap aggregates in this milestone.
-pub(super) fn contains_callable(ty: Type, types: &Types) -> bool {
-    // The declaration reader boxes only owners it has proven to be noncapturing.
-    if matches!(ty, Type::AnnotationValue(_)) || types.constructor_base(ty).is_some() {
-        return false;
+pub(super) fn contains_callable(mut ty: Type, types: &Types) -> bool {
+    let mut pending = Vec::new();
+    let mut seen = HashSet::new();
+    loop {
+        // The declaration reader boxes only owners proven to be noncapturing.
+        if !matches!(ty, Type::AnnotationValue(_)) && types.constructor_base(ty).is_none() {
+            if matches!(ty, Type::Callable(_)) && !types.is_plain_callback(ty) {
+                return true;
+            }
+            let children = types.children(ty);
+            if let [only] = children.as_slice() {
+                ty = *only;
+                continue;
+            }
+            // Two slots can refer to the same interned shape at every depth.
+            if !children.is_empty() && seen.insert(ty) {
+                pending.extend(children);
+            }
+        }
+        let Some(next) = pending.pop() else {
+            return false;
+        };
+        ty = next;
     }
-    (matches!(ty, Type::Callable(_)) && !types.is_plain_callback(ty))
-        || types
-            .children(ty)
-            .into_iter()
-            .any(|ty| contains_callable(ty, types))
 }
 
 pub(super) fn invalid_aggregate(ty: Type, types: &Types) -> bool {
@@ -324,7 +344,7 @@ impl<'a> Checker<'a> {
                     body: vec![Statement::Return(result)],
                 },
                 calls,
-                class_reads: HashSet::new(),
+                binding_reads: HashSet::new(),
                 source_frame: false,
             },
         );
@@ -739,6 +759,10 @@ impl<'a> Checker<'a> {
         let body = helper.finish_region(result)?;
         let returns = body.ty;
         let body = vec![Statement::Return(body)];
+        self.outlined.insert(lambda.range());
+        if self.inference.is_none() {
+            helper.source_reads().visit_expr(&lambda.body);
+        }
         self.helpers.finish(
             id,
             comprehensions::Helper {
@@ -750,7 +774,7 @@ impl<'a> Checker<'a> {
                     body,
                 },
                 calls: helper.calls,
-                class_reads: helper.class_reads.into_inner(),
+                binding_reads: helper.binding_reads.into_inner(),
                 source_frame: true,
             },
         );
@@ -770,8 +794,26 @@ impl<'a> Checker<'a> {
         })
     }
 
+    pub(super) fn fixed_len(&self, value: &Expr) -> Option<FixedLen> {
+        if self.graph.mutable_builtin_len {
+            return None;
+        }
+        if matches!(value.kind, ExprKind::Builtin(Builtin::BuiltinsLen, _)) {
+            return Some(FixedLen::Builtin);
+        }
+        (self.globals.value_origin(value) == Some(ValueSource::BuiltinLen))
+            .then_some(FixedLen::Global)
+    }
+
     /// Callable types contain positional types, not parameter names or defaults.
     pub(super) fn invoke(&mut self, call: &ast::ExprCall, callable: Expr) -> Result<Expr, String> {
+        if let Some(binding) = self.fixed_len(&callable) {
+            let result = self.named_builtin_call(call, "len")?;
+            return Ok(match binding {
+                FixedLen::Builtin => result,
+                FixedLen::Global => partials::after(callable, result),
+            });
+        }
         if callable.ty == Type::Unrepresented {
             return Err(self.unsupported_call(call));
         }
@@ -1109,6 +1151,15 @@ impl<'a> Checker<'a> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn callable_search_visits_shared_shapes_once() {
+        use super::{Type, Types, contains_callable};
+        let types = Types::default();
+        let shared = (0..128).fold(Type::Int, |ty, _| types.tuple(vec![ty, ty]));
+        assert!(!contains_callable(shared, &types));
+        let with_callback = types.tuple(vec![types.callable(vec![], Type::None), shared]);
+        assert!(contains_callable(with_callback, &types));
+    }
 
     #[test]
     fn a_trailing_declaration_preserves_a_raising_call_operand() {

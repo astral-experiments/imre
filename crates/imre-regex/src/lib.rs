@@ -6,6 +6,7 @@ mod named;
 
 use std::fmt::Write;
 
+use regex_automata::{PatternID, meta::Regex};
 use regex_syntax::hir::{Hir, HirKind};
 
 // Python str.isspace(), also used by Unicode `re`, includes four C0 separators
@@ -42,6 +43,14 @@ pub struct FixedPattern {
     pub verbose: bool,
     pub may_match_empty: bool,
     pub groups: Vec<Capture>,
+    pub ascii_repeat: Option<AsciiRepeat>,
+}
+
+/// One repeated ASCII atom. For a full match, greediness cannot affect acceptance.
+pub struct AsciiRepeat {
+    pub members: Box<[u8; 256]>,
+    pub min: u32,
+    pub max: Option<u32>,
 }
 
 /// CPython's regex flag bits, shared by checked patterns and the registered re module.
@@ -278,14 +287,35 @@ pub enum Collection {
     Rows { fields: usize, program: Vec<u8> },
 }
 
-fn run_class(atom: &regex_syntax::hir::Hir, bytes: bool) -> Option<Vec<u8>> {
-    use regex_syntax::hir::Class;
+fn ascii_repeat(hir: &Hir) -> Option<AsciiRepeat> {
+    let HirKind::Repetition(repeat) = hir.kind() else {
+        return None;
+    };
+    // In text mode a single-byte scalar is ASCII, so byte and repetition
+    // counts coincide and every non-ASCII UTF-8 byte fails the lookup.
+    if repeat.sub.properties().maximum_len() != Some(1) {
+        return None;
+    }
+    let members = class_members(&repeat.sub, false)?;
+    Some(AsciiRepeat {
+        members: members.into_boxed_slice().try_into().ok()?,
+        min: repeat.min,
+        max: repeat.max,
+    })
+}
+
+fn run_class(atom: &Hir, bytes: bool) -> Option<Vec<u8>> {
     let HirKind::Repetition(repeat) = atom.kind() else {
         return None;
     };
     if !repeat.greedy || repeat.min != 1 || repeat.max.is_some() {
         return None;
     }
+    class_members(&repeat.sub, bytes)
+}
+
+fn class_members(atom: &Hir, bytes: bool) -> Option<Vec<u8>> {
+    use regex_syntax::hir::Class;
     let mut members = vec![0; 256];
     let mut add = |start: char, end: char| {
         let start = start as u32;
@@ -307,7 +337,7 @@ fn run_class(atom: &regex_syntax::hir::Hir, bytes: bool) -> Option<Vec<u8>> {
             }
         }
     };
-    match repeat.sub.kind() {
+    match atom.kind() {
         HirKind::Class(Class::Bytes(class)) if bytes => {
             for range in class.ranges() {
                 add(char::from(range.start()), char::from(range.end()));
@@ -512,7 +542,6 @@ fn translate_with_flags(
         dotall,
         true,
     )
-    .map_err(|error| error.message)
 }
 
 /// Character and case rules for Python pattern escapes.
@@ -557,19 +586,27 @@ struct Escapes {
     bracketed_word: bool,
 }
 
+/// A compiler diagnostic can locate an unsupported assertion in the original pattern.
 #[derive(Debug)]
-pub struct PatternError {
-    pub message: String,
-    /// Byte range in the original pattern, before translation.
-    pub range: Option<std::ops::Range<usize>>,
+pub enum PatternError {
+    Message(String),
+    Lookahead(std::ops::Range<usize>),
 }
+
+impl PatternError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Message(message) => message,
+            Self::Lookahead(_) => UNSUPPORTED_GROUP.into(),
+        }
+    }
+}
+
+const UNSUPPORTED_GROUP: &str = "unsupported regex group, assertion, or inline flag";
 
 impl From<String> for PatternError {
     fn from(message: String) -> Self {
-        Self {
-            message,
-            range: None,
-        }
+        Self::Message(message)
     }
 }
 
@@ -586,12 +623,32 @@ pub fn translate_pattern(
     alphabet: Alphabet,
     dotall: bool,
     literal_guards: bool,
-) -> Result<FixedPattern, PatternError> {
+) -> Result<FixedPattern, String> {
     translate_pattern_with_line_mode(pattern, verbose, alphabet, dotall, literal_guards, false)
 }
 
 /// Translate a Python pattern with the matcher's line mode for zero-width anchors.
 pub fn translate_pattern_with_line_mode(
+    pattern: &str,
+    verbose: bool,
+    alphabet: Alphabet,
+    dotall: bool,
+    literal_guards: bool,
+    multiline: bool,
+) -> Result<FixedPattern, String> {
+    diagnose_pattern(
+        pattern,
+        verbose,
+        alphabet,
+        dotall,
+        literal_guards,
+        multiline,
+    )
+    .map_err(PatternError::into_message)
+}
+
+/// Validate a fixed pattern while retaining the source location for the compiler.
+pub fn diagnose_pattern(
     pattern: &str,
     verbose: bool,
     alphabet: Alphabet,
@@ -607,7 +664,16 @@ pub fn translate_pattern_with_line_mode(
         literal_guards,
         multiline,
     )?;
-    fixed_pattern(parsed, alphabet == Alphabet::Bytes, multiline).map_err(Into::into)
+    fixed_pattern(parsed, alphabet == Alphabet::Bytes, multiline)
+        .map(|(pattern, ..)| pattern)
+        .map_err(PatternError::from)
+}
+
+/// Keep the validated engine for a pattern first encountered at runtime.
+pub fn compile_text(pattern: &str, verbose: bool) -> Result<(FixedPattern, Hir, Regex), String> {
+    let parsed = regular_pattern(pattern, verbose, Alphabet::Unicode, false, true, false)
+        .map_err(PatternError::into_message)?;
+    fixed_pattern(parsed, false, false)
 }
 
 /// Translate a regular Python pattern, preserving its declared capture slots.
@@ -727,10 +793,7 @@ fn tokenize(
                         output.push_str("?:");
                     } else if input.next_if_eq(&'=').is_some() {
                         let end = pattern.len() - input.chars.as_str().len();
-                        return Err(PatternError {
-                            message: "unsupported regex lookahead `(?=...)`".into(),
-                            range: Some(end - "(?=".len()..end),
-                        });
+                        return Err(PatternError::Lookahead(end - "(?=".len()..end));
                     } else if matches!(input.peek(), Some('a' | 'u' | 'i' | 's' | 'x' | '-')) {
                         let enable = input.next_if_eq(&'-').is_none();
                         let flag = input.next().ok_or("expected scoped flag")?;
@@ -790,7 +853,7 @@ fn tokenize(
                         write!(output, "?P<{name}>").unwrap();
                         groups.push(Some(name.to_owned()));
                     } else {
-                        return Err("unsupported regex group, assertion, or inline flag".into());
+                        return Err(UNSUPPORTED_GROUP.into());
                     }
                 } else {
                     groups.push(None);
@@ -943,6 +1006,21 @@ pub fn fixed_hir(
         .map_err(|e| e.to_string())
 }
 
+/// Apply the same engine limit at compile time and at runtime.
+pub fn build_engine(hir: &Hir, bytes: bool) -> Result<Regex, String> {
+    Regex::builder()
+        .configure(
+            Regex::config()
+                .utf8_empty(!bytes)
+                .nfa_size_limit(Some(10 << 20)),
+        )
+        .build_from_hir(hir)
+        .map_err(|err| match err.size_limit() {
+            Some(limit) => format!("Compiled regex exceeds size limit of {limit} bytes."),
+            None => err.to_string(),
+        })
+}
+
 impl TokenizedPattern {
     /// Verify that a matcher's visible captures still have their Python indices and names.
     pub fn check_capture_names<'a>(
@@ -982,7 +1060,7 @@ fn fixed_pattern(
     parsed: TokenizedPattern,
     bytes: bool,
     multiline: bool,
-) -> Result<FixedPattern, String> {
+) -> Result<(FixedPattern, Hir, Regex), String> {
     let hir = fixed_hir(&parsed.source, bytes, multiline)?;
     let mut required = vec![false; parsed.groups.len()];
     required[0] = true;
@@ -1010,25 +1088,25 @@ fn fixed_pattern(
         };
         nodes.extend(node.kind().subs().iter().map(|sub| (sub, always)));
     }
-    // The checked HIR enforces text boundaries. This builder validates engine size
-    // and capture numbering for either alphabet, without observing match offsets.
-    let regex = regex::bytes::RegexBuilder::new(&parsed.source)
-        .unicode(!bytes)
-        .multi_line(multiline)
-        .build()
-        .map_err(|e| e.to_string())?;
-    parsed.check_capture_names(regex.capture_names())?;
-    Ok(FixedPattern {
+    let engine = build_engine(&hir, bytes)?;
+    parsed.check_capture_names(engine.group_info().pattern_names(PatternID::ZERO))?;
+    let pattern = FixedPattern {
         verbose: parsed.verbose,
         source: parsed.source,
         may_match_empty: may_match_empty(&hir),
+        ascii_repeat: if !bytes && parsed.groups.len() == 1 {
+            ascii_repeat(&hir)
+        } else {
+            None
+        },
         groups: parsed
             .groups
             .into_iter()
             .zip(required)
             .map(|(name, required)| Capture { name, required })
             .collect(),
-    })
+    };
+    Ok((pattern, hir, engine))
 }
 
 mod replacement;
@@ -1706,6 +1784,24 @@ mod tests {
         for pattern in ["{2}", "a{2,1}", "a*{2}", "a{4294967295}"] {
             assert!(translate(pattern, false).is_err(), "{pattern}");
         }
+    }
+
+    #[test]
+    fn only_the_diagnostic_view_adds_an_assertion_location() {
+        let pattern = "é[(?=](?=x)";
+        let error =
+            super::diagnose_pattern(pattern, false, super::Alphabet::Unicode, false, true, false);
+        let Err(super::PatternError::Lookahead(site)) = error else {
+            panic!("expected the assertion after the character class");
+        };
+        assert_eq!(site, 7..10);
+        let expected = "unsupported regex group, assertion, or inline flag";
+        assert_eq!(translate(pattern, false).err().as_deref(), Some(expected));
+        assert_eq!(
+            super::compile_text(pattern, false).err().as_deref(),
+            Some(expected)
+        );
+        assert!(super::compile_text("a+", false).is_ok());
     }
 
     #[test]

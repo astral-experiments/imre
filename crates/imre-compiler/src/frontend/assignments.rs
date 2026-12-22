@@ -116,6 +116,7 @@ pub(super) enum ValueSource {
     /// A refused capture is an argument contract only if this partial is invoked.
     CapturedArgument(std::rc::Rc<Failure>, Option<TypeDeclaration>),
     LiteralStrings(Type),
+    BuiltinLen,
     Function(usize),
     /// A different source method can occupy this captured slot when it is called.
     ReboundMethod,
@@ -415,7 +416,7 @@ impl Checker<'_> {
         } else {
             Cow::Owned(self.coerce(value.clone(), storage, expression)?)
         };
-        let slot = self.declare(name.id.as_str(), storage, expression)?;
+        let slot = self.declare(name.id.as_str(), storage, name)?;
         if let Some(&declaration) = self.declared_slots.get(&slot) {
             self.declare_container(&stored, declaration, expression);
         }
@@ -571,6 +572,7 @@ impl Checker<'_> {
                 probe
                     .writable_field_value(attribute, receiver)
                     .ok()
+                    .filter(|(_, _, ty)| *ty != Type::Unrepresented)
                     .map(|(_, _, ty)| (ty, None))
             }
             ast::Expr::Subscript(subscript) => {

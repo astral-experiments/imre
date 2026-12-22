@@ -140,7 +140,7 @@ impl Checker<'_> {
                     }
                 } else {
                     let pair = shape.map(|(k, v)| self.types.tuple(vec![k, v]));
-                    match self.expansion_source(source, pair)? {
+                    match self.expansion_source(source, pair, None)? {
                         ExpansionSource::Value(value)
                         | ExpansionSource::Iteration(Iteration::Container {
                             iterable: value,
@@ -651,7 +651,7 @@ impl Checker<'_> {
         {
             ExpansionSource::Value(self.expr_expected_from(source, ty, Some(declaration))?)
         } else {
-            self.expansion_source(source, hint)
+            self.expansion_source(source, hint, None)
                 .map_err(|e| match source {
                     ast::Expr::Generator(it) => e.expected_from(declaration, it.elt.range()),
                     ast::Expr::ListComp(it) => e.expected_from(declaration, it.elt.range()),
@@ -712,7 +712,7 @@ impl Checker<'_> {
             }
             Iteration::Prepared(_)
                 if !matches!(source, ast::Expr::Call(call)
-                if matches!(&*call.func, ast::Expr::Name(name) if name.id == "reversed")) =>
+                if self.unshadowed_builtin(&call.func, "reversed")) =>
             {
                 vec![reserve]
             }
@@ -818,7 +818,7 @@ impl Checker<'_> {
         expression: &ast::Expr,
         element: Option<Type>,
     ) -> Result<Iteration, String> {
-        self.expansion_source(expression, element)?
+        self.expansion_source(expression, element, None)?
             .into_iteration(self, expression)
     }
 
@@ -826,8 +826,19 @@ impl Checker<'_> {
         &mut self,
         expression: &ast::Expr,
         element: Option<Type>,
+        join: Option<&mut row_joins::RowJoin<'_>>,
     ) -> Result<ExpansionSource, String> {
-        if let Some(input) = self.pipeline_input(expression, element, None)? {
+        if join.is_some()
+            && expression.is_list_comp_expr()
+            && let Some(plan) = imre_ast::comprehension::Plan::from_expr(expression)
+            && !plan.body_suspends()
+        {
+            let expected = self.expansion_hint(expression, Type::Str);
+            return self
+                .comprehension_display(&plan, comprehensions::Collector::Display(expected), join)
+                .map(ExpansionSource::Value);
+        }
+        if let Some(input) = self.pipeline_input(expression, element, None, join)? {
             if let Iteration::Prepared(prepared) = &input {
                 self.hint_empty_iteration(prepared, element);
             }
@@ -840,7 +851,7 @@ impl Checker<'_> {
                     items: false,
                 }));
             }
-            if matches!(&*call.func, ast::Expr::Name(name) if name.id == "range") {
+            if self.unshadowed_builtin(&call.func, "range") {
                 return self
                     .iteration_input(expression, None, false)
                     .map(ExpansionSource::Iteration);
@@ -891,7 +902,10 @@ impl Checker<'_> {
             ))
         } else {
             let iterable = if matches!(receiver.ty, Type::Document(_)) {
-                self.document_map(receiver)
+                self.document_map(documents::map_receiver(
+                    ir::DocumentOp::ItemsReceiver,
+                    receiver,
+                ))
             } else {
                 receiver
             };
@@ -1049,6 +1063,12 @@ impl Checker<'_> {
         is_set: bool,
         node: &impl Ranged,
     ) -> Result<Expr, String> {
+        if !is_set
+            && let [ast::Expr::Starred(starred)] = values
+            && let Some(list) = self.collect_lazy_list(&starred.value, element)?
+        {
+            return Ok(list);
+        }
         let mut result = is_set.then(|| self.hidden(Type::None));
         let mut prefix = Vec::new();
         let mut body = Vec::new();

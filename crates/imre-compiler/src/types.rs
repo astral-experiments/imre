@@ -25,6 +25,8 @@ enum Shape {
     StringLiterals(Vec<String>),
     Cursor(Type),
     List(Type),
+    /// A module's single read-only list. Aliases retain its identity, copies do not.
+    StaticStrings(&'static str),
     Dict(Type, Type),
     OrderedDict(Type, Type),
     DefaultListDict(Type, Type),
@@ -275,7 +277,10 @@ impl Types {
                 matches!(storage.shapes.get(id), Some(Shape::Dict(Type::Str, _)))
             }
             Type::Cursor(id) => matches!(storage.shapes.get(id), Some(Shape::Cursor(_))),
-            Type::List(id) => matches!(storage.shapes.get(id), Some(Shape::List(_))),
+            Type::List(id) => matches!(
+                storage.shapes.get(id),
+                Some(Shape::List(_) | Shape::StaticStrings(_))
+            ),
             Type::CacheState(id) => matches!(storage.shapes.get(id), Some(Shape::Dict(..))),
             Type::Dict(id) => matches!(
                 storage.shapes.get(id),
@@ -443,7 +448,7 @@ impl Types {
         let storage = self.0.borrow();
         for (id, shape) in storage.shapes.iter().enumerate() {
             let children: Vec<Type> = match shape {
-                Shape::StringLiterals(_) => Vec::new(),
+                Shape::StringLiterals(_) | Shape::StaticStrings(_) => Vec::new(),
                 Shape::LenFrame(prefix) => prefix.clone(),
                 Shape::CallbackArgument(positional) => vec![Type::Str, *positional, Type::Bool],
                 Shape::CallbackPositional => Vec::new(),
@@ -1172,6 +1177,27 @@ impl Types {
             Type::ListInt
         } else {
             Type::List(self.intern(Shape::List(element)))
+        }
+    }
+
+    pub(crate) fn static_strings(&self, name: &'static str) -> Type {
+        Type::List(self.intern(Shape::StaticStrings(name)))
+    }
+
+    pub(crate) fn static_list_name(&self, ty: Type) -> Option<&'static str> {
+        let Type::List(id) = ty else { return None };
+        match self.0.borrow().shapes[id] {
+            Shape::StaticStrings(name) => Some(name),
+            _ => None,
+        }
+    }
+
+    /// Reads and fresh copies use the ordinary list layout, without the owner's identity.
+    pub(crate) fn sequence_layout(&self, ty: Type) -> Type {
+        if self.static_list_name(ty).is_some() {
+            self.list(Type::Str)
+        } else {
+            ty
         }
     }
 
@@ -1946,6 +1972,7 @@ impl Types {
             Type::ListInt => Some(Type::Int),
             Type::List(id) => match self.0.borrow().shapes[id] {
                 Shape::List(element) => Some(element),
+                Shape::StaticStrings(_) => Some(Type::Str),
                 _ => unreachable!("list type identity has a list shape"),
             },
             _ => None,
@@ -2030,6 +2057,15 @@ impl Types {
             Shape::Optional(element) => Some(element),
             _ => unreachable!("optional type identity has an optional shape"),
         }
+    }
+
+    pub(crate) fn plain_dict(&self, ty: Type) -> Option<(Type, Type)> {
+        if let Type::Dict(id) = ty
+            && let Shape::Dict(key, value) = self.0.borrow().shapes[id]
+        {
+            return Some((key, value));
+        }
+        None
     }
 
     pub(crate) fn mapping(&self, ty: Type) -> Option<(Type, Type)> {
@@ -2276,6 +2312,7 @@ impl TypeDescription<'_> {
                 self.write_str("Iterator[")?;
                 self.write_type(*element)?;
             }
+            Shape::StaticStrings(name) => return write!(self, "read-only {name}"),
             Shape::List(element) | Shape::Set(element) => {
                 self.write_str(if matches!(shape, Shape::List(_)) {
                     "list["

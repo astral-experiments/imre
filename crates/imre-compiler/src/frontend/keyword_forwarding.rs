@@ -81,16 +81,7 @@ fn expand_initializer(
     let origin = classes.definitions[context.class].method_origins[context.index];
     let parent = &classes.definitions[classes.definitions[classes.ids[&origin]].storage_base?];
     let direct = crate::classes::direct_base_init(graph, module, parent.definition, method, call);
-    if !direct
-        && (!crate::classes::super_init(call)
-            || graph.modules[module].bindings.contains_key("super")
-            || [
-                parameters.args[0].name().as_str(),
-                positional.name.as_str(),
-                keywords.name.as_str(),
-            ]
-            .contains(&"super"))
-    {
+    if !direct && !crate::classes::resolved_super_init(graph, module, call) {
         return None;
     }
     let [ast::Expr::Starred(star)] = &call.arguments.args[usize::from(direct)..] else {
@@ -133,7 +124,6 @@ fn expand_initializer(
     if !uses.safe
         || uses.names.contains(positional.name.as_str())
         || uses.names.contains(keywords.name.as_str())
-        || uses.bound.contains("super")
     {
         return None;
     }

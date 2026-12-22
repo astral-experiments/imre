@@ -169,29 +169,16 @@ impl<'ast> Visitor<'ast> for Reads<'_, 'ast> {
                 }
             }
             ast::Expr::Call(call)
-                if matches!(&*call.func, ast::Expr::Name(name) if name.id == "len")
-                    && self.graph.resolve(self.module, &call.func).is_none()
-                    && let [arg] = call.arguments.args.as_ref() =>
+                if self.graph.reads_builtin(self.module, &call.func, "len")
+                    && let [arg] = call.arguments.args.as_ref()
+                    && self.allow(arg) =>
             {
-                if self.allow(arg) && self.tuple_reads {
-                    self.tuple_reads = !self.graph.mutable_builtin_len
-                        && self
-                            .graph
-                            .session
-                            .operand_types(self.module)
-                            .is_original_operand(&call.func)
-                        && self.graph.session.is_stdlib_function(
-                            self.module,
-                            &call.func,
-                            "builtins",
-                            "len",
-                        );
-                }
+                self.tuple_reads &= !self.graph.mutable_builtin_len;
             }
             ast::Expr::Call(call)
-                if matches!(&*call.func, ast::Expr::Name(name) if name.id == "map")
-                    && let [ast::Expr::Name(convert), arg] = call.arguments.args.as_ref()
-                    && convert.id == "str"
+                if self.graph.reads_builtin(self.module, &call.func, "map")
+                    && let [convert, arg] = call.arguments.args.as_ref()
+                    && self.graph.reads_builtin(self.module, convert, "str")
                     && self.allow(arg) =>
             {
                 self.tuple_reads = false;

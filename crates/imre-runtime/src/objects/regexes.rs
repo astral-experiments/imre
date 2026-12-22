@@ -1,6 +1,6 @@
 //! Fixed string patterns and immutable snapshots of participating capture spans.
 
-use crate::StrOwner;
+use crate::{ObjectOwner, StrOwner};
 mod captures;
 
 use captures::AnchoredCaptures;
@@ -74,20 +74,24 @@ fn leading_literal(hir: &Hir) -> Option<&[u8]> {
 impl Pattern {
     #[cfg(test)]
     fn new(source: &str) -> Self {
-        Self::from_text(source, source, false)
-    }
-
-    fn from_text(source: &str, spelling: &str, verbose: bool) -> Self {
         Self::from_literal(LiteralPattern {
             bytes: false,
             supplied_flags: 0,
-            verbose,
+            verbose: false,
             source,
-            spelling: spelling.as_bytes(),
+            spelling: source.as_bytes(),
         })
     }
 
     fn from_literal(literal: LiteralPattern<'_>) -> Self {
+        let multiline = i64::from(literal.supplied_flags) & flags::MULTILINE != 0;
+        let hir = imre_regex::fixed_hir(literal.source, literal.bytes, multiline)
+            .expect("validated fixed regex");
+        let regex = imre_regex::build_engine(&hir, literal.bytes).expect("validated fixed regex");
+        Self::from_engine(literal, hir, regex)
+    }
+
+    fn from_engine(literal: LiteralPattern<'_>, hir: Hir, regex: Regex) -> Self {
         let spelling = if literal.bytes {
             Spelling::Bytes(super::bytes::copied_bytes(literal.spelling))
         } else {
@@ -103,13 +107,6 @@ impl Pattern {
             flags |= flags::UNICODE;
         }
         let text = !literal.bytes;
-        let hir =
-            imre_regex::fixed_hir(literal.source, literal.bytes, flags & flags::MULTILINE != 0)
-                .expect("validated fixed regex");
-        let regex = Regex::builder()
-            .configure(Regex::config().utf8_empty(text))
-            .build_from_hir(&hir)
-            .expect("validated fixed regex");
         let cache = regex.create_cache();
         let slots = vec![None; regex.group_info().slot_len()];
         let prefixes = Extractor::new().extract(&hir);
@@ -582,6 +579,23 @@ fn collect_runs(
     crate::ObjectOwner::into_raw(parts.into_object())
 }
 
+/// Test a full match of one repeated ASCII class without constructing a match object.
+///
+/// # Safety
+/// The caller roots the string and a table with zero entries for bytes 128..=255.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn imre_regex_ascii_fullmatch(
+    text: *const Str,
+    members: *const [u8; 256],
+    min: usize,
+    max: usize,
+) -> bool {
+    // SAFETY: both operands stay live throughout the scan.
+    let (text, members) = unsafe { (&*text, &*members) };
+    // Every accepted character takes one UTF-8 byte.
+    (min..=max).contains(&text.len()) && text.bytes().all(|b| members[usize::from(b)] != 0)
+}
+
 /// Collect a greedy class whose membership is uniform for all non-ASCII scalars.
 ///
 /// # Safety
@@ -939,6 +953,21 @@ pub unsafe extern "C" fn imre_regex_flags(pattern: *const Object) -> usize {
     }
 }
 
+fn dynamic_pattern(spelling: &str, verbose: bool) -> Result<ObjectOwner, String> {
+    let (checked, hir, engine) = imre_regex::compile_text(spelling, verbose)?;
+    let literal = LiteralPattern {
+        bytes: false,
+        supplied_flags: 0,
+        verbose: checked.verbose,
+        source: &checked.source,
+        spelling: spelling.as_bytes(),
+    };
+    let compiled = Pattern::from_engine(literal, hir, engine);
+    Ok(ObjectOwner::new(Object(StorageCell::new(
+        Storage::RegexPattern(Box::new(compiled)),
+    ))))
+}
+
 /// Compile an exception assertion's runtime string with the same translator as
 /// fixed literals. Never reinterpret an unsupported pattern as literal text.
 ///
@@ -948,12 +977,8 @@ pub unsafe extern "C" fn imre_regex_flags(pattern: *const Object) -> usize {
 pub unsafe extern "C" fn imre_unittest_compile_pattern(spelling: *const Str) -> *const Object {
     // SAFETY: the caller retains its string for this call.
     let spelling = unsafe { &*spelling };
-    match imre_regex::translate(spelling, false) {
-        Ok(pattern) => handle(Storage::RegexPattern(Box::new(Pattern::from_text(
-            &pattern.source,
-            spelling,
-            pattern.verbose,
-        )))),
+    match dynamic_pattern(spelling, false) {
+        Ok(pattern) => ObjectOwner::into_raw(pattern),
         Err(reason) => {
             Error::new(
                 Kind::NotImplementedError,
@@ -978,8 +1003,8 @@ pub unsafe extern "C" fn imre_regex_search_text(
 ) -> *const Object {
     // SAFETY: the caller retains the string for the full call.
     let spelling = unsafe { &*spelling };
-    let compiled = match imre_regex::translate(spelling, verbose) {
-        Ok(pattern) => Pattern::from_text(&pattern.source, spelling, pattern.verbose),
+    let pattern = match dynamic_pattern(spelling, verbose) {
+        Ok(pattern) => pattern,
         Err(reason) => {
             Error::new(
                 Kind::NotImplementedError,
@@ -989,9 +1014,6 @@ pub unsafe extern "C" fn imre_regex_search_text(
             return ptr::null();
         }
     };
-    let pattern = crate::ObjectOwner::new(Object(StorageCell::new(Storage::RegexPattern(
-        Box::new(compiled),
-    ))));
     // SAFETY: the local owner and caller respectively root the pattern and text.
     unsafe {
         imre_regex_execute(
@@ -1459,6 +1481,41 @@ pub unsafe extern "C" fn imre_regex_bound(
 mod tests {
     use super::*;
     use crate::objects::exceptions::{imre_error_pending, imre_error_take, imre_exception_matches};
+
+    #[test]
+    fn dynamic_patterns_preserve_flags_anchors_and_named_captures() {
+        let spelling = Str::new("a (?P<suffix>b)$");
+        let text = StrOwner::new(Str::new("ab\n"));
+        // SAFETY: the input strings and the owned match stay rooted through the group read.
+        unsafe {
+            let subject = StrOwner::as_ptr(&text);
+            assert!(imre_regex_search_text(&spelling, subject, true, false).is_null());
+            let m = imre_regex_search_text(&spelling, subject, true, true);
+            assert!(!m.is_null());
+            let found = ObjectOwner::from_raw(m);
+            let name = Str::new("suffix");
+            let suffix =
+                imre_regex_group(ObjectOwner::as_ptr(&found), &name as *const Str as usize, 1);
+            assert!(!suffix.is_null());
+            assert_eq!(StrOwner::from_raw(suffix.cast()).as_str(), "b");
+        }
+    }
+
+    #[test]
+    fn ascii_fullmatch_observes_both_bounds_and_rejects_multibyte_text() {
+        let members = std::array::from_fn(|i| u8::from((i as u8).is_ascii_hexdigit()));
+        // SAFETY: the temporary string and complete table outlive each call.
+        let matches =
+            |s: &str, lo, hi| unsafe { imre_regex_ascii_fullmatch(&Str::new(s), &members, lo, hi) };
+        assert!(matches("", 0, 0));
+        assert!(!matches("", 1, usize::MAX));
+        assert!(matches("f0A", 3, 3));
+        assert!(matches("f0A", 1, usize::MAX));
+        assert!(!matches("f0A", 0, 2));
+        assert!(!matches("f0A", 4, 8));
+        assert!(!matches("éA", 2, 3));
+        assert!(!matches("a\n", 0, usize::MAX));
+    }
 
     #[test]
     fn wide_and_long_capture_snapshots_preserve_exact_offsets() {

@@ -79,20 +79,25 @@ pub(super) fn file_open_mode(mode: &str) -> Option<(Type, Builtin)> {
 }
 
 impl Checker<'_> {
-    pub(super) fn os_makedirs(&mut self, call: &ast::ExprCall) -> Result<Expr, String> {
+    pub(super) fn make_directory(
+        &mut self,
+        call: &ast::ExprCall,
+        parents: bool,
+    ) -> Result<Expr, String> {
         let params = [
-            parameter("name", Type::Str, None),
+            parameter(if parents { "name" } else { "path" }, Type::Str, None),
             parameter("mode", Type::Int, Some(Expr::integer(0o777))),
             parameter("exist_ok", Type::Bool, Some(Expr::boolean(false))),
         ];
-        let args = self.arguments_with(call, &params, None, |checker, index, node| {
+        let params = &params[..if parents { 3 } else { 2 }];
+        let args = self.arguments_with(call, params, None, |checker, index, node| {
             if index == 0 {
                 checker.fspath_argument(node)
             } else {
                 checker.expr_expected(node, params[index].ty)
             }
         })?;
-        Ok(self.ordered_path_operation(PathOperation::Makedirs, Type::None, args))
+        Ok(self.ordered_path_operation(PathOperation::MakeDirectory { parents }, Type::None, args))
     }
 
     /// Path-like values are exactly strings or native paths; no user protocol runs.
@@ -1016,7 +1021,13 @@ impl Checker<'_> {
         let values: Vec<_> = arguments
             .values
             .into_iter()
-            .map(|v| scope.hold(self, v))
+            .map(|v| {
+                if ir::omitted(&v) || matches!(v.kind, ExprKind::Bool(_)) {
+                    v
+                } else {
+                    scope.hold(self, v)
+                }
+            })
             .collect();
         let args = arguments
             .order
@@ -1033,6 +1044,81 @@ impl Checker<'_> {
         arguments: ir::CallArgs,
     ) -> Expr {
         self.ordered_builtin(Builtin::Path(kind), returns, arguments)
+    }
+
+    pub(super) fn os_listdir(&mut self, call: &ast::ExprCall) -> Result<Expr, String> {
+        calls::reject_unpacking(call, self.source)?;
+        let arg = match (
+            call.arguments.args.as_slice(),
+            call.arguments.keywords.as_slice(),
+        ) {
+            ([], []) => None,
+            ([path], []) => Some(path),
+            ([], [kw]) if kw.arg.as_deref() == Some("path") => Some(&kw.value),
+            _ => {
+                return Err(error(
+                    self.source,
+                    call,
+                    "os.listdir accepts one optional path",
+                ));
+            }
+        };
+        let path = if let Some(arg) = arg {
+            let value = self.expr(arg)?;
+            // CPython prefers __index__ to __fspath__ for this API. Inspect
+            // source methods even when reachable checking hasn't lowered them.
+            let supported = match value.ty {
+                Type::Class(id) => self
+                    .classes
+                    .declarations
+                    .concrete_layouts(id)
+                    .all(|layout| {
+                        self.classes.source_method(layout, "__index__").is_none()
+                            && self.classes.source_method(layout, "__fspath__").is_some()
+                    }),
+                ty => matches!(
+                    ty,
+                    Type::None
+                        | Type::Str
+                        | Type::Bytes
+                        | Type::Path
+                        | Type::PurePath(_)
+                        | Type::StrLiteral(_)
+                        | Type::StrEnum(_)
+                ),
+            };
+            if !supported {
+                return Err(error(
+                    self.source,
+                    arg,
+                    "os.listdir requires a fixed text or bytes path, or None. File descriptors are unsupported",
+                ));
+            }
+            self.graph.checked_overload(self.module, call.range());
+            if value.ty == Type::None {
+                value
+            } else {
+                self.syscall_fspath(value, arg, "listdir", "path")?
+            }
+        } else {
+            Expr::none()
+        };
+        let element = match path.ty {
+            Type::Str | Type::None => Type::Str,
+            Type::Bytes => Type::Bytes,
+            _ => {
+                return Err(error(
+                    self.source,
+                    call,
+                    "os.listdir requires a fixed str or bytes path result",
+                ));
+            }
+        };
+        Ok(operation(
+            PathOperation::ListDir,
+            self.types.list(element),
+            vec![path],
+        ))
     }
 
     pub(super) fn os_walk(&mut self, call: &ast::ExprCall) -> Result<Expr, String> {
@@ -1117,4 +1203,21 @@ impl Checker<'_> {
 }
 
 #[cfg(test)]
-mod tests {}
+mod tests {
+    #[test]
+    fn only_default_glob_options_skip_regex_construction() {
+        let source = r#"
+from pathlib import Path
+def scan(pattern: str, follow: bool):
+    root = Path(".")
+    print(len(list(root.glob(pattern))))
+    print(len(list(root.rglob(pattern, case_sensitive=None, recurse_symlinks=False))))
+    print(len(list(root.glob(pattern, case_sensitive=False))))
+    print(len(list(root.rglob(pattern, recurse_symlinks=follow))))
+scan("*", input() == "yes")
+"#;
+        let llvm = crate::compile(source, &crate::CompileOptions::default()).unwrap();
+        assert_eq!(llvm.matches("call ptr @imre_path_glob_default(").count(), 2);
+        assert_eq!(llvm.matches("call ptr @imre_path_glob(").count(), 2);
+    }
+}

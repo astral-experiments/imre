@@ -1111,6 +1111,12 @@ except KeyError:
 }
 
 REJECTED = {
+    "forward_to_super_without_class_cell": """
+class ParseError(ValueError):
+    def __init__(self, *__class__):
+        super().__init__(*__class__)
+ParseError("empty record")
+""",
     "exception_descriptor_annotated_field": """
 class Problem(StopIteration):
     value: str
