@@ -225,6 +225,8 @@ FIXTURE_RAISES = {
     "module_values/entry_error": "ValueError",
 }
 FIXTURE_FLAGS = {"classes/weak_proxy": ("--all-definitions",)}
+# The branch CPython 3 never takes builds, but a check of every definition refuses it.
+REACHABLE_ONLY = {"module_values/version_guard"}
 
 
 def diagnostics(output: str, project: Path) -> dict[str, str]:
@@ -378,7 +380,7 @@ class Harness:
         return execute(command, self.scratch, timeout=self.build_timeout)
 
     def compare(self, case: Case, program: Path, directory: Path) -> None:
-        if case.fixture:
+        if case.fixture and case.id not in REACHABLE_ONLY:
             # Building skips definitions the program never reaches; check does not.
             result = execute([self.compiler, "check", str(program), "--module-root", str(program.parent)], self.scratch)
             if result.returncode or result.stderr:

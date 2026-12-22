@@ -463,6 +463,7 @@ impl Builtin {
             },
             Self::RegexCapture { known, .. } => Contract::new(!known, PreservesLists),
             Self::Document(_) => Contract::new(true, Unknown),
+            Self::Numeric(_) => Contract::new(true, PreservesOwners),
             Self::ByteArrayReverse => Contract::new(false, PreservesLists),
             Self::ByteArrayNew => Contract::new(!args.is_empty(), PreservesOwners),
             Self::ByteArrayAppend | Self::ByteArrayExtend => Contract::new(true, PreservesLists),
@@ -488,6 +489,7 @@ impl Builtin {
             ),
             Self::BytesGet
             | Self::BytesSplit
+            | Self::BytesStrip(_)
             | Self::SplitByteIter(_)
             | Self::SortedSplitByteIter(_)
             | Self::WrapperAttributes(_)
@@ -1504,6 +1506,9 @@ pub(crate) const LIST_COPY_INDEX: RuntimeCall<StatusOrError, 3> = RuntimeCall {
 pub(crate) fn runtime_call_may_raise(name: &str) -> bool {
     (name.starts_with("imre_socket_")
         && !matches!(name, "imre_socket_fileno" | "imre_socket_getblocking"))
+        || name.starts_with("imre_float_array_")
+        || name.starts_with("imre_memoryview_")
+        || name.starts_with("imre_numeric_")
         || name.starts_with("imre_sqlite_")
         || name.starts_with("fn_")
         || matches!(

@@ -2,57 +2,28 @@
 
 import ast
 import shutil
-import subprocess
-import sys
-import sysconfig
 from pathlib import Path
+
+import extensions
 
 STUB = Path(__file__).with_name("siphashc") / "siphashc.pyi"
 
 
 def build_siphashc(compiler, pin, work, cache):
-    candidates = (
-        sysconfig.get_path("include"),
-        sysconfig.get_path("platinclude"),
-        Path(sysconfig.get_config_h_filename()).parent,
-        *sysconfig.get_config_vars("INCLUDEPY", "CONFINCLUDEPY"),
-    )
-    includes = dict.fromkeys(Path(p) for p in candidates if p)
-    for header in ("Python.h", "pyconfig.h"):
-        if not any((p / header).is_file() for p in includes):
-            raise SystemExit(
-                f"Missing {header}. Install development headers for {sys.executable}"
-            )
-
     src = work / "extension"
     for name, digest in pin["files"].items():
         path = src / name
         path.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(cache.raw(pin["source"] + "/" + name, digest), path)
 
-    def run(*command):
-        return subprocess.check_output(command, cwd=src, timeout=60)
-
-    cc = ("cc", "-O3", "-fPIC")
+    # CPython, Imre and Rust link this same object. The limited API version
+    # for the Python wrappers comes from siphashc's setup.py.
     kernel = src / "siphash.o"
-    run(*cc, "-c", "siphash/siphash.c", "-o", kernel)
-
-    # Keep the kernel object identical. Only the wrapper sees a different header.
-    limited = "-DPy_LIMITED_API=0x030A0000"  # upstream setup.py
-    abi = limited
-    if sysconfig.get_config_var("Py_GIL_DISABLED"):
-        abi = "-DPy_GIL_DISABLED=1"
-    headers = [f"-I{p}" for p in includes if p.is_dir()]
-    shared = work / ("siphashc" + sysconfig.get_config_var("EXT_SUFFIX"))
-    run(*cc, abi, *headers, "-shared", "siphashc.c", kernel, "-o", shared)
-
-    sdk = src / "imre"
-    sdk.mkdir()
-    (sdk / "Python.h").write_bytes(run(compiler, "extension-header"))
-    run(*cc, limited, "-I", sdk, "-c", "siphashc.c", "-o", "wrapper.o")
-    run("ar", "rcs", work / "siphashc.imre.a", "wrapper.o", kernel)
-    shutil.copyfile(STUB, work / STUB.name)
-    return kernel, run("cc", "--version").decode().splitlines()[0]
+    extensions.run(*extensions.CC, "-c", src / "siphash/siphash.c", "-o", kernel)
+    _, cc = extensions.install(
+        compiler, work, src / "siphashc.c", STUB, objects=[kernel], limited="0x030A0000"
+    )
+    return kernel, cc
 
 
 def messages(catalog):

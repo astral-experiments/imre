@@ -14,9 +14,9 @@ At the start of a module Imre accepts the mandatory `__future__` features
 `print_function`, `unicode_literals` and `with_statement`. Reading a feature
 object is unsupported.
 
-An entry script can bind a name to a scalar literal or a list or tuple of
-literals before an ordinary import. Calls and computed initializers must
-follow the imports.
+Before an ordinary import, a module can bind names to scalar literals,
+lists or tuples of literals, and aliases of earlier scalar constants.
+Calls and computed initializers must follow the imports.
 
 Module functions with annotated results can use `functools.cache` or
 `functools.lru_cache` with a literal capacity. The native cache accepts fixed
@@ -376,6 +376,35 @@ For simple filters and projections over a text stream or `enumerate(stream)`, Im
 `min(values)` and `max(values)` accept a single iterable of exact integers, including a list, range, or generator expression. They visit each item once and keep the first minimum or maximum. With no default, an empty iterable raises `ValueError`.
 
 `any` and `all` truth-test yielded values and return a boolean. `any` stops at the first true value and returns false for an empty input; `all` stops at the first false value and returns true for an empty input. Skipped elements, conversions, filters, and strict-zip probes do not execute. All source expressions still must type-check.
+
+## Passing numeric data to C
+
+Use `array` from the standard library to allocate aligned, writable storage.
+For example, this gives eight doubles a two-row shape without moving them.
+
+```python
+from array import array
+
+values = array("d", [float(i) for i in range(8)])
+matrix = memoryview(values).cast("B").cast("d", shape=[2, 4])
+assert len(matrix) == 2
+assert matrix.tobytes() == values.tobytes()
+```
+
+- Construct an array from a literal typecode (`"f"` or `"d"`) and a
+  `list[float]`. Read its elements with integer indices. Arrays and views
+  support `len` and `tobytes()`.
+- A view covers the whole array. Casting through `"B"` lets you supply
+  a shape without copying the data. Imre checks the shape against the byte
+  length at runtime. For a numeric cast, the compiler must be able to prove
+  that the format matches the original allocation.
+- Use `array[float]` and `memoryview[float]` in function and extension signatures.
+  These annotations accept either backing precision, so reshape data before
+  passing it through an annotated parameter.
+
+The compiler rejects resizing, slicing, read-only sources and storing
+arrays or views in other containers. To pass a matrix like this to C and
+read back scores, [run the Biopython example](extensions.md#try-biopythons-motif-scorer).
 
 ## Typed JSON boundaries
 
@@ -743,8 +772,8 @@ Word escapes (`\w`, `\W`) use Python's Unicode alphanumeric characters plus unde
 
 `re.compile` accepts a literal text or bytes pattern with fixed flags. For text,
 Unicode matching is the default. Supported flags include `re.VERBOSE`, `re.ASCII`,
-`re.MULTILINE`, and `re.UNICODE` for text. The compiler rejects unsupported
-patterns and incompatible flag combinations.
+`re.MULTILINE`, and, for text, `re.UNICODE` and `re.IGNORECASE` (`re.I`).
+The compiler rejects unsupported patterns and incompatible flag combinations.
 
 `re.search`, `re.match`, and `re.fullmatch` accept a literal or a compiled pattern
 and a subject. A compiled pattern also has the corresponding methods. `match`
@@ -1128,7 +1157,7 @@ print(adjust(8))
 print(adjust(8, label="orders", offset=2))
 ```
 
-Defaults must be `int`, `float`, `bool`, `str`, `bytes`, or `None` literals. A number may have one unary `+` or `-`; integers include arbitrary-precision hexadecimal, octal, and binary literals. Ordinary string/bytes-literal rules also apply to defaults. Each default must fit its parameter's exact type: `True` is not an `int` default, and `None` requires `None` or an optional annotation. Mutable containers, tuples, names, calls, arithmetic expressions, and f-strings cannot be defaults, even in an unused function. Literal defaults do not require mutable module state or a general function-object representation.
+Defaults can be `int`, `float`, `bool`, `str`, `bytes`, or `None` literals. A default can also name a scalar literal assigned once at module scope earlier in the same file, as in `ALPHABET = b"01"` followed by `def encode(value, alphabet=ALPHABET): ...`. A number may have one unary `+` or `-`; integers include arbitrary-precision hexadecimal, octal, and binary literals. Ordinary string/bytes-literal rules also apply to defaults. Each default must fit its parameter's exact type: `True` is not an `int` default, and `None` requires `None` or an optional annotation. Imre rejects mutable containers, tuples, calls, arithmetic expressions, and f-strings as defaults in compiled functions.
 
 The receiver of an instance call evaluates first. Supplied arguments then evaluate once in source order, independently of parameter order; a failure prevents later arguments and the callee from running. The compiler applies each parameter's exact type context to its argument, including empty containers and optional values, and retains evaluated values across later mutations and failures. Named arguments lower to ordinary positional native calls.
 
@@ -1250,6 +1279,7 @@ The compiler computes field offsets and the unpacked tuple type.
 Formats support byte order and alignment prefixes `@ = < > !`, repeat
 counts, and padding `x`. Fields can be integers (`bBhHiIlLqQ` and native
 `nN`), floats (`fd`), booleans (`?`), or immutable bytes (`cs`).
+`struct.calcsize` also accepts the native pointer code `P`.
 
 The compiler rejects dynamic formats, other codes, mutable buffers, and
 mismatched argument types or counts. Layouts have at most 256 fields and
@@ -1281,8 +1311,13 @@ for bytes and bytearrays when the builtin conversion is unshadowed.
 
 `bytes(text, "utf-8")` encodes a string. The second argument must be a
 literal UTF-8 codec name. `int.from_bytes(data)` reads immutable bytes as an
-unsigned big-endian integer. A second positional argument can specify the
-literal `"big"` or `"little"`. The result has no fixed width.
+unsigned big-endian integer. Pass the literal `"big"` or `"little"` as the
+second argument or by keyword (`byteorder=`). The result has no fixed width.
+
+`data.strip()`, `data.lstrip()` and `data.rstrip()` trim ASCII whitespace from
+both ends, the start or the end. An optional positional bytes argument gives
+the set of bytes to remove. For example, `data.lstrip(b"\0")` removes leading
+zero bytes. Passing `None` uses the default whitespace set.
 
 `bytes()` returns empty bytes; `bytes(count)` creates that many zero bytes; `bytes(list_of_ints)` checks each integer is in 0 through 255; and `bytes(existing_bytes)` preserves its value. Counts must fit a native signed index before the nonnegative check: negative representable counts raise `ValueError`, unrepresentable counts raise `OverflowError`, and out-of-range list values raise `ValueError`. Booleans do not satisfy these exact integer inputs. Other iterable constructors are unsupported.
 
@@ -2149,7 +2184,10 @@ exceeds a machine word. A positive power-of-two remainder admits the same
 optimization. Division and right shifts within the expression can depend
 on high bits and keep their ordinary semantics. In a unit-step range
 loop, a single masked update can keep the accumulator and index unboxed
-between interrupt checks.
+between interrupt checks. Loops over immutable bytes can do the same for
+successive updates to one integer, such as `x = ((x ^ byte) * prime) % size`.
+If the divisor is a parameter, Imre checks for a positive power of two at
+runtime before batching the updates.
 
 Assignment and return expressions produce owned references when their type needs one. Operator and call operands may borrow a direct local only when later expression evaluation cannot replace that binding; earlier operands retain separate owners across assignment expressions. Parameters that can own a file take a reference on entry, so rebinding can close the previous value inside the function. Other unchanged parameters can borrow the caller's root. Owned local slots release their values on exit. A return acquires or transfers ownership even when returning a borrowed parameter. List-element reads generally remain owned across later evaluation; field and tuple reads, optional unwrapping, pops, and computed results are also owned, so mutation cannot invalidate an intermediate value. This also keeps a method receiver alive if later arguments replace its original field. An assignment publishes the replacement before dropping the old value. Ordinary subscript and field assignment evaluate the RHS first; augmented assignment instead captures the target and old value before evaluating its RHS.
 
@@ -2395,19 +2433,23 @@ comparing compiled programs with CPython.
 | Command | Default | Override |
 | --- | --- | --- |
 | `imre build`, `imre run` | Definitions reachable from the entry point and module initialization | `--all-definitions` |
-| `imre -c` | Reachable definitions | `IMREFLAGS=--all-definitions` unless isolated with `-I` |
+| `imre script.py`, `imre -c` | Reachable definitions | `IMREFLAGS=--all-definitions` unless isolated with `-I` |
 | `imre check` (including `--watch`) | All definitions in loaded modules | `--reachable-only` |
 
-Imre can skip branches guarded by direct comparisons of
-`sys.implementation.name` with a string literal using `==` or `!=` in
-reachable-only mode.
+In reachable-only mode, Imre folds `==` and `!=` comparisons of
+`sys.implementation.name` with a string literal or `sys.version_info[0]`,
+`[1]` or `[2]` with an integer literal. A version guard can select a
+module binding when both branches assign the same name. A fixed module
+binding like `convert = lambda x: x` supports direct calls with one
+positional argument.
 
 An unused helper may contain an unsupported call. If your program starts
 calling the helper, the build fails at that call. Imports must resolve,
 and each reachable call needs a native implementation. Decorators, default
 arguments and class bodies can run code during import and are still checked.
-Imre can omit storage for unreferenced first-party module literals when
-their keys are statically hashable and their annotations contain only static types.
+Imre can skip an unread module value when it can verify that its initializer
+has no observable effects. For example, it still checks the syntax of an
+unused compiled regex.
 
 ### Closed entry profiles
 

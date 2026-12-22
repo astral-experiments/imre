@@ -121,10 +121,6 @@ f("b")
 import re
 re.compile(17)  # error: re.compile requires a literal str pattern
 
-#--- regex_flags
-import re
-re.compile("x", re.IGNORECASE)  # error: fixed regex flags must be literal integers or re.ASCII, re.MULTILINE, re.VERBOSE or re.UNICODE, optionally combined with |
-
 #--- regex_compiled_flags
 import re
 p = re.compile("x")
@@ -223,3 +219,7 @@ re.sub("(x)", r"\g<1", "none")  # error: unterminated replacement group
 import re
 def unused() -> None:
     re.compile("[")  # error: unclosed regex character class
+
+#--- regex_bytes_ignorecase
+import re
+re.compile(b"x", re.IGNORECASE)  # error: bytes regex with re.IGNORECASE has no fixed native implementation for these operands. Rewrite this operation with supported concrete types

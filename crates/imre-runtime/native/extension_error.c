@@ -14,6 +14,15 @@ static int supported(const char *p, va_list *args) {
         if (*p != '%') continue;
         ++p;
         if (*p == '%') continue;
+        if (*p == 'd') {
+            (void)va_arg(*args, int);
+            continue;
+        }
+        if (*p == 'c') {
+            int code = va_arg(*args, int);
+            if (code < 1 || code > 127) return 0;
+            continue;
+        }
         if (*p == 's' && imre_py_c_string_is_utf8(va_arg(*args, const char *))) continue;
         if (*p != 'z' || p[1] != 'd') return 0;
         ++p;
@@ -29,7 +38,7 @@ PyObject *PyErr_Format(PyObject *exception, const char *format, ...) {
     va_end(args);
     if (!ok) {
         PyErr_SetString(PyExc_SystemError,
-            "Imre PyErr_Format requires an ASCII format with %s (UTF-8), %zd or %%");
+            "Imre PyErr_Format requires an ASCII format with %s (UTF-8), %c (non-NUL ASCII), %d, %zd or %%");
         return NULL;
     }
     char *message;

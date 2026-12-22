@@ -368,6 +368,9 @@ impl Types {
             | Type::StringKeys
             | Type::Iterator
             | Type::ByteArray
+            | Type::FloatArray(_)
+            | Type::FloatView(_)
+            | Type::ByteView(_)
             | Type::ByteOutput
             | Type::TupleBuffer
             | Type::Exception

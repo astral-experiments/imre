@@ -2,6 +2,7 @@
 //! shared lists keep the same Imre allocation and checked calls may reenter.
 
 mod api;
+mod buffers;
 mod handles;
 #[cfg(test)]
 mod tests;
@@ -9,7 +10,7 @@ mod tests;
 use crate::objects::exceptions::{imre_error_pending, imre_error_set, imre_error_take};
 use crate::objects::imre_object_release;
 use crate::{Error, Kind};
-use handles::{Boxed, Owned, argument_tuple, clear_argument_caches, release_arguments};
+use handles::{Boxed, Owned, clear_argument_caches, with_arguments};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_int, c_void};
@@ -25,11 +26,18 @@ impl Py {
 
 type Init = unsafe extern "C" fn() -> Py;
 type Method = unsafe extern "C" fn(Py, Py) -> Py;
+type KeywordMethod = unsafe extern "C" fn(Py, Py, Py) -> Py;
 type FastMethod = unsafe extern "C" fn(Py, *const Py, isize) -> Py;
 
 #[derive(Clone, Copy)]
+enum TupleMethod {
+    Positional(Method),
+    Keywords(KeywordMethod),
+}
+
+#[derive(Clone, Copy)]
 enum Convention {
-    VarArgs(Method),
+    VarArgs(TupleMethod),
     FastCall(FastMethod),
 }
 
@@ -270,6 +278,7 @@ unsafe extern "C" fn imre_py_module_create(def: *const ModuleDef) -> Py {
 /// Looks up a C method in a module's sentinel-terminated table.
 unsafe fn find_method(module: &Owned, name: &CStr) -> Option<Convention> {
     const METH_VARARGS: c_int = 1;
+    const METH_VARARGS_KEYWORDS: c_int = 3;
     const METH_FASTCALL: c_int = 0x80;
     // SAFETY: the module cache accepts only module objects with a live definition.
     let Some(Boxed::Module(def)) = (unsafe { module.as_py().boxed() }) else {
@@ -287,7 +296,14 @@ unsafe fn find_method(module: &Owned, name: &CStr) -> Option<Convention> {
         // SAFETY: names in a valid PyMethodDef are NUL-terminated.
         if unsafe { CStr::from_ptr(method.name) } == name {
             return match (method.function, method.flags) {
-                (Some(method), METH_VARARGS) => Some(Convention::VarArgs(method)),
+                (Some(method), METH_VARARGS) => {
+                    Some(Convention::VarArgs(TupleMethod::Positional(method)))
+                }
+                (Some(method), METH_VARARGS_KEYWORDS) => {
+                    // SAFETY: the method flags identify a three-argument PyCFunctionWithKeywords.
+                    let f = unsafe { std::mem::transmute::<Method, KeywordMethod>(method) };
+                    Some(Convention::VarArgs(TupleMethod::Keywords(f)))
+                }
                 (Some(method), METH_FASTCALL) => {
                     // SAFETY: as in CPython, a FASTCALL entry casts the vector-taking
                     // function to PyCFunction for storage. Restore its original type.
@@ -298,7 +314,7 @@ unsafe fn find_method(module: &Owned, name: &CStr) -> Option<Convention> {
                 _ => extensions_error(
                     Kind::SystemError,
                     format!(
-                        "extension method '{}' (flags {:#x}) must be non-null and use METH_VARARGS or METH_FASTCALL",
+                        "extension method '{}' (flags {:#x}) must be non-null and use METH_VARARGS (with optional METH_KEYWORDS) or METH_FASTCALL",
                         name.to_string_lossy(),
                         method.flags
                     ),
@@ -369,13 +385,15 @@ unsafe extern "C" fn imre_extension_invoke(
     let module = binding.module.as_py();
     let result = match binding.method {
         Convention::VarArgs(f) => {
-            // SAFETY: all argc handles borrow live roots in the caller.
-            let args = unsafe { argument_tuple(args, argc) };
-            let tuple = Py(Rc::as_ptr(&args).cast_mut().cast());
-            // SAFETY: method accepts borrowed module and tuple and transfers its result.
-            let result = unsafe { f(module, tuple) };
-            release_arguments(args);
-            result
+            // SAFETY: the caller roots every argument through reentry. C borrows
+            // the tuple and module, and transfers a reference to its result.
+            unsafe {
+                with_arguments(args, argc, |tuple| match f {
+                    TupleMethod::Positional(f) => f(module, tuple),
+                    // Every keyword has been bound to a positional slot.
+                    TupleMethod::Keywords(f) => f(module, tuple, Py::NULL),
+                })
+            }
         }
         Convention::FastCall(f) => {
             // SAFETY: caller built and rooted the argument vector.

@@ -352,3 +352,68 @@ def use(value: int | None) -> None:
         while value > 0:  # error: expected int | None, got int
             value = None
 use(1)
+
+#--- readonly_view
+#: why Exported numeric views must stay writable, contiguous and aligned for their native format.
+v = memoryview(b"12345678").cast("d")  # error: memoryview requires a writable native float array
+
+#--- strided_view
+from array import array
+a = array("f", [1.0, 2.0])
+v = memoryview(a)[::2]  # error: slicing requires a concrete list, string, or bytes
+
+#--- readonly_alias
+from array import array
+a = array("f", [1.0, 2.0])
+v = memoryview(a).toreadonly()  # error: numeric view of array('f').toreadonly has no fixed native implementation for these operands. Rewrite this operation with supported concrete types
+
+#--- reinterpreted_floats
+from array import array
+a = array("f", [1.0, 2.0])
+v = memoryview(a).cast("B").cast("d")  # error: numeric cast must match the statically known backing array typecode
+
+#--- erased_float_width
+from array import array
+a = array("f", [1.0, 2.0])
+
+def widen(v: memoryview) -> memoryview[float]:
+    return v.cast("d")  # error: numeric cast must match the statically known backing array typecode
+b = widen(memoryview(a).cast("B"))
+
+#--- foreign_byte_order
+from array import array
+a = array("f", [1.0, 2.0])
+v = memoryview(a).cast("B").cast(">f")  # error: native cast requires the literal format 'B', 'f' or 'd'
+
+#--- array_resize
+from array import array
+a = array("f", [1.0, 2.0])
+a.append(3.0)  # error: array('f').append has no fixed native implementation for these operands. Rewrite this operation with supported concrete types
+
+#--- array_dynamic_typecode
+import sys
+from array import array
+a = array("f", [1.0, 2.0])
+b = array(sys.argv[1], [0.0])  # error: native array requires the literal typecode 'f' or 'd'
+
+#--- array_comparison
+from array import array
+a = array("f", [1.0, 2.0])
+print(a == a)  # error: unsupported comparison for these types
+
+#--- array_nested_repr
+#: error imre: main.py:native array('f') does not support storage in a container
+from array import array
+a = array("f", [1.0, 2.0])
+print([a])
+
+#--- array_hash
+from array import array
+a = array("f", [1.0, 2.0])
+print(hash(a))  # error: hash requires a string, bytes, or a known frozen hash projection
+
+#--- view_bool
+#: error imre: main.py:native numeric view of array('f') does not support truth testing (use len)
+from array import array
+a = array("f", [1.0, 2.0])
+print(bool(memoryview(a)))

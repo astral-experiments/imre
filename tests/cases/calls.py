@@ -126,3 +126,24 @@ print(value="text")  # error: keyword arguments are unsupported for this builtin
 #--- builtin_append_keyword
 values: list[int] = []
 values.append(object=1)  # error: keyword arguments are unsupported for this builtin
+
+#--- late_default
+def take(value: int = default) -> None:  # error: defaults must be int, float, bool, str, bytes, or None literals; numbers may have one sign
+    pass
+default = 1
+
+#--- rebound_default
+default = 1
+def take(value: int = default) -> None:  # error: defaults must be int, float, bool, str, bytes, or None literals; numbers may have one sign
+    pass
+default = 2
+
+#--- mutable_default
+items = [1]
+def take(value: list[int] = items) -> None:  # error: defaults must be int, float, bool, str, bytes, or None literals; numbers may have one sign
+    pass
+
+#--- wrong_named_default
+default = True  # error: default requires exact type int, got bool
+def take(value: int = default) -> None:
+    pass

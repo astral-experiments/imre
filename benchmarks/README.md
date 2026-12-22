@@ -4,6 +4,8 @@ The [standard library report](stdlib/README.md) tracks which imports compile and
 
 The [upstream Python suite](oss/README.md) measures unchanged scripts from open-source projects and tracks which other scripts Imre can compile.
 
+The [package benchmarks](packages/README.md) compare calls into 20 pinned Python wheels with CPython.
+
 The [native kernels](kernels/README.md) compare dictionary, Unicode and integer operations across Imre, CPython and optimized Rust.
 
 The [application benchmarks](applications/README.md) compare unchanged uv, Ruff and PyPA installer code with CPython and optimized Rust references. CI publishes timings, peak memory, build times and binary sizes in `native-applications`. The older developer tool and road routing results are historical.

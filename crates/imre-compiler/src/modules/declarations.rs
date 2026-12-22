@@ -19,6 +19,8 @@ pub(super) fn symbol(owner: IntrinsicModule, name: &str) -> Option<Binding> {
         return Some(Binding::IntrinsicModule(M::Declaration(child)));
     }
     let symbol = match (owner, name) {
+        (M::Typing, "Generator") => "typing.Generator",
+        (M::Typing, "SupportsInt") => "typing.SupportsInt",
         (M::CollectionsAbc, "Generator") => "collections.abc.Generator",
         (M::CollectionsAbc, "Collection") => "collections.abc.Collection",
         (M::ImportlibResources, "files") => "importlib.resources.files",

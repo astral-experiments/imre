@@ -2,7 +2,9 @@
 //! list identity and allow PyList_GetItem to borrow the actual stored integer.
 
 use super::{ModuleDef, Py, extensions_error};
+use crate::objects::numeric::{self, NumericKind};
 use crate::objects::records::{imre_record_release, imre_record_retain};
+use crate::objects::{Object, imre_object_release, imre_object_retain};
 use crate::{
     Bytes, BytesOwner, Int, Kind, List, Str, imre_int_release, imre_int_retain, imre_list_release,
     imre_list_retain,
@@ -16,6 +18,7 @@ use std::rc::{Rc, Weak};
 const BYTES: usize = 2;
 const TEXT: usize = 8;
 const BOX_MASK: usize = MASK | TEXT;
+const NUMERIC: usize = 12;
 const LIST: usize = 4;
 const BIG_INT: usize = 6;
 const MASK: usize = 7;
@@ -29,7 +32,7 @@ const _: () = assert!(
 #[repr(align(16))]
 pub(super) enum Boxed {
     Module(*const ModuleDef),
-    Tuple(SmallVec<[Owned; 2]>),
+    Tuple(TupleItems),
     IntCallback(*const usize),
 }
 
@@ -40,38 +43,69 @@ thread_local! {
     static EMPTY_TUPLE: Cell<Option<Rc<Boxed>>> = const { Cell::new(None) };
 }
 
-/// The caller roots all argc handles for the duration of the call.
-pub(super) unsafe fn argument_tuple(args: *const Py, argc: usize) -> Rc<Boxed> {
-    let mut tuple = EMPTY_TUPLE
-        .take()
-        .unwrap_or_else(|| Rc::new(Boxed::Tuple(SmallVec::new())));
-    let Some(Boxed::Tuple(items)) = Rc::get_mut(&mut tuple) else {
-        unreachable!("only unique empty argument tuples enter the cache");
-    };
-    items.reserve(argc);
-    for i in 0..argc {
-        // SAFETY: each handle borrows a live root. Acquire for the tuple.
-        unsafe {
-            let value = *args.add(i);
-            value.retain();
-            items.push(Owned(value));
-        }
+#[derive(Default)]
+pub(super) struct TupleItems(SmallVec<[Py; 2]>);
+
+impl TupleItems {
+    pub(super) fn as_slice(&self) -> &[Py] {
+        &self.0
     }
-    tuple
 }
 
-/// A tuple retained or returned by C keeps its original arguments and identity.
-pub(super) fn release_arguments(mut tuple: Rc<Boxed>) {
-    if let Some(Boxed::Tuple(values)) = Rc::get_mut(&mut tuple) {
-        // Release all values and any spilled argument buffer before caching
-        // an empty allocation. Drops may reenter; no TLS borrow spans them.
-        if values.spilled() {
-            *values = SmallVec::new();
-        } else {
-            values.clear();
+impl Drop for TupleItems {
+    fn drop(&mut self) {
+        for &item in &self.0 {
+            // SAFETY: CallArguments clears borrowed items or acquires
+            // independent references before the final Rc can be dropped.
+            unsafe { item.release() }
         }
-        drop(EMPTY_TUPLE.replace(Some(tuple)));
     }
+}
+
+struct CallArguments(Option<Rc<Boxed>>);
+
+impl Drop for CallArguments {
+    fn drop(&mut self) {
+        let mut tuple = self.0.take().unwrap();
+        if let Some(Boxed::Tuple(items)) = Rc::get_mut(&mut tuple) {
+            items.0.clear();
+            if items.0.capacity() > 8 {
+                items.0 = SmallVec::new();
+            }
+            drop(EMPTY_TUPLE.replace(Some(tuple)));
+        } else if let Boxed::Tuple(items) = &*tuple {
+            // The extension kept this tuple. Give it its own references
+            // before control returns to the native caller.
+            for &item in items.as_slice() {
+                // SAFETY: the native caller still roots the original handles.
+                unsafe { item.retain() }
+            }
+        }
+    }
+}
+
+/// Caller roots all argc handles until the function returns, including
+/// through reentry. Only a tuple that outlives the call needs to own them.
+pub(super) unsafe fn with_arguments<T>(
+    args: *const Py,
+    argc: usize,
+    call: impl FnOnce(Py) -> T,
+) -> T {
+    let tuple = EMPTY_TUPLE
+        .take()
+        .unwrap_or_else(|| Rc::new(Boxed::Tuple(TupleItems::default())));
+    let mut guard = CallArguments(Some(tuple));
+    let tuple = guard.0.as_mut().unwrap();
+    let Some(Boxed::Tuple(items)) = Rc::get_mut(tuple) else {
+        unreachable!("expected an unshared, empty tuple")
+    };
+    if argc != 0 {
+        // SAFETY: the compiler supplied argc rooted handles.
+        items
+            .0
+            .extend_from_slice(unsafe { std::slice::from_raw_parts(args, argc) });
+    }
+    call(Py(Rc::as_ptr(tuple).cast_mut().cast()))
 }
 
 pub(super) fn clear_argument_caches() {
@@ -173,6 +207,18 @@ impl Owned {
                     imre_record_retain(*record);
                     Some(*record as usize)
                 }
+                7..=9
+                    if let Some(object) = value.numeric()
+                        && matches!(
+                            (kind, numeric::kind(&*object)),
+                            (7, Some(NumericKind::Array))
+                                | (8, Some(NumericKind::FloatView))
+                                | (9, Some(NumericKind::ByteView))
+                        ) =>
+                {
+                    std::mem::forget(self);
+                    Some(object as usize)
+                }
                 _ => extensions_error(
                     Kind::TypeError,
                     "extension result does not match its declared type",
@@ -226,19 +272,22 @@ impl Py {
             .then(|| self.0.map_addr(|a| a & !MASK).cast_const().cast())
     }
 
-    pub(super) fn text(self) -> Option<*const Str> {
-        // SlotAlloc guarantees 16-byte alignment for native strings.
-        (self.0.addr() & BOX_MASK == TEXT)
+    // SlotAlloc aligns native strings, lists and numeric objects to 16 bytes.
+    fn aligned<T>(self, tag: usize) -> Option<*const T> {
+        (self.0.addr() & BOX_MASK == tag)
             .then(|| self.0.map_addr(|a| a & !BOX_MASK).cast_const().cast())
     }
 
+    pub(super) fn text(self) -> Option<*const Str> {
+        self.aligned(TEXT)
+    }
+
     pub(super) fn list(self) -> Option<*const List> {
-        (self.0.addr() & MASK == LIST).then(|| {
-            self.0
-                .map_addr(|address| address & !MASK)
-                .cast_const()
-                .cast()
-        })
+        self.aligned(LIST)
+    }
+
+    pub(super) fn numeric(self) -> Option<*const Object> {
+        self.aligned(NUMERIC)
     }
 
     /// Caller roots this opaque PyObject for the entire returned reference.
@@ -263,6 +312,9 @@ impl Py {
         } else if let Some(list) = self.list() {
             // SAFETY: this tag carries the original list, with no copied backing storage.
             unsafe { imre_list_retain(list) };
+        } else if let Some(object) = self.numeric() {
+            // SAFETY: the caller agrees to keep the numeric object alive during acquisition.
+            unsafe { imre_object_retain(object) };
         } else if !self.0.is_null() && self != Self::NONE && self.exception_kind().is_none() {
             // SAFETY: all remaining valid handles are independently counted boxed objects.
             unsafe { Rc::increment_strong_count(self.0.cast::<Boxed>()) };
@@ -282,9 +334,31 @@ impl Py {
         } else if let Some(list) = self.list() {
             // SAFETY: the caller transfers a reference to this exact native list.
             unsafe { imre_list_release(list) };
+        } else if let Some(object) = self.numeric() {
+            // SAFETY: the caller transfers one numeric object reference.
+            unsafe { imre_object_release(object) };
         } else if !self.0.is_null() && self != Self::NONE && self.exception_kind().is_none() {
             // SAFETY: the caller transfers one boxed-object reference.
             unsafe { Rc::decrement_strong_count(self.0.cast::<Boxed>()) };
+        }
+    }
+}
+
+#[test]
+fn the_cached_tuple_keeps_only_small_argument_buffers() {
+    clear_argument_caches();
+    let values = [Py::NONE; 9];
+    for n in [3, values.len()] {
+        // SAFETY: values contains n rooted handles.
+        unsafe { with_arguments(values.as_ptr(), n, |_| ()) };
+        let tuple = EMPTY_TUPLE.take().unwrap();
+        let Boxed::Tuple(items) = &*tuple else {
+            unreachable!()
+        };
+        assert!(items.as_slice().is_empty());
+        assert!(items.0.capacity() < values.len());
+        if n == 3 {
+            assert!(items.0.capacity() >= n);
         }
     }
 }

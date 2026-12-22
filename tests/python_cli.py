@@ -332,10 +332,14 @@ print(p is sys.path, paths == sliced == p + ["extra"], "extra" in sys.path)
         # Search explicit directories without running site hooks or executable .pth files.
         site = root / "packages"
         site.mkdir()
-        (site / "helper.py").write_text("def value(n: int) -> int: return n + 1\n")
+        (site / "helper.py").write_text(
+            "import math\ndef value(n: int) -> int: return n + 1\n"
+            "def unused() -> int: return math.Missing()\n"
+        )
         script.write_text("from helper import value\nprint(value(41))\n")
         search = {"PYTHONPATH": str(site)}
         ok(script, extra=search, expected=b"42\n")
+        refused(script, extra=search | {"IMREFLAGS": "--all-definitions"}, message=b"Missing")
         refused("-I", script, extra=search, message=b"helper")
         marker = root / "executed"
         (site / "sitecustomize.py").write_text(f"open({str(marker)!r}, 'w').close()\n")
@@ -385,10 +389,11 @@ print(p is sys.path, paths == sliced == p + ["extra"], "extra" in sys.path)
         # An unused function's return type is checked, whichever definition comes first.
         formatter = 'def version(n: int) -> bytes:\n    return b"TZif%d" % n\n'
         wrong = 'def wrong() -> int:\n    return "bad"\n'
-        for first, second, line in ((formatter, wrong, 5), (wrong, formatter, 2)):
+        for first, second, wrong_line, format_line in ((formatter, wrong, 5, 2), (wrong, formatter, 2, 5)):
             contract = root / "format_contract.py"
             contract.write_text(f"{first}\n{second}\nprint(version(3))\n")
-            refused("-B", contract, message=f"format_contract.py:{line}:12".encode())
+            for scope, line in (("--all-definitions", wrong_line), ("--reachable-only", format_line)):
+                refused("check", contract, scope, message=f"format_contract.py:{line}:12".encode())
 
         # Changing a previously accepted program must never execute stale code.
         ok(script, expected=b"42\n")

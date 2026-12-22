@@ -363,6 +363,13 @@ impl Checker<'_> {
             .globals
             .read(definition, member.unwrap_or(0))?
             .ok_or_else(|| {
+                if self.graph.identity_lambda(definition) {
+                    return error(
+                        self.source,
+                        at,
+                        "a module identity lambda only supports direct calls",
+                    );
+                }
                 error(
                     self.source,
                     at,
@@ -631,6 +638,11 @@ impl Checker<'_> {
                 })
             }
             ast::Stmt::If(guard) => {
+                if self.graph.reachable_only()
+                    && let Some(value) = self.graph.fixed_branch_initializer(self.module, statement)
+                {
+                    return self.expr(value);
+                }
                 let (_, yes, no) = crate::modules::branch_initializer(statement)
                     .expect("conditional module initializer");
                 self.conditional(
@@ -966,7 +978,8 @@ impl ModuleBlock {
             statement: index,
         };
         if module.import_config_slot(statement).is_some()
-            || checker.graph.unused_literal_global(definition)
+            || checker.graph.unused_global(definition)
+            || checker.graph.identity_lambda(definition)
         {
             return Ok(());
         }

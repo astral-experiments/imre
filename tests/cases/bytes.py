@@ -22,10 +22,6 @@ def f(fmt: str) -> bytes:
     return struct.pack(fmt, 1)  # error: native struct requires a literal format string
 print(f("<i"))
 
-#--- struct_unknown_code
-import struct
-struct.calcsize("P")  # error: unsupported native struct format code 'P'
-
 #--- struct_wrong_type
 import struct
 struct.pack("h", b"x")  # error: native struct.pack requires int here
@@ -68,7 +64,7 @@ print(b"a" + "b")  # error: arithmetic requires int or float operands
 b"a".split(b"b", sep=None)  # error: multiple values for argument "sep"
 
 #--- bytes_contains_memoryview
-print(memoryview(b"a") in b"abc")  # error: bytes membership requires a concrete bytes or integer needle
+print(memoryview(b"a") in b"abc")  # error: memoryview requires a writable native float array
 
 #--- shadowed_fromhex
 def convert(bytes: int) -> int:
@@ -96,3 +92,23 @@ with open("out", "w", encoding="utf-8") as stream:
 #--- binary_annotation
 from typing import BinaryIO
 value: BinaryIO = open("out", "w", encoding="utf-8")  # error: expected typing.BinaryIO, got typing.TextIO
+
+#--- struct_non_native_pointer
+import struct
+struct.calcsize("=P")  # error: unsupported native struct format code 'P'
+
+#--- struct_pointer_pack
+import struct
+struct.pack("P", 1)  # error: unsupported native struct format code 'P'
+
+#--- from_bytes_keyword_order
+print(int.from_bytes(b"ab", byteorder="native"))  # error: int.from_bytes byte order must be literal 'big' or 'little'
+
+#--- from_bytes_duplicate_order
+int.from_bytes(b"a", "big", byteorder="little")  # error: multiple values for argument "byteorder"
+
+#--- strip_text_chars
+b"a".strip("a")  # error: expected bytes, got str
+
+#--- strip_keyword_chars
+b"a".lstrip(chars=b"a")  # error: parameter "chars" is positional-only

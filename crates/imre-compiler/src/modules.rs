@@ -636,6 +636,7 @@ pub(crate) enum Intrinsic {
         split: bool,
     },
     RegexVerbose,
+    RegexIgnoreCase,
     RegexUnicode,
     RegexAscii,
     RegexMultiline,
@@ -769,6 +770,7 @@ pub(crate) enum Intrinsic {
 }
 
 impl Intrinsic {
+    pub(crate) const ARRAY: Self = Self::NominalClass("array.array");
     pub(crate) const DATACLASS_FIELD: Self = Self::Named("dataclasses.field");
     pub(crate) const ARGUMENT_PARSER: Self = Self::Named("argparse.ArgumentParser");
     pub(crate) const REGEX_DEBUG: Self = Self::Named("re.DEBUG");
@@ -1196,7 +1198,7 @@ impl IntrinsicModule {
                     _ => return None,
                 })
             }
-            (Self::Array, "array") => Intrinsic::NominalClass("array.array"),
+            (Self::Array, "array") => Intrinsic::ARRAY,
             (Self::Numbers, "Number") => Intrinsic::Number,
             (Self::Numbers, "Rational") => Intrinsic::Named("numbers.Rational"),
             (Self::Ast, "parse") => Intrinsic::Named("ast.parse"),
@@ -1973,6 +1975,7 @@ impl IntrinsicModule {
             (Self::Re, "split") => Intrinsic::RegexRuns { split: true },
             (Self::Re, "DEBUG") => Intrinsic::REGEX_DEBUG,
             (Self::Re, "VERBOSE") => Intrinsic::RegexVerbose,
+            (Self::Re, "IGNORECASE" | "I") => Intrinsic::RegexIgnoreCase,
             (Self::Re, "UNICODE") => Intrinsic::RegexUnicode,
             (Self::Re, "ASCII" | "A") => Intrinsic::RegexAscii,
             (Self::Re, "MULTILINE" | "M") => Intrinsic::RegexMultiline,
@@ -2526,6 +2529,21 @@ impl SourceModule {
             })
     }
 
+    fn earlier_initializer(&self, module: ModuleId, expr: &ast::Expr) -> Option<&ast::Expr> {
+        let name = expr.as_name_expr()?;
+        let Binding::Value(id) = *self.bindings.get(name.id.as_str())? else {
+            return None;
+        };
+        if id.module != module || self.rebound_values.contains(&id.statement) {
+            return None;
+        }
+        let statement = self.parsed.syntax().body.get(id.statement)?;
+        if statement.end() > expr.start() {
+            return None;
+        }
+        module_value(statement)
+    }
+
     fn local_value(&self, id: ModuleId, statement: &ast::Stmt) -> Option<DefinitionId> {
         let name = write_target(statement)?.as_name_expr()?.id.as_str();
         let Binding::Value(first) = *self.bindings.get(name)? else {
@@ -2948,10 +2966,10 @@ impl SourceGraph {
             .is_none_or(|r| r.inherited_class_method(class, name))
     }
 
-    pub(crate) fn unused_literal_global(&self, definition: DefinitionId) -> bool {
+    pub(crate) fn unused_global(&self, definition: DefinitionId) -> bool {
         self.reachable
             .as_ref()
-            .is_some_and(|r| r.unused_literals.contains(&definition))
+            .is_some_and(|r| r.unused_globals.contains(&definition))
     }
 
     pub(crate) fn includes_method(&self, module: ModuleId, method: &ast::StmtFunctionDef) -> bool {
@@ -4473,7 +4491,7 @@ impl<'a> Loader<'a> {
             }
             if self.modules[id].archive.is_some() && !native_declaration(statement) {
                 return Err(self.modules[id].error(statement,
-                    "native stubs allow type-only imports and fully annotated, required positional-only methods with an ellipsis body"));
+                    "native stubs allow type-only imports and fully annotated, required positional parameters with an ellipsis body"));
             }
             if let Some((name, slot)) = self.modules[id].import_config_slot(statement) {
                 self.bind(id, name, Binding::Intrinsic(slot), statement)?;
@@ -4591,6 +4609,14 @@ impl<'a> Loader<'a> {
                         // Emit accepted prefixes before the dependency starts:
                         // a literal can fail to allocate, and a guard can raise.
                         let module = &self.modules[id];
+                        // An alias of an earlier scalar literal has no dependency on
+                        // the next import. Keep emitting the read in source order.
+                        let closed_export = |value: &ast::Expr| {
+                            literal_export(value)
+                                || module
+                                    .earlier_initializer(id, value)
+                                    .is_some_and(ast::Expr::is_literal_expr)
+                        };
                         let prefix = module
                             .executable
                             .iter()
@@ -4602,7 +4628,7 @@ impl<'a> Loader<'a> {
                                 || conditional_imports(&self.modules, id, stmt).is_some()
                                 || (module.is_package
                                     && value_name(stmt).is_some()
-                                    && module_value(stmt).is_some_and(literal_export))
+                                    && module_value(stmt).is_some_and(closed_export))
                         });
                         let nested_source = module.name.contains('.') && !module.bundled;
                         let ordered = (!module.is_package
@@ -4613,7 +4639,7 @@ impl<'a> Loader<'a> {
                                     || value_name(stmt).is_some()
                                         && module_value(stmt).is_some_and(|value| {
                                             nested_source
-                                                || literal_export(value)
+                                                || closed_export(value)
                                                     && module.rebound_target(id, stmt).is_none()
                                         })
                                     || self.partial_source(id) && matches!(stmt, ast::Stmt::Expr(_))
@@ -4631,7 +4657,7 @@ impl<'a> Loader<'a> {
                                         let stmt = &suite[at];
                                         matches!(stmt, ast::Stmt::Assign(_))
                                             && value_name(stmt).is_some()
-                                            && module_value(stmt).is_some_and(literal_export)
+                                            && module_value(stmt).is_some_and(closed_export)
                                             && module.rebound_target(id, stmt).is_none()
                                     });
                         if !entry_prefix || !simple && !ordered {
@@ -4755,8 +4781,17 @@ impl<'a> Loader<'a> {
                     {
                         entry_global = true;
                     }
+                    let fixed_branch = !is_entry
+                        && self.reachable_only
+                        && statement.as_if_stmt().is_some_and(|guard| {
+                            reachability::version_condition(&guard.test, |expr| {
+                                resolve_binding(&self.modules, id, expr)
+                            })
+                            .is_some()
+                        });
                     let initializer = branch.filter(|(name, _, _)| {
-                        entry_global && !self.modules[id].bindings.contains_key(*name)
+                        (entry_global || fixed_branch)
+                            && !self.modules[id].bindings.contains_key(*name)
                     });
                     if let ast::Stmt::If(guard) = statement
                         && initializer.is_none()
@@ -6457,26 +6492,26 @@ fn native_declaration(statement: &ast::Stmt) -> bool {
         ast::Stmt::Import(import) => import
             .names
             .iter()
-            .all(|a| matches!(a.name.as_str(), "typing" | "collections.abc")),
+            .all(|a| matches!(a.name.as_str(), "typing" | "collections.abc" | "array")),
         ast::Stmt::ImportFrom(import) => {
             import.level == 0
                 && import.names.iter().all(|a| {
                     matches!(
                         (import.module.as_ref().map(|m| m.as_str()), a.name.as_str()),
                         (Some("typing" | "collections.abc"), "Callable")
+                            | (Some("array"), "array")
                             | (Some("__future__"), "annotations")
                     )
                 })
         }
         ast::Stmt::Expr(doc) => matches!(&*doc.value, ast::Expr::StringLiteral(_)),
-        ast::Stmt::FunctionDef(f) => signature_declaration(f) && f.parameters.args.is_empty(),
+        ast::Stmt::FunctionDef(f) => signature_declaration(f),
         _ => false,
     }
 }
 
 /// Recognize a signature-only declaration that cannot run a Python body. Both native
-/// stubs and `TYPE_CHECKING` suites use required, annotated positional parameters;
-/// native stubs additionally restrict them to positional-only parameters.
+/// stubs and `TYPE_CHECKING` suites use required, annotated positional parameters.
 fn signature_declaration(function: &ast::StmtFunctionDef) -> bool {
     !function.is_async
         && function.type_params.is_none()
@@ -6921,7 +6956,7 @@ mod native_tests {
         assert!(error.contains("unsupported type annotation"), "{error}");
 
         for invalid in [
-            "def combine(data: bytes) -> int: ...",
+            "def combine(*, data: bytes) -> int: ...",
             "def combine(data: bytes = b'', /) -> int: ...",
             "def combine(*data: bytes) -> int: ...",
             "async def combine(data: bytes, /) -> int: ...",
