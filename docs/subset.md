@@ -48,7 +48,7 @@ This callback has two parameters and does not accept a modulus.
 | Area | Supported behavior |
 | --- | --- |
 | Modules | Closed UTF-8 source graph; imports can follow literal exports in imported modules; entry definitions precede executable statements; imported initializers run once in dependency/source order; optional docstrings |
-| Imports | Absolute, `from`, and package-relative imports; aliases and package re-exports; fixed module, definition, and exported value bindings; shared mutable values; no import cycles |
+| Imports | Absolute, `from`, and package-relative imports, aliases and package re-exports, shared mutable values and statically resolved bindings |
 | Copying | Shallow copies of mutable containers share their children. Plain fixed class instances copy their stored fields without rerunning the initializer; a class may override this through an inherited or explicit `__copy__(self)` method. Deep copy preserves aliases in closed builtin container graphs with immutable keys, using the implicit memo or literal `None`. |
 | Functions | Exact signatures declared or inferred from concrete calls, scalar defaults, and checked bodies; direct positional and keyword calls; positional-only, keyword-only, and read-only variadic positional parameters; exact callable values, bound methods, and noncapturing lambdas; direct and mutual recursion with resolved signatures |
 | Types | `int`, `float`, `bool`, `str`, `bytes`, `None`, sealed `pathlib.Path` and `subprocess.CompletedProcess[str]`, `typing.TextIO` and `typing.BinaryIO`, the sealed builtin `Exception` family, fixed nominal classes, string-valued `enum.StrEnum` and `typing.Literal`, concrete `list[T]`, `dict[K, V]`, and `set[T]`, fixed tuples such as `tuple[str, int]`, exact `typing.Callable[[T1, T2], R]` signatures, `str \| bytes`, and `T \| None`. Each native local has one storage type. |
@@ -1126,15 +1126,17 @@ including `--site-packages`. A regular package or module takes precedence
 over namespace portions. Third-party Python packages compile from source.
 They must satisfy the same native requirements as the application.
 
-A package can re-export definitions from its children. A child may import
-literal exports already initialized by its parent. Reading later exports
-or definitions from the unfinished parent fails. Symlinks cannot escape
-a search root or give one file multiple module identities.
+A package can re-export definitions from its children. Imre supports
+some import cycles. For example, a child can import a literal its parent
+has already assigned or a class it has already re-exported. A `from`
+import can also use an undecorated function defined before the cycle
+began. Imre rejects reads of names that are still uninitialized.
 
-Wildcard imports, dynamic imports, import cycles and shadowing sealed
-standard-library modules are unsupported. The compiler's source-string
-APIs only accept sealed imports. Use the path-based APIs for imports
-from the filesystem.
+Wildcard imports, dynamic imports and shadowing sealed standard-library
+modules are unsupported. Symlinks cannot escape a search root or give
+one file multiple module identities. The compiler's source-string APIs
+only accept sealed imports. Use the path-based APIs for imports from
+the filesystem.
 
 Closed built-in generic aliases such as `Pair = tuple[str, int]` can be shared between modules. `typing.NewType("Name", str)` can annotate values and its positional constructor returns the original value. Imports and type aliases under a sealed `if TYPE_CHECKING:` introduce annotation-only names.
 
