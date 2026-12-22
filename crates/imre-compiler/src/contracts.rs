@@ -661,6 +661,7 @@ impl Builtin {
             | Self::ExceptionOrigin(_)
             | Self::ExceptionSuppressContext
             | Self::GlobalGet(_)
+            | Self::MutableGlobalGet(_)
             | Self::BoundedCursorValue { .. }
             | Self::IntBounded { .. }
             | Self::CanElideMapperFrames(_)
@@ -916,6 +917,7 @@ impl Builtin {
             | Self::ListClear
             | Self::DictIter(_)
             | Self::GlobalSet(_)
+            | Self::MutableGlobalSet(_)
             | Self::ExactRecord(_)
             | Self::WeakProxyCallable
             | Self::RecordView

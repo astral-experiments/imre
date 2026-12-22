@@ -238,7 +238,9 @@ impl Emitter<'_, '_> {
                 small_integer: false,
             },
             ExprKind::None => none(),
-            ExprKind::Builtin(Builtin::GlobalGet(slot), args) if args.is_empty() => {
+            ExprKind::Builtin(Builtin::GlobalGet(slot) | Builtin::MutableGlobalGet(slot), args)
+                if args.is_empty() =>
+            {
                 let value = self.borrow_global(*slot, expr.ty);
                 self.retain(&value);
                 value
@@ -676,7 +678,7 @@ impl Emitter<'_, '_> {
                 | ExprKind::Str(_)
                 | ExprKind::Bytes(_)
                 | ExprKind::None
-                | ExprKind::Builtin(Builtin::GlobalGet(_), _)
+                | ExprKind::Builtin(Builtin::GlobalGet(_) | Builtin::MutableGlobalGet(_), _)
         ) {
             true
         } else if let ExprKind::Builtin(Builtin::TextWrite, args) = &expression.kind {

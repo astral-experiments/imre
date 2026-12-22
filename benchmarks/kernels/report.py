@@ -56,7 +56,7 @@ def missed(case, speedup, rust_time, label):
         minimum, maximum = 2, 2
     elif "sources" in case:
         minimum, maximum = 1, 1.5
-    elif case["kernel"].startswith(("masked", "indexed", "iterated", "count_")):
+    elif case["kernel"].startswith(("masked", "indexed", "iterated", "count_", "global_counter")):
         minimum, maximum = 10, 2
     elif case.get("equivalent") == "prefix_direct":
         minimum, maximum = 5, 2

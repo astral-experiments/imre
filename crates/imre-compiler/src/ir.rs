@@ -1633,10 +1633,14 @@ pub(crate) enum Builtin {
     BytesContains,
     /// Integer byte membership validates 0..=255 before searching.
     BytesContainsInt,
-    /// Reads an initialized module binding with an independent owned reference.
+    /// Reads a module binding that remains rooted across calls.
     GlobalGet(usize),
-    /// Publishes one fixed module binding after its initializer succeeds.
+    /// Publishes a module binding after its initializer succeeds.
     GlobalSet(usize),
+    /// Reads an initialized module binding that a callee may replace.
+    MutableGlobalGet(usize),
+    /// Replaces the current value of an initialized module binding.
+    MutableGlobalSet(usize),
     Print,
     PrintEnd,
     StrListRemove,

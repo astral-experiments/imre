@@ -29,6 +29,15 @@ REJECTED = {
     },
     "entry_call_before_definition": {"main.py": "VALUE = make()\ndef make() -> int:\n    return 1\n"},
     "entry_early_read": {"main.py": "def read() -> int:\n    return SECOND\nFIRST = read()\nSECOND = 2\n"},
+    "entry_early_write": {
+        "main.py": (
+            "def reset():\n"
+            "    global count\n"
+            "    count = 0\n"
+            "reset()\n"
+            "count = 1\n"
+        ),
+    },
     "walrus_updates_global_in_entry": {
         "main.py": (
             "def current() -> str: return latest\n"
@@ -215,6 +224,8 @@ def main() -> None:
             assert "panicked" not in actual.stderr, (name, actual.stderr)
             if name == "entry_early_read":
                 assert 'main.py:3:1: Imre: this statement may read "SECOND"' in actual.stderr, actual.stderr
+            if name == "entry_early_write":
+                assert 'main.py:4:1: Imre: this statement may update "count"' in actual.stderr, actual.stderr
             if name in {"loop_overwrites_docstring", "comprehension_overwrites_docstring"}:
                 assert 'this target cannot update shared global "__doc__"' in actual.stderr, actual.stderr
             if name.startswith("walrus_updates_global_"):
