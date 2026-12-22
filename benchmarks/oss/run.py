@@ -18,7 +18,7 @@ import tomllib
 from collections import Counter
 from dataclasses import replace
 from pathlib import Path
-from statistics import geometric_mean, median
+from statistics import geometric_mean, median, quantiles
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -257,9 +257,27 @@ def engine_order(commands, sample):
     return order if sample % 2 else order[::-1]
 
 
+def matched_deltas(long, control):
+    return (a - b for a, b in zip(long, control, strict=True))
+
+
 def ns_per_call(long, control, extra_calls):
     """Subtract the matched control before taking the median."""
-    return median(a - b for a, b in zip(long, control, strict=True)) / extra_calls
+    return median(matched_deltas(long, control)) / extra_calls
+
+
+def format_speedup_spread(wall, control):
+    """Compare engines within each sample round. Both do the same call count."""
+    cp, im = (matched_deltas(wall[k], control[k]) for k in ("cpython", "imre"))
+    ratios = [a / b for a, b in zip(cp, im, strict=True) if a > 0 and b > 0]
+    spread = "unresolved"
+    if len(ratios) >= 2:
+        low, _, high = quantiles(ratios, method="inclusive")
+        spread = f"{low:.2f}–{high:.2f}×"
+    total = len(wall["imre"])
+    if len(ratios) < total:
+        spread += f" ({len(ratios)}/{total} usable)"
+    return spread
 
 
 def measure(args, spec, work, cache):
@@ -526,12 +544,13 @@ def report(result):
         print(
             "Median ns per hash after subtracting a matched one-pass run. "
             "Warm jobs reuse the input. Fresh catalogs include decoding and splitting "
-            "on every pass. Both include storing the IDs.\n"
+            "on every pass. Both include storing the IDs. "
+            "The range shows the middle half of paired CPython / Imre speedups.\n"
         )
         print(
-            "| Job | Input | CPython | Imre | Rust | CPython / Imre | Imre / Rust | CPython goal |"
+            "| Job | Input | CPython | Imre | Rust | CPython / Imre | Middle half | Imre / Rust | CPython goal |"
         )
-        print("|---|---|---:|---:|---:|---:|---:|---:|")
+        print("|---|---|---:|---:|---:|---:|---:|---:|---:|")
         for job in loops:
             loop = job["loop"]
             cp, im, rs = (loop["ns_per_call"][k] for k in ("cpython", "imre", "rust"))
@@ -539,9 +558,10 @@ def report(result):
             ratio = f"{im / rs:.2f}×" if min(im, rs) > 0 else "unresolved"
             goal = "met" if loop["goal_met"] else "**missed**"
             inputs = "Fresh" if job["name"].endswith("-fresh") else "Warm"
+            spread = format_speedup_spread(job["wall_ns"], loop["control_wall_ns"])
             print(
                 f"| {job['name']} | {inputs} | {cp:.1f} | {im:.1f} | {rs:.1f} | {speed} | "
-                f"{ratio} | {job['speedup_goal']}× {goal} |"
+                f"{spread} | {ratio} | {job['speedup_goal']}× {goal} |"
             )
         print()
     cli = [job for job in result["jobs"] if "latency_ns" in job]

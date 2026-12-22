@@ -173,6 +173,21 @@ Compile time and payback assume the extension is already installed.
 The loop goals are 2× CPython's speed for catalog hashes and at least CPython’s
 throughput for the bulk job. Rust ratios are reported alongside both.
 
+**Middle half** shows how speedup varied across rounds. Within each
+round we subtract each engine's one-pass time and divide CPython's
+result by Imre's. We report the 25th–75th percentiles of those ratios.
+A range of 1.7–2.2× straddles the 2× goal. A range that crosses 1×
+means that each engine was faster in some rounds.
+
+The goal uses the ratio of each engine's median time per hash. Those
+medians can come from different rounds, so their ratio can fall outside
+the paired range.
+
+If subtraction gives zero or less for either engine, that round can't
+give a meaningful ratio. The table then shows how many rounds were usable
+for the range. Fewer than two usable rounds leave it unresolved. All rounds
+still count toward the medians and the goal.
+
 ## Reading the timings
 
 Jobs use one warmup and six samples per implementation on a pinned CPU.
