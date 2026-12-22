@@ -16,8 +16,8 @@ is defined, even if the program never calls it.
 To check those same definitions without linking, use
 `imre check main.py --reachable-only`. To check **all** definitions in
 the import graph, use `imre check main.py`. You can also pass
-`--all-definitions` to `build` or `run`. Direct script launches
-and the compiler library continue to check all definitions by default.
+`--all-definitions` to `build` or `run`, or set `IMREFLAGS=--all-definitions`
+for a direct script launch. The compiler library checks all definitions by default.
 
 Reachability is determined at compile time. A branch that none of your
 test inputs take can still prevent compilation. With an

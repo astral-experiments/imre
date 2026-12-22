@@ -636,6 +636,7 @@ pub(crate) enum Intrinsic {
         split: bool,
     },
     RegexVerbose,
+    RegexIgnoreCase,
     RegexUnicode,
     RegexAscii,
     RegexMultiline,
@@ -1974,6 +1975,7 @@ impl IntrinsicModule {
             (Self::Re, "split") => Intrinsic::RegexRuns { split: true },
             (Self::Re, "DEBUG") => Intrinsic::REGEX_DEBUG,
             (Self::Re, "VERBOSE") => Intrinsic::RegexVerbose,
+            (Self::Re, "IGNORECASE" | "I") => Intrinsic::RegexIgnoreCase,
             (Self::Re, "UNICODE") => Intrinsic::RegexUnicode,
             (Self::Re, "ASCII" | "A") => Intrinsic::RegexAscii,
             (Self::Re, "MULTILINE" | "M") => Intrinsic::RegexMultiline,
@@ -2949,10 +2951,10 @@ impl SourceGraph {
             .is_none_or(|r| r.inherited_class_method(class, name))
     }
 
-    pub(crate) fn unused_literal_global(&self, definition: DefinitionId) -> bool {
+    pub(crate) fn unused_global(&self, definition: DefinitionId) -> bool {
         self.reachable
             .as_ref()
-            .is_some_and(|r| r.unused_literals.contains(&definition))
+            .is_some_and(|r| r.unused_globals.contains(&definition))
     }
 
     pub(crate) fn includes_method(&self, module: ModuleId, method: &ast::StmtFunctionDef) -> bool {

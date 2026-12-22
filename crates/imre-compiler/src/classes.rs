@@ -256,19 +256,52 @@ fn literal_fixed_slots(value: &ClassValue) -> Option<&[String]> {
         return None;
     }
     let mut seen = HashSet::new();
-    for name in values.iter() {
-        let mut bytes = name.bytes();
-        if name.starts_with("__")
-            || !bytes
-                .next()
-                .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
-            || !bytes.all(|c| c.is_ascii_alphanumeric() || c == b'_')
-            || !seen.insert(name.as_str())
-        {
-            return None;
-        }
+    values
+        .iter()
+        .all(|name| public_slot(name) && seen.insert(name))
+        .then_some(values)
+}
+
+fn public_slot(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    !name.starts_with("__")
+        && bytes
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
+        && bytes.all(|c| c.is_ascii_alphanumeric() || c == b'_')
+}
+
+/// An unused root class can create its slot descriptors without instantiating
+/// anything. A slot that conflicts with a method would raise at class creation.
+pub(crate) fn inert_slots(class: &ast::StmtClassDef, assign: &ast::StmtAssign) -> bool {
+    if class.arguments.is_some()
+        || !class.decorator_list.is_empty()
+        || !matches!(assign.targets.as_slice(), [ast::Expr::Name(n)] if n.id == "__slots__")
+    {
+        return false;
     }
-    Some(values)
+    let items = match assign.value.as_ref() {
+        ast::Expr::List(list) => &list.elts,
+        ast::Expr::Tuple(tuple) => &tuple.elts,
+        _ => return false,
+    };
+    let mut names = HashSet::new();
+    items.iter().all(|item| {
+        matches!(item, ast::Expr::StringLiteral(name)
+            if public_slot(name.value.to_str()) && names.insert(name.value.to_str()))
+    }) && class.body.iter().all(|stmt| match stmt {
+        ast::Stmt::Expr(_) | ast::Stmt::Pass(_) => true,
+        ast::Stmt::Assign(other) => other.start() == assign.start(),
+        ast::Stmt::AnnAssign(annotation) => annotation.value.is_none(),
+        ast::Stmt::FunctionDef(method) => !names.contains(
+            ty_python_core::private_name::canonical_identifier(
+                Some(class.name.as_str()),
+                method.name.as_str(),
+            )
+            .as_ref(),
+        ),
+        _ => false,
+    })
 }
 
 impl<'syntax> Classes<'syntax> {

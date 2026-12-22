@@ -965,8 +965,7 @@ impl ModuleBlock {
             module: checker.module,
             statement: index,
         };
-        if module.import_config_slot(statement).is_some()
-            || checker.graph.unused_literal_global(definition)
+        if module.import_config_slot(statement).is_some() || checker.graph.unused_global(definition)
         {
             return Ok(());
         }

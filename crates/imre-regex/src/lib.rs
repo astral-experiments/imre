@@ -606,21 +606,59 @@ pub fn translate_pattern_with_line_mode(
     literal_guards: bool,
     multiline: bool,
 ) -> Result<FixedPattern, String> {
-    let parsed = regular_pattern(
+    let mut parsed = regular_pattern(
         pattern,
         verbose,
         alphabet,
         dotall,
-        literal_guards,
+        if literal_guards {
+            Assertions::LiteralGuards
+        } else {
+            Assertions::Reject
+        },
         multiline,
     )?;
+    // ASCII folding expands individual atoms. Unicode folding also needs the
+    // engine's case-insensitive mode for both analysis and execution.
+    if alphabet == Alphabet::UnicodeIgnoreCase {
+        parsed.source.insert_str(0, "(?i)");
+    }
     fixed_pattern(parsed, alphabet == Alphabet::Bytes, multiline).map(|(pattern, ..)| pattern)
 }
 
 /// Keep the validated engine for a pattern first encountered at runtime.
 pub fn compile_text(pattern: &str, verbose: bool) -> Result<(FixedPattern, Hir, Regex), String> {
-    let parsed = regular_pattern(pattern, verbose, Alphabet::Unicode, false, true, false)?;
+    let parsed = regular_pattern(
+        pattern,
+        verbose,
+        Alphabet::Unicode,
+        false,
+        Assertions::LiteralGuards,
+        false,
+    )?;
     fixed_pattern(parsed, false, false)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Assertions {
+    Reject,
+    LiteralGuards,
+    ValidateOnly,
+}
+
+/// Check that constructing an unread pattern cannot raise or emit a warning.
+/// The token stream here must never be used as a matcher.
+pub fn valid_unused_pattern(pattern: &str, verbose: bool, alphabet: Alphabet) -> bool {
+    regular_pattern(
+        pattern,
+        verbose,
+        alphabet,
+        false,
+        Assertions::ValidateOnly,
+        false,
+    )
+    .and_then(|parsed| fixed_hir(&parsed.source, false, false))
+    .is_ok()
 }
 
 /// Translate a regular Python pattern, preserving its declared capture slots.
@@ -629,17 +667,10 @@ fn regular_pattern(
     verbose: bool,
     alphabet: Alphabet,
     dotall: bool,
-    literal_guards: bool,
+    assertions: Assertions,
     multiline: bool,
 ) -> Result<TokenizedPattern, String> {
-    let mut parsed = tokenize(
-        pattern,
-        verbose,
-        alphabet,
-        dotall,
-        literal_guards,
-        multiline,
-    )?;
+    let mut parsed = tokenize(pattern, verbose, alphabet, dotall, assertions, multiline)?;
     parsed.source = preserve_zero_repeat_groups(parsed.source)?;
     Ok(parsed)
 }
@@ -680,7 +711,7 @@ fn tokenize(
     mut verbose: bool,
     alphabet: Alphabet,
     mut dotall: bool,
-    literal_guards: bool,
+    assertions: Assertions,
     multiline: bool,
 ) -> Result<TokenizedPattern, String> {
     let mut escapes = Escapes {
@@ -688,8 +719,6 @@ fn tokenize(
         bracketed_word: false,
     };
     let mut modes = vec![(0, alphabet)];
-    let mut scoped_mode = false;
-    let mut literal_brace = false;
     let mut input = Input::new(pattern);
     let mut output = String::new();
     let mut groups = vec![None]; // Group zero is the whole match.
@@ -707,7 +736,7 @@ fn tokenize(
                     last_was_repeat = previous_repeat;
                     continue;
                 }
-                if literal_guards
+                if assertions == Assertions::LiteralGuards
                     && escapes.alphabet != Alphabet::UnicodeIgnoreCase
                     && extension
                     && input.next_if_eq(&'!').is_some()
@@ -736,7 +765,12 @@ fn tokenize(
                 may_backtrack = false;
                 output.push('(');
                 if extension {
-                    if input.next_if_eq(&':').is_some() {
+                    // Lookahead has the same group syntax and capture numbering
+                    // as a non-capturing group. Only validation may discard it.
+                    if input.next_if_eq(&':').is_some()
+                        || (assertions == Assertions::ValidateOnly
+                            && input.next_if(|c| matches!(c, '!' | '=')).is_some())
+                    {
                         output.push_str("?:");
                     } else if matches!(input.peek(), Some('a' | 'u' | 'i' | 's' | 'x' | '-')) {
                         let enable = input.next_if_eq(&'-').is_none();
@@ -754,7 +788,6 @@ fn tokenize(
                                 if enable { "?s:" } else { "?-s:" }
                             }
                             'a' | 'u' | 'i' => {
-                                scoped_mode = true;
                                 let parent = escapes.alphabet;
                                 let next = parent.scoped(flag, enable)?;
                                 if next != parent {
@@ -864,7 +897,6 @@ fn tokenize(
                 can_repeat = kind != Escape::Anchor;
             }
             '{' if !starts_counted_repeat(input.clone()) => {
-                literal_brace = true;
                 literal(&mut output, c);
                 can_repeat = true;
             }
@@ -918,7 +950,7 @@ fn tokenize(
             }
         }
     }
-    if (literal_brace || scoped_mode) && escapes.bracketed_word {
+    if escapes.bracketed_word {
         return Err(
             "case-insensitive Unicode word sets inside bracket expressions are unsupported".into(),
         );
@@ -1579,10 +1611,7 @@ mod tests {
             (UnicodeIgnoreCase, r"(?-i:I)(?a:\x6b)\u0130", "IKı", "ıKı"),
         ] {
             let translated = translate_pattern(pattern, false, mode, false, true).unwrap();
-            let regex = regex::RegexBuilder::new(&format!(r"\A(?:{})\z", translated.source))
-                .case_insensitive(mode == UnicodeIgnoreCase)
-                .build()
-                .unwrap();
+            let regex = regex::Regex::new(&format!(r"\A(?:{})\z", translated.source)).unwrap();
             assert!(regex.is_match(yes), "{pattern} on {yes}");
             assert!(!regex.is_match(no), "{pattern} on {no}");
         }
@@ -1593,6 +1622,22 @@ mod tests {
             );
         }
         assert!(translate_pattern(r"(?u:.)", false, Bytes, false, false).is_err());
+        // Folding the expanded word set would also match U+0345.
+        assert!(translate_pattern(r"[\w._-]", false, UnicodeIgnoreCase, false, false).is_err());
+        assert!(translate_pattern(r"[\W]", false, UnicodeIgnoreCase, false, false).is_err());
+    }
+
+    #[test]
+    fn lookahead_validation_cannot_escape_into_a_matcher() {
+        use super::{Alphabet::Unicode, valid_unused_pattern};
+
+        for pattern in ["a(?!bc)", "(?=z)z", "([a-z](?!--))*"] {
+            assert!(valid_unused_pattern(pattern, false, Unicode));
+            assert!(translate(pattern, false).is_err());
+        }
+        for pattern in ["a(?!bc", "(?=a**)", "(?![z-a])", "(?![a&&b])"] {
+            assert!(!valid_unused_pattern(pattern, false, Unicode));
+        }
     }
 
     #[test]

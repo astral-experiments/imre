@@ -188,7 +188,7 @@ impl BuildOptions {
                 false,
             )?
         };
-        options.select_definitions(definitions, matches!(invocation, Invocation::Command(_)))?;
+        options.select_definitions(definitions, true)?;
         if !flags.ignore_environment {
             options.add_pythonpath()?;
         }
