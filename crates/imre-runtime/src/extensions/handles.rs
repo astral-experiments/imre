@@ -36,22 +36,14 @@ pub(super) enum Boxed {
     IntCallback(*const usize),
 }
 
-type TupleSlot = Cell<Option<Rc<Boxed>>>;
-const ARITY_CLASSES: usize = u32::BITS as usize;
-
-// Share the inline tuple for 0–2 arguments, then group by backing capacity
-// (4, 8, 16, …). C can retain a tuple, so a short call must never inherit
-// a much wider call's spare storage.
-fn arity_class(argc: u32) -> usize {
-    (argc.max(2) - 1).ilog2() as usize
-}
+#[derive(Default)]
+pub(super) struct ArgumentCache(Cell<Option<Rc<Boxed>>>);
 
 thread_local! {
     // Aliases to an existing callable must compare equal as PyObject pointers
     // while C owns it. Weak interning never prolongs the receiver's lifetime.
     static CALLBACKS: RefCell<HashMap<usize, Weak<Boxed>>> = RefCell::default();
-    static EMPTY_TUPLES: [TupleSlot; ARITY_CLASSES] =
-        const { [const { Cell::new(None) }; ARITY_CLASSES] };
+
 }
 
 #[derive(Default)]
@@ -75,7 +67,7 @@ impl Drop for TupleItems {
 
 struct CallArguments<'a> {
     tuple: Option<Rc<Boxed>>,
-    slot: &'a TupleSlot,
+    cache: &'a ArgumentCache,
 }
 
 impl Drop for CallArguments<'_> {
@@ -83,7 +75,7 @@ impl Drop for CallArguments<'_> {
         let mut tuple = self.tuple.take().unwrap();
         if let Some(Boxed::Tuple(items)) = Rc::get_mut(&mut tuple) {
             items.0.clear();
-            self.slot.set(Some(tuple));
+            self.cache.0.set(Some(tuple));
         } else if let Boxed::Tuple(items) = &*tuple {
             // The extension kept this tuple. Give it its own references
             // before control returns to the native caller.
@@ -98,39 +90,30 @@ impl Drop for CallArguments<'_> {
 /// Caller roots all argc handles until the function returns, including
 /// through reentry. Only a tuple that outlives the call needs to own them.
 pub(super) unsafe fn with_arguments<T>(
+    cache: &ArgumentCache,
     args: *const Py,
-    argc: u32,
+    argc: usize,
     call: impl FnOnce(Py) -> T,
 ) -> T {
-    EMPTY_TUPLES.with(|slots| {
-        let slot = &slots[arity_class(argc)];
-        let tuple = slot
-            .take()
-            .unwrap_or_else(|| Rc::new(Boxed::Tuple(TupleItems::default())));
-        let mut guard = CallArguments {
-            tuple: Some(tuple),
-            slot,
-        };
-        let tuple = guard.tuple.as_mut().unwrap();
-        let Some(Boxed::Tuple(items)) = Rc::get_mut(tuple) else {
-            unreachable!("expected an unshared, empty tuple")
-        };
-        if argc != 0 {
-            // SAFETY: the compiler supplied argc rooted handles.
-            items
-                .0
-                .extend_from_slice(unsafe { std::slice::from_raw_parts(args, argc as usize) });
-        }
-        call(Py(Rc::as_ptr(tuple).cast_mut().cast()))
-    })
-}
-
-pub(super) fn clear_argument_caches() {
-    EMPTY_TUPLES.with(|slots| {
-        for slot in slots {
-            slot.set(None);
-        }
-    });
+    let tuple = cache
+        .0
+        .take()
+        .unwrap_or_else(|| Rc::new(Boxed::Tuple(TupleItems::default())));
+    let mut guard = CallArguments {
+        tuple: Some(tuple),
+        cache,
+    };
+    let tuple = guard.tuple.as_mut().unwrap();
+    let Some(Boxed::Tuple(items)) = Rc::get_mut(tuple) else {
+        unreachable!("expected an unshared, empty tuple")
+    };
+    if argc != 0 {
+        // SAFETY: the compiler supplied argc rooted handles.
+        items
+            .0
+            .extend_from_slice(unsafe { std::slice::from_raw_parts(args, argc) });
+    }
+    call(Py(Rc::as_ptr(tuple).cast_mut().cast()))
 }
 
 impl Drop for Boxed {
@@ -367,31 +350,28 @@ impl Py {
 
 #[test]
 fn extension_calls_reuse_storage_without_inheriting_oversized_buffers() {
-    clear_argument_caches();
-    let storage_after_call = |args: &[Py]| {
-        let argc = args.len().try_into().unwrap();
-        // SAFETY: the slice contains only immortal None handles.
-        unsafe { with_arguments(args.as_ptr(), argc, |_| ()) };
-        EMPTY_TUPLES.with(|slots| {
-            let slot = &slots[arity_class(argc)];
-            let tuple = slot.take().unwrap();
-            let Boxed::Tuple(items) = &*tuple else {
-                unreachable!()
-            };
-            assert!(items.as_slice().is_empty());
-            assert!(items.0.capacity() >= args.len());
-            assert!(items.0.capacity() <= args.len().max(2).next_power_of_two());
-            let storage = items.0.as_ptr();
-            slot.set(Some(tuple));
-            storage
-        })
+    // This test exercises slot selection without loading a C module.
+    let module = super::LoadedModule::new(Owned(Py::NONE));
+    let values = [Py::NONE; 65];
+    let call = |argc: u32| {
+        let root = module.for_arity(argc);
+        let args = &values[..argc as usize];
+        // SAFETY: the slice contains argc immortal None handles.
+        unsafe { with_arguments(&root.arguments, args.as_ptr(), args.len(), |_| ()) };
+        let tuple = root.arguments.0.take().unwrap();
+        let Boxed::Tuple(items) = &*tuple else {
+            unreachable!()
+        };
+        assert!(items.as_slice().is_empty());
+        assert!(items.0.capacity() >= args.len());
+        assert!(items.0.capacity() <= args.len().max(2).next_power_of_two());
+        let storage = items.0.as_ptr();
+        root.arguments.0.set(Some(tuple));
+        storage
     };
 
-    let values = [Py::NONE; 65];
-    let call = |n| storage_after_call(&values[..n]);
-    let buffers: Vec<_> = (0..=values.len()).map(call).collect();
+    let buffers: Vec<_> = (0..=65).map(call).collect();
     for (n, storage) in buffers.into_iter().enumerate().rev() {
-        assert_eq!(call(n), storage, "new buffer for {n} arguments");
+        assert_eq!(call(n as u32), storage, "new buffer for {n} arguments");
     }
-    clear_argument_caches();
 }

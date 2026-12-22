@@ -10,7 +10,8 @@ mod tests;
 use crate::objects::exceptions::{imre_error_pending, imre_error_set, imre_error_take};
 use crate::objects::imre_object_release;
 use crate::{Error, Kind};
-use handles::{Boxed, Owned, clear_argument_caches, with_arguments};
+use handles::{ArgumentCache, Boxed, Owned, with_arguments};
+use smallvec::SmallVec;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_int, c_void};
@@ -50,9 +51,48 @@ struct Export {
     returns: u32,
 }
 
+// A binding roots both the C module and its reusable argument tuple,
+// including when a callback tears down the registry during a call.
+struct CallRoot {
+    module: Owned,
+    arguments: ArgumentCache,
+    class: u32,
+}
+
+struct LoadedModule {
+    handle: Owned,
+    roots: RefCell<SmallVec<[Rc<CallRoot>; 1]>>,
+}
+
+impl LoadedModule {
+    fn new(handle: Owned) -> Self {
+        Self {
+            handle,
+            roots: RefCell::default(),
+        }
+    }
+
+    fn for_arity(&self, argc: u32) -> Rc<CallRoot> {
+        // Share by tuple capacity (2, 4, 8, …). A short tuple retained
+        // by C cannot inherit a much wider call’s spare storage.
+        let class = (argc.max(2) - 1).ilog2();
+        let mut roots = self.roots.borrow_mut();
+        if let Some(root) = roots.iter().find(|root| root.class == class) {
+            return root.clone();
+        }
+        let root = Rc::new(CallRoot {
+            module: self.handle.clone(),
+            arguments: ArgumentCache::default(),
+            class,
+        });
+        roots.push(root.clone());
+        root
+    }
+}
+
 #[derive(Clone)]
 struct Binding {
-    module: Rc<Owned>,
+    root: Rc<CallRoot>,
     method: Convention,
 }
 
@@ -94,7 +134,7 @@ enum Phase {
 #[derive(Default)]
 struct Registry {
     // None marks an initializer on the stack. No borrow may cross a C call.
-    modules: RefCell<HashMap<usize, Option<Rc<Owned>>>>,
+    modules: RefCell<HashMap<usize, Option<Rc<LoadedModule>>>>,
     bindings: RefCell<Vec<Published>>,
     phase: Cell<Phase>,
 }
@@ -155,7 +195,7 @@ fn registry() -> Rc<Registry> {
     CURRENT.with_borrow_mut(|slot| slot.get_or_insert_with(Rc::default).clone())
 }
 
-unsafe fn module(registry: &Registry, init: Init) -> Option<Rc<Owned>> {
+unsafe fn module(registry: &Registry, init: Init) -> Option<Rc<LoadedModule>> {
     if registry.phase.get() == Phase::Finalizing {
         return extensions_error(
             Kind::RuntimeError,
@@ -187,7 +227,7 @@ unsafe fn module(registry: &Registry, init: Init) -> Option<Rc<Owned>> {
     let loaded = unsafe { checked_result(init()) }.and_then(|result| {
         // SAFETY: this owned result stays rooted during inspection.
         if matches!(unsafe { result.as_py().boxed() }, Some(Boxed::Module(_))) {
-            Some(Rc::new(result))
+            Some(Rc::new(LoadedModule::new(result)))
         } else {
             extensions_error(
                 Kind::SystemError,
@@ -232,7 +272,6 @@ extern "C" fn imre_extension_clear() {
     drop(bindings);
     let modules = registry.modules.take();
     drop(modules);
-    clear_argument_caches();
     CURRENT.with_borrow_mut(Option::take);
 }
 
@@ -338,8 +377,13 @@ unsafe fn bind(export: &Export, cell: *mut *const Binding) -> Option<Binding> {
     // SAFETY: compiler emits a linked initializer and a static NUL-terminated name.
     let module = unsafe { module(&registry, export.init) }?;
     // SAFETY: module owns the static method table. Its flags specify the C ABI.
-    let method = unsafe { find_method(&module, CStr::from_ptr(export.name)) }?;
-    let binding = Binding { module, method };
+    let method = unsafe { find_method(&module.handle, CStr::from_ptr(export.name)) }?;
+    let tuple_arity = match method {
+        Convention::VarArgs(_) => export.argc,
+        Convention::FastCall(_) => 0,
+    };
+    let root = module.for_arity(tuple_arity);
+    let binding = Binding { root, method };
     // PyInit may have cleared this registry and bound the method in a new
     // one. An unscoped caller provides no cleanup point for its TLS cells.
     if registry.phase.get() == Phase::Entered {
@@ -381,14 +425,14 @@ unsafe extern "C" fn imre_extension_invoke(
     let Some(binding) = (unsafe { acquire_binding(export, cell) }) else {
         return 0;
     };
-    let argc = export.argc;
-    let module = binding.module.as_py();
+    let argc = export.argc as usize;
+    let module = binding.root.module.as_py();
     let result = match binding.method {
         Convention::VarArgs(f) => {
             // SAFETY: the caller roots every argument through reentry. C borrows
             // the tuple and module, and transfers a reference to its result.
             unsafe {
-                with_arguments(args, argc, |tuple| match f {
+                with_arguments(&binding.root.arguments, args, argc, |tuple| match f {
                     TupleMethod::Positional(f) => f(module, tuple),
                     // Every keyword has been bound to a positional slot.
                     TupleMethod::Keywords(f) => f(module, tuple, Py::NULL),

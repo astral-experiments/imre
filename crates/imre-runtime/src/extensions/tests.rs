@@ -69,7 +69,7 @@ unsafe extern "C" fn init() -> Py {
 unsafe extern "C" fn free(_: *mut c_void) {
     RELEASED.set(RELEASED.get() + 1);
     let empty = FIRST.get().is_null() && SECOND.get().is_null();
-    FOUND_DURING_FREE.set(lookup(&SECOND).map_or(Py::NULL, |b| b.module.as_py()));
+    FOUND_DURING_FREE.set(lookup(&SECOND).map_or(Py::NULL, |b| b.root.module.as_py()));
     REENTERED.set(take_matches(Kind::RuntimeError) && empty);
     Error::new(Kind::IndexError, "cleanup error").raise();
 }
@@ -131,9 +131,9 @@ fn nested_checked_entry_borrows_the_module_until_outer_cleanup() {
 }
 
 fn check_deferred_free(old: Binding) {
-    let current = lookup(&FIRST).unwrap().module.as_py();
-    assert!(old.module.as_py() != current);
-    assert!(lookup(&SECOND).unwrap().module.as_py() == current);
+    let current = lookup(&FIRST).unwrap().root.module.as_py();
+    assert!(old.root.module.as_py() != current);
+    assert!(lookup(&SECOND).unwrap().root.module.as_py() == current);
     let published = (FIRST.get(), SECOND.get());
     assert_eq!(RELEASED.get(), 0, "active call still owns the old module");
     Error::new(Kind::ValueError, "error during call").raise();
@@ -216,17 +216,16 @@ fn c_results_obey_the_pending_exception_contract() {
 
 #[test]
 fn only_unobserved_argument_tuples_are_reused() {
-    clear_argument_caches();
+    let cache = ArgumentCache::default();
     // SAFETY: all argument vectors are empty. Retain the first tuple
     // across its call, exactly as C would with Py_INCREF.
     unsafe {
-        let retained = with_arguments(std::ptr::null(), 0, |tuple| {
+        let retained = with_arguments(&cache, std::ptr::null(), 0, |tuple| {
             tuple.retain();
             Owned::take(tuple)
         });
-        let prior = with_arguments(std::ptr::null(), 0, |t| t.0);
+        let prior = with_arguments(&cache, std::ptr::null(), 0, |t| t.0);
         assert_ne!(prior, retained.as_py().0);
-        assert_eq!(prior, with_arguments(std::ptr::null(), 0, |t| t.0));
+        assert_eq!(prior, with_arguments(&cache, std::ptr::null(), 0, |t| t.0));
     }
-    clear_argument_caches();
 }
