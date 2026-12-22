@@ -1,7 +1,8 @@
-//! Each wide integer owns a slot in an immutable block of signed prefix rows.
+//! Each wide integer owns one immutable signed row of a shared block.
 
 use super::{BigInt, Error, Int, Result, Shared};
 use num_bigint::Sign;
+use std::cell::{OnceCell, RefCell};
 
 // The three low union and extension tags stay available on every integer word.
 pub(super) const TAG: usize = 8;
@@ -17,8 +18,70 @@ struct Slot {
 #[repr(C)]
 struct Block {
     slots: [Slot; SLOTS],
-    width: usize,
-    words: Vec<u64>,
+    rows: Rows,
+}
+
+enum Rows {
+    Prefix { width: usize, words: Vec<u64> },
+    Scalar(Box<[OnceCell<[u64; 2]>; SLOTS]>),
+}
+
+impl Block {
+    fn new(rows: Rows) -> Self {
+        Self {
+            slots: std::array::from_fn(|i| Slot { index: i as u8 }),
+            rows,
+        }
+    }
+
+    fn row(&self, index: usize) -> &[u64] {
+        match &self.rows {
+            Rows::Prefix { width, words } => {
+                let offset = (index + 1) * width;
+                &words[offset..offset + width]
+            }
+            Rows::Scalar(values) => values[index].get().unwrap(),
+        }
+    }
+}
+
+/// A thread can fill a partial block across C calls. Only initialized rows
+/// escape, and every published integer owns its own reference to the block.
+pub(super) fn scalar(value: i128) -> Int {
+    if let Some(small) = i64::try_from(value).ok().and_then(Int::small) {
+        return small;
+    }
+    thread_local! {
+        static PARTIAL: RefCell<Option<(Shared<Block>, usize)>> = const { RefCell::new(None) };
+    }
+    PARTIAL.with_borrow_mut(|partial| {
+        let (block, index) = partial.get_or_insert_with(|| {
+            let rows = Rows::Scalar(Box::new([const { OnceCell::new() }; SLOTS]));
+            (Shared::new(Block::new(rows)), 0)
+        });
+        let Rows::Scalar(values) = &block.rows else {
+            unreachable!()
+        };
+        values[*index]
+            .set([value as u64, (value >> 64) as u64])
+            .unwrap();
+        let word = std::ptr::from_ref(&block.slots[*index]) as usize | TAG;
+        *index += 1;
+        if *index == SLOTS {
+            std::mem::forget(partial.take().unwrap().0);
+        } else {
+            std::mem::forget(Shared::clone(block));
+        }
+        Int(word)
+    })
+}
+
+pub(super) fn short(n: &Int) -> Option<i128> {
+    match *row(n) {
+        [low] => Some(i128::from(low as i64)),
+        [low, high] => Some((i128::from(high) << 64) | i128::from(low)),
+        _ => None,
+    }
 }
 
 /// The caller borrows or consumes a live reference to this packed integer.
@@ -48,8 +111,7 @@ fn row(n: &Int) -> &[u64] {
         let (block, index) = locate(n.0);
         (&*block, index)
     };
-    let offset = (index + 1) * block.width;
-    &block.words[offset..offset + block.width]
+    block.row(index)
 }
 
 pub(super) fn number(n: &Int) -> BigInt {
@@ -173,17 +235,10 @@ pub(super) fn extend(output: &mut Vec<Int>, items: &[Int]) -> Result<()> {
             result.copy_from_slice(&before[index * width..]);
             add(result, item);
         }
-        let block = Shared::try_new(Block {
-            slots: std::array::from_fn(|i| Slot { index: i as u8 }),
-            width,
-            words,
-        })
-        .map_err(|_| Error::allocation())?;
-        for (slot, digits) in block
-            .slots
-            .iter()
-            .zip(block.words[width..].chunks_exact(width))
-        {
+        let block = Shared::try_new(Block::new(Rows::Prefix { width, words }))
+            .map_err(|_| Error::allocation())?;
+        for (index, slot) in block.slots[..group.len()].iter().enumerate() {
+            let digits = block.row(index);
             let low = digits[0];
             if let Some(small) = Int::small(low as i64)
                 && digits[1..].iter().all(|&word| word == sign_extension(low))
@@ -314,6 +369,19 @@ mod tests {
             // SAFETY: n still owns the possibly packed digits.
             let low = unsafe { imre_int_low_word(n.0) };
             assert_eq!(BigInt::from(low), &expected[i] & BigInt::from(u64::MAX));
+        }
+    }
+
+    #[test]
+    fn scalar_rows_survive_partial_and_complete_blocks() {
+        let cases = [i128::MIN, i128::MAX, i128::from(u64::MAX), 1 << 63, -42];
+        let numbers = cases.repeat(SLOTS + 1);
+        let rows: Vec<_> = numbers.iter().copied().map(scalar).collect();
+        let survivors: Vec<_> = rows.iter().step_by(3).cloned().collect();
+        drop(rows);
+        for (n, &expected) in survivors.iter().zip(numbers.iter().step_by(3)) {
+            assert_eq!(n.as_i128(), Some(expected));
+            assert_eq!(*n.big(), BigInt::from(expected));
         }
     }
 }

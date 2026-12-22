@@ -8210,6 +8210,9 @@ impl<'a> Checker<'a> {
         }
         if op == ast::Operator::Pow {
             let (operation, ty) = self.power_operation(&left, &right, false, node)?;
+            if let Some(literal) = powers::constant_integer_power(&left, &right) {
+                return Ok(literal);
+            }
             return Ok(Expr {
                 ty,
                 kind: ExprKind::Builtin(

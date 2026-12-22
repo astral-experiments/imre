@@ -154,6 +154,16 @@ impl Int {
         self.0 & (prefix_words::TAG | 1) == prefix_words::TAG
     }
 
+    fn as_i128(&self) -> Option<i128> {
+        if let Some(n) = self.as_small() {
+            Some(i128::from(n))
+        } else if self.is_prefix() {
+            prefix_words::short(self)
+        } else {
+            self.big().to_i128()
+        }
+    }
+
     fn bits(&self) -> u64 {
         if let Some(n) = self.as_small() {
             u64::from(u64::BITS - n.unsigned_abs().leading_zeros())
@@ -1094,6 +1104,21 @@ pub unsafe extern "C" fn imre_int_binary(a: usize, b: usize, op: u32) -> usize {
     // SAFETY: both handles are borrowed by the ABI call.
     let (a, b) = unsafe { (Int::borrow(a), Int::borrow(b)) };
     finish(integer_binary(&a, &b, op).map(Int::into_raw), 1)
+}
+
+/// Add a signed machine immediate without materializing a second Python integer.
+///
+/// # Safety
+/// The caller roots a canonical integer for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn imre_int_offset(word: usize, delta: i64) -> usize {
+    // SAFETY: word is borrowed from the generated caller.
+    let n = unsafe { Int::borrow(word) };
+    if let Some(result) = n.as_i128().and_then(|x| x.checked_add(i128::from(delta))) {
+        prefix_words::scalar(result).into_raw()
+    } else {
+        Int::new(n.big().as_ref() + delta).into_raw()
+    }
 }
 
 /// Arithmetic shared by fixed-layout and runtime-discovered Python modules.
