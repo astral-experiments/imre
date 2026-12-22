@@ -31,7 +31,7 @@ pub(super) struct Pattern {
     slots: Vec<Option<NonMaxUsize>>,
     required: Vec<(Finder<'static>, Option<Vec<u8>>)>,
     anchored: Option<AnchoredCaptures>,
-    final_newline_slot: Option<usize>,
+    suffix_slot: Option<usize>,
     named_groups: Vec<(usize, StrOwner)>,
 }
 
@@ -147,16 +147,16 @@ impl Pattern {
             })
             .collect::<Option<Vec<_>>>()
             .unwrap_or_default();
-        let final_newline_slot = regex
+        let suffix_slot = regex
             .group_info()
-            .to_index(PatternID::ZERO, "imre.eol")
+            .to_index(PatternID::ZERO, imre_regex::HIDDEN_SUFFIX)
             .map(|index| index * 2);
         let named_groups = regex
             .group_info()
             .pattern_names(PatternID::ZERO)
             .enumerate()
             .filter_map(|(index, name)| {
-                name.filter(|_| final_newline_slot != Some(index * 2))
+                name.filter(|_| suffix_slot != Some(index * 2))
                     .map(|name| (index, StrOwner::new(Str::new(name))))
             })
             .collect();
@@ -169,13 +169,22 @@ impl Pattern {
             slots,
             anchored,
             required,
-            final_newline_slot,
+            suffix_slot,
             named_groups,
         }
     }
 
-    /// Substitution and iteration require a consuming match. Check the
-    /// Python-visible endpoint after removing any synthetic final newline.
+    /// A terminal dollar or a substitution lookahead may inspect text
+    /// beyond the Python-visible end. Resume matching at that end.
+    fn restore_match_end(&mut self) {
+        if let Some(slot) = self.suffix_slot
+            && let Some(end) = self.slots[slot]
+        {
+            self.slots[1] = Some(end);
+        }
+    }
+
+    /// Substitution and iteration require a consuming match.
     fn require_progress(&self) -> Result<(), Error> {
         if self.slots[1].unwrap() <= self.slots[0].unwrap() {
             return Err(Error::new(
@@ -213,11 +222,7 @@ impl Pattern {
                 break;
             }
             let start = self.slots[0].unwrap().get();
-            if let Some(slot) = self.final_newline_slot
-                && let Some(nl) = self.slots[slot]
-            {
-                self.slots[1] = Some(nl);
-            }
+            self.restore_match_end();
             self.require_progress()?;
             append(&text[consumed..start])?;
             let mut program = template;
@@ -286,9 +291,7 @@ impl Pattern {
                 return Ok(false);
             }
             if self.slots[1].unwrap().get() == text.len()
-                && self
-                    .final_newline_slot
-                    .is_none_or(|i| self.slots[i].is_none())
+                && self.suffix_slot.is_none_or(|i| self.slots[i].is_none())
             {
                 return Ok(true);
             }
@@ -320,7 +323,7 @@ impl Pattern {
             unreachable!()
         };
         // A previous search may have populated the hidden newline slot.
-        if let Some(slot) = self.final_newline_slot {
+        if let Some(slot) = self.suffix_slot {
             self.slots[slot] = None;
         }
         let input = Input::new(text).anchored(Anchored::Yes);
@@ -330,19 +333,14 @@ impl Pattern {
             .is_some())
     }
 
-    /// Hide the matcher's synthetic final-newline group and restore Python's visible endpoint.
+    /// Exclude the synthetic suffix from Python's capture groups.
     fn visible_spans<const POSITIONED: bool>(
         &mut self,
         text_len: usize,
         char_start: usize,
     ) -> Spans {
-        let mut visible = self.slots.len();
-        if let Some(slot) = self.final_newline_slot {
-            if let Some(start) = self.slots[slot] {
-                self.slots[1] = Some(start);
-            }
-            visible = slot;
-        }
+        self.restore_match_end();
+        let visible = self.suffix_slot.unwrap_or(self.slots.len());
         Spans::new::<POSITIONED>(&self.slots[..visible], text_len, char_start)
     }
 

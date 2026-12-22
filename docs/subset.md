@@ -799,6 +799,11 @@ replacements and substitution limits are unsupported. Substitution and
 iteration reject patterns with a possible empty match, including alternatives
 such as `a?|b`.
 
+`re.sub` and `re.subn` also accept a final positive lookahead with fixed
+width and no captures. For example, `re.sub(r"([A-Z])(?=[A-Z][a-z])", r"\1_", "HTTPRequest")`
+returns `"HTTP_Request"`. The two characters tested by the lookahead remain
+available for the next match.
+
 ```python
 import re
 
@@ -2448,8 +2453,10 @@ calling the helper, the build fails at that call. Imports must resolve,
 and each reachable call needs a native implementation. Decorators, default
 arguments and class bodies can run code during import and are still checked.
 Imre can skip an unread module value when it can verify that its initializer
-has no observable effects. For example, it still checks the syntax of an
-unused compiled regex.
+has no observable effects. Examples include extending a constant tuple with
+a literal tuple and constructing a `defaultdict` with `bool` and a literal dict.
+Imre still checks that dictionary keys are hashable and that unused compiled
+regexes are valid.
 
 ### Closed entry profiles
 
