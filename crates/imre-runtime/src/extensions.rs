@@ -381,7 +381,7 @@ unsafe extern "C" fn imre_extension_invoke(
     let Some(binding) = (unsafe { acquire_binding(export, cell) }) else {
         return 0;
     };
-    let argc = export.argc as usize;
+    let argc = export.argc;
     let module = binding.module.as_py();
     let result = match binding.method {
         Convention::VarArgs(f) => {
