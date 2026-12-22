@@ -1770,10 +1770,8 @@ impl Session {
 
     pub(crate) fn data_attribute(&self, module: usize, expression: &ruff_python_ast::Expr) -> bool {
         use ty_python_semantic::types::Type as Ty;
-        self.hint_reads.set(self.hint_reads.get() + 1);
-        let model = SemanticModel::new(&self.db, self.db.program_file(self.files[module]));
         matches!(
-            expression.inferred_type(&model),
+            self.inferred_operand_type(self.db.program_file(self.files[module]), expression),
             Some(Ty::NominalInstance(_) | Ty::LiteralValue(_))
         )
     }
@@ -2070,13 +2068,16 @@ impl Session {
         attr: &ruff_python_ast::ExprAttribute,
     ) -> bool {
         use ty_python_semantic::types::{ProgramEnvironment, Type as Ty};
-        self.hint_reads.set(self.hint_reads.get() + 1);
         let program = self.db.program_file(self.files[module]);
-        let model = SemanticModel::new(&self.db, program);
-        if !matches!(attr.inferred_type(&model), Some(Ty::BoundMethod(_))) {
+        if !matches!(
+            self.inferred_operand_type(program, attr),
+            Some(Ty::BoundMethod(_))
+        ) {
             return false;
         }
-        let Some(receiver @ Ty::NominalInstance(_)) = attr.value.inferred_type(&model) else {
+        let Some(receiver @ Ty::NominalInstance(_)) =
+            self.inferred_operand_type(program, attr.value.as_ref())
+        else {
             return false;
         };
         let Some(class) = receiver.definition(&self.db, &ProgramEnvironment::from_file(program))
@@ -2131,7 +2132,7 @@ impl Session {
     fn inferred_operand_type<'db>(
         &'db self,
         file: ProgramFile<'db>,
-        value: &Expr,
+        value: &impl HasType,
     ) -> Option<ty_python_semantic::types::Type<'db>> {
         self.hint_reads.set(self.hint_reads.get() + 1);
         // Inferring one expression visits its scope. An unrelated loop can grow a

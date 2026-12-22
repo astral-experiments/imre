@@ -1184,6 +1184,13 @@ mod tests {
     }
 
     #[test]
+    fn attribute_hints_limit_recursive_loop_types() {
+        let source = "[].append(1)\nstream = []\nfor _ in range(2):\n    stream = zip(stream)\n";
+        let error = reachable(source).unwrap_err();
+        assert!(error.contains("iterator values require"), "{error}");
+    }
+
+    #[test]
     fn missing_record_key_roots_only_its_display_methods() {
         let source = r#"from dataclasses import dataclass
 
