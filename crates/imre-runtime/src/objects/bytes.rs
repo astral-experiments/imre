@@ -20,7 +20,7 @@ pub(super) fn allocate(length: usize) -> Result<Vec<u8>> {
     let mut value = Vec::new();
     value
         .try_reserve_exact(length)
-        .map_err(|_| Error::new(Kind::MemoryError, "bytes allocation failed"))?;
+        .map_err(|_| Error::memory_error())?;
     Ok(value)
 }
 
@@ -1071,11 +1071,10 @@ pub unsafe extern "C" fn imre_bytes_split(
             Int::borrow(maxsplit),
         )
     };
-    finish(
+    super::finish_object(
         super::text::split_limit(&maxsplit)
             .and_then(|limit| split_bytes(&source, sep.map(Bytes::as_slice), limit))
-            .map(|parts| crate::ObjectOwner::into_raw(parts.into_object())),
-        std::ptr::null(),
+            .map(Words::into_storage),
     )
 }
 

@@ -151,6 +151,16 @@ fn c_int(word: usize) -> exceptions::Result<libc::c_int> {
 #[repr(transparent)]
 pub struct Object(StorageCell<Storage>);
 
+/// Transfer freshly built storage to the caller or raise a catchable error.
+#[inline]
+fn finish_object(result: Result<Storage, Error>) -> *const Object {
+    let owner = result.and_then(|storage| {
+        crate::ObjectOwner::try_new(Object(StorageCell::new(storage)))
+            .map_err(|_| Error::memory_error())
+    });
+    exceptions::finish(owner.map(crate::ObjectOwner::into_raw), std::ptr::null())
+}
+
 enum Storage {
     Plain,
     WeakProxy(records::weak::WeakRecord, bool),
@@ -1905,11 +1915,7 @@ pub unsafe extern "C" fn imre_str_split_byte_iter(
 }
 
 fn owned_line(source: &StrOwner, range: std::ops::Range<usize>) -> Result<StrOwner, Error> {
-    if range == (0..source.len()) {
-        Ok(StrOwner::clone(source))
-    } else {
-        text::try_owned_string(&source[range])
-    }
+    text::split_part(source, &source[range])
 }
 
 impl LineIterator {

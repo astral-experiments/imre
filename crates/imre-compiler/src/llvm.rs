@@ -10156,6 +10156,9 @@ impl Emitter<'_, '_> {
                     "call i64 @imre_split_field_next(ptr {})",
                     iterator.operand
                 ));
+                // A null field can mean either exhaustion or an allocation error.
+                let empty = self.instruction(format!("icmp eq i64 {field}, 0"));
+                self.when(&empty, Self::check_error);
                 (
                     self.instruction(format!("icmp ne i64 {field}, 0")),
                     Some(field),
