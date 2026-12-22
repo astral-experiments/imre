@@ -2,7 +2,7 @@
 
 use super::{BigInt, Error, Int, Result, Shared};
 use num_bigint::Sign;
-use std::cell::{OnceCell, RefCell};
+use std::cell::Cell;
 
 // The three low union and extension tags stay available on every integer word.
 pub(super) const TAG: usize = 8;
@@ -12,72 +12,82 @@ const MAX_WORDS: usize = 64;
 #[repr(align(16))]
 struct Slot {
     index: u8,
+    // A 64-bit payload and its sign fit beside the index without enlarging
+    // the aligned slot. Cells are written once, before publication.
+    high: Cell<Option<Sign>>,
+    low: Cell<u64>,
 }
+const _: () = assert!(size_of::<Slot>() == 16);
 
 // A slot's index recovers this block without a pointer per result.
 #[repr(C)]
 struct Block {
     slots: [Slot; SLOTS],
-    rows: Rows,
-}
-
-enum Rows {
-    Prefix { width: usize, words: Vec<u64> },
-    Scalar(Box<[OnceCell<[u64; 2]>; SLOTS]>),
+    width: usize,
+    words: Vec<u64>,
 }
 
 impl Block {
-    fn new(rows: Rows) -> Self {
+    fn new(width: usize, words: Vec<u64>) -> Self {
         Self {
-            slots: std::array::from_fn(|i| Slot { index: i as u8 }),
-            rows,
+            slots: std::array::from_fn(|i| Slot {
+                index: i as u8,
+                low: Cell::new(0),
+                high: Cell::new(None),
+            }),
+            width,
+            words,
         }
     }
 
     fn row(&self, index: usize) -> &[u64] {
-        match &self.rows {
-            Rows::Prefix { width, words } => {
-                let offset = (index + 1) * width;
-                &words[offset..offset + width]
-            }
-            Rows::Scalar(values) => values[index].get().unwrap(),
-        }
+        let offset = (index + 1) * self.width;
+        &self.words[offset..offset + self.width]
     }
 }
 
-/// A thread can fill a partial block across C calls. Only initialized rows
-/// escape, and every published integer owns its own reference to the block.
+// Derive the pointer from the whole allocation. locate() recovers the
+// start of that allocation to operate on its reference counts.
+#[inline]
+fn publish(block: Shared<Block>, index: usize) -> Int {
+    assert!(index < SLOTS);
+    let base = Shared::into_raw(block).cast::<Slot>();
+    Int(base.wrapping_add(index).expose_provenance() | TAG)
+}
+
+/// A thread fills a partial block across calls. Each published integer
+/// independently owns its immutable slot, including after thread cleanup.
+#[inline]
 pub(super) fn scalar(value: i128) -> Int {
     if let Some(small) = i64::try_from(value).ok().and_then(Int::small) {
         return small;
     }
-    thread_local! {
-        static PARTIAL: RefCell<Option<(Shared<Block>, usize)>> = const { RefCell::new(None) };
+    let high = match value >> 64 {
+        0 => Sign::Plus,
+        -1 => Sign::Minus,
+        _ => return Int::new(BigInt::from(value)),
+    };
+    #[cold]
+    fn fresh() -> (Shared<Block>, usize) {
+        (Shared::new(Block::new(0, Vec::new())), 0)
     }
-    PARTIAL.with_borrow_mut(|partial| {
-        let (block, index) = partial.get_or_insert_with(|| {
-            let rows = Rows::Scalar(Box::new([const { OnceCell::new() }; SLOTS]));
-            (Shared::new(Block::new(rows)), 0)
-        });
-        let Rows::Scalar(values) = &block.rows else {
-            unreachable!()
-        };
-        values[*index]
-            .set([value as u64, (value >> 64) as u64])
-            .unwrap();
-        let word = std::ptr::from_ref(&block.slots[*index]) as usize | TAG;
-        *index += 1;
-        if *index == SLOTS {
-            std::mem::forget(partial.take().unwrap().0);
-        } else {
-            std::mem::forget(Shared::clone(block));
+    thread_local! {
+        static PARTIAL: Cell<Option<(Shared<Block>, usize)>> = const { Cell::new(None) };
+    }
+    PARTIAL.with(|partial| {
+        let (block, index) = partial.take().unwrap_or_else(fresh);
+        let slot = &block.slots[index];
+        slot.low.set(value as u64);
+        slot.high.set(Some(high));
+        if index + 1 < SLOTS {
+            partial.set(Some((Shared::clone(&block), index + 1)));
         }
-        Int(word)
+        publish(block, index)
     })
 }
 
 pub(super) fn short(n: &Int) -> Option<i128> {
-    match *row(n) {
+    match *row(n, &mut [0; 2]) {
         [low] => Some(i128::from(low as i64)),
         [low, high] => Some((i128::from(high) << 64) | i128::from(low)),
         _ => None,
@@ -104,18 +114,28 @@ pub(super) unsafe fn release(word: usize) {
     unsafe { Shared::decrement_strong_count(locate(word).0) };
 }
 
-fn row(n: &Int) -> &[u64] {
+fn row<'a>(n: &'a Int, scratch: &'a mut [u64; 2]) -> &'a [u64] {
     assert_eq!(n.0 & (TAG | 1), TAG);
-    // SAFETY: the integer owns its immutable block for this entire borrow.
-    let (block, index) = unsafe {
-        let (block, index) = locate(n.0);
-        (&*block, index)
-    };
-    block.row(index)
+    // SAFETY: n roots this slot and its block throughout the borrow.
+    let slot = unsafe { &*((n.0 & !TAG) as *const Slot) };
+    if let Some(sign) = slot.high.get() {
+        *scratch = [
+            slot.low.get(),
+            if sign == Sign::Minus { u64::MAX } else { 0 },
+        ];
+        scratch
+    } else {
+        // SAFETY: n owns this immutable prefix row.
+        let (block, index) = unsafe {
+            let (block, index) = locate(n.0);
+            (&*block, index)
+        };
+        block.row(index)
+    }
 }
 
 pub(super) fn number(n: &Int) -> BigInt {
-    from_words(row(n))
+    from_words(row(n, &mut [0; 2]))
 }
 
 /// Borrow the low two's-complement word without copying the remaining digits.
@@ -130,7 +150,7 @@ pub unsafe extern "C" fn imre_int_low_word(value: usize) -> u64 {
         return small as u64;
     }
     if n.is_prefix() {
-        return row(&n)[0];
+        return row(&n, &mut [0; 2])[0];
     }
     let big = n.big();
     let low = big.iter_u64_digits().next().unwrap_or(0);
@@ -161,7 +181,8 @@ fn from_words(words: &[u64]) -> BigInt {
 }
 
 pub(super) fn bits(n: &Int) -> u64 {
-    let words = row(n);
+    let mut scratch = [0; 2];
+    let words = row(n, &mut scratch);
     let mask = sign_extension(*words.last().unwrap());
     let mut carry = u64::from(mask != 0);
     let mut bits = 0;
@@ -196,7 +217,8 @@ fn add(result: &mut [u64], item: &Int) {
         let word = n as u64;
         add_words(result, std::iter::once(word), sign_extension(word), 0);
     } else if item.0 & TAG != 0 {
-        let words = row(item);
+        let mut scratch = [0; 2];
+        let words = row(item, &mut scratch);
         add_words(
             result,
             words.iter().copied(),
@@ -235,9 +257,8 @@ pub(super) fn extend(output: &mut Vec<Int>, items: &[Int]) -> Result<()> {
             result.copy_from_slice(&before[index * width..]);
             add(result, item);
         }
-        let block = Shared::try_new(Block::new(Rows::Prefix { width, words }))
-            .map_err(|_| Error::allocation())?;
-        for (index, slot) in block.slots[..group.len()].iter().enumerate() {
+        let block = Shared::try_new(Block::new(width, words)).map_err(|_| Error::allocation())?;
+        for index in 0..group.len() {
             let digits = block.row(index);
             let low = digits[0];
             if let Some(small) = Int::small(low as i64)
@@ -245,8 +266,7 @@ pub(super) fn extend(output: &mut Vec<Int>, items: &[Int]) -> Result<()> {
             {
                 output.push(small);
             } else {
-                std::mem::forget(Shared::clone(&block));
-                output.push(Int(std::ptr::from_ref(slot) as usize | TAG));
+                output.push(publish(Shared::clone(&block), index));
             }
         }
     }
@@ -278,7 +298,8 @@ pub(super) fn write_short_decimal(
     output: &mut impl std::fmt::Write,
     check_digits: bool,
 ) -> Option<std::fmt::Result> {
-    let words = row(n);
+    let mut scratch = [0; 2];
+    let words = row(n, &mut scratch);
     if words.len() > 4 {
         return None;
     }
