@@ -1,6 +1,7 @@
 import copy
 from collections import defaultdict
 from http import HTTPStatus
+from itertools import combinations
 
 
 def maybe(value: list[int] | None) -> list[int] | None:
@@ -28,7 +29,16 @@ def check_alias_pattern(seed: int) -> None:
         assert len(copied[0][i]) == (3 if selected[i] is selected[0] else 2)
 
 
+def copied_pairs() -> list[tuple[list[int], list[int]]]:
+    return copy.deepcopy(list(combinations([[1], [2], [3]], 2)))
+
+
 def main() -> None:
+    # The copies outlive the tuples that itertools built.
+    pairs = copied_pairs()
+    others = [list(combinations([1.5, 2.5, 3.5], 2)) for _ in range(50)]
+    print(pairs)
+    print(len(others))
     for seed in range(257):
         check_alias_pattern(seed)
     leaf = [1 << 120]
