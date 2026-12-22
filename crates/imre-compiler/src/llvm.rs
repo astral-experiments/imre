@@ -8797,21 +8797,29 @@ impl Emitter<'_, '_> {
             }
             Builtin::StringIter => self.call("imre_str_iter", Type::Iterator, &[&args[0].value]),
             Builtin::SortedSplitByteIter(separator) => Value {
-                ty: Type::Iterator,
+                ty: returns,
                 operand: self.checked_pointer(format!(
                     "call ptr @imre_str_sorted_split_byte_iter(ptr {}, i8 {separator})",
                     args[0].value.operand
                 )),
                 small_integer: false,
             },
-            Builtin::SplitByteIter(separator) => Value {
-                ty: Type::Iterator,
-                operand: self.checked_instruction(format!(
-                    "call ptr @imre_str_split_byte_iter(ptr {}, i8 {separator})",
-                    args[0].value.operand
-                )),
-                small_integer: false,
-            },
+            Builtin::SplitByteIter(separator) => {
+                let source = &args[0].value;
+                let op = if source.ty == Type::Bytes {
+                    "imre_bytes_split_byte_iter"
+                } else {
+                    "imre_str_split_byte_iter"
+                };
+                Value {
+                    ty: returns,
+                    operand: self.checked_pointer(format!(
+                        "call ptr @{op}(ptr {}, i8 {separator})",
+                        source.operand
+                    )),
+                    small_integer: false,
+                }
+            }
             Builtin::MatchingSplitIter(separator) => {
                 let operand = self.checked_instruction(format!(
                     "call ptr @imre_str_matching_split_iter(ptr {}, ptr {}, i64 {}, i8 {separator})",
@@ -10156,6 +10164,9 @@ impl Emitter<'_, '_> {
                     "call i64 @imre_split_field_next(ptr {})",
                     iterator.operand
                 ));
+                // A null field can mean either exhaustion or an allocation error.
+                let empty = self.instruction(format!("icmp eq i64 {field}, 0"));
+                self.when(&empty, Self::check_error);
                 (
                     self.instruction(format!("icmp ne i64 {field}, 0")),
                     Some(field),
@@ -12277,6 +12288,7 @@ declare i32 @imre_str_isnumeric(ptr)
 declare ptr @imre_splitlines_joined_tail(ptr, ptr)
 declare ptr @imre_str_splitlines_iter(ptr)
 declare ptr @imre_str_split_byte_iter(ptr, i8)
+declare ptr @imre_bytes_split_byte_iter(ptr, i8)
 declare ptr @imre_str_sorted_split_byte_iter(ptr, i8)
 declare ptr @imre_str_matching_split_iter(ptr, ptr, i64, i8)
 declare ptr @imre_ndiff_deferred(ptr, ptr)

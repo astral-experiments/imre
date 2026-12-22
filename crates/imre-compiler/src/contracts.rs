@@ -488,6 +488,8 @@ impl Builtin {
             ),
             Self::BytesGet
             | Self::BytesSplit
+            | Self::SplitByteIter(_)
+            | Self::SortedSplitByteIter(_)
             | Self::WrapperAttributes(_)
             | Self::Chr
             | Self::UnicodePropertyOfOrdinal(_)
@@ -932,8 +934,6 @@ impl Builtin {
             | Self::DequeClear
             | Self::DequeReverse
             | Self::MatchingSplitIter(_)
-            | Self::SortedSplitByteIter(_)
-            | Self::SplitByteIter(_)
             | Self::SplitLinesIter
             | Self::StringIter
             | Self::StringReverseIter
@@ -1258,7 +1258,12 @@ impl Builtin {
             }
             Self::SplitLinesIter => signature(&[Type::Str], Type::Iterator),
             Self::SplitByteIter(byte) | Self::SortedSplitByteIter(byte) => {
-                byte.is_ascii() && signature(&[Type::Str], Type::Iterator)
+                matches!(args, [input] if types.cursor_element(result) == Some(input.ty)
+                && match input.ty {
+                    Type::Str => byte.is_ascii(),
+                    Type::Bytes => matches!(self, Self::SplitByteIter(_)),
+                    _ => false,
+                })
             }
             Self::FunctionWrappedSet => {
                 matches!(args, [owner, target] if matches!(result, Type::Callable(_))

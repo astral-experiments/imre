@@ -133,7 +133,7 @@ optimized SipHash object into CPython's extension, the standalone Imre program,
 and a [Rust loop](weblate-hash.rs). Imre uses an external [type stub](siphashc/siphashc.pyi).
 You'll need the reference CPython's development headers and `ar`.
 
-| Job | Argument passed to the hash function |
+| Weblate job | Arguments to `calculate_hash` |
 |---|---|
 | French targets | Each of the 6,338 translations, including empty ones |
 | French targets, fresh | The same translations, decoded and split anew on each pass |
@@ -141,13 +141,18 @@ You'll need the reference CPython's development headers and `ar`.
 | French content with context | The 322 French entries whose context is nonempty |
 | libvirt message IDs | Each of 11,275 source messages from libvirt’s release template |
 | libvirt content | The same messages with an empty context as the second argument |
-| Bulk | The entire French catalog as one bytes argument to siphashc |
 
 Preparation excludes the metadata header and obsolete entries and joins
 plural forms with [Weblate's separator](https://github.com/WeblateOrg/weblate/blob/4e13717397dfb3ce3de0e4b2d2591e2cf2da9224/weblate/trans/util.py#L124-L138).
 Each target or content run must reproduce the full ordered vector of signed IDs. Separate
 checks cover the unsigned hashes of the singular message IDs, zero and three
 parts, mixed text and bytes, embedded NULs, and invalid key lengths.
+
+Two jobs call `siphashc.siphash` directly and verify the unsigned hashes.
+**Fresh bytes** splits the same French targets on a NUL byte each pass
+and hashes all 6,338 fields in order, without decoding text. Rust splits
+and hashes borrowed byte slices. **Bulk** hashes the entire French PO
+file as one bytes argument.
 
 Each program reads its input bytes once. Each catalog sample covers at least
 half a million hashes after subtracting the one-pass control.
@@ -156,7 +161,7 @@ also runs one pass with the same startup, input, and output. The runner
 alternates which process runs first, subtracts the paired times, and divides
 by the number of additional calls.
 
-The **fresh** job starts with the extracted French targets in memory as
+The **fresh Weblate** job starts with the extracted French targets in memory as
 UTF-8 bytes. Each pass decodes and splits those bytes, hashes each target
 once and stores the IDs. The timing includes Imre creating and releasing
 the C string views on each pass and excludes PO parsing and database writes.
@@ -170,8 +175,8 @@ for C on every call.
 
 Throughput counts the prepared input once per pass.
 Compile time and payback assume the extension is already installed.
-The loop goals are 2× CPython's speed for catalog hashes and at least CPython’s
-throughput for the bulk job. Rust ratios are reported alongside both.
+The loop goals are 2× CPython's speed for Weblate IDs and at least CPython’s
+throughput for direct extension calls. Rust ratios are reported alongside both.
 
 **Middle half** shows how speedup varied across rounds. Within each
 round we subtract each engine's one-pass time and divide CPython's

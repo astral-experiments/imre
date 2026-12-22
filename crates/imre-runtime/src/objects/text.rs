@@ -16,6 +16,7 @@ pub(super) use lowercase::lowercase_chars;
 pub(crate) use lowercase::{Case, case_map, python_islower, python_istitle};
 pub(crate) use normalization::Form;
 
+use allocator_api2::alloc::AllocError;
 use num_traits::{Signed, ToPrimitive};
 use std::fmt::Write;
 use std::mem::ManuallyDrop;
@@ -518,11 +519,17 @@ pub(super) fn owned_string(value: &str) -> StrOwner {
     owner
 }
 
-pub(super) fn try_owned_string(value: &str) -> Result<StrOwner> {
+type AllocResult<T> = std::result::Result<T, AllocError>;
+
+#[inline]
+fn allocate_string(value: &str) -> AllocResult<StrOwner> {
     owned_string_with(value, |text| {
-        let text = Str::try_new(text).map_err(|_| Error::allocation())?;
-        StrOwner::try_new(text).map_err(|_| Error::allocation())
+        StrOwner::try_new(Str::try_new(text).map_err(|_| AllocError)?)
     })
+}
+
+pub(super) fn try_owned_string(value: &str) -> Result<StrOwner> {
+    allocate_string(value).map_err(|_| Error::allocation())
 }
 
 fn owned_string_with<E>(
@@ -584,13 +591,23 @@ pub(super) fn push_part(parts: &mut Words, source: &StrOwner, value: &str) {
     parts.values.push(StrOwner::into_raw(value) as usize);
 }
 
+/// Eager splits and cursors share whole-input and short-string identities.
+#[inline]
+pub(super) fn split_part(source: &StrOwner, part: &str) -> AllocResult<StrOwner> {
+    if part.len() == source.len() {
+        Ok(StrOwner::clone(source))
+    } else {
+        allocate_string(part)
+    }
+}
+
 /// Whitespace runs count as one split; a zero limit only strips the starting end.
 fn whitespace_parts<'a>(
     source: &'a str,
     limit: usize,
     reverse: bool,
-    mut push: impl FnMut(&'a str),
-) {
+    mut push: impl FnMut(&'a str) -> AllocResult<()>,
+) -> AllocResult<()> {
     let mut remaining = source;
     let mut splits = 0;
     loop {
@@ -600,11 +617,10 @@ fn whitespace_parts<'a>(
             remaining.trim_start_matches(python_whitespace)
         };
         if remaining.is_empty() {
-            break;
+            return Ok(());
         }
         if splits == limit {
-            push(remaining);
-            break;
+            return push(remaining);
         }
         let boundary = if reverse {
             remaining.rfind(python_whitespace)
@@ -612,15 +628,14 @@ fn whitespace_parts<'a>(
             remaining.find(python_whitespace)
         };
         let Some(boundary) = boundary else {
-            push(remaining);
-            break;
+            return push(remaining);
         };
         if reverse {
             let width = remaining[boundary..].chars().next().unwrap().len_utf8();
-            push(&remaining[boundary + width..]);
+            push(&remaining[boundary + width..])?;
             remaining = &remaining[..boundary];
         } else {
-            push(&remaining[..boundary]);
+            push(&remaining[..boundary])?;
             remaining = &remaining[boundary..];
         }
         splits += 1;
@@ -628,29 +643,29 @@ fn whitespace_parts<'a>(
 }
 
 /// A one-byte UTF-8 separator is ASCII, so each match is a scalar boundary.
-pub(super) fn byte_parts<'a>(
+fn byte_parts<'a>(
     source: &'a str,
     separator: u8,
     limit: usize,
     reverse: bool,
-    mut push: impl FnMut(&'a str),
-) {
+    mut push: impl FnMut(&'a str) -> AllocResult<()>,
+) -> AllocResult<()> {
     debug_assert!(separator.is_ascii());
     let boundaries = memchr::memchr_iter(separator, source.as_bytes());
     if reverse {
         let mut end = source.len();
         for index in boundaries.rev().take(limit) {
-            push(&source[index + 1..end]);
+            push(&source[index + 1..end])?;
             end = index;
         }
-        push(&source[..end]);
+        push(&source[..end])
     } else {
         let mut start = 0;
         for index in boundaries.take(limit) {
-            push(&source[start..index]);
+            push(&source[start..index])?;
             start = index + 1;
         }
-        push(&source[start..]);
+        push(&source[start..])
     }
 }
 
@@ -677,44 +692,32 @@ fn split_text(
 ) -> Result<Words> {
     let limit = split_limit(maxsplit)?;
     let mut parts = Words::new(3);
-    split_parts(source, separator, limit, reverse, |s| {
-        push_part(&mut parts, source, s)
-    })
-    .map_err(|message| Error::new(Kind::ValueError, message))?;
+    let push = |part: &str| {
+        parts.values.try_reserve(1).map_err(|_| AllocError)?;
+        let field = split_part(source, part)?;
+        parts.values.push(StrOwner::into_raw(field) as usize);
+        Ok(())
+    };
+    if let Some(separator) = separator {
+        if separator.is_empty() {
+            return Err(Error::new(Kind::ValueError, "empty separator"));
+        }
+        let count = limit.saturating_add(1);
+        if separator.len() == 1 {
+            byte_parts(source, separator.as_bytes()[0], limit, reverse, push)
+        } else if reverse {
+            source.rsplitn(count, separator).try_for_each(push)
+        } else {
+            source.splitn(count, separator).try_for_each(push)
+        }
+    } else {
+        whitespace_parts(source, limit, reverse, push)
+    }
+    .map_err(|_| Error::memory_error())?;
     if reverse {
         parts.values.reverse();
     }
     Ok(parts)
-}
-
-/// Visit borrowed split fields from either end; rsplit visits the last field first.
-pub(crate) fn split_parts<'a>(
-    source: &'a str,
-    separator: Option<&str>,
-    limit: usize,
-    reverse: bool,
-    mut push: impl FnMut(&'a str),
-) -> std::result::Result<(), &'static str> {
-    if let Some(separator) = separator {
-        if separator.is_empty() {
-            return Err("empty separator");
-        }
-        let count = limit.saturating_add(1);
-        if separator.len() == 1 {
-            byte_parts(source, separator.as_bytes()[0], limit, reverse, push);
-        } else if reverse {
-            for part in source.rsplitn(count, separator) {
-                push(part);
-            }
-        } else {
-            for part in source.splitn(count, separator) {
-                push(part);
-            }
-        }
-    } else {
-        whitespace_parts(source, limit, reverse, push);
-    }
-    Ok(())
 }
 
 /// Splits by an explicit separator or Python whitespace, from either end.
@@ -738,15 +741,14 @@ pub unsafe extern "C" fn imre_str_split(
             Int::borrow(maxsplit),
         )
     };
-    finish(
+    super::finish_object(
         split_text(
             &source,
             separator.map(|value| value.as_str()),
             &maxsplit,
             reverse != 0,
         )
-        .map(|parts| crate::ObjectOwner::into_raw(parts.into_object())),
-        std::ptr::null(),
+        .map(Words::into_storage),
     )
 }
 

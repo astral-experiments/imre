@@ -60,6 +60,17 @@ def scan(data: bytes) -> list[int]:
     return [keep_marker(x) for x in data.decode().split(":")]
 
 
+def scan_bytes(data: bytes) -> None:
+    for i, field in enumerate(data.split(b":")):
+        # Ask C for its view even on iterations where it keeps no reference.
+        assert retainer.buffer_bytes(field, 0) == field
+        if i == 0 or i == 4:
+            retainer.pin(field, maximum)
+        elif i == 2:
+            assert retainer.read_span() == b"\0\xff" * 8 + b"\0"
+            retainer.release()
+
+
 def main() -> None:
     try:
         retainer.describe()
@@ -118,6 +129,11 @@ def main() -> None:
     first, second, tail = scan(("keep" + marker + ":next" + marker + ":").encode())
     assert first == second == 84 and tail == 0
     assert retainer.read_span() == ("keep" + marker + "\0").encode()
+
+    # Equal-width fields would fit the same buffer. Only C holds the first.
+    records = b":abcdefghijklmnop:ABCDEFGHIJKLMNOP:0123456789abcdef"
+    scan_bytes(b"\0\xff" * 8 + records + b":second:third:fourth:fifth:" + b"x" * 32)
+    assert retainer.read_span() == b"second\0"
 
     assert retainer.buffer_bytes(b"a\x00\xff", 0) == b"a\x00\xff"
     assert retainer.buffer_bytes(b"", 1) == b""

@@ -40,7 +40,7 @@ fn byte_split_source(source: &Iteration) -> Option<(&Expr, u8)> {
     else {
         return None;
     };
-    iterable.byte_split()
+    iterable.split_cursor_source()
 }
 
 /// A skipped field must fail the guard without any observable evaluation.
@@ -231,6 +231,7 @@ impl ClauseLowering for GeneratorClauses<'_, '_> {
 
     fn input(&mut self, clause: &ast::Comprehension) -> Result<Prepared, String> {
         let source = self.checker.expansion_input(&clause.iter, None)?;
+        let source = self.checker.fuse_split(source);
         self.checker.prepare_iteration(source, &clause.iter, false)
     }
 
@@ -1196,6 +1197,7 @@ impl<'s> Checker<'s> {
                 let source = self.expansion_input(&call.arguments.args[0], element)?;
                 if let Some(needle) = split_needle
                     && let Some((text, separator)) = byte_split_source(&source)
+                    && text.ty == Type::Str
                     && !needle.is_empty()
                     && !needle.as_bytes().contains(&separator)
                 {
@@ -1497,9 +1499,10 @@ impl<'s> Checker<'s> {
         if self.graph.plain_native {
             return input;
         }
-        let (builtin, args) = if let Some((text, byte)) = byte_split_source(&input) {
-            (Builtin::SplitByteIter(byte), vec![text.clone()])
-        } else if let Iteration::Container {
+        if let Some((source, byte)) = byte_split_source(&input) {
+            return self.split_field_iteration(source.clone(), Builtin::SplitByteIter(byte));
+        }
+        let Iteration::Container {
             iterable:
                 Expr {
                     kind: ExprKind::Builtin(Builtin::SplitLines, args),
@@ -1507,14 +1510,12 @@ impl<'s> Checker<'s> {
                 },
             items: false,
         } = input
-        {
-            (Builtin::SplitLinesIter, args)
-        } else {
+        else {
             return input;
         };
         let cursor = Expr {
             ty: Type::Iterator,
-            kind: ExprKind::Builtin(builtin, args),
+            kind: ExprKind::Builtin(Builtin::SplitLinesIter, args),
         };
         Iteration::Prepared(self.prepare_cursor(cursor, Type::Str))
     }
@@ -1563,13 +1564,16 @@ impl<'s> Checker<'s> {
         } else {
             Builtin::SplitByteIter(byte)
         };
+        Ok(Some(self.split_field_iteration(receiver, op)))
+    }
+
+    fn split_field_iteration(&mut self, receiver: Expr, op: Builtin) -> Iteration {
+        let element = receiver.ty;
         let cursor = Expr {
-            ty: Type::Iterator,
+            ty: self.types.cursor(element),
             kind: ExprKind::Builtin(op, vec![receiver]),
         };
-        Ok(Some(Iteration::Prepared(
-            self.prepare_cursor(cursor, Type::Str),
-        )))
+        Iteration::Prepared(self.prepare_cursor(cursor, element))
     }
 
     pub(super) fn mapping_values_iteration(
@@ -2775,6 +2779,7 @@ impl<'s> Checker<'s> {
             )),
             _ => None,
         });
+        let first = self.fuse_split(first);
         let mut first = self.prepare_iteration(first, generator, false)?;
         let first_private = self.locals.len();
         let scope = self.enter_comprehension(plan.collect_target_names::<Vec<_>>());

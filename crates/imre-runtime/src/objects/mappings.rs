@@ -4662,6 +4662,7 @@ pub(super) fn pull(cursor: &Object) -> Result<Option<(OwnedWord, Option<OwnedWor
                 Storage::RegexPositionIterator(iterator, chars) => iterator.next::<true>(chars),
                 Storage::LineIterator(iterator) => iterator.next(),
                 Storage::SplitFields(iterator) => iterator.next(),
+                Storage::BinaryFields(iterator) => iterator.next(),
                 Storage::SortedSplitFields(iterator) => iterator.next(),
                 Storage::MatchingFields(iterator) => iterator.next(),
                 Storage::BytesIterator(iterator) => Ok(iterator.next()),
@@ -4679,7 +4680,7 @@ pub(super) fn pull(cursor: &Object) -> Result<Option<(OwnedWord, Option<OwnedWor
     }
 }
 
-/// Transfers the next owned string field. Zero indicates exhaustion or a pending error.
+/// Transfers the next owned field. Zero indicates exhaustion or a pending error.
 ///
 /// # Safety
 /// The caller roots a single-byte split cursor and releases each returned field.
@@ -4689,6 +4690,7 @@ pub unsafe extern "C" fn imre_split_field_next(value: *const Object) -> usize {
     let next = unsafe {
         object(value).0.with_mut(|storage| match storage {
             Storage::SplitFields(fields) => fields.next(),
+            Storage::BinaryFields(fields) => fields.next(),
             Storage::SortedSplitFields(fields) => fields.next(),
             _ => unreachable!("expected a split field iterator"),
         })

@@ -736,6 +736,12 @@ def weblate_hash(spec, work, cache):
             yield replace(
                 single, name=single.name + "-fresh", calls=[["fresh", single.name]]
             )
+            yield replace(
+                single,
+                name=f"siphashc-{catalog['name']}-target-bytes-fresh",
+                calls=[["fresh-bytes", single.name]],
+                outputs={**single.outputs, "ids": catalog["target-bytes"]},
+            )
         yield stage("content")
         if "with-context" in catalog:
             yield stage("with-context")

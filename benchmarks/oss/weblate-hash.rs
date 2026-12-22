@@ -1,4 +1,4 @@
-//! Compute Weblate's IDs with the C object used by both extension builds.
+//! Compute Weblate IDs and raw byte hashes with the same C object as both extensions.
 use std::fs;
 use std::io;
 
@@ -28,6 +28,12 @@ fn main() -> io::Result<()> {
         for _ in 0..passes {
             ids.clear();
             ids.push(raw_hash(&data).to_le_bytes());
+        }
+    } else if mode == "fresh-bytes" {
+        for _ in 0..passes {
+            ids.clear();
+            let fields = data.split(|&byte| byte == 0);
+            ids.extend(fields.map(|field| raw_hash(field).to_le_bytes()));
         }
     } else if mode == "fresh" {
         for _ in 0..passes {

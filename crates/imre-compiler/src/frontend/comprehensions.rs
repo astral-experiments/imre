@@ -1067,6 +1067,10 @@ def score(label: str) -> int:
     return len(label)
 def scan(data: bytes) -> list[int]:
     return [score(x) for x in data.decode().split("\0")]
+def scan_bytes(data: bytes) -> list[int]:
+    return [score(x.decode()) for x in data.split(b"\xff") if x]
+def sizes(data: bytes) -> int:
+    return sum(len(part) for row in data.split(b"\n") for part in row.split(b","))
 "#;
         for plain_native in [false, true] {
             let options = CompileOptions {
@@ -1079,7 +1083,33 @@ def scan(data: bytes) -> list[int]:
                 !plain_native
             );
             assert_eq!(llvm.contains("call ptr @imre_str_split("), plain_native);
+            assert_eq!(
+                llvm.contains("call ptr @imre_bytes_split_byte_iter("),
+                !plain_native
+            );
+            assert_eq!(llvm.contains("call ptr @imre_bytes_split("), plain_native);
+            if !plain_native {
+                assert_eq!(llvm.matches("call i64 @imre_split_field_next(").count(), 4);
+            }
         }
+    }
+
+    #[test]
+    fn bytes_field_cursors_require_a_private_unlimited_single_byte_split() {
+        let source = r#"
+def scan(data: bytes, sep: bytes) -> list[int]:
+    a = [len(x) for x in data.split()]
+    b = [len(x) for x in data.split(sep)]
+    c = [len(x) for x in data.split(b"\0", 1)]
+    d = [len(x) for x in data.split(b"\0\0")]
+    fields = data.split(b"\0")
+    e = [len(x) for x in fields]
+    print(len(fields))
+    return a + b + c + d + e
+"#;
+        let llvm = compile(source, &CompileOptions::default()).unwrap();
+        assert!(!llvm.contains("call ptr @imre_bytes_split_byte_iter("));
+        assert_eq!(llvm.matches("call ptr @imre_bytes_split(").count(), 5);
     }
 
     #[test]
