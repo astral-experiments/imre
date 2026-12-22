@@ -454,6 +454,7 @@ impl Checker<'_> {
                 Some(Binding::Intrinsic(
                     Intrinsic::SysIntern { .. }
                         | Intrinsic::SysEncoding(_)
+                        | Intrinsic::SysImplementation
                         | Intrinsic::SysException
                         | Intrinsic::SysExit
                 ))

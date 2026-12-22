@@ -1652,6 +1652,7 @@ pub(crate) enum Builtin {
         stderr: bool,
     },
     SysPlatform,
+    PlatformText(&'static str),
     SysMaxSize,
     SysThreadInfo,
     SysThreadText {

@@ -3,6 +3,8 @@ pub(crate) const MAXSIZE: usize = isize::MAX as usize;
 pub(crate) const STDLIB_MODULE_NAMES: &str = include_str!("../native/stdlib-module-names.txt");
 
 pub(crate) mod context_warnings;
+#[cfg(unix)]
+mod platform;
 mod recursion;
 
 use super::{Int, LazyLock, Mutex, OUTPUT, Output, Str, flush_stdout, initialize_io};

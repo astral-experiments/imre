@@ -547,6 +547,14 @@ impl Cache {
                 file,
                 command_hash,
                 options.python_startup(),
+                options.python_layout.as_ref().map(|layout| {
+                    (
+                        &layout.prefix,
+                        &layout.base_prefix,
+                        &layout.base_executable,
+                        layout.venv_system_site,
+                    )
+                }),
                 &options.extension_paths,
                 (&options.stdlib_dir, &options.site_dirs),
             ),

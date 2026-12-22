@@ -746,6 +746,7 @@ impl Checker<'_> {
     ) -> Result<(), String> {
         let statement = 'place: {
             if let ast::Expr::Subscript(subscript) = target {
+                self.check_search_path_mutation(&subscript.value)?;
                 if let Some(ty) = self.environ_item_type(&subscript.value) {
                     let bytes = ty == Type::Bytes;
                     let value = self.coerce(value, ty, target)?;

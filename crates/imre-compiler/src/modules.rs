@@ -31,6 +31,7 @@ pub(crate) fn same_source_path(left: &Path, right: &Path) -> bool {
     left == right
 }
 
+mod command;
 mod declarations;
 pub(crate) mod doctest;
 mod empty_keywords;
@@ -262,6 +263,7 @@ pub(crate) enum IntrinsicModule {
     Fcntl,
     Random,
     Secrets,
+    Site,
     Sysconfig,
     Signal,
     SignalNative,
@@ -483,11 +485,18 @@ pub(crate) enum Intrinsic {
     Stdout,
     OriginalStdout,
     SysExecutable,
+    SysBaseExecutable,
+    SysPrefix,
+    SysBasePrefix,
+    SysPath,
     SysFlags,
     SysDontWriteBytecode,
     SysImplementation,
     SysPycachePrefix,
     SysPlatform,
+    PlatformText(&'static str),
+    PlatformLibcVer,
+    PlatformMacVer,
     SysMaxSize,
     SysVersionInfo,
     SysThreadInfo,
@@ -517,7 +526,11 @@ pub(crate) enum Intrinsic {
     ErrnoAttribute,
     ErrnoFrom(usize),
     ModuleType,
+    ExtensionSuffixes,
+    GetSitePackages,
+    GetSysconfigVar,
     GetSysconfigPath,
+    GetSysconfigPaths,
     OsPathExists,
     StringConstant(&'static str),
     StartupFilesystemRoots,
@@ -873,6 +886,7 @@ impl IntrinsicModule {
             "resource" if cfg!(target_os = "linux") => Some(Self::Resource),
             "random" => Some(Self::Random),
             "secrets" => Some(Self::Secrets),
+            "site" => Some(Self::Site),
             "sysconfig" => Some(Self::Sysconfig),
             "signal" => Some(Self::Signal),
             "_signal" if cfg!(unix) => Some(Self::SignalNative),
@@ -1232,6 +1246,7 @@ impl IntrinsicModule {
                 Intrinsic::Named("importlib.resources.readers.NamespaceReader")
             }
             (Self::ImportlibMetadata, "PackageNotFoundError") => Intrinsic::PackageNotFoundError,
+            (Self::ImportlibMachinery, "EXTENSION_SUFFIXES") => Intrinsic::ExtensionSuffixes,
             (Self::ImportlibMachinery, "ModuleSpec") => Intrinsic::ModuleSpec,
             (Self::ImportlibMachinery, "FrozenImporter") => {
                 Intrinsic::Named("importlib.machinery.FrozenImporter")
@@ -1585,7 +1600,14 @@ impl IntrinsicModule {
             (Self::Sys, "argv") => Intrinsic::Argv,
             (Self::Sys, "orig_argv") => Intrinsic::OrigArgv,
             (Self::Sys, "executable") => Intrinsic::SysExecutable,
+            (Self::Sys, "_base_executable") => Intrinsic::SysBaseExecutable,
+            (Self::Sys, "prefix" | "exec_prefix") => Intrinsic::SysPrefix,
+            (Self::Sys, "base_prefix" | "base_exec_prefix") => Intrinsic::SysBasePrefix,
+            (Self::Sys, "path") => Intrinsic::SysPath,
+            (Self::Site, "getsitepackages") => Intrinsic::GetSitePackages,
+            (Self::Sysconfig, "get_config_var") => Intrinsic::GetSysconfigVar,
             (Self::Sysconfig, "get_path") => Intrinsic::GetSysconfigPath,
+            (Self::Sysconfig, "get_paths") => Intrinsic::GetSysconfigPaths,
             (Self::Sys, "exit") => Intrinsic::SysExit,
             (Self::Sys, "__displayhook__") => Intrinsic::SysDisplayHook,
             (Self::LoggingHandlers, "TimedRotatingFileHandler") => Intrinsic::TimedFileHandler,
@@ -2628,10 +2650,20 @@ impl SourceModule {
                 return Some(Binding::Intrinsic(Intrinsic::Named(export)));
             }
         }
-        if self.is_bundled("platform") && name == "win32_is_iot" {
-            return Some(Binding::Intrinsic(Intrinsic::Named(
-                "platform.win32_is_iot",
-            )));
+        if self.is_bundled("platform") {
+            let export = match name {
+                "machine" if cfg!(unix) => Some(Intrinsic::PlatformText("imre_platform_machine")),
+                "release" if cfg!(unix) => Some(Intrinsic::PlatformText("imre_platform_release")),
+                "system" if cfg!(unix) => Some(Intrinsic::PlatformText("imre_platform_system")),
+                "version" if cfg!(unix) => Some(Intrinsic::PlatformText("imre_platform_version")),
+                "libc_ver" if cfg!(unix) => Some(Intrinsic::PlatformLibcVer),
+                "mac_ver" if cfg!(unix) => Some(Intrinsic::PlatformMacVer),
+                "win32_is_iot" => Some(Intrinsic::Named("platform.win32_is_iot")),
+                _ => None,
+            };
+            if let Some(export) = export {
+                return Some(Binding::Intrinsic(export));
+            }
         }
         if self.is_bundled("doctest") {
             let export = match name {
@@ -2684,7 +2716,9 @@ impl SourceModule {
 pub(crate) struct SourceGraph {
     /// Fixed at graph construction, in the checked resolver's search order.
     pub(crate) filesystem_roots: Box<[PathBuf]>,
+    pub(crate) command_path_count: usize,
     pub(crate) command_startup: Option<(crate::CommandFlags, String)>,
+    pub(crate) python_layout: Option<Arc<imre_ast::layout::InterpreterLayout>>,
     pub(crate) virtual_command: bool,
     pub(crate) plain_native: bool,
     pub(crate) empty_keywords: empty_keywords::EmptyKeywords,
@@ -3247,6 +3281,7 @@ impl SourceGraph {
             false,
             ModuleText::Text(command.source.as_str().into(), crate::SourceKind::Command),
         )?;
+        loader.prepare_command_path(entry)?;
         loader.scan(entry)?;
         let reachable_only = loader.reachable_only;
         let mut graph = loader.finish(
@@ -3256,6 +3291,7 @@ impl SourceGraph {
             options.entry_profile.as_deref(),
         )?;
         graph.command_startup = Some((command.flags.clone(), command.executable.clone()));
+        graph.python_layout = options.python_layout.clone();
         graph.virtual_command = true;
         Ok(graph)
     }
@@ -3300,6 +3336,7 @@ impl SourceGraph {
         loader.scan(id)?;
         let mut graph = loader.finish(id, filename, reachable, options.entry_profile.as_deref())?;
         graph.command_startup = Some((flags.clone(), executable.to_owned()));
+        graph.python_layout = options.python_layout.clone();
         Ok(graph)
     }
 
@@ -4034,6 +4071,7 @@ struct Loader<'a> {
     inputs: crate::SourceInputs,
     root: PathBuf,
     search_roots: Vec<PathBuf>,
+    command_path: command::CommandPath,
     archive_roots: usize,
     site_probes: Option<(HashSet<PathBuf>, &'a mut SiteProbes)>,
     session: Session,
@@ -4103,6 +4141,7 @@ impl<'a> Loader<'a> {
             site_probes: probes.map(|probes| (site_roots, probes)),
             session: Session::new(&root, &search_roots)?,
             search_roots,
+            command_path: Default::default(),
             inputs,
             checked_builtin_imports: Vec::new(),
             has_checked_only_import: false,
@@ -4304,12 +4343,18 @@ impl<'a> Loader<'a> {
         }
         self.inputs.missing.sort_unstable();
         self.inputs.missing.dedup();
+        let command_path_count = self.command_path.paths.len();
         let mut graph = SourceGraph {
-            filesystem_roots: std::iter::once(self.root)
-                .skip(usize::from(self.skip_current_root))
-                .chain(self.search_roots)
+            command_path_count,
+            filesystem_roots: self
+                .command_path
+                .paths
+                .into_iter()
+                .chain((!self.skip_current_root).then_some(self.root))
+                .chain(self.search_roots.into_iter().skip(command_path_count))
                 .collect(),
             command_startup: None,
+            python_layout: None,
             virtual_command: false,
             empty_keywords: empty_keywords::EmptyKeywords::default(),
             checked_builtin_imports: self.checked_builtin_imports,
@@ -4332,6 +4377,9 @@ impl<'a> Loader<'a> {
             initialization: self.initialization,
             errno_names: self.errno_names,
         };
+        if reachable_only {
+            graph.exclude_other_implementations();
+        }
         let exclusions = (0..graph.modules.len())
             .map(|module| (module, graph.entry_profile.ranges(module).collect()))
             .collect::<Vec<_>>();
@@ -4402,6 +4450,9 @@ impl<'a> Loader<'a> {
         let mut field_separators = Vec::new();
         let mut runtime_classes = Vec::new();
         for (index, statement) in suite.iter().enumerate() {
+            if is_entry && self.command_path.assignment == Some(index) {
+                continue;
+            }
             if self.modules[id].archive.is_some() && !native_declaration(statement) {
                 return Err(self.modules[id].error(statement,
                     "native stubs allow type-only imports and fully annotated, required positional-only methods with an ellipsis body"));
@@ -5512,7 +5563,7 @@ impl<'a> Loader<'a> {
 
     /// Resolve earlier search roots before selecting a bundled fallback.
     fn project_provider(&mut self, name: &str) -> Result<Option<ModuleFile>, String> {
-        for index in usize::from(self.skip_current_root)..=self.archive_roots {
+        for index in self.search_order(self.archive_roots) {
             let root = Self::root_at(&self.root, &self.search_roots, index);
             {
                 let base = root.join(name);
@@ -6064,15 +6115,13 @@ impl<'a> Loader<'a> {
         }
         // A regular package owns its subtree. A namespace searches its portions in path order.
         let relative = name.replace('.', "/");
-        let (mut resolved, roots) = match selected {
-            Some(file) => (Some(file), 0..0),
-            None => (None, 0..self.search_roots.len() + 1),
-        };
+        let mut resolved = selected;
+        let roots = resolved
+            .is_none()
+            .then(|| self.search_order(self.search_roots.len()));
         let mut filesystem_roots = Vec::new();
-        for root_index in roots {
-            if (root_index == 0 && self.skip_current_root)
-                || parent.is_some_and(|(id, _)| !self.modules[id].search_roots.contains(root_index))
-            {
+        for root_index in roots.into_iter().flatten() {
+            if parent.is_some_and(|(id, _)| !self.modules[id].search_roots.contains(root_index)) {
                 continue;
             }
             let root = Self::root_at(&self.root, &self.search_roots, root_index);

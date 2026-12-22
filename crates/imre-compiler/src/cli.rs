@@ -179,14 +179,16 @@ impl BuildOptions {
             Invocation::Script { flags, .. } => flags,
         };
         let mut options = Self::initial();
-        if !flags.isolated {
-            let definitions = options.read(
+        let definitions = if flags.isolated {
+            None
+        } else {
+            options.read(
                 OsStr::new("run"),
                 &mut environment_flags()?.into_iter(),
                 false,
-            )?;
-            options.select_definitions(definitions, false)?;
-        }
+            )?
+        };
+        options.select_definitions(definitions, matches!(invocation, Invocation::Command(_)))?;
         if !flags.ignore_environment {
             options.add_pythonpath()?;
         }
@@ -233,9 +235,9 @@ impl BuildOptions {
         } else {
             None
         };
-        let mut prefix_sites = layout.site_packages(!flags.no_site);
         let mut site_dirs = Vec::new();
         if !flags.no_site {
+            let mut prefix_sites = layout.site_packages(true);
             let venv_site = venv.and_then(|_| prefix_sites.next());
             for dir in venv_site.into_iter().chain(user_site).chain(prefix_sites) {
                 if dir.is_dir() {
@@ -266,6 +268,7 @@ impl BuildOptions {
                 }
             }
         }
+        options.compile.python_layout = Some(layout.into());
         options.compile.stdlib_dir = stdlib;
         options.compile.site_dirs = site_dirs;
         Ok(options)

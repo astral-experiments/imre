@@ -430,7 +430,9 @@ Equal keys keep their original order, including in reverse sorts.
 `json.dumps(value)` returns a string and `json.dump(value, stream)` writes to
 a text stream. Both accept scalar values, typed lists, tuples, dictionaries
 with string or integer keys, and parsed documents. Fresh nested list and dict
-displays can mix JSON types. Both functions accept `indent` (integer, string,
+displays can mix JSON types. A local dictionary used only for serialization
+can also mix fields such as a list of paths, a count and a status string.
+Give each field a distinct string literal key. Both functions accept `indent` (integer, string,
 or `None`), `ensure_ascii`, `allow_nan`, `sort_keys`, and `separators`.
 Separators are unpacked as the item separator and key separator; sorting
 compares dictionary keys before converting them to JSON strings.
@@ -1457,6 +1459,26 @@ Invalid UTF-8 raises `UnicodeDecodeError`, matching `UnicodeError` and `ValueErr
 
 In command mode, each `-O` raises `sys.flags.optimize` by one. `PYTHONOPTIMIZE` can raise that level unless `-I` ignores it. At level one or higher, `__debug__` is false and assertions do not evaluate their conditions or messages. At level two or higher, the module docstring is `None`. File builds use level zero, including when LLVM code generation uses `--opt-level 3`.
 
+A `-c` command can start with `import sys; sys.path = ['/opt/lib'] + sys.path`
+to search explicit directories first, even with `-I`. Each entry must be an
+existing absolute directory given as a string literal or a UTF-8 bytes literal
+decoded with `__import__('os').fsdecode(...)`. Imre resolves these paths at
+compile time.
+
+Commands and directly launched scripts report the launcher's installation
+through `sys.prefix`, `sys.exec_prefix`, and their `base_` counterparts.
+In a virtual environment, `sys.executable` keeps the launcher path and
+`sys._base_executable` identifies the underlying interpreter. `sys.path` is a
+snapshot of the compiler's search roots. `site.getsitepackages()` also lists
+installation directories that have yet to be created.
+
+`sysconfig.get_path()` and `get_paths()` accept literal arguments for the
+`posix_prefix` and `venv` schemes. A literal `vars` dictionary can override
+`base`, `platbase`, and `installed_base`. `get_config_var()` reports Imre's
+installation variables and returns `None` for unknown names.
+`importlib.machinery.EXTENSION_SUFFIXES` lists the native archive suffixes
+in import order.
+
 ## Command-line options
 
 You can declare an `argparse.ArgumentParser` inside a function, at the top level of the entry script after its definitions, or directly inside the entry script’s `if __name__ == "__main__":` block. Register literal arguments immediately after creating the parser. The parser must stay in that scope. An explicit `list[str]` supplies the arguments to `parse_args()`. Omitting it or passing `None` reads `sys.argv[1:]`. Imre derives a read-only namespace with a concrete field for each option. Hyphens become underscores in field names. A choice of strings gives the field a string `Literal` type. A value option without a default or `required=True` produces an optional field.
@@ -1629,7 +1651,7 @@ including `check_returncode()`, sees each field's exact `str`, `bytes`, or
 `None` type. If a user call, explicit raise or different mode can supply the
 exception, the field type includes the representations used by the program.
 
-For programs that explicitly launch Python helpers, `sys.executable` is the
+For standalone builds that explicitly launch Python helpers, `sys.executable` is the
 absolute interpreter path selected by `IMRE_PYTHON`, or the first executable
 `python3` on `PATH`. It is an empty string if neither is available. The
 native program itself has no Python runtime dependency. `sysconfig.get_path("scripts")`
@@ -1642,6 +1664,13 @@ remain available when the program accesses them.
 `sys.getdefaultencoding()` and `sys.getfilesystemencoding()` return the native text encoding (`"utf-8"`). The native standard streams expose that encoding as `.encoding`, including through `sys.__stdin__`, `sys.__stdout__` and `sys.__stderr__`.
 
 `sys.platform` gives the target platform name; `os.name` gives its OS interface (`posix` or `nt`). `sys.stdout.write(text)` and `sys.stderr.write(text)` return the number of Unicode characters written. Each stream’s `flush()` flushes that stream.
+
+`platform.python_implementation()` returns `"Imre"`. `platform.python_version()`
+and `platform.python_version_tuple()` report the Python language version.
+On Unix, `platform.machine()`, `system()`, `release()` and `version()` read
+the host's `uname` data. The zero-argument forms of `platform.libc_ver()` and
+`platform.mac_ver()` report the Linux glibc version and macOS release,
+respectively, with empty strings for unavailable fields.
 
 `_opcode.ENABLE_SPECIALIZATION` and `_opcode.ENABLE_SPECIALIZATION_FT` are both the integer `0`: Imre emits native code and does not specialize CPython bytecode at runtime. Other `_opcode` operations are unsupported.
 
@@ -2355,7 +2384,12 @@ comparing compiled programs with CPython.
 | Command | Default | Override |
 | --- | --- | --- |
 | `imre build`, `imre run` | Definitions reachable from the entry point and module initialization | `--all-definitions` |
+| `imre -c` | Reachable definitions | `IMREFLAGS=--all-definitions` unless isolated with `-I` |
 | `imre check` (including `--watch`) | All definitions in loaded modules | `--reachable-only` |
+
+Imre can skip branches guarded by direct comparisons of
+`sys.implementation.name` with a string literal using `==` or `!=` in
+reachable-only mode.
 
 An unused helper may contain an unsupported call. If your program starts
 calling the helper, the build fails at that call. Imports must resolve,

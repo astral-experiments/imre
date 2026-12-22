@@ -87,6 +87,7 @@ mod http_server;
 mod import_errors;
 mod inference;
 mod inspect;
+mod installation;
 mod iterables;
 mod itertools;
 mod joined_lines;
@@ -119,6 +120,7 @@ mod partials;
 mod patchset;
 mod paths;
 mod pipelines;
+mod platform;
 mod posixpath;
 mod powers;
 mod processes;
@@ -5129,7 +5131,7 @@ impl<'a> Checker<'a> {
             return self.expanded_dictionary(dict, expected);
         }
         let mut types = expected.or_else(|| {
-            if documents::mixed_scalar_fields(dict) {
+            if documents::mixed_scalar_fields(self, dict) {
                 return Some((Type::Str, documents::SCALAR));
             }
             self.graph
@@ -6459,6 +6461,7 @@ impl<'a> Checker<'a> {
             }
             ast::Stmt::AugAssign(assign) => {
                 if let ast::Expr::Subscript(target) = &*assign.target {
+                    self.check_search_path_mutation(&target.value)?;
                     let list = self.expr(&target.value)?;
 
                     let list = self.json_mutation_receiver(list, target)?;
@@ -8845,6 +8848,11 @@ impl<'a> Checker<'a> {
             if let Some((flags, executable)) = &self.graph.command_startup {
                 match symbol {
                     Intrinsic::SysExecutable => return Ok(unpacking::string(executable.clone())),
+                    Intrinsic::SysPrefix
+                    | Intrinsic::SysBasePrefix
+                    | Intrinsic::SysBaseExecutable => {
+                        return self.installation_path(symbol, expression);
+                    }
                     Intrinsic::SysDontWriteBytecode => {
                         return Ok(Expr::boolean(flags.dont_write_bytecode));
                     }
@@ -9047,17 +9055,38 @@ impl<'a> Checker<'a> {
                         kind: ExprKind::Builtin(Builtin::OsSeparator { alternate }, vec![]),
                     });
                 }
-                config @ (Intrinsic::StartupFilesystemRoots | Intrinsic::ModuleSuffixes) => {
+                Intrinsic::ExtensionSuffixes => {
+                    let suffixes = imre_ast::NATIVE_ARCHIVE_EXTENSIONS
+                        .map(|ext| unpacking::string(format!(".{ext}")));
+                    return Ok(Expr {
+                        ty: self.types.list(Type::Str),
+                        kind: ExprKind::List(suffixes.into()),
+                    });
+                }
+                config @ (Intrinsic::StartupFilesystemRoots
+                | Intrinsic::ModuleSuffixes
+                | Intrinsic::SysPath) => {
                     let values: Vec<Expr> = if config == Intrinsic::ModuleSuffixes {
                         imre_ast::module_suffixes()
                             .into_iter()
                             .map(unpacking::string)
                             .collect()
                     } else {
+                        let command_cwd = config == Intrinsic::SysPath
+                            && self.graph.virtual_command
+                            && self
+                                .graph
+                                .command_startup
+                                .as_ref()
+                                .is_some_and(|(flags, _)| !flags.safe_path);
                         self.graph
                             .filesystem_roots
                             .iter()
-                            .map(|root| {
+                            .enumerate()
+                            .map(|(index, root)| {
+                                if command_cwd && index == self.graph.command_path_count {
+                                    return Ok(unpacking::string(""));
+                                }
                                 let path = root.to_str().ok_or_else(|| {
                                     error(self.source, expression, "filesystem roots must be valid UTF-8 for checked discovery")
                                 })?;
@@ -9065,6 +9094,12 @@ impl<'a> Checker<'a> {
                             })
                             .collect::<Result<_, String>>()?
                     };
+                    if config == Intrinsic::SysPath {
+                        return Ok(Expr {
+                            ty: self.types.list(Type::Str),
+                            kind: ExprKind::List(values),
+                        });
+                    }
                     let tuple = Expr {
                         ty: self.types.tuple(vec![Type::Str; values.len()]),
                         kind: ExprKind::Tuple(values),
@@ -11203,6 +11238,26 @@ impl<'a> Checker<'a> {
         if self.unshadowed_builtin(&call.func, "getattr")
             && call.arguments.keywords.is_empty()
             && let [owner, ast::Expr::StringLiteral(key)]
+            | [
+                owner,
+                ast::Expr::StringLiteral(key),
+                ast::Expr::NoneLiteral(_),
+            ] = call.arguments.args.as_ref()
+            && self.resolve(owner)
+                == Some(Binding::IntrinsicModule(
+                    crate::modules::IntrinsicModule::Sys,
+                ))
+            && let Some(Binding::Intrinsic(
+                symbol @ (Intrinsic::SysBaseExecutable
+                | Intrinsic::SysPrefix
+                | Intrinsic::SysBasePrefix),
+            )) = crate::modules::IntrinsicModule::Sys.symbol(key.value.to_str())
+        {
+            return self.installation_path(symbol, call);
+        }
+        if self.unshadowed_builtin(&call.func, "getattr")
+            && call.arguments.keywords.is_empty()
+            && let [owner, ast::Expr::StringLiteral(key)]
             | [owner, ast::Expr::StringLiteral(key), _] = call.arguments.args.as_ref()
             && self.resolve(owner)
                 == Some(Binding::IntrinsicModule(
@@ -11788,6 +11843,7 @@ impl<'a> Checker<'a> {
             };
             let receiver = self.expr(owner)?;
             if self.unshadowed_builtin(&method.value, "list") {
+                self.check_search_path_mutation(owner)?;
                 let receiver = self.json_mutation_receiver(receiver, owner)?;
                 if self.types.element(receiver.ty).is_none() {
                     return Err(error(self.source, owner, "list.clear requires a list"));
@@ -12223,6 +12279,18 @@ impl<'a> Checker<'a> {
             }
             Some(Binding::Intrinsic(Intrinsic::Named("pkgutil.get_data"))) => {
                 return Err(self.unsupported_builtin("pkgutil.get_data", call));
+            }
+            Some(Binding::Intrinsic(Intrinsic::PlatformText(symbol))) => {
+                self.arguments(call, &[], None)?;
+                return Ok(platform::text(symbol));
+            }
+            Some(Binding::Intrinsic(Intrinsic::PlatformLibcVer)) => {
+                self.arguments(call, &[], None)?;
+                return Ok(platform::libc_ver(self.types));
+            }
+            Some(Binding::Intrinsic(Intrinsic::PlatformMacVer)) => {
+                self.arguments(call, &[], None)?;
+                return Ok(platform::mac_ver(self.types));
             }
             Some(Binding::Intrinsic(Intrinsic::Named(
                 name @ ("bisect.bisect_left" | "bisect.bisect_right"),
@@ -12914,6 +12982,14 @@ impl<'a> Checker<'a> {
             }
             Some(Binding::Intrinsic(Intrinsic::RegexRuns { split })) => {
                 return self.regex_runs(call, split);
+            }
+            Some(Binding::Intrinsic(
+                intrinsic @ (Intrinsic::GetSitePackages
+                | Intrinsic::GetSysconfigVar
+                | Intrinsic::GetSysconfigPaths
+                | Intrinsic::GetSysconfigPath),
+            )) if self.graph.python_layout.is_some() => {
+                return self.installation_call(intrinsic, call);
             }
             Some(Binding::Intrinsic(
                 intrinsic @ (Intrinsic::GetSysconfigPath | Intrinsic::OsPathExists),
@@ -14130,6 +14206,12 @@ impl<'a> Checker<'a> {
                 }
                 return Err(self.unsupported_call(call));
             };
+            if matches!(
+                attribute.attr.as_str(),
+                "append" | "insert" | "remove" | "pop" | "extend" | "sort" | "clear" | "reverse"
+            ) {
+                self.check_search_path_mutation(&attribute.value)?;
+            }
             let append = if self.joined_lines.writes_buffer(call.range()) {
                 Builtin::JoinBufferAppend
             } else {
