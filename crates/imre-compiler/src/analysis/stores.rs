@@ -11,7 +11,7 @@ use ruff_db::{files::File, parsed::ParsedModuleRef};
 use ruff_python_ast::{
     AnyNodeRef, Expr, ExprSubscript, Stmt, find_node::covering_node, name::Name,
 };
-use ruff_text_size::{Ranged, TextRange};
+use ruff_text_size::{Ranged, TextRange, TextSize};
 use ty_python_core::{
     SemanticIndex,
     definition::{Definition, DefinitionKind},
@@ -562,15 +562,14 @@ fn source_bindings<'db>(
         })
 }
 
-/// Index the exact targets. An except clause, for example, can bind a global
-/// and contain a nested function that binds a local of the same name.
+/// A definition's range identifies the target even when Ty has mangled its
+/// name for a class body. A whole statement can contain several such targets.
 #[salsa::tracked(returns(ref))]
-fn locals_shadowing_globals(db: &dyn Db, file: File) -> HashMap<TextRange, Name> {
-    let uses = module_uses(db, file);
+fn function_local_targets(db: &dyn Db, file: File) -> Box<[(TextSize, TextSize)]> {
     let file = db.program_file(file);
     let parsed = ruff_db::parsed::parsed_module(db, file.python_file(db)).load(db);
     let index = ty_python_core::semantic_index(db, file);
-    let mut targets = HashMap::new();
+    let mut targets = Vec::new();
     for scope in index.scope_ids() {
         let scope = scope.file_scope_id(db);
         // A walrus inside a comprehension writes to the enclosing scope.
@@ -588,14 +587,15 @@ fn locals_shadowing_globals(db: &dyn Db, file: File) -> HashMap<TextRange, Name>
         for (id, kind) in source_bindings(db, index, scope) {
             let name = symbols.symbol(id).name();
             if (scope == owner || matches!(kind, DefinitionKind::NamedExpression(_)))
-                && uses.get(name).is_some_and(|u| u.nested_write)
                 && locals.symbol_by_name(name).is_some_and(|s| s.is_local())
             {
-                targets.insert(kind.target_range(&parsed), name.clone());
+                let range = kind.target_range(&parsed);
+                targets.push((range.start(), range.end()));
             }
         }
     }
-    targets
+    targets.sort_unstable();
+    targets.into_boxed_slice()
 }
 
 /// Find writes that can only use a local variable, such as a loop target.
@@ -677,9 +677,9 @@ impl Session {
 
     pub(crate) fn may_update_global(&self, module: usize, name: &str, at: TextRange) -> bool {
         self.needs_mutable_slot(module, name)
-            && locals_shadowing_globals(&self.db, self.files[module])
-                .get(&at)
-                .is_none_or(|local| local != name)
+            && function_local_targets(&self.db, self.files[module])
+                .binary_search(&(at.start(), at.end()))
+                .is_err()
     }
 }
 
