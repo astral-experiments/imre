@@ -79,7 +79,7 @@ unsafe extern "C" fn imre_py_object_get_buffer(obj: Py, out: *mut Buffer, flags:
                 -1,
             );
         }
-        (numeric::export(owner).expect("numeric exporter"), false)
+        (numeric::export(owner), false)
     } else {
         // SAFETY: C holds the object for this call.
         let name = unsafe { obj.type_name() };

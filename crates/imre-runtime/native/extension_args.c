@@ -14,7 +14,8 @@ int imre_vparse(PyObject *args, const char *format, va_list *outputs, size_t key
         PyErr_SetString(PyExc_SystemError, "keyword count does not match format");
         return 0;
     }
-    if (!imre_py_parse_count(args, count)) return 0;
+    PyObject *const *items = imre_py_parse_items(args, count);
+    if (!items) return 0;
 
     imre_cleanup local[2];
     imre_cleanup *cleanup = local;
@@ -25,7 +26,7 @@ int imre_vparse(PyObject *args, const char *format, va_list *outputs, size_t key
             return 0;
         }
     }
-    int ok = imre_read_args(args, format, count, outputs, cleanup);
+    int ok = imre_read_args(items, format, count, outputs, cleanup);
     if (cleanup != local) free(cleanup);
     return ok;
 }

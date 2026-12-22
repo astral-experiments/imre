@@ -143,8 +143,8 @@ Imre searches this ABI-tagged name first. Both filenames use the same
 `_native.pyi` and wheel tag.
 
 Current Imre can link archives built with earlier `imre1` headers. If your
-linker reports a missing `imre_py_module_create_v2`, update the runtime to
-match your SDK. Archives built with inline type checks require that symbol.
+linker reports a missing `imre_py_module_create_v2` or `imre_py_parse_items`,
+the archive was built with a newer SDK. Update the runtime to match it.
 
 ## Install and use it
 

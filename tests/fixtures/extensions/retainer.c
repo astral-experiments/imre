@@ -278,13 +278,25 @@ static int writable(PyObject *obj, void *address) {
     return Py_CLEANUP_SUPPORTED;
 }
 
+static int visit_length(PyObject *callback, void *address) {
+    Py_buffer *view = address;
+    PyObject *length = PyLong_FromUnsignedLongLong(view->len);
+    if (!length) return 0;
+    PyObject *result = PyObject_CallOneArg(callback, length);
+    Py_DECREF(length);
+    if (!result) return 0;
+    Py_DECREF(result);
+    return 1;
+}
+
 static PyObject *test_rollback(PyObject *self, PyObject *args) {
     int released = 0;
     Probe a = {.digit = 1, .released = &released};
     Probe b = {.digit = 2, .released = &released};
     Probe c = {.digit = 3, .released = &released};
-    int ok = PyArg_ParseTuple(args, "O&O&O&", writable, &a, writable, &b, writable, &c);
-    /* The third argument is read-only. Expect exactly two cleanups in order. */
+    int ok = PyArg_ParseTuple(args, "O&O&O&O&",
+        writable, &a, visit_length, &a.view, writable, &b, writable, &c);
+    /* The last argument is read-only. Expect exactly two cleanups in order. */
     if (!ok && released == 12 && !a.view.obj && !b.view.obj && !c.view.obj) return NULL;
     PyBuffer_Release(&a.view);
     PyBuffer_Release(&b.view);

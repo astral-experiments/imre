@@ -90,12 +90,10 @@ PyObject *imre_py_call_one_arg(PyObject *, PyObject *);
 PyObject *imre_py_exception_class(int);
 void imre_py_set_error(PyObject *, const char *);
 PyObject *imre_py_err_format(PyObject *, const char *, ...);
-int imre_py_parse_count(PyObject *, size_t);
-PyObject *imre_py_tuple_item(PyObject *, size_t);
+/* Borrow the immutable arguments after checking their count. */
+PyObject *const *imre_py_parse_items(PyObject *, size_t);
 int imre_py_parse_unsigned_long(PyObject *, unsigned long *);
 int imre_py_parse_bytes(PyObject *, const char **, Py_ssize_t *);
-int imre_py_parse_unsigned_long_at(PyObject *, size_t, unsigned long *);
-int imre_py_parse_bytes_at(PyObject *, size_t, const char **, Py_ssize_t *);
 
 #define PyObject_GetBuffer imre_py_object_get_buffer
 #define PyBuffer_Release imre_py_buffer_release
@@ -153,13 +151,13 @@ typedef struct {
 
 /* Keep the common constant-format y# and k parsers inline. Only formats
    containing O& need space for rollback records. */
-static inline int imre_read_args(PyObject *args, const char *p, size_t count,
+static inline int imre_read_args(PyObject *const *args, const char *p, size_t count,
                                  va_list *outputs, imre_cleanup *cleanup) {
     int ok = 1;
     size_t saved = 0;
     for (size_t i = 0; i < count && ok; ++p, ++i) {
         if (*p == 'O') {
-            PyObject *value = imre_py_tuple_item(args, i);
+            PyObject *value = args[i];
             if (cleanup && p[1] == '&') {
                 ++p;
                 imre_converter fn = va_arg(*outputs, imre_converter);
@@ -173,12 +171,12 @@ static inline int imre_read_args(PyObject *args, const char *p, size_t count,
                 *va_arg(*outputs, PyObject **) = value;
             }
         } else if (*p == 'k') {
-            ok = imre_py_parse_unsigned_long_at(args, i, va_arg(*outputs, unsigned long *));
+            ok = imre_py_parse_unsigned_long(args[i], va_arg(*outputs, unsigned long *));
         } else {
             ++p;
             const char **data = va_arg(*outputs, const char **);
             Py_ssize_t *length = va_arg(*outputs, Py_ssize_t *);
-            ok = imre_py_parse_bytes_at(args, i, data, length);
+            ok = imre_py_parse_bytes(args[i], data, length);
         }
     }
     if (!ok) {
@@ -207,12 +205,15 @@ int imre_vparse(PyObject *, const char *, va_list *, size_t keyword_count);
 
 static inline int PyArg_ParseTuple(PyObject *args, const char *format, ...) {
     size_t count = imre_arg_count(format, NULL);
-    if (count != SIZE_MAX && !imre_py_parse_count(args, count)) return 0;
     va_list outputs;
     va_start(outputs, format);
-    int ok = count == SIZE_MAX
-        ? imre_vparse(args, format, &outputs, SIZE_MAX)
-        : imre_read_args(args, format, count, &outputs, NULL);
+    int ok;
+    if (count == SIZE_MAX) {
+        ok = imre_vparse(args, format, &outputs, SIZE_MAX);
+    } else {
+        PyObject *const *items = imre_py_parse_items(args, count);
+        ok = items && imre_read_args(items, format, count, &outputs, NULL);
+    }
     va_end(outputs);
     return ok;
 }

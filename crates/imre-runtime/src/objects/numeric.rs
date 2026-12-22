@@ -296,29 +296,31 @@ pub(crate) struct Export {
     pub(crate) strides: *const isize,
 }
 
-pub(crate) fn export(object: &Object) -> Option<Export> {
-    // SAFETY: acquiring an owner ends the nonreentrant read of the Object
-    // before deriving any exported pointers.
-    let view = unsafe {
-        object.0.with(|s| match s {
-            Storage::FloatArray(view) | Storage::MemoryView(view) => Some(view.clone()),
-            _ => None,
-        })
-    }?;
-    let (shape, strides) = if view.rank() == 0 {
-        (std::ptr::null(), std::ptr::null())
-    } else {
-        (view.layout.as_ptr(), view.layout[view.rank()..].as_ptr())
-    };
-    Some(Export {
-        buf: view.data.ptr(),
-        len: view.data.nbytes(),
-        itemsize: view.format.itemsize(),
-        format: view.format.code(),
-        ndim: view.rank() as c_int,
-        shape,
-        strides,
-    })
+#[inline]
+pub(crate) fn export(object: &Object) -> Export {
+    // SAFETY: no callbacks or writes during this read. The caller roots the
+    // exporter. None of these pointers refer to the Object's storage cell.
+    unsafe { object.0.with(|s| s.numeric().export()) }
+}
+
+impl View {
+    #[inline]
+    fn export(&self) -> Export {
+        let (shape, strides) = if self.rank() == 0 {
+            (std::ptr::null(), std::ptr::null())
+        } else {
+            (self.layout.as_ptr(), self.layout[self.rank()..].as_ptr())
+        };
+        Export {
+            buf: self.data.ptr(),
+            len: self.data.nbytes(),
+            itemsize: self.format.itemsize(),
+            format: self.format.code(),
+            ndim: self.rank() as c_int,
+            shape,
+            strides,
+        }
+    }
 }
 
 /// # Safety

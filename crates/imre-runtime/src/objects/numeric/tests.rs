@@ -24,7 +24,7 @@ fn writes_through_a_cast_reach_the_array_and_outlive_intermediate_views() {
                 .unwrap(),
         )
     };
-    let export = export(&matrix).unwrap();
+    let export = export(&matrix);
     assert_eq!(ObjectOwner::as_ptr(&matrix).addr() & 15, 0);
     assert_eq!(kind(&matrix), Some(NumericKind::FloatView));
     assert_eq!(export.buf, scores.data.ptr());
@@ -81,7 +81,7 @@ fn scalar_and_empty_views_export_different_shapes() {
     );
     assert!(scalar.len().is_err_and(|e| e.is_kind(Kind::TypeError)));
     let scalar = root(scalar);
-    let e = export(&scalar).unwrap();
+    let e = export(&scalar);
     assert_eq!((e.len, e.ndim), (8, 0));
     assert!(e.buf.cast::<f64>().is_aligned());
     assert!(e.shape.is_null() && e.strides.is_null());
@@ -93,7 +93,7 @@ fn scalar_and_empty_views_export_different_shapes() {
     assert!(empty.cast(Double, Some(&[])).is_err());
     let empty = root(empty);
     assert_eq!(kind(&empty), Some(NumericKind::ByteView));
-    let e = export(&empty).unwrap();
+    let e = export(&empty);
     assert_eq!((e.len, e.ndim), (0, 1));
     assert!(!e.buf.is_null());
     // SAFETY: the empty vector is rank one and still rooted.

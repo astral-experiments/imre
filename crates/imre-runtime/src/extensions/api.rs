@@ -153,23 +153,33 @@ unsafe extern "C" fn imre_py_bytes_from_string_and_size(data: *const c_char, siz
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn imre_py_parse_count(args: Py, count: usize) -> c_int {
+unsafe extern "C" fn imre_py_parse_items(args: Py, count: usize) -> *const Py {
     // SAFETY: an extension must pass a rooted argument tuple.
     if let Some(Boxed::Tuple(values)) = unsafe { args.boxed() } {
         if values.len() == count {
-            return 1;
+            // Owned is transparent over Py. The tuple is immutable as long
+            // as the caller roots it, including across converter reentry.
+            return values.as_ptr().cast();
         }
         return extensions_error(
             Kind::TypeError,
             format!("expected {count} arguments, received {}", values.len()),
-            0,
+            std::ptr::null(),
         );
     }
     extensions_error(
         Kind::SystemError,
         "PyArg_ParseTuple requires an argument tuple",
-        0,
+        std::ptr::null(),
     )
+}
+
+// Older SDK archives check arity and then fetch each argument separately.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn imre_py_parse_count(args: Py, count: usize) -> c_int {
+    // SAFETY: same rooted-tuple contract as imre_py_parse_items.
+    let items = unsafe { imre_py_parse_items(args, count) };
+    (!items.is_null()).into()
 }
 
 #[unsafe(no_mangle)]

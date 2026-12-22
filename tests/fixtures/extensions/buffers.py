@@ -8,6 +8,12 @@ def after_write(data: array[float]) -> array[float]:
     return data
 
 
+def reenter(length: int) -> int:
+    # Run a second argument parser before the outer one reads its remaining inputs.
+    retainer.write_cell(0, 2, length)
+    return length
+
+
 def prepare() -> None:
     base = array("d", [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
     matrix = memoryview(base).cast("B").cast("d", [2, 3])
@@ -22,11 +28,12 @@ def prepare() -> None:
     assert base[3] == 42.0
 
     try:
-        retainer.test_rollback(base, matrix, b"readonly")
+        retainer.test_rollback(base, reenter, matrix, b"readonly")
     except BufferError as error:
         print(str(error))
     else:
         raise AssertionError("writable request accepted immutable bytes")
+    assert base[2] == 48.0
 
 
 prepare()
