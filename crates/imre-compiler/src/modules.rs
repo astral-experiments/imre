@@ -2195,6 +2195,7 @@ impl IntrinsicModule {
             (Self::Os, "process_cpu_count") if cfg!(target_os = "linux") => {
                 Intrinsic::Named("os.process_cpu_count")
             }
+            (Self::Os, "listdir") if cfg!(unix) => Intrinsic::Named("os.listdir"),
             (Self::Os, "walk") if cfg!(unix) => Intrinsic::Named("os.walk"),
             (Self::Os, "fwalk") if cfg!(unix) => Intrinsic::Named("os.fwalk"),
             (Self::Os, "F_OK") => Intrinsic::AccessMode(0),

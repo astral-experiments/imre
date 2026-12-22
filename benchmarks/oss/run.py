@@ -357,7 +357,7 @@ def measure(args, spec, work, cache):
                 "galaxy-fastq-150bp",
             ):
                 metadata.update(speedup_goal=2, rust_time_goal=1.5)
-            elif job.name == "bazel-lock-32x":
+            elif job.name == "bazel-lock-32x" or spec["name"] in ("libvirt-pot", "scipy-boost"):
                 metadata.update(speedup_goal=2, rust_time_goal=2)
             elif job.name == "duckdb-html-64x":
                 commands["rust_buffered"] = [rust, "--buffered"]

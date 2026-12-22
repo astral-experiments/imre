@@ -1,4 +1,28 @@
 [[script]]
+name = "scipy-boost"
+cargo_bin = "scipy-boost"
+stdout = "9e2b1435ff0abc42aba793c01a04b0daeaf6001b5369642f77f7de0c120ceef3"
+bad_count_stdout = "201f77fd6e035c6abaf7bbf28aaf1ec3b3be2b352095563ba11314960c99c01d"
+[[script.input]]
+source = "boostorg/math/5d12dab37383cf1e52539bb1d15180d462a681f5/test/bessel_j_data.ipp"
+sha256 = "a328f012b9a6c0c6e4f391e770074a143af2449ff58723f47bb2d45dfc8e4c31"
+output_sha256 = "d2634c51f2a6445746a885529a6678ef56e3218af285794674fc0ae3b28ee138"
+[[script.input]]
+source = "boostorg/math/5d12dab37383cf1e52539bb1d15180d462a681f5/test/ibeta_large_data.ipp"
+sha256 = "2bd7593facddccb3ed7f1887997e855c399b633c52fea1341a22bd182ea5e3fa"
+output_sha256 = "3dba4e6775fae1e3e7cdd05555dcc5361b8456a824b3fea578717cde5850eb66"
+[script.larger]
+stdout = "031ce3cbd37fdf00a37d4c8886bc8bbd47577daba7fc31a503af6a9d9f64e609"
+[[script.larger.input]]
+source = "boostorg/math/5d12dab37383cf1e52539bb1d15180d462a681f5/test/ncbeta.ipp"
+sha256 = "c7053764bd06d8c0071e3864bc505aa3308c418a6372c77c1fa509ef20c53c74"
+output_sha256 = "bc77a0eccbf98cba12e5e0ff34fb808d3f2d13f1476ef78b49c181aceb38b7ba"
+[[script.larger.input]]
+source = "boostorg/math/5d12dab37383cf1e52539bb1d15180d462a681f5/test/nccs.ipp"
+sha256 = "6ce4496cc34484d73761197bb9c99b8cc52a64cd7e769048698b61646e47b9e1"
+output_sha256 = "0d162cf888edf88bea2f433e42d2707d5100262ad5f22de3f8b4c9915d66fd11"
+
+[[script]]
 name = "uv-checksums"
 samples = 30
 source = "astral-sh/uv/0c1b869685cb586f0eca1fcaeb91721732fe9c4f/scripts/patch-dist-manifest-checksums.py"
@@ -533,6 +557,17 @@ stdout = "7ef9d104ab4ddc90fd3a7c794e0b49ba686619ed9ad696b315ea184c5c5cd960"
 [[script.input]]
 source = "GNOME/libadwaita/50e4639160e8fa82d10c9dfd9219171f8c90318d/src/stylesheet/_palette.scss"
 sha256 = "6111c85f92220d87d0e8ca9d105a11d6fcffca4cbb000b49bc5e9ebf36dc9da9"
+
+[[script]]
+name = "libvirt-pot"
+source = "libvirt/libvirt/1ee0aa4abda91f1d0f28be72c6a005552ffb031a/scripts/check-pot.py"
+sha256 = "b5470dd2d8ab5bbb51443284236198b33b54857621c2ba81b8bb356bd758172d"
+cargo_bin = "libvirt-pot"
+args = ["libvirt.pot"]
+samples = 12
+[[script.input]]
+source = "libvirt/libvirt/1ee0aa4abda91f1d0f28be72c6a005552ffb031a/po/libvirt.pot"
+sha256 = "42d3bc0955366344002b33c3ebed60508922695f70364a90470eb2ba780fa813"
 
 [[script]]
 name = "libvirt-merge"

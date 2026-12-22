@@ -71,7 +71,22 @@ This callback has two parameters and does not accept a modulus.
 | Processes | Synchronous `subprocess.run` with string arguments, captured UTF-8 text, working directories, replacement environments, checked status, and `os.environ.copy()` snapshots |
 | Builtins | `print` for scalar arguments, a path, an exception, a set, or a record; `repr(value)` for supported data values; `input()` without a prompt; `bool()` or `bool(value)`; `int(int_or_float_or_bool_or_string)`; `float()` or `float(int_or_float_or_bool_or_string_or_bytes)`; `str()` or `str(int_or_float_or_bool_or_string_or_bytes_or_None_or_path_or_exception_or_record)`; `abs(int_or_float_or_bool)`; `len(string_or_bytes_or_container)`; `list([iterable])`; `sorted(iterable, key=callback_or_None, reverse=bool)`; integer `sum(iterable[, start])`; `min(integer_generator)` and `max(integer_generator)`; `any(iterable)` and `all(iterable)`; immediate `map(callback, iterable)`, `filter(predicate_or_None, iterable)`, `zip(iterable, ..., strict=condition)`, `reversed(sequence)`, and `enumerate(iterable[, start])`; contextual empty `dict()` and `set()`; `range` with one to three integer arguments at an iteration boundary |
 
-Booleans have a separate exact type: use `int(flag)` to store one in an integer list. A fresh local initialized with `rows = []` can take its element type from the first direct `rows.append(value)` statement later in the suite, including inside a loop or conditional. The same rule applies independently to each name in an assignment such as `names, sizes = [], []`. This inference supports scalar `int`, `bool`, `float`, `str`, and `bytes` operands. An empty list otherwise defaults to `list[int]` unless a typed storage, call, or return boundary supplies its element type. No annotation permits `Any`, an unrestricted union, an untyped object, or a foreign container to enter native storage. ty checks ordinary Python typing first; Imre additionally enforces exact types, definite assignment, fixed bindings, and every container write. Suppression comments cannot waive Imre's contract.
+Use `int(flag)` to store a boolean in an integer list.
+
+For `rows = []`, a later `rows.append(value)` or `rows.extend(values)`
+can supply the element type, even inside a loop or conditional. If
+`fields(line)` returns `list[str]`, appending its result makes
+`rows` a `list[list[str]]`. Extending with the same result makes it
+a `list[str]`. Resetting `rows` to `[]` keeps that type. All writes
+must fit it, including writes through an alias.
+
+The same rules apply to each list in `names, sizes = [], []`. A call
+like `show([])` can use the element type inferred from a later
+`show(["one"])`. Without evidence from a write, annotation, call or
+return, an empty list still defaults to `list[int]`. An annotation
+may be needed if several assignments could supply a write's value.
+
+No annotation permits `Any`, an unrestricted union, an untyped object, or a foreign container to enter native storage. ty checks ordinary Python typing first; Imre additionally enforces exact types, definite assignment, fixed bindings, and every container write. Suppression comments cannot waive Imre's contract.
 
 If the last statement of a function is a `for` loop over a list or `zip` without `else`, a scalar loop item can reuse an unannotated local name of a different type. This requires a simple name or flat tuple of names, an iterable expression that does not use the old binding, and no local functions or named generators. The new binding takes effect only on a successful iteration.
 
@@ -1572,6 +1587,13 @@ Timeouts are seconds; a nonpositive timeout checks immediately. Opaque data can
 use native payloads (`None`, booleans, integers, strings, bytes and
 supported tuples). `get_map`, arbitrary data objects and automatic `fileno()`
 conversion are outside this selector subset. Pass a socket's integer `fileno()`.
+
+On Unix, `os.listdir(path=None)` returns a list of entry names in filesystem
+order, excluding `.` and `..`. Omit the path or pass `None` for the current
+directory. Pass a string, bytes, a native path, or an object whose
+`__fspath__()` returns a fixed string or bytes type. Bytes paths preserve raw
+names. Text paths raise `UnicodeDecodeError` for names that aren't valid UTF-8.
+File descriptors are unsupported.
 
 On Unix, `os.walk(top, topdown=True, onerror=None, followlinks=False)`
 accepts text and native paths. It returns a lazy, single-pass iterator

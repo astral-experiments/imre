@@ -6,6 +6,7 @@ mod named;
 
 use std::fmt::Write;
 
+use regex_automata::{PatternID, meta::Regex};
 use regex_syntax::hir::{Hir, HirKind};
 
 // Python str.isspace(), also used by Unicode `re`, includes four C0 separators
@@ -613,7 +614,13 @@ pub fn translate_pattern_with_line_mode(
         literal_guards,
         multiline,
     )?;
-    fixed_pattern(parsed, alphabet == Alphabet::Bytes, multiline)
+    fixed_pattern(parsed, alphabet == Alphabet::Bytes, multiline).map(|(pattern, ..)| pattern)
+}
+
+/// Keep the validated engine for a pattern first encountered at runtime.
+pub fn compile_text(pattern: &str, verbose: bool) -> Result<(FixedPattern, Hir, Regex), String> {
+    let parsed = regular_pattern(pattern, verbose, Alphabet::Unicode, false, true, false)?;
+    fixed_pattern(parsed, false, false)
 }
 
 /// Translate a regular Python pattern, preserving its declared capture slots.
@@ -942,6 +949,21 @@ pub fn fixed_hir(
         .map_err(|e| e.to_string())
 }
 
+/// Apply the same engine limit at compile time and at runtime.
+pub fn build_engine(hir: &Hir, bytes: bool) -> Result<Regex, String> {
+    Regex::builder()
+        .configure(
+            Regex::config()
+                .utf8_empty(!bytes)
+                .nfa_size_limit(Some(10 << 20)),
+        )
+        .build_from_hir(hir)
+        .map_err(|err| match err.size_limit() {
+            Some(limit) => format!("Compiled regex exceeds size limit of {limit} bytes."),
+            None => err.to_string(),
+        })
+}
+
 impl TokenizedPattern {
     /// Verify that a matcher's visible captures still have their Python indices and names.
     pub fn check_capture_names<'a>(
@@ -981,7 +1003,7 @@ fn fixed_pattern(
     parsed: TokenizedPattern,
     bytes: bool,
     multiline: bool,
-) -> Result<FixedPattern, String> {
+) -> Result<(FixedPattern, Hir, Regex), String> {
     let hir = fixed_hir(&parsed.source, bytes, multiline)?;
     let mut required = vec![false; parsed.groups.len()];
     required[0] = true;
@@ -1009,15 +1031,9 @@ fn fixed_pattern(
         };
         nodes.extend(node.kind().subs().iter().map(|sub| (sub, always)));
     }
-    // The checked HIR enforces text boundaries. This builder validates engine size
-    // and capture numbering for either alphabet, without observing match offsets.
-    let regex = regex::bytes::RegexBuilder::new(&parsed.source)
-        .unicode(!bytes)
-        .multi_line(multiline)
-        .build()
-        .map_err(|e| e.to_string())?;
-    parsed.check_capture_names(regex.capture_names())?;
-    Ok(FixedPattern {
+    let engine = build_engine(&hir, bytes)?;
+    parsed.check_capture_names(engine.group_info().pattern_names(PatternID::ZERO))?;
+    let pattern = FixedPattern {
         verbose: parsed.verbose,
         source: parsed.source,
         may_match_empty: may_match_empty(&hir),
@@ -1032,7 +1048,8 @@ fn fixed_pattern(
             .zip(required)
             .map(|(name, required)| Capture { name, required })
             .collect(),
-    })
+    };
+    Ok((pattern, hir, engine))
 }
 
 mod replacement;

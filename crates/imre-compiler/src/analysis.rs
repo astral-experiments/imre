@@ -105,6 +105,14 @@ pub(crate) struct Session {
     pub(crate) root: PathBuf,
     extension_roots: Vec<PathBuf>,
     hint_reads: Cell<usize>,
+    limited_hints_at: Cell<Option<salsa::Revision>>,
+}
+
+/// The value at a read with one reaching store.
+pub(crate) enum StoredValue<'a> {
+    Parameter,
+    Expression(&'a Expr),
+    IterationItem(&'a Expr),
 }
 
 /// Diagnostic inputs from lowering. Only a selected graph can consume these
@@ -1061,6 +1069,7 @@ impl Session {
             root: PathBuf::from(root),
             extension_roots: extension_roots.to_vec(),
             hint_reads: Cell::new(0),
+            limited_hints_at: Cell::new(None),
         })
     }
 
@@ -1600,23 +1609,29 @@ impl Session {
             .is_some()
     }
 
-    /// The call that supplies a name at this particular use.
-    pub(crate) fn assigned_call<'a>(
+    pub(crate) fn stored_value<'a>(
         &self,
         module: usize,
-        expression: &Expr,
+        name: &Expr,
         parsed: &'a ParsedModuleRef,
-    ) -> Option<&'a ruff_python_ast::ExprCall> {
-        expression.as_name_expr()?;
-        let def = self.sole_binding(module, expression)?;
-        let ty_python_core::definition::DefinitionKind::Assignment(assign) = def.kind(&self.db)
-        else {
-            return None;
-        };
-        if assign.unpack().is_some() {
-            return None;
+    ) -> Option<StoredValue<'a>> {
+        use ty_python_core::definition::{DefinitionKind, TargetKind};
+        name.as_name_expr()?;
+        let def = self.sole_binding(module, name)?;
+        match def.kind(&self.db) {
+            DefinitionKind::Parameter(_) | DefinitionKind::LambdaParameter(_) => {
+                Some(StoredValue::Parameter)
+            }
+            DefinitionKind::Assignment(assign) if assign.unpack().is_none() => {
+                Some(StoredValue::Expression(assign.value(parsed)))
+            }
+            DefinitionKind::For(binding)
+                if !binding.is_async() && matches!(binding.target_kind(), TargetKind::Single) =>
+            {
+                Some(StoredValue::IterationItem(binding.iterable(parsed)))
+            }
+            _ => None,
         }
-        assign.value(parsed).as_call_expr()
     }
 
     /// The read must reach one assignment in this method's defining class.
@@ -2128,8 +2143,23 @@ impl Session {
         READING_LAYOUT_HINT.set(previous);
         match inferred {
             Ok(ty) => ty,
-            Err(payload) if payload.is::<LayoutHintLimit>() => None,
-            Err(payload) => std::panic::resume_unwind(payload),
+            Err(payload) => {
+                let revision = salsa::plumbing::current_revision(&self.db);
+                if payload.is::<LayoutHintLimit>() {
+                    self.limited_hints_at.set(Some(revision));
+                    None
+                } else if self.limited_hints_at.get() == Some(revision)
+                    && matches!(
+                        payload.downcast_ref(),
+                        Some(salsa::Cancelled::PropagatedPanic)
+                    )
+                {
+                    // A second hint can depend on the same cycle we just abandoned.
+                    None
+                } else {
+                    std::panic::resume_unwind(payload)
+                }
+            }
         }
     }
 
@@ -2205,19 +2235,20 @@ impl Session {
         .map(|(_, ty)| ty)
     }
 
-    /// A fixed field needs every possible result to fit its storage. Adding a proven
-    /// string subtype to `str` leaves `str`, including a truth-narrowed intersection.
-    pub(crate) fn has_string_layout(&self, module: usize, value: &Expr) -> bool {
+    pub(crate) fn insertion_scalar(&self, module: usize, value: &Expr) -> Option<crate::ir::Type> {
         use ty_python_semantic::types::{KnownClass, ProgramEnvironment, Type as Ty, UnionType};
-        let Some(ty) = self.inferred_layout_type(module, value) else {
-            return false;
-        };
+        let ty = self.inferred_layout_type(module, value)?;
         if matches!(ty, Ty::Never | Ty::Divergent(_)) {
-            return false;
+            return None;
         }
         let env = ProgramEnvironment::from_file(self.db.program_file(self.files[module]));
+        if let Some(ty) = Self::scalar_layout(&self.db, &env, ty, ScalarMatch::Assignable) {
+            return Some(ty);
+        }
+        // Truth-narrowed intersections can also have a fixed string layout.
         let text = KnownClass::Str.to_instance(&self.db, &env);
-        ty == text || UnionType::from_two_elements(&self.db, &env, ty, text) == text
+        (UnionType::from_two_elements(&self.db, &env, ty, text) == text)
+            .then_some(crate::ir::Type::Str)
     }
 
     /// Recognize the canonical tuple[str, ...] type across calls, attributes and names.

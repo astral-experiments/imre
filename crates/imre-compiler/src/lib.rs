@@ -1292,11 +1292,15 @@ print(is_number(3))
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("subject.py");
         let mut compiler = super::IncrementalCompiler::default();
-        // Neither insertion declares a layout. Both reach the unsupported iterator.
-        for item in ["(a, b)", "a"] {
+        // Repeated insertions can ask for types from the same nonconvergent scope.
+        for writes in [
+            "rows.append((a, b))",
+            "rows.append(a)",
+            "rows.append(a)\n        rows.extend([b])",
+        ] {
             let expected = "iterator values require an immediate";
             let source = format!(
-                "def f():\n    rows = []\n    for a, b in zip([1], [2], strict=True):\n        rows.append({item})\n    nested = []\n    for _ in range(2):\n        nested = zip(nested)\nf()\n"
+                "def f():\n    rows = []\n    for a, b in zip([1], [2], strict=True):\n        {writes}\n    nested = []\n    for _ in range(2):\n        nested = zip(nested)\nf()\n"
             );
             std::fs::write(&path, source).unwrap();
             let error = compiler.check_file(&path, None).unwrap_err();

@@ -752,6 +752,7 @@ name = "imre-regex"
 version = "0.2.0"
 dependencies = [
  "regex",
+ "regex-automata",
  "regex-syntax",
  "unicode_names2",
 ]
