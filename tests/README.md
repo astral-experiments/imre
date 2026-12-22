@@ -54,6 +54,12 @@ Put a longer program in `tests/fixtures/TOPIC/NAME.py`, or `NAME/main.py` if it 
 | `#: cpython-raises NAME` | CPython refuses the program too |
 | `#: last-exception-only` | Known gap: Imre omits the exceptions that led to this one |
 
+## When to add a case
+
+Add one when no existing case would fail without your change. Break the code on purpose to find out.
+Prefer a line in an existing program to a new program, and a new program to a new script.
+Another type, value or spelling that takes the same path through the compiler is not a new case.
+
 ## Update diagnostics
 
 After an intended change to a message, run `python3 tests/native.py --bless` and review `git diff tests/cases`.
