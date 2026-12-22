@@ -153,6 +153,7 @@ impl Checker<'_> {
         receiver: Expr,
         call: &ast::ExprCall,
     ) -> Result<Expr, String> {
+        self.require_protocol(class, "__copy__", call)?;
         let Some(signature) = self.classes.methods[class].get("__copy__") else {
             let declarations = &self.classes.declarations.definitions;
             if self

@@ -46,7 +46,7 @@ fn decorator_policy(
     configuration(graph, module, call).map(Some)
 }
 
-fn configuration(
+pub(crate) fn configuration(
     graph: &SourceGraph,
     module: ModuleId,
     call: &ast::ExprCall,

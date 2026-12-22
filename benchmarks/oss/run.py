@@ -270,8 +270,6 @@ def measure(args, spec, work, cache):
         shutil.copyfile(HERE / driver, source)
     binary = source.with_name("native")
     flags = ["--quiet", "--opt-level", "3", "--runtime", args.runtime]
-    if driver:
-        flags.append("--reachable-only")
     if args.clang:
         flags.extend(["--clang", args.clang])
     start = time.perf_counter_ns()

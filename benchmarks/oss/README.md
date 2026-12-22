@@ -111,7 +111,7 @@ The compiler checks each unchanged script and produces a standalone native
 executable at O3. Only the CLI edit measurement below changes a temporary copy.
 
 For entries with a `driver`, the runner copies that file next to the pinned
-upstream module. It compiles the driver with `--reachable-only` and runs CPython
+upstream module. It compiles the driver with the default build and runs CPython
 with `-Es` so the driver can import its sibling. Timings include the driver.
 The JSON records both file hashes. These jobs do not count toward standalone
 script coverage.
@@ -358,7 +358,8 @@ wrapper or a stub. The pass rate cannot estimate coverage of all Python
 programs or of individual stdlib APIs.
 
 CI downloads just the 100 pinned files (764,278 bytes total) for this
-sample and runs `imre check` with and without `--reachable-only`.
+sample and runs `imre check` with and without `--reachable-only`. If a
+script passes strict checking, CI also requires it to pass reachable checking.
 The `sample` array records the first diagnostic in each mode. A
 `stdlib/` prefix identifies a location in Imre's embedded modules. Fixing
 a first error may uncover further blockers. Add new passes in both modes to

@@ -16,7 +16,7 @@ use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use crate::classes::Classes;
 use crate::ir::{self, Binary, Builtin, Compare, Expr, ExprKind, RegexCapture, Statement, Type};
-use crate::modules::{Binding, DefinitionId, Intrinsic, ModuleId, SourceGraph};
+use crate::modules::{Binding, DefinitionId, Intrinsic, MethodId, ModuleId, SourceGraph};
 use crate::narrowing;
 use crate::types::Types;
 
@@ -75,10 +75,11 @@ mod fractions;
 mod fromkeys;
 mod fspath;
 mod fstrings;
-mod function_caches;
+pub(crate) mod function_caches;
 pub(crate) mod function_scope;
 mod function_text;
 mod functools;
+pub(crate) use functools::attrgetter_lookup;
 mod hash_file;
 mod hashlib;
 mod heapq;
@@ -224,6 +225,7 @@ impl Signature {
 type InitializerDefaults = HashMap<usize, Vec<(usize, Expr)>>;
 
 struct ClassInfo<'a> {
+    graph: &'a SourceGraph,
     types: &'a Types,
     parsers: argparse::Parsers,
     declarations: &'a Classes<'a>,
@@ -247,7 +249,7 @@ struct ClassInfo<'a> {
 impl<'a> ClassInfo<'a> {
     /// Reserves nominal field offsets and resolves declared types before checking methods.
     fn new(
-        graph: &SourceGraph,
+        graph: &'a SourceGraph,
         types: &'a Types,
         declarations: &'a mut Classes<'a>,
     ) -> StdResult<(Self, InitializerDefaults), Diagnostic> {
@@ -461,6 +463,7 @@ impl<'a> ClassInfo<'a> {
         }
         let parsers = argparse::Parsers::collect(graph, types, declarations, &mut fields);
         let classes = Self {
+            graph,
             types,
             parsers,
             truth_dispatch,
@@ -636,33 +639,33 @@ pub(crate) fn lower_with_caller_cache(
     graph: &mut SourceGraph,
     mut cache: Option<&mut CallerCache>,
 ) -> StdResult<crate::FixedProgram, Diagnostic> {
-    let mut key_reprs = HashSet::new();
+    let mut implicit_methods = HashSet::new();
     loop {
-        let before = key_reprs.len();
-        let lowered = lower_current(graph, cache.take(), Some(&mut key_reprs));
+        let before = implicit_methods.len();
+        let lowered = lower_current(graph, cache.take(), Some(&mut implicit_methods));
         if let Err(reason) = &lowered
-            && let Kind::MissingFormatter(owner) = reason.kind
+            && let Kind::MissingMethod(method) = reason.kind
         {
-            key_reprs.insert(owner);
+            implicit_methods.insert(method);
         }
         if let Some(lowered) = lowered.transpose()
-            && key_reprs.len() == before
+            && implicit_methods.len() == before
         {
             return lowered;
         }
-        // Only the typed subscript knows the key's class. Include its missing
-        // formatter and its dependencies without admitting unrelated methods.
-        graph.include_key_reprs(&key_reprs);
+        // Typed operations can discover implicit calls on concrete classes.
+        // Include those implementations and their dependencies before retrying.
+        graph.include_implicit_methods(&implicit_methods);
     }
 }
 
 fn lower_current(
     graph: &SourceGraph,
     cache: Option<&mut CallerCache>,
-    key_reprs: Option<&mut HashSet<DefinitionId>>,
+    implicit_methods: Option<&mut HashSet<MethodId>>,
 ) -> StdResult<Option<crate::FixedProgram>, Diagnostic> {
     let mut inference = inference::Inference::default();
-    lower_graph(graph, cache, key_reprs, &mut inference)
+    lower_graph(graph, cache, implicit_methods, &mut inference)
 }
 
 pub(crate) fn fixed_frame_entry(function: &ast::StmtFunctionDef) -> bool {
@@ -679,7 +682,7 @@ fn fixed_frame_parameters(function: &ast::StmtFunctionDef) -> bool {
 fn lower_graph(
     graph: &SourceGraph,
     mut cache: Option<&mut CallerCache>,
-    key_reprs: Option<&mut HashSet<DefinitionId>>,
+    implicit_methods: Option<&mut HashSet<MethodId>>,
     inference: &mut inference::Inference,
 ) -> StdResult<Option<crate::FixedProgram>, Diagnostic> {
     let types = Types::default();
@@ -1402,11 +1405,11 @@ fn lower_graph(
         }
     }
     if !missing_key_types.is_empty()
-        && let Some(key_reprs) = key_reprs
+        && let Some(implicit_methods) = implicit_methods
     {
-        let before = key_reprs.len();
-        classes.missing_key_reprs(missing_key_types, graph, &types, key_reprs);
-        if key_reprs.len() != before && cache.is_none() {
+        let before = implicit_methods.len();
+        classes.missing_key_reprs(missing_key_types, implicit_methods);
+        if implicit_methods.len() != before && cache.is_none() {
             return Ok(None);
         }
     }
@@ -3173,7 +3176,10 @@ impl<'a> Checker<'a> {
                     bound && !self.module_scope
                 }
                 Some(Binding::Definition(id)) => {
-                    (bound || matches!(ty, Type::Callable(_))) && self.functions.contains_key(id)
+                    // A shadowed function may have no reachable body or native signature.
+                    (bound || matches!(ty, Type::Callable(_)))
+                        && self.graph.modules[id.module].parsed.syntax().body[id.statement]
+                            .is_function_def_stmt()
                 }
                 _ => false,
             }

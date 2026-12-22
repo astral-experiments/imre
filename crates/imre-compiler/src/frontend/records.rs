@@ -973,23 +973,6 @@ impl Checker<'_> {
         self.direct_record_display(value, at, method)
     }
 
-    /// A formatter can itself require the repr of another statically known class.
-    fn require_record_repr(&self, class: usize, at: &impl Ranged) -> Result<(), String> {
-        if self.graph.reachable_only()
-            && let Some((owner, method)) = self.classes.repr_override(class)
-            && !method.is_async
-            && !self.graph.includes_method(owner.module, method)
-        {
-            return Err(error(
-                self.source,
-                at,
-                "this representation requires a reachable __repr__ implementation",
-            )
-            .classify(Kind::MissingFormatter(owner)));
-        }
-        Ok(())
-    }
-
     fn direct_record_display(
         &mut self,
         value: Expr,
@@ -1007,7 +990,7 @@ impl Checker<'_> {
             {
                 Some(method.id)
             } else if self.classes.has_repr_override(id) {
-                self.require_record_repr(id, at)?;
+                self.require_protocol(id, "__repr__", at)?;
                 let method = methods.get("__repr__").ok_or_else(|| {
                     error(
                         self.source,
@@ -1251,7 +1234,7 @@ impl Checker<'_> {
         expected: Option<Type>,
     ) -> Result<Expr, String> {
         if attribute.attr.as_str() == "__repr__" {
-            self.require_record_repr(class, attribute)?;
+            self.require_protocol(class, "__repr__", attribute)?;
         }
         if self.mock_implementation_method(class, attribute.attr.as_str()) {
             return Err(error(
@@ -1388,7 +1371,7 @@ impl Checker<'_> {
         receiver: Option<Expr>,
     ) -> Result<Expr, String> {
         if attribute.attr.as_str() == "__repr__" {
-            self.require_record_repr(class, attribute)?;
+            self.require_protocol(class, "__repr__", attribute)?;
         }
         if self.mock_implementation_method(class, attribute.attr.as_str()) {
             return Err(error(

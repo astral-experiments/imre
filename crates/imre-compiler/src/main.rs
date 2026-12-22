@@ -29,7 +29,7 @@ enum Allocator {
 const JEMALLOC_RUNTIME: &str = "libimre_runtime_jemalloc.a";
 const PYTHON_HEADER: &str = include_str!("../../imre-runtime/include/Python.h");
 
-const USAGE: &str = "Usage: imre check SOURCE.py [--module-root DIRECTORY] [--extension-path DIRECTORY] [--site-packages DIRECTORY] [--reachable-only] [--entry-profile FILE] [--watch | -w]
+const USAGE: &str = "Usage: imre check SOURCE.py [--module-root DIRECTORY] [--extension-path DIRECTORY] [--site-packages DIRECTORY] [--reachable-only | --all-definitions] [--entry-profile FILE] [--watch | -w]
        imre [-I] [-E] [-P] [-s] [-S] [-B] [-O] [-u] [-W OPTION] [-X frozen_modules[=on|off]] [-X utf8[=0|1]] [-X warn_default_encoding] [-X context_aware_warnings=0|1] (-c CODE | SCRIPT) [PROGRAM_ARGUMENTS...]
        imre extension-header
        imre build-target [--output-dir DIRECTORY]
@@ -39,7 +39,8 @@ const USAGE: &str = "Usage: imre check SOURCE.py [--module-root DIRECTORY] [--ex
 
 Build options:
   --module-root DIRECTORY  --runtime LIBRARY.a  --emit-llvm FILE.ll
-  --reachable-only         Compile definitions reachable from program entry and module initialization
+  --reachable-only         Compile definitions reachable from entry and imports (default for build and run)
+  --all-definitions        Also check and compile unused definitions (default for check)
   --extension-path DIRECTORY  Search for Python modules or native extensions (repeatable)
   --site-packages DIRECTORY   Search an installed site and its declarative .pth paths (repeatable)
   --clang CLANG  --opt-level 0|1|2|3  --sanitize  --no-cache  --whole-program
@@ -296,7 +297,7 @@ fn run() -> Result<ExitCode, String> {
     };
     let cache = native
         .as_ref()
-        .filter(|_| !no_cache && (split || !options.reachable_only))
+        .filter(|_| !no_cache && (split || options.entry_profile.is_none()))
         .and_then(|native| {
             build_cache::Cache::open(
                 (&source_path, &options),
@@ -308,11 +309,10 @@ fn run() -> Result<ExitCode, String> {
                 &link,
             )
         });
-    // An executable hit would skip checking reachability and rereading the entry
-    // profile. Object lookup happens after both and uses each unit's emitted IR.
+    // Profiles are outside the source manifest. Reread them before object lookup.
     let executable_cache = cache
         .as_ref()
-        .filter(|_| !options.reachable_only && options.extension_paths.is_empty());
+        .filter(|_| options.entry_profile.is_none() && options.extension_paths.is_empty());
     if let Some(cache) = &cache {
         if identity(&output)?.starts_with(&cache.root) {
             return Err("output cannot overwrite the executable cache".into());

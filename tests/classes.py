@@ -387,12 +387,12 @@ def main() -> None:
                 command += build_flags
                 if args.sanitize:
                     command.append("--sanitize")
-                modes = (False, True) if relative == "weak_proxy.py" else (relative == "implicit_copy.py",)
-                for reachable in modes:
-                    require_success(run(command + (["--reachable-only"] if reachable else []), temporary))
+                modes = ([], ["--all-definitions"]) if relative == "weak_proxy.py" else ([],)
+                for flags in modes:
+                    require_success(run(command + flags, temporary))
                     actual = run([str(executable)], temporary)
                     require_success(actual)
-                    assert actual.stdout == reference.stdout, (relative, level, reachable, actual.stdout, reference.stdout)
+                    assert actual.stdout == reference.stdout, (relative, level, flags, actual.stdout, reference.stdout)
                     checks += 1
                 executable.unlink()
 

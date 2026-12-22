@@ -23,28 +23,32 @@ impl ClassInfo<'_> {
     }
 
     pub(super) fn repr_override(&self, id: usize) -> Option<(DefinitionId, &ast::StmtFunctionDef)> {
+        self.source_method(id, "__repr__")
+    }
+
+    fn source_method(
+        &self,
+        id: usize,
+        name: &str,
+    ) -> Option<(DefinitionId, &ast::StmtFunctionDef)> {
         for &owner in std::iter::once(&id).chain(&self.declarations.definitions[id].bases) {
             let class = &self.declarations.definitions[owner];
-            if let Some(method) = class.node.body.iter().find_map(|stmt| match stmt {
-                ast::Stmt::FunctionDef(f) if f.name.as_str() == "__repr__" => Some(f),
-                _ => None,
+            if let Some(method) = class.node.body.iter().rev().find_map(|stmt| {
+                self.graph
+                    .runtime_class_item(class.definition.module, stmt)
+                    .as_function_def_stmt()
+                    .filter(|f| f.name.as_str() == name)
             }) {
                 return Some((class.definition, method));
             }
-            if class.dataclass.is_some_and(|options| options.repr) {
+            if name == "__repr__" && class.dataclass.is_some_and(|options| options.repr) {
                 return None;
             }
         }
         None
     }
 
-    pub(super) fn missing_key_reprs(
-        &self,
-        keys: HashSet<Type>,
-        graph: &SourceGraph,
-        types: &Types,
-        owners: &mut HashSet<DefinitionId>,
-    ) {
+    pub(super) fn missing_key_reprs(&self, keys: HashSet<Type>, methods: &mut HashSet<MethodId>) {
         let mut pending: Vec<_> = keys.into_iter().collect();
         let mut seen = HashSet::new();
         while let Some(ty) = pending.pop() {
@@ -55,8 +59,8 @@ impl ClassInfo<'_> {
                 for layout in self.declarations.concrete_layouts(id) {
                     let class = &self.declarations.definitions[layout];
                     if let Some((owner, method)) = self.repr_override(layout) {
-                        if !method.is_async && !graph.includes_method(owner.module, method) {
-                            owners.insert(owner);
+                        if !method.is_async && !self.graph.includes_method(owner.module, method) {
+                            methods.insert((owner.module, method.start()));
                         }
                     } else if class.dataclass.is_some_and(|d| d.repr) {
                         pending.extend(
@@ -69,7 +73,7 @@ impl ClassInfo<'_> {
                     }
                 }
             } else {
-                pending.extend(types.children(ty));
+                pending.extend(self.types.children(ty));
             }
         }
     }
@@ -89,6 +93,34 @@ impl ClassInfo<'_> {
 }
 
 impl Checker<'_> {
+    /// A pruned source override must take precedence over an inherited method
+    /// or the builtin fallback, even if no call spelled out the method's name.
+    pub(super) fn require_protocol(
+        &self,
+        class: usize,
+        name: &str,
+        at: &impl Ranged,
+    ) -> Result<(), String> {
+        let receiver = self.classes.declarations.definitions[class].definition;
+        if self.graph.reachable_only()
+            && let Some((owner, method)) = self.classes.source_method(class, name)
+            && !(name == "__repr__" && method.is_async)
+            && (!self.graph.includes_method(owner.module, method)
+                // A reachable classmethod may still lack a binding on a subclass.
+                || (owner != receiver
+                    && !self.classes.methods[class].contains_key(name)
+                    && !self.graph.inherits_class_method(receiver, name)))
+        {
+            return Err(error(
+                self.source,
+                at,
+                &format!("missing reachable {name} implementation"),
+            )
+            .classify(Kind::MissingMethod((owner.module, method.start()))));
+        }
+        Ok(())
+    }
+
     /// Expose positional inputs accepted by every target and a common result.
     /// Each adapter calls its selected method with that method's native layout.
     fn adapt_bound_methods(

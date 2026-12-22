@@ -46,6 +46,7 @@ pub(crate) use reachability::{http_command_key, inert_defaults, inert_literal};
 mod type_aliases;
 
 pub(crate) type ModuleId = usize;
+pub(crate) type MethodId = (ModuleId, TextSize);
 
 /// Return the package used to resolve imports originating in this module.
 pub(crate) fn import_package(module: &str, is_package: bool) -> &str {
@@ -2839,9 +2840,9 @@ impl SourceGraph {
             .map_or(0, |(flags, _)| flags.optimize)
     }
 
-    pub(crate) fn include_key_reprs(&mut self, owners: &HashSet<DefinitionId>) {
-        self.reachable = Some(Arc::new(reachability::Reachable::collect_with_reprs(
-            self, owners,
+    pub(crate) fn include_implicit_methods(&mut self, methods: &HashSet<MethodId>) {
+        self.reachable = Some(Arc::new(reachability::Reachable::collect_with_methods(
+            self, methods,
         )));
     }
 
@@ -2877,6 +2878,12 @@ impl SourceGraph {
         self.reachable
             .as_deref()
             .is_none_or(|r| r.definitions.contains(&definition))
+    }
+
+    pub(crate) fn initialization_only(&self, class: DefinitionId) -> bool {
+        self.reachable
+            .as_ref()
+            .is_some_and(|r| r.initialization_only.contains(&class))
     }
 
     pub(crate) fn inherits_class_method(&self, class: DefinitionId, name: &str) -> bool {
@@ -3179,6 +3186,12 @@ impl SourceGraph {
                     || !module.entry_globals.is_empty()
                     || !module.overloads.is_empty()
                     || !module.rebound_values.is_empty()
+                    // A prefix split before an import can contain eager reads
+                    // even when none of its declarations need runtime storage.
+                    || matches!(
+                        module.parsed.syntax().body.get(segment.end),
+                        Some(ast::Stmt::Import(_) | ast::Stmt::ImportFrom(_))
+                    )
                     || (!segment.is_empty()
                         && errno_import(&module.parsed.syntax().body[segment.end - 1]).is_some())
             })
@@ -4432,7 +4445,10 @@ impl<'a> Loader<'a> {
                     self.modules[id].executable.push(index);
                 }
                 ast::Stmt::FunctionDef(function) => {
-                    definition_prefix |= self.partial_source(id);
+                    definition_prefix |= self.partial_source(id)
+                        || (is_entry
+                            && (!function.decorator_list.is_empty()
+                                || !inert_defaults(&function.parameters)));
                     let name = function.name.as_str();
                     let current = Binding::Definition(DefinitionId {
                         module: id,
@@ -4471,7 +4487,8 @@ impl<'a> Loader<'a> {
                     }
                 }
                 ast::Stmt::ClassDef(class) => {
-                    definition_prefix |= self.partial_source(id)
+                    definition_prefix |= is_entry
+                        || self.partial_source(id)
                         || class
                             .body
                             .iter()

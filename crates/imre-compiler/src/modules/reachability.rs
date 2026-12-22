@@ -5,21 +5,21 @@ use std::collections::{HashMap, HashSet};
 use imre_ast::literal_tuple_element as literal;
 use ruff_python_ast as ast;
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
-use ruff_text_size::{Ranged, TextRange, TextSize};
+use ruff_text_size::{Ranged, TextRange};
 
-use super::{Binding, DefinitionId, Intrinsic, ModuleId, SourceGraph};
+use super::{Binding, DefinitionId, Intrinsic, MethodId, ModuleId, SourceGraph};
 
 #[derive(Default)]
 pub(super) struct Reachable {
     pub(super) definitions: HashSet<DefinitionId>,
-    pub(super) methods: HashSet<(ModuleId, TextSize)>,
+    pub(super) methods: HashSet<MethodId>,
     pub(super) skipped: Vec<Vec<TextRange>>,
     pub(super) unused_literals: HashSet<DefinitionId>,
     unittest_classes: HashSet<DefinitionId>,
     value_reads: HashSet<DefinitionId>,
     // Class initialization alone does not make same-named instance calls
     // on unrelated objects reachable.
-    initialization_only: HashSet<DefinitionId>,
+    pub(super) initialization_only: HashSet<DefinitionId>,
     attributes: HashSet<String>,
     properties: HashSet<String>,
     class_attributes: HashMap<DefinitionId, HashSet<String>>,
@@ -33,106 +33,6 @@ struct References<'a> {
     module: ModuleId,
     class: Option<DefinitionId>,
     found: &'a mut Reachable,
-}
-
-impl References<'_> {
-    /// Root an implicit index method only if argument binding can reach conversion.
-    fn invokes_index(&self, call: &ast::ExprCall) -> bool {
-        let arity = match self.graph.resolve(self.module, &call.func) {
-            Some(Binding::Intrinsic(Intrinsic::Fd(crate::ir::FdOperation::CopyFileRange))) => {
-                // Every descriptor, count and explicit offset may invoke the index protocol.
-                return call.arguments.args.iter().any(|arg| !literal(arg))
-                    || call.arguments.keywords.iter().any(|kw| !literal(&kw.value));
-            }
-            Some(Binding::Intrinsic(
-                intrinsic @ (Intrinsic::SysSetRecursionLimit
-                | Intrinsic::SysGetFrameModuleName
-                | Intrinsic::Fd(crate::ir::FdOperation::DeviceEncoding)),
-            )) => {
-                return match (
-                    call.arguments.args.as_ref(),
-                    call.arguments.keywords.as_ref(),
-                ) {
-                    ([arg], []) => !matches!(arg, ast::Expr::Starred(_)),
-                    ([], [kw]) => match intrinsic {
-                        Intrinsic::SysGetFrameModuleName => kw.arg.as_deref() == Some("depth"),
-                        Intrinsic::Fd(_) => kw.arg.as_deref() == Some("fd"),
-                        _ => false,
-                    },
-                    _ => false,
-                };
-            }
-            Some(Binding::Intrinsic(
-                Intrinsic::Adler32
-                | Intrinsic::Fd(
-                    crate::ir::FdOperation::Read
-                    | crate::ir::FdOperation::Write
-                    | crate::ir::FdOperation::TcSetPgrp,
-                ),
-            )) => Some(2),
-            Some(Binding::Intrinsic(Intrinsic::Credential(name))) => {
-                Some(super::credential_arity(name))
-            }
-            Some(Binding::Intrinsic(
-                Intrinsic::Fd(crate::ir::FdOperation::Pipe2 | crate::ir::FdOperation::TcGetPgrp)
-                | Intrinsic::Mktime,
-            )) => Some(1),
-            _ => None,
-        };
-        if let Some(arity) = arity {
-            return arity != 0
-                && call.arguments.keywords.is_empty()
-                && (call.arguments.args.len() == arity
-                    || call
-                        .arguments
-                        .args
-                        .iter()
-                        .any(|arg| matches!(arg, ast::Expr::Starred(_))));
-        }
-        let ast::Expr::Attribute(attr) = call.func.as_ref() else {
-            return false;
-        };
-        let keyword = match attr.attr.as_str() {
-            "zfill" => {
-                let unbound = attr
-                    .value
-                    .as_name_expr()
-                    .is_some_and(|name| name.id == "str")
-                    && self.graph.resolve(self.module, &attr.value).is_none();
-                return call.arguments.keywords.is_empty()
-                    && call.arguments.args.len() == 1 + usize::from(unbound)
-                    && !literal(call.arguments.args.last().unwrap());
-            }
-            "expandtabs" => "tabsize",
-            "digest" | "hexdigest" => {
-                // An unknown hash receiver can be an XOF. Direct fixed-output
-                // constructors reject length before invoking its index protocol.
-                if let ast::Expr::Call(receiver) = attr.value.as_ref() {
-                    match self.graph.resolve(self.module, &receiver.func) {
-                        Some(Binding::Intrinsic(Intrinsic::Sha1 | Intrinsic::Sha256)) => {
-                            return false;
-                        }
-                        Some(Binding::Intrinsic(Intrinsic::NamedHash(name)))
-                            if !matches!(name, "shake_128" | "shake_256") =>
-                        {
-                            return false;
-                        }
-                        _ => {}
-                    }
-                }
-                "length"
-            }
-            _ => return false,
-        };
-        match (
-            call.arguments.args.as_ref(),
-            call.arguments.keywords.as_ref(),
-        ) {
-            ([arg], []) => !matches!(arg, ast::Expr::Starred(_)) && !literal(arg),
-            ([], [kw]) => kw.arg.as_deref() == Some(keyword) && !literal(&kw.value),
-            _ => false,
-        }
-    }
 }
 
 impl<'a> Visitor<'a> for References<'_> {
@@ -160,6 +60,16 @@ impl<'a> Visitor<'a> for References<'_> {
     }
 
     fn visit_expr(&mut self, expr: &'a ast::Expr) {
+        if let ast::Expr::Call(call) = expr
+            && let ast::Expr::Call(factory) = call.func.as_ref()
+            && self.graph.resolve(self.module, &factory.func)
+                == Some(Binding::Intrinsic(Intrinsic::AttrGetter))
+            && let Some(lookup) = crate::frontend::attrgetter_lookup(factory, call)
+        {
+            self.visit_expr(&call.func);
+            self.visit_expr(&lookup);
+            return;
+        }
         if let Some(owner) = self.class
             && let ast::Expr::Call(call) = expr
             && let Some(name) = self.graph.class_local_name(self.module, &call.func)
@@ -212,21 +122,6 @@ impl<'a> Visitor<'a> for References<'_> {
                 self.found.attributes.insert(method.to_owned());
                 self.found.instance_attributes.insert(method.to_owned());
             }
-        }
-        if let ast::Expr::Call(call) = expr
-            && self.graph.resolve(self.module, &call.func)
-                == Some(Binding::Intrinsic(Intrinsic::ShallowCopy))
-        {
-            self.found.attributes.insert("__copy__".to_owned());
-            self.found.instance_attributes.insert("__copy__".to_owned());
-        }
-        if let ast::Expr::Call(call) = expr
-            && self.invokes_index(call)
-        {
-            self.found.attributes.insert("__index__".to_owned());
-            self.found
-                .instance_attributes
-                .insert("__index__".to_owned());
         }
         if !matches!(expr, ast::Expr::Name(n) if n.ctx == ast::ExprContext::Store)
             && let Some(Binding::Value(id)) = self.graph.resolve(self.module, expr)
@@ -300,8 +195,7 @@ impl<'a> Visitor<'a> for References<'_> {
             }
         }
         // Literal text has its exact builtin class, even if a source class defines
-        // the same method name. The call visitor still follows its arguments and
-        // implicit callbacks, such as the __index__ used by str.expandtabs.
+        // the same method name. Checked lowering resolves implicit index calls.
         if let ast::Expr::Attribute(attr) = expr
             && !matches!(
                 attr.value.as_ref(),
@@ -400,6 +294,8 @@ impl<'a> Visitor<'a> for References<'_> {
                     .map(str::to_owned),
                 );
             }
+            // Expanded getter nodes have no inferred type in the source AST.
+            let synthetic = attr.node_index.load().as_u32().is_none();
             if let Some(Binding::Definition(owner)) = self.graph.resolve(self.module, &attr.value) {
                 self.found
                     .class_attributes
@@ -407,9 +303,9 @@ impl<'a> Visitor<'a> for References<'_> {
                     .or_default()
                     .insert(name.clone());
                 self.found.attributes.insert(name);
-            } else if self.graph.session.data_attribute(self.module, expr) {
+            } else if !synthetic && self.graph.session.data_attribute(self.module, expr) {
                 self.found.properties.insert(name);
-            } else if !self.graph.session.sealed_native_method(self.module, attr) {
+            } else if synthetic || !self.graph.session.sealed_native_method(self.module, attr) {
                 self.found.instance_attributes.insert(name.clone());
                 self.found.attributes.insert(name);
             }
@@ -596,12 +492,12 @@ impl Reachable {
         self.instance_attributes.contains(name) || self.reads_class_attribute(owner, name)
     }
     pub(super) fn collect(graph: &SourceGraph) -> Self {
-        Self::collect_with_reprs(graph, &HashSet::new())
+        Self::collect_with_methods(graph, &HashSet::new())
     }
 
-    pub(super) fn collect_with_reprs(
+    pub(super) fn collect_with_methods(
         graph: &SourceGraph,
-        key_reprs: &HashSet<DefinitionId>,
+        implicit_methods: &HashSet<MethodId>,
     ) -> Self {
         let mut found = Self::default();
         for (module, source) in graph.modules.iter().enumerate() {
@@ -748,6 +644,12 @@ impl Reachable {
                     for item in items() {
                         if let ast::Stmt::FunctionDef(method) = item {
                             let name = method.name.as_str();
+                            let implicit = implicit_methods.contains(&(id.module, method.start()));
+                            if implicit {
+                                // Preserve inherited classmethod bindings without rooting
+                                // unrelated methods that have the same name.
+                                refs.found.instance_attributes.insert(name.to_owned());
+                            }
                             let runtime_name = ty_python_core::private_name::canonical_identifier(
                                 Some(class.name.as_str()),
                                 name,
@@ -813,7 +715,7 @@ impl Reachable {
                                 || (refs.found.http_commands
                                     && (name.starts_with("do_") || name == "__getattr__")
                                     && graph.is_http_handler(id))
-                                || (if name == "__repr__" && !key_reprs.is_empty() {
+                                || (if name == "__repr__" && !implicit_methods.is_empty() {
                                     // Preserve the existing graph. When a newly discovered
                                     // formatter uses an f-string, its field types determine
                                     // any further repr methods during checked lowering.
@@ -837,9 +739,9 @@ impl Reachable {
                                     && has_base(graph, id, |module, base| {
                                         crate::classes::mapping_base(graph, module, base)
                                     }))
-                                || (name == "__repr__"
-                                    && (exception_base(graph, id) || key_reprs.contains(&id)))
-                                || definition_effect(graph, id.module, method))
+                                || (name == "__repr__" && exception_base(graph, id))
+                                || implicit
+                                || method_effect(graph, id.module, method))
                                 && refs.found.methods.insert((id.module, method.start()))
                             {
                                 refs.visit_stmt(item);
@@ -926,30 +828,47 @@ pub(crate) fn inert_literal(expr: &ast::Expr) -> bool {
     }
 }
 
-fn known_decorator(graph: &SourceGraph, module: ModuleId, expr: &ast::Expr) -> bool {
-    let callee = if let ast::Expr::Call(call) = expr {
-        &*call.func
-    } else {
-        expr
+fn builtin_descriptor(graph: &SourceGraph, module: ModuleId, expr: &ast::Expr) -> bool {
+    expr.as_name_expr().is_some_and(|name| {
+        matches!(
+            name.id.as_str(),
+            "property" | "classmethod" | "staticmethod"
+        ) && graph.reads_builtin(module, expr, name.id.as_str())
+    })
+}
+
+fn definition_effect(graph: &SourceGraph, module: ModuleId, func: &ast::StmtFunctionDef) -> bool {
+    if !inert_defaults(&func.parameters) {
+        return true;
+    }
+    // Decorators apply from the inside out. A descriptor can wrap a function
+    // decorator, but e.g. @abstractmethod over @classmethod raises immediately.
+    let decorator = match func.decorator_list.as_slice() {
+        [] => return false,
+        [one] if builtin_descriptor(graph, module, &one.expression) => return false,
+        [one] => one,
+        [outer, inner] if builtin_descriptor(graph, module, &outer.expression) => inner,
+        _ => return true,
     };
-    matches!(
-        graph.resolve(module, callee),
+    let expr = &decorator.expression;
+    let callee = expr.as_call_expr().map_or(expr, |call| &*call.func);
+    let binding = graph.resolve(module, callee);
+    if let ast::Expr::Call(call) = expr {
+        // Recognizing the factory alone says nothing about evaluation of its
+        // arguments or whether it accepts them. Share the native option checks.
+        return binding != Some(Binding::Intrinsic(Intrinsic::LruCache))
+            || crate::frontend::function_caches::configuration(graph, module, call).is_err();
+    }
+    !matches!(
+        binding,
         Some(Binding::Intrinsic(
-            Intrinsic::Dataclass
-                | Intrinsic::AbstractMethod
+            Intrinsic::AbstractMethod
                 | Intrinsic::ContextManager
                 | Intrinsic::CachedProperty
                 | Intrinsic::FunctionCache
                 | Intrinsic::LruCache
         ))
-    ) || matches!(expr, ast::Expr::Name(name) if matches!(name.id.as_str(), "property" | "classmethod" | "staticmethod") && graph.resolve(module, expr).is_none())
-}
-
-fn definition_effect(graph: &SourceGraph, module: ModuleId, func: &ast::StmtFunctionDef) -> bool {
-    func.decorator_list
-        .iter()
-        .any(|d| !known_decorator(graph, module, &d.expression))
-        || !inert_defaults(&func.parameters)
+    )
 }
 
 /// Creating a lambda does not execute its body, but its own parameter defaults
@@ -964,39 +883,28 @@ pub(crate) fn inert_defaults(parameters: &ast::Parameters) -> bool {
 /// A bare dataclass with ordinary marker bases can create its fields without
 /// running user code. Check positional default order: the decorator itself
 /// raises when a later required positional field follows an optional one.
-fn simple_dataclass(graph: &SourceGraph, module: ModuleId, class: &ast::StmtClassDef) -> bool {
+fn simple_dataclass(
+    graph: &SourceGraph,
+    module: ModuleId,
+    class: &ast::StmtClassDef,
+    base: Option<&ast::StmtClassDef>,
+) -> bool {
     if !matches!(class.decorator_list.as_slice(), [d] if graph.resolve(module, &d.expression) == Some(Binding::Intrinsic(Intrinsic::Dataclass)))
     {
         return false;
     }
     let mut inherited_names = HashSet::new();
-    if let Some(bases) = &class.arguments
-        && (!bases.keywords.is_empty()
-            || bases.args.iter().any(|base| {
-                let Some(Binding::Definition(id)) = graph.resolve(module, base) else {
-                    return true;
-                };
-                let ast::Stmt::ClassDef(base) =
-                    &graph.modules[id.module].parsed.syntax().body[id.statement]
-                else {
-                    return true;
-                };
-                !base.decorator_list.is_empty()
-                    || base.arguments.is_some()
-                    || !base.body.iter().all(|stmt| match stmt {
-                        ast::Stmt::Pass(_) => true,
-                        ast::Stmt::Expr(expr) => {
-                            matches!(&*expr.value, ast::Expr::StringLiteral(_))
-                        }
-                        ast::Stmt::FunctionDef(f) => {
-                            inherited_names.insert(f.name.as_str());
-                            f.name.as_str() != "__init_subclass__"
-                        }
-                        _ => false,
-                    })
-            }))
-    {
-        return false;
+    if let Some(base) = base {
+        for stmt in &base.body {
+            match stmt {
+                ast::Stmt::Pass(_) => {}
+                ast::Stmt::Expr(expr) if matches!(&*expr.value, ast::Expr::StringLiteral(_)) => {}
+                ast::Stmt::FunctionDef(f) => {
+                    inherited_names.insert(f.name.as_str());
+                }
+                _ => return false,
+            }
+        }
     }
     let mut had_default = false;
     let mut names = HashSet::new();
@@ -1016,8 +924,8 @@ fn simple_dataclass(graph: &SourceGraph, module: ModuleId, class: &ast::StmtClas
             };
             if !names.insert(name.id.as_str())
                 || inherited_names.contains(name.id.as_str())
+                || crate::classes::inherited_dataclass_default(name.id.as_str(), field)
                 || !field.simple
-                || !annotation_without_calls(&field.annotation)
             {
                 return false;
             }
@@ -1033,24 +941,42 @@ fn simple_dataclass(graph: &SourceGraph, module: ModuleId, class: &ast::StmtClas
             had_default |= has_default;
         }
     }
-    true
+    // Dataclass reads the finished class namespace. Even a later class
+    // binding can shadow a builtin or imported type in a field annotation.
+    class.body.iter().all(|stmt| match stmt {
+        ast::Stmt::AnnAssign(field) => {
+            !ast::helpers::any_over_expr(&field.annotation, |expr| {
+                expr.as_name_expr()
+                    .is_some_and(|n| names.contains(n.id.as_str()))
+            }) && inert_annotation(graph, module, &field.annotation)
+        }
+        _ => true,
+    })
 }
 
-fn annotation_without_calls(expr: &ast::Expr) -> bool {
+/// Dataclass construction reads field annotations. Even subscripting a
+/// user-defined type can call Python code via __class_getitem__.
+fn inert_annotation(graph: &SourceGraph, module: ModuleId, expr: &ast::Expr) -> bool {
+    let builtin = |ty: &ast::Expr| {
+        ty.as_name_expr()
+            .is_some_and(|n| graph.reads_builtin(module, ty, n.id.as_str()))
+            && super::type_aliases::static_type(&graph.modules, module, ty)
+    };
     match expr {
-        ast::Expr::Name(_)
-        | ast::Expr::StringLiteral(_)
-        | ast::Expr::NoneLiteral(_)
-        | ast::Expr::EllipsisLiteral(_) => true,
-        ast::Expr::Attribute(attr) => annotation_without_calls(&attr.value),
-        ast::Expr::Tuple(tuple) => tuple.elts.iter().all(annotation_without_calls),
-        ast::Expr::Subscript(sub) => {
-            annotation_without_calls(&sub.value) && annotation_without_calls(&sub.slice)
+        // Dataclasses interpret quoted markers such as "dataclasses.KW_ONLY".
+        // A plain forward reference or static type alias cannot supply one.
+        ast::Expr::StringLiteral(s) => {
+            let name = s.value.to_str();
+            ruff_python_stdlib::identifiers::is_identifier(name)
+                && matches!(
+                    graph.modules[module].bindings.get(name),
+                    None | Some(Binding::TypeAlias(..))
+                )
         }
         ast::Expr::BinOp(op) if op.op == ast::Operator::BitOr => {
-            annotation_without_calls(&op.left) && annotation_without_calls(&op.right)
+            builtin(&op.left) && (builtin(&op.right) || op.right.is_none_literal_expr())
         }
-        _ => false,
+        _ => super::type_aliases::static_type(&graph.modules, module, expr),
     }
 }
 
@@ -1091,46 +1017,63 @@ fn is_dataclass(graph: &SourceGraph, module: ModuleId, class: &ast::StmtClassDef
         graph.resolve(module, expr) == Some(Binding::Intrinsic(Intrinsic::Dataclass))
     })
 }
+
+fn method_effect(graph: &SourceGraph, module: ModuleId, method: &ast::StmtFunctionDef) -> bool {
+    // type.__new__ consumes these namespace entries even on unused classes.
+    // Subclass creation can also invoke a hook without any explicit reference.
+    matches!(
+        method.name.as_str(),
+        "__slots__" | "__qualname__" | "__classcell__" | "__classdictcell__" | "__init_subclass__"
+    ) || definition_effect(graph, module, method)
+}
+
 fn class_effect(graph: &SourceGraph, module: ModuleId, class: &ast::StmtClassDef) -> bool {
-    let dataclass = is_dataclass(graph, module, class);
-    let verified = dataclass && simple_dataclass(graph, module, class);
-    class
-        .decorator_list
-        .iter()
-        .any(|d| !known_decorator(graph, module, &d.expression))
-        || class.arguments.as_ref().is_some_and(|args| {
-            !args.keywords.is_empty()
-                || args.args.iter().enumerate().any(|(i, base)| {
-                    if !base.as_name_expr().is_some_and(|name| name.id == "object") {
-                        return !matches!(base, ast::Expr::Name(_) | ast::Expr::Attribute(_));
-                    }
-                    // Putting the universal root before another base always fails MRO construction.
-                    if graph.session.builtin_object_base(module, base) {
-                        return i + 1 < args.args.len();
-                    }
-                    // Keep a possibly invalid binding even if the class itself is unused.
-                    !matches!(graph.resolve(module, base), Some(Binding::Definition(id))
-                        if args.args.len() == 1 && matches!(
-                            &graph.modules[id.module].parsed.syntax().body[id.statement],
-                            ast::Stmt::ClassDef(parent) if id.module != module || parent.start() < class.start()))
-                })
-        })
-        || class.body.iter().any(|s| match graph.runtime_class_item(module, s) {
-            ast::Stmt::Pass(_) => false,
-            ast::Stmt::Expr(s) => !matches!(&*s.value, ast::Expr::StringLiteral(_)),
-            ast::Stmt::Assign(s) => !literal(&s.value),
-            ast::Stmt::AnnAssign(s) => s.value.as_deref().is_some_and(|v| {
-                // A tuple is a constant; dataclass must also accept the declaration.
-                if matches!(v, ast::Expr::Tuple(_)) && dataclass {
-                    !verified || !literal(v)
-                } else {
-                    !literal(v) && !(verified && matches!(v, ast::Expr::Call(_)))
+    // Only prune a single ordinary base known to exist at class creation.
+    // Keywords, dynamic bases and multiple inheritance need full validation.
+    let mut parent = None;
+    if let Some(args) = &class.arguments {
+        if !args.keywords.is_empty() || args.args.len() > 1 {
+            return true;
+        }
+        if let Some(base) = args.args.first()
+            && !graph.session.builtin_object_base(module, base)
+        {
+            let Some(Binding::Definition(id)) = graph.resolve(module, base) else {
+                return true;
+            };
+            let ast::Stmt::ClassDef(base) =
+                &graph.modules[id.module].parsed.syntax().body[id.statement]
+            else {
+                return true;
+            };
+            if base.arguments.is_some()
+                || !base.decorator_list.is_empty()
+                || (id.module == module && base.start() >= class.start())
+            {
+                return true;
+            }
+            parent = Some(base);
+        }
+    }
+    let decorated = !class.decorator_list.is_empty();
+    let plain_name = |e: &ast::Expr| e.as_name_expr().is_some_and(|n| !n.id.starts_with("__"));
+    (decorated && !simple_dataclass(graph, module, class, parent))
+        || class
+            .body
+            .iter()
+            .any(|s| match graph.runtime_class_item(module, s) {
+                ast::Stmt::Pass(_) => false,
+                ast::Stmt::Expr(s) => !matches!(&*s.value, ast::Expr::StringLiteral(_)),
+                ast::Stmt::Assign(s) => !s.targets.iter().all(plain_name) || !literal(&s.value),
+                // simple_dataclass already checked all field defaults.
+                ast::Stmt::AnnAssign(s) => {
+                    !plain_name(&s.target)
+                        || (!decorated && s.value.as_deref().is_some_and(|v| !literal(v)))
                 }
-            }),
-            ast::Stmt::FunctionDef(f) => definition_effect(graph, module, f),
-            ast::Stmt::If(branch) => !inert_platform_methods(graph, module, branch),
-            _ => true,
-        })
+                ast::Stmt::FunctionDef(f) => method_effect(graph, module, f),
+                ast::Stmt::If(branch) => !inert_platform_methods(graph, module, branch),
+                _ => true,
+            })
 }
 
 /// An unused class can choose methods using sys.platform without running either
@@ -1144,8 +1087,9 @@ fn inert_platform_methods(graph: &SourceGraph, module: ModuleId, branch: &ast::S
     };
     let methods_only = |body: &[ast::Stmt]| {
         body.iter().all(|stmt| {
-        matches!(stmt, ast::Stmt::FunctionDef(f) if f.decorator_list.is_empty() && inert_defaults(&f.parameters))
-    })
+            matches!(stmt, ast::Stmt::FunctionDef(f)
+                if f.decorator_list.is_empty() && !method_effect(graph, module, f))
+        })
     };
     matches!(test.ops.as_ref(), [ast::CmpOp::Eq | ast::CmpOp::NotEq])
         && attr.attr.as_str() == "platform"
@@ -1462,10 +1406,101 @@ if __name__ == "__main__":
     }
 
     #[test]
+    fn a_parameter_can_shadow_a_pruned_function_without_lowering_its_body() {
+        let source = "def cold(): return globals()\ndef choose(cold: int) -> int: return cold\nprint(choose(7))\n";
+        reachable(source).unwrap();
+        assert!(reachable(&format!("{source}print(cold())\n")).is_err());
+    }
+
+    #[test]
     fn bound_native_methods_do_not_retain_unrelated_methods_with_the_same_name() {
         let source = "from pathlib import Path\nclass Local:\n    def __init__(self) -> None:\n        pass\n    def exists(self):\n        return globals()\nlocal = Local()\nprint(Path('.').exists())\n";
         reachable(source).unwrap();
         assert!(reachable(&source.replace("Path('.').exists()", "local.exists()")).is_err());
+    }
+
+    fn assert_index_root(source: &str, call: &str, expected: bool) {
+        let source = format!("{source}\n{call}\n");
+        let mut graph = super::SourceGraph::single_with_mode(&source, true).unwrap();
+        crate::frontend::lower_with_caller_cache(&mut graph, None)
+            .unwrap_or_else(|e| panic!("{call}: {e}"));
+        let class = graph.modules[graph.entry]
+            .parsed
+            .syntax()
+            .body
+            .iter()
+            .find_map(super::ast::Stmt::as_class_def_stmt)
+            .expect("expected an indexable class");
+        let super::ast::Stmt::FunctionDef(index) = &class.body[0] else {
+            panic!("expected __index__")
+        };
+        assert_eq!(
+            graph.includes_method(graph.entry, index),
+            expected,
+            "{call}"
+        );
+    }
+
+    #[test]
+    fn typed_index_roots_survive_aliases_without_admitting_unrelated_methods() {
+        let source = r#"
+import math
+def width() -> int:
+    return 5
+class Width:
+    def __index__(self) -> int:
+        return width()
+class Child(Width):
+    pass
+class Other:
+    def __index__(self):
+        return globals()
+other = Other()
+pad = str.zfill
+"#;
+        assert_index_root(source, "print(pad('2', Width()))", true);
+        assert_index_root(source, "print(pad('2', Child()))", true);
+        assert_index_root(source, "print('2'.zfill(Width()))", true);
+        assert_index_root(source, "print(pad('2', 2))", false);
+        assert_index_root(source, "print(math.perm(Width(), 2))", true);
+    }
+
+    #[test]
+    fn typed_copy_discovers_a_second_implicit_call_in_the_runtime_branch() {
+        let source = r#"
+from copy import copy
+from typing import TYPE_CHECKING
+class Item:
+    if TYPE_CHECKING:
+        def __index__(self) -> int: ...
+    else:
+        def __index__(self) -> int:
+            return 5
+    def __copy__(self) -> str:
+        return "2".zfill(self)
+class Other:
+    def __copy__(self):
+        return globals()
+other = Other()
+print(copy(Item()))
+"#;
+        reachable(source).unwrap();
+        assert!(reachable(&source.replace("return 5", "return 'wrong'")).is_err());
+    }
+
+    #[test]
+    fn typed_index_can_require_nested_container_display() {
+        let source = r#"
+class Name:
+    def __repr__(self) -> str:
+        return "ABC"
+class Width:
+    def __index__(self) -> int:
+        return len(repr([Name()]))
+result = "2".zfill(Width())
+"#;
+        reachable(source).unwrap();
+        reachable(&source.replace("repr([Name()])", "f\"{[Name()]}\"")).unwrap();
     }
 
     #[test]
@@ -1486,21 +1521,7 @@ class Indexed:
             ("frame_name(other=Indexed())", false),
             ("frame_name(Indexed(), depth=Indexed())", false),
         ] {
-            let source = format!("{source}\n{call}\n");
-            let graph = super::SourceGraph::single_with_mode(&source, true).unwrap();
-            let super::ast::Stmt::ClassDef(class) =
-                &graph.modules[graph.entry].parsed.syntax().body[1]
-            else {
-                panic!("expected Indexed");
-            };
-            let super::ast::Stmt::FunctionDef(index) = &class.body[0] else {
-                panic!("expected __index__");
-            };
-            assert_eq!(
-                graph.includes_method(graph.entry, index),
-                expected,
-                "{call}"
-            );
+            assert_index_root(source, call, expected);
         }
     }
 
@@ -1521,22 +1542,10 @@ class Length:
             ("factory().hexdigest(other=Length())", false),
             ("factory().digest(Length(), length=Length())", false),
             ("sha256().digest(Length())", false),
+            ("new('md5').digest(Length())", false),
+            ("new('shake128').digest(Length())", true),
         ] {
-            let graph =
-                super::SourceGraph::single_with_mode(&format!("{source}\n{call}\n"), true).unwrap();
-            let super::ast::Stmt::ClassDef(class) =
-                &graph.modules[graph.entry].parsed.syntax().body[1]
-            else {
-                panic!("expected Length")
-            };
-            let super::ast::Stmt::FunctionDef(index) = &class.body[0] else {
-                panic!("expected __index__")
-            };
-            assert_eq!(
-                graph.includes_method(graph.entry, index),
-                expected,
-                "{call}"
-            );
+            assert_index_root(source, call, expected);
         }
     }
 
@@ -1597,6 +1606,19 @@ print(Token().clean())
     }
 
     #[test]
+    fn skipped_bodies_must_be_valid_python() {
+        for declaration in [
+            "def cold(x, x): pass",
+            "def cold(): break",
+            "def cold(): nonlocal missing",
+            "def cold(): await work()",
+        ] {
+            let error = reachable(&format!("{declaration}\nprint(42)\n")).unwrap_err();
+            assert!(error.contains("invalid-syntax"), "{declaration}: {error}");
+        }
+    }
+
+    #[test]
     fn reachable_only_checks_import_bindings_but_can_skip_cold_calls() {
         let source = "from math import sqrt as root\ndef cold():\n    return root(9)\nprint(42)\n";
         reachable(source).unwrap();
@@ -1637,6 +1659,11 @@ print(Token().clean())
     fn cold_tuple_defaults_and_field_options_do_not_hide_definition_errors() {
         let cold = "from dataclasses import dataclass, field\n@dataclass\nclass Cold:\n    key: int = field(repr=False)\n    items: tuple[int, ...] = ()\n    def unused(self):\n        return globals()\nprint(42)\n";
         reachable(cold).unwrap();
+        reachable(&format!(
+            "from collections.abc import Collection\n{}",
+            cold.replace("tuple[int, ...]", "Collection[int]")
+        ))
+        .unwrap();
         assert!(
             reachable(&cold.replace("    def unused", "    required: str\n    def unused"))
                 .is_err()
@@ -1679,10 +1706,181 @@ owner = Owner()
     }
 
     #[test]
+    fn dataclasses_see_inherited_defaults() {
+        let source = "from dataclasses import dataclass, field\n@dataclass\nclass Cold:\n    mro: int\n    second: int\nprint(42)\n";
+        for reachable_only in [false, true] {
+            let options = CompileOptions {
+                reachable_only,
+                ..Default::default()
+            };
+            let error = compile(source, &options).unwrap_err();
+            assert!(error.contains("type.mro"), "{error}");
+            let explicit = source.replace("mro: int", "mro: int = field()");
+            compile(&explicit, &options).unwrap();
+            let inherited = "from dataclasses import dataclass\nclass Base:\n    def first(self) -> int: return 1\n@dataclass\nclass Cold(Base):\n    first: int\n    second: int\nprint(42)\n";
+            assert!(compile(inherited, &options).is_err());
+            let abstract_base = inherited.replace(
+                "class Base:\n    def first(self) -> int: return 1",
+                "from abc import ABC, abstractmethod\nclass Base(ABC):\n    @abstractmethod\n    def first(self) -> int: pass",
+            );
+            assert!(compile(&abstract_base, &options).is_err());
+            compile(
+                include_str!("../../../../tests/fixtures/classes/abc_metaclass.py"),
+                &options,
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn live_classes_cannot_hide_unsupported_protocols() {
+        for method in [
+            "def __eq__(self, other): return True",
+            "def __del__(self): print('deleted')",
+            "def __new__(cls): return None",
+            "def __len__(self): return 0",
+            "def __getattribute__(self, name): return 1",
+            "def __getattr__(self, name): return 2",
+            "def __setattr__(self, name, value): pass",
+        ] {
+            let class = format!("class Custom:\n    tags = ['a']\n    {method}\n");
+            reachable(&format!("{class}print(42)\n")).unwrap();
+            let error = reachable(&format!("{class}obj = Custom()\n")).unwrap_err();
+            assert!(error.contains("fixed-layout class"), "{method}: {error}");
+        }
+    }
+
+    #[test]
+    fn custom_dataclass_equality_must_match_generated_semantics() {
+        let source = r#"from dataclasses import dataclass
+@dataclass(frozen=True)
+class Point:
+    x: int
+    y: int
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, Point):
+            return NotImplemented
+        return self.x == other.x and self.y == other.y
+p = Point(1, 2)
+print(p == p, Point(1, 3) in {p: 4})
+"#;
+        reachable(source).unwrap();
+        for (before, after) in [
+            ("isinstance(other", "isinstance(self"),
+            ("other", "Point"),
+            ("return NotImplemented", "return False"),
+            (" and self.y == other.y", ""),
+            ("other.y", "other.x"),
+            ("x: int", "x: float"),
+            ("@dataclass", "NotImplemented = True\n@dataclass"),
+            (
+                "p = Point",
+                "@dataclass(frozen=True)\nclass Child(Point): pass\nc = Child(1, 2)\np = Point",
+            ),
+        ] {
+            let changed = source.replace(before, after);
+            assert!(reachable(&changed).is_err(), "{changed}");
+        }
+    }
+
+    #[test]
+    fn attrgetter_reads_dotted_properties_methods_and_module_exports() {
+        reachable(include_str!(
+            "../../../../tests/fixtures/callables/attrgetter_fields.py"
+        ))
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("app.py");
+        std::fs::write(
+            dir.path().join("helper.py"),
+            "items = [1, 2]\ndef f() -> int: return 42\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &entry,
+            "import helper\nfrom operator import attrgetter as read\nprint(read('items')(helper))\nprint(read('f')(helper)())\n",
+        )
+        .unwrap();
+        let options = CompileOptions {
+            reachable_only: true,
+            ..Default::default()
+        };
+        crate::check_file_with_options(&entry, None, &options).unwrap();
+    }
+
+    #[test]
     fn retains_definition_time_side_effects() {
         let source = "def unused(value=globals()):\n    pass\nprint(42)\n";
         assert!(reachable(source).is_err());
         let source = "def wrap(f):\n    return f\n@wrap\ndef unused():\n    pass\nprint(42)\n";
         assert!(reachable(source).is_err());
+    }
+
+    #[test]
+    fn unused_classes_still_check_base_resolution_and_class_body_stores() {
+        for declaration in [
+            "from dataclasses import dataclass\nclass A:\n    def __class_getitem__(cls, x): print(x)\n@dataclass\nclass Cold:\n    field: A[int]",
+            "from dataclasses import dataclass\nimport dataclasses\n@dataclass\nclass Cold:\n    a: 'dataclasses.KW_ONLY'\n    b: 'dataclasses.KW_ONLY'",
+            "from dataclasses import dataclass\nfrom typing import Sequence\n@dataclass\nclass Cold:\n    values: Sequence[int, int]",
+            "from dataclasses import dataclass\n@dataclass\nclass Cold:\n    list: int = 1\n    values: list[int] = ()",
+            "class Cold:\n    def __slots__(self): pass",
+            "class Cold:\n    def __qualname__(self): pass",
+            "class Cold:\n    def __classcell__(self): pass",
+            "class Cold(Missing): pass",
+            "class A: pass\nclass Cold(A, A): pass",
+            "class A:\n    def __init_subclass__(cls): print(123)\nclass B(A): pass",
+            "items = [0]\nclass Cold:\n    items[0] = 1",
+            "class Cold:\n    a, b = 1",
+        ] {
+            assert!(
+                reachable(&format!("{declaration}\nprint(42)\n")).is_err(),
+                "{declaration}"
+            );
+        }
+    }
+
+    #[test]
+    fn eager_typing_aliases_validate_their_arguments_even_when_unused() {
+        for subscription in [
+            "Sequence[int, int]",
+            "Mapping[int]",
+            "Mapping[int, ()]",
+            "Sequence['oops(']",
+        ] {
+            let source = format!(
+                "from typing import Sequence, Mapping\nAlias = {subscription}\nprint(42)\n"
+            );
+            assert!(reachable(&source).is_err(), "{subscription}");
+        }
+    }
+
+    #[test]
+    fn checks_cache_options_before_omitting_an_unused_function() {
+        let source = "from functools import lru_cache as memo\n@memo(maxsize=8, typed=True)\ndef unused(): return globals()\nprint(42)\n";
+        reachable(source).unwrap();
+        for size in ["1//0", "print('evaluated')", "'invalid'"] {
+            let error =
+                reachable(&source.replace("maxsize=8", &format!("maxsize={size}"))).unwrap_err();
+            assert!(error.contains("lru_cache requires a constant"), "{error}");
+        }
+    }
+
+    #[test]
+    fn unused_declarations_still_check_decorator_binding_and_application() {
+        for declaration in [
+            "from functools import cache\n@cache()\ndef cold(): pass",
+            "@cache\ndef cold(x: int) -> int: return x\nfrom functools import cache",
+            "@dataclass\nclass Cold: pass\nfrom dataclasses import dataclass",
+            "from dataclasses import dataclass\n@dataclass(eq=1//0)\nclass Cold: pass",
+            "from dataclasses import dataclass\n@dataclass\nclass Cold:\n    a: int = 1\n    b: int",
+            "class Cold:\n    staticmethod = 1\n    @staticmethod\n    def f(): pass",
+            "from functools import cache\nclass Cold:\n    cache = 1\n    @cache\n    def f(self): pass",
+            "from abc import abstractmethod\nclass Cold:\n    @abstractmethod\n    @classmethod\n    def f(cls): pass",
+        ] {
+            assert!(
+                reachable(&format!("{declaration}\nprint(42)\n")).is_err(),
+                "{declaration}"
+            );
+        }
     }
 }
