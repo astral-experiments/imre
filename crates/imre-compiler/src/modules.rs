@@ -3561,7 +3561,12 @@ impl SourceGraph {
             == Some((self.modules[parent].name.as_str(), name))
     }
 
-    fn name_lookup(&self, module: ModuleId, expr: &ast::Expr, name: &str) -> Option<NameLookup> {
+    pub(crate) fn name_lookup(
+        &self,
+        module: ModuleId,
+        expr: &ast::Expr,
+        name: &str,
+    ) -> Option<NameLookup> {
         // Importing pkg.name creates a global in pkg even without a lexical store there.
         let source = &self.modules[module];
         let read = self.session.name_lookup(
@@ -6534,7 +6539,7 @@ mod native_tests {
             ),
             (
                 "from __future__ import print_function\nprint(annotations)\n",
-                "name is not a local value",
+                "cannot resolve the value of \"annotations\"",
             ),
         ] {
             let error = crate::compile(source, &options).unwrap_err();

@@ -999,7 +999,7 @@ print(values)
             for (file, diagnostic) in [
                 (
                     "stalled_forwards.py",
-                    "14:12: Imre: name is not a local value; globals and first-class functions are unsupported",
+                    "14:12: Imre: cannot resolve the value of \"unknown\" at this read",
                 ),
                 (
                     "saved.py",

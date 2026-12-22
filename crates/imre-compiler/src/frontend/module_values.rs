@@ -561,6 +561,14 @@ impl Checker<'_> {
         self.inherit_class_data(class_id, body)
     }
 
+    pub(super) fn global_assignment(&self, statement: &ast::Stmt) -> Option<DefinitionId> {
+        let first = self.graph.modules[self.module].rebound_target(self.module, statement)?;
+        (self.module_scope
+            || crate::modules::write_target(statement)
+                .is_some_and(|target| self.graph.session.explicitly_global(self.module, target)))
+        .then_some(first)
+    }
+
     pub(super) fn replace_global(
         &mut self,
         first: DefinitionId,

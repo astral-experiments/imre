@@ -926,22 +926,23 @@ impl Checker<'_> {
         {
             return Ok(());
         }
-        let mut arms: HashMap<&str, Vec<&ast::Expr>> = HashMap::new();
+        let mut arms = HashMap::new();
         for suite in std::iter::once(body).chain(clauses.iter().map(|c| c.body.as_slice())) {
             for stmt in suite {
                 if let ast::Stmt::Assign(a) = stmt
                     && let [ast::Expr::Name(n)] = a.targets.as_slice()
                     && !self.names.contains_key(n.id.as_str())
+                    && self.global_assignment(stmt).is_none()
                 {
-                    arms.entry(n.id.as_str()).or_default().push(&a.value);
+                    let (_, values) = arms.entry(n.id.as_str()).or_insert((n, Vec::new()));
+                    values.push(a.value.as_ref());
                 }
             }
         }
-        for (name, values) in arms {
+        for (name, (site, values)) in arms {
             if values.len() != clauses.len() + 1 {
                 continue;
             }
-            let site = values[0];
             if values.iter().all(|e| matches!(e, ast::Expr::List(_)))
                 && values
                     .iter()
