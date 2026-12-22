@@ -54,15 +54,9 @@ unsafe extern "C" fn imre_py_object_get_buffer(obj: Py, out: *mut Buffer, flags:
         // in the output slot itself, initialized before return.
         unsafe {
             let bytes = &*bytes;
-            // Even a zero-length memcpy should get a valid C address.
-            let data = if bytes.is_empty() {
-                c"".as_ptr().cast()
-            } else {
-                bytes.as_ptr()
-            };
             (
                 Export {
-                    buf: data.cast_mut().cast(),
+                    buf: bytes.c_span().cast_mut().cast(),
                     len: bytes.len() as isize,
                     itemsize: 1,
                     format: c"B",

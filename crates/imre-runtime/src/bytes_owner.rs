@@ -57,15 +57,23 @@ impl Bytes {
     pub(crate) fn as_slice(&self) -> &[u8] {
         self
     }
+    /// Readable for len bytes. Even a zero-length memcpy needs a valid C
+    /// address, whereas an empty Vec can hold a dangling pointer.
+    pub(crate) fn c_span(&self) -> *const u8 {
+        if self.len == 0 {
+            static EMPTY: u8 = 0;
+            ptr::from_ref(&EMPTY)
+        } else {
+            self.data.as_ptr()
+        }
+    }
+
     pub(crate) fn c_buffer(&self) -> Result<*mut u8, AllocError> {
         let end = self.end.load(Ordering::Acquire);
         match capacity(end) {
             None => Ok(end),
             Some(cap) if cap > self.len => Ok(self.data.as_ptr()),
-            Some(0) => {
-                static EMPTY: u8 = 0;
-                Ok(ptr::from_ref(&EMPTY).cast_mut())
-            }
+            Some(0) => Ok(self.c_span().cast_mut()),
             Some(_) => self.copy_for_c(end),
         }
     }

@@ -225,7 +225,7 @@ unsafe extern "C" fn imre_py_parse_bytes(
     // method returns; y# promises two writable out-pointers of these types.
     unsafe {
         let bytes = &*bytes;
-        data.write(bytes.as_ptr().cast());
+        data.write(bytes.c_span().cast());
         length.write(bytes.len() as isize);
     }
     1
@@ -412,6 +412,17 @@ mod tests {
     use super::*;
     use crate::extensions::{argument_tuple, release_arguments};
     use std::{ptr, rc::Rc};
+
+    #[test]
+    fn an_empty_y_hash_argument_has_a_valid_c_address() {
+        let bytes = crate::BytesOwner::new(Vec::new());
+        let value = Py::bits(bytes.as_ptr() as usize | 2);
+        let (mut data, mut length) = (ptr::null(), -1);
+        // SAFETY: bytes roots value. Both outputs are writable.
+        let ok = unsafe { imre_py_parse_bytes(value, &mut data, &mut length) };
+        assert_eq!((ok, length), (1, 0));
+        assert_eq!(data, bytes.c_buffer().unwrap().cast_const().cast());
+    }
 
     #[test]
     fn both_imre1_parsers_read_a_native_span_after_c_retains_the_tuple() {
