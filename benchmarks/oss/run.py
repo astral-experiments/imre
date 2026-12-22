@@ -22,6 +22,7 @@ from statistics import geometric_mean, median, quantiles
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import biopython
 import survey
 import weblate
 import workloads
@@ -305,6 +306,17 @@ def measure(args, spec, work, cache):
             kernel_sha256=sha256(kernel),
             stub_sha256=sha256(weblate.STUB),
         )
+    elif spec["name"] == "biopython-pwm":
+        kernel, cc = biopython.build_pwm(args.compiler, work)
+        extension = dict(
+            source=spec["source"],
+            sha256=spec["sha256"],
+            cc=cc,
+            imre_rust_object_sha256=sha256(kernel),
+            adapter_sha256=sha256(biopython.SCORER),
+            stub_sha256=sha256(biopython.STUB),
+        )
+    if kernel:
         flags.extend(["--extension-path", work])
     if args.clang:
         flags.extend(["--clang", args.clang])
@@ -323,6 +335,8 @@ def measure(args, spec, work, cache):
         "cpython": [sys.executable, "-Es" if driver else "-I", source],
         "imre": [binary],
     }
+    if spec["name"] == "biopython-pwm":
+        commands["cpython"].insert(2, "-S")  # Exclude third-party site packages.
     if spec["name"] in {"libadwaita-palette", "grpc-tracers"}:
         # Upstream uses non-raw strings with regex escapes.
         commands["cpython"].insert(2, "-Wignore::SyntaxWarning")
@@ -397,6 +411,13 @@ def measure(args, spec, work, cache):
                 metadata.update(
                     speedup_goal=1 if direct else 2,
                     timed_function="siphashc.siphash" if direct else "calculate_hash",
+                )
+            elif spec["name"] == "biopython-pwm":
+                metadata.update(
+                    speedup_goal=1,
+                    timed_function="_pwm.calculate",
+                    filter_hits=job.calls[0][0] == "filter",
+                    input_bytes=job.inputs[0].stat().st_size,  # One byte per DNA base.
                 )
             elif spec["name"] == "verkko-coverage" or job.name in (
                 "galaxy-fastq-64x",
@@ -513,10 +534,15 @@ def report(result):
     print("## Upstream Python workloads")
     scripts = {job["source"] for job in result["jobs"] if "driver" not in job}
     modules = {job["source"] for job in result["jobs"] if "driver" in job}
+    native_modules = {s for s in modules if s.endswith(".c")}
+    extensions = {
+        job["extension"]["source"] for job in result["jobs"] if "extension" in job
+    }
     if result["jobs"]:
         print(
             f"\n- Unchanged standalone scripts — {len(scripts)}\n"
-            f"- Unchanged modules imported by local drivers — {len(modules)}\n"
+            f"- Unchanged imported Python modules — {len(modules - native_modules)}\n"
+            f"- Unchanged imported C extensions — {len(extensions)}\n"
             f"- Timed jobs with verified outputs — {len(result['jobs'])}"
         )
         print(
@@ -541,6 +567,8 @@ def report(result):
             if job.get("timed_function") == "siphashc.siphash":
                 label += " (direct extension call)"
                 source = job["extension"]["source"] + "/siphashc.c"
+            elif source in native_modules:
+                label += " (direct extension call)"
             elif "driver" in job:
                 label += " (imported module)"
             print(
@@ -551,7 +579,7 @@ def report(result):
     if loops:
         print("\n### Extension call loops\n")
         print(
-            "Median ns per hash after subtracting a matched one-pass run. "
+            "Median ns per call after subtracting a matched one-pass run. "
             "Warm jobs reuse the input. Fresh jobs split it on every pass. "
             "All jobs store the results. "
             "The range shows the middle half of paired CPython / Imre speedups.\n"
@@ -569,6 +597,8 @@ def report(result):
             inputs = "Fresh" if job["name"].endswith("-fresh") else "Warm"
             if function := job.get("timed_function"):
                 inputs = f"`{function}` ({inputs.lower()})"
+                if job.get("filter_hits"):
+                    inputs += " + hit list"
             spread = format_speedup_spread(job["wall_ns"], loop["control_wall_ns"])
             print(
                 f"| {job['name']} | {inputs} | {cp:.1f} | {im:.1f} | {rs:.1f} | {speed} | "

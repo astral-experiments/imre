@@ -14,6 +14,7 @@ from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from pathlib import Path
 
+import biopython
 import gpu
 import weblate
 
@@ -688,6 +689,58 @@ def scipy_boost(spec, work, cache):
     yield stage(spec["larger"], "6200")
 
 
+def biopython_pwm(spec, work, cache):
+    def read(pin):
+        return cache.raw(pin["source"], pin["sha256"]).read_bytes()
+
+    matrix = biopython.log_odds(read(spec["motif"]))
+    weights = work / "matrix"
+    weights.write_text("".join(f"{x!r}\n" for row in matrix for x in row))
+    plasmid = b"".join(read(spec["plasmid"]).splitlines()[1:])
+
+    def stage(case, sequence, mode, *, timed=False):
+        path = work / case
+        path.write_bytes(sequence)
+        scores, hits = biopython.reference(matrix, sequence)
+        digest = sha256(scores).hexdigest()
+        if case in ("published", "plasmid") and digest != spec[f"{case}_scores"]:
+            raise ValueError(f"SRF reference disagrees with pinned {case} scores")
+        stdout = hits if mode == "filter" else b""
+        if mode == "recovery":
+            stdout = b"scores array has incorrect data format ('d', expected 'f')\n"
+        pins = {"matrix": spec["motif"]}
+        command = [mode, case]
+        repeats = None
+        if timed:
+            pins[case] = spec["plasmid"]
+            windows = len(sequence) - len(matrix) + 1
+            repeats = Repetitions(1 + math.ceil(2_000_000 / windows), 1)
+        else:
+            command.append("1")
+        return Job(
+            f"{spec['name']}-{case}-{mode}",
+            [command],
+            {"scores": digest, "stdout": sha256(stdout).hexdigest()},
+            inputs=(path, weights),
+            input_pins=pins,
+            python_only=mode == "recovery",
+            repetitions=repeats,
+        )
+
+    test = b"ACGTGTGCGTAGTGCGT"
+    checks = (
+        stage("published", test, "scan"),
+        stage("ambiguous", b"AcGTgTGCGtaGTGCGTN", "filter"),
+        stage("zero", plasmid[: len(matrix) - 1], "filter"),
+        stage("published", test, "recovery"),
+    )
+    # Flanks of the first nonnegative site, at position 217.
+    for case, dna in (("fragment", plasmid[208:240]), ("plasmid", plasmid)):
+        job = stage(case, dna, "scan", timed=True)
+        yield replace(job, checks=checks) if case == "fragment" else job
+        yield stage(case, dna, "filter", timed=True)
+
+
 def weblate_hash(spec, work, cache):
     edges = Job(
         "siphashc-arguments", [["edges"]], {"stdout": spec["edges"]}, python_only=True
@@ -755,6 +808,9 @@ def prepare(spec, work, cache):
     name = spec["name"]
     if name == "weblate-hash":
         yield from weblate_hash(spec, work, cache)
+        return
+    if name == "biopython-pwm":
+        yield from biopython_pwm(spec, work, cache)
         return
     if name == "scipy-boost":
         yield from scipy_boost(spec, work, cache)
