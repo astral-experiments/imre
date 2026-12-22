@@ -122,6 +122,8 @@ static PyObject *buffer_bytes(PyObject *self, PyObject *args) {
         for (Py_ssize_t i = 0; i < size; ++i) write[i] = data[size - 1 - i];
         return result;
     }
+    if (mode == 7)
+        return PyErr_Format(PyExc_ValueError, "%s%s", "\xc3", "\xa9");
     return PyBytes_FromStringAndSize(data, length);
 }
 
@@ -205,7 +207,18 @@ static PyObject *describe(PyObject *self, PyObject *args) {
     return PyErr_Format(PyExc_ValueError, "%zd bytes (%s) %%", size, text);
 }
 
+/* Observe a borrowed buffer's address without extending its lifetime. */
+static PyObject *buffer_address(PyObject *self, PyObject *args) {
+    PyObject *value;
+    char *buffer;
+    Py_ssize_t length;
+    if (!PyArg_ParseTuple(args, "O", &value)) return NULL;
+    if (PyBytes_AsStringAndSize(value, &buffer, &length) < 0) return NULL;
+    return PyLong_FromUnsignedLongLong((uintptr_t)buffer);
+}
+
 static PyMethodDef methods[] = {
+    {"buffer_address", buffer_address, METH_VARARGS, NULL},
     {"pin", _PyCFunction_CAST(pin), METH_FASTCALL, NULL},
     {"read_span", read_span, METH_VARARGS, NULL},
     {"describe", describe, METH_VARARGS, NULL},

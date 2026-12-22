@@ -650,8 +650,8 @@ pub(crate) fn compact_bytes(bytes: &mut Vec<u8>) {
     // length and exact allocation layout without any intervening allocation.
     *bytes = unsafe { Vec::from_raw_parts(data, len, capacity) };
 }
-/// All byte handles crossing the native ABI point into this strong owner.
-pub(crate) type BytesOwner = triomphe::Arc<Bytes>;
+mod bytes_owner;
+pub(crate) use bytes_owner::BytesOwner;
 
 /// The caller roots a byte handle for the duration of this ownership increment.
 unsafe fn acquire_bytes(word: usize) -> BytesOwner {
@@ -659,7 +659,7 @@ unsafe fn acquire_bytes(word: usize) -> BytesOwner {
         fail("TypeError", "unexpected null runtime handle");
     }
     // SAFETY: the caller supplies the data pointer of a live BytesOwner.
-    unsafe { triomphe::ArcBorrow::from_ptr(word as *const Bytes) }.clone_arc()
+    unsafe { BytesOwner::acquire(word as *const Bytes) }
 }
 
 unsafe fn retain_bytes(value: *const Bytes) {

@@ -137,9 +137,10 @@ fn check_deferred_free(old: Binding) {
     assert!(lookup(&SECOND).unwrap().module.as_py() == current);
     let published = (FIRST.get(), SECOND.get());
     assert_eq!(RELEASED.get(), 0, "active call still owns the old module");
+    Error::new(Kind::ValueError, "error during call").raise();
     drop(old);
     assert_eq!(RELEASED.get(), 1);
-    assert!(take_matches(Kind::IndexError));
+    assert!(take_matches(Kind::ValueError));
     assert!(FOUND_DURING_FREE.get() == current);
     assert_eq!((FIRST.get(), SECOND.get()), published);
     imre_extension_clear();

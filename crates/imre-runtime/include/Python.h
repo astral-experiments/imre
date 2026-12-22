@@ -5,8 +5,6 @@
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -57,7 +55,6 @@ PyObject *imre_py_long_from_unsigned_long(unsigned long);
 PyObject *imre_py_long_from_long(long);
 PyObject *imre_py_long_from_unsigned_long_long(unsigned long long);
 PyObject *imre_py_bytes_from_string_and_size(const char *, Py_ssize_t);
-int imre_py_bytes_check(PyObject *);
 int imre_py_bytes_as_string_and_size(PyObject *, char **, Py_ssize_t *);
 PyObject *imre_py_list_get_item(PyObject *, Py_ssize_t);
 int imre_py_list_set_item(PyObject *, Py_ssize_t, PyObject *);
@@ -66,7 +63,7 @@ Py_ssize_t imre_py_list_size(PyObject *);
 PyObject *imre_py_call_one_arg(PyObject *, PyObject *);
 PyObject *imre_py_exception_class(int);
 void imre_py_set_error(PyObject *, const char *);
-PyObject *imre_py_err_no_memory(void);
+PyObject *imre_py_err_format(PyObject *, const char *, ...);
 int imre_py_parse_count(PyObject *, size_t);
 PyObject *imre_py_tuple_item(PyObject *, size_t);
 int imre_py_parse_unsigned_long(PyObject *, unsigned long *);
@@ -102,23 +99,24 @@ static inline void imre_py_clear(PyObject **slot) {
 #define PyExc_ValueError imre_py_exception_class(8)
 #define PyExc_SystemError imre_py_exception_class(16)
 #define PyErr_SetString imre_py_set_error
-#define PyErr_NoMemory imre_py_err_no_memory
+#define PyErr_Format imre_py_err_format
 
 /* The v2 create symbol guarantees these handle tags and the read-only UTF-8
-   prefix. A text tag with no payload denotes None. */
-enum { IMRE_HANDLE_MASK = 7, IMRE_TEXT_TAG = 2 };
+   prefix. A bytes tag with no payload denotes None. */
+enum { IMRE_HANDLE_MASK = 7, IMRE_BYTES_TAG = 2, IMRE_BOX_MASK = 15, IMRE_TEXT_TAG = 8 };
 typedef struct {
     const char *data;
     Py_ssize_t len;
 } imre_utf8_span;
 
 static inline int PyBytes_Check(PyObject *obj) {
-    return ((uintptr_t)obj & IMRE_HANDLE_MASK) == 0 && imre_py_bytes_check(obj);
+    uintptr_t bits = (uintptr_t)obj;
+    return (bits & IMRE_HANDLE_MASK) == IMRE_BYTES_TAG && bits != IMRE_BYTES_TAG;
 }
 
 static inline int PyUnicode_Check(PyObject *obj) {
     uintptr_t bits = (uintptr_t)obj;
-    return (bits & IMRE_HANDLE_MASK) == IMRE_TEXT_TAG && bits != IMRE_TEXT_TAG;
+    return (bits & IMRE_BOX_MASK) == IMRE_TEXT_TAG;
 }
 
 static inline const char *PyUnicode_AsUTF8AndSize(PyObject *obj, Py_ssize_t *len) {
@@ -130,43 +128,6 @@ static inline const char *PyUnicode_AsUTF8AndSize(PyObject *obj, Py_ssize_t *len
     }
     if (len) *len = -1;
     PyErr_SetString(PyExc_TypeError, "bad argument type for built-in operation");
-    return NULL;
-}
-
-/* Validate before interpreting any arguments. Most Python format specifiers
-   (e.g. %S) don't have the same meaning or argument type in printf. */
-static inline PyObject *PyErr_Format(PyObject *exception, const char *format, ...) {
-    for (const char *p = format; *p; ++p) {
-        if (*p != '%') continue;
-        ++p;
-        if (*p == '%' || *p == 's') continue;
-        if (*p == 'z' && p[1] == 'd') {
-            ++p;
-            continue;
-        }
-        PyErr_SetString(PyExc_SystemError, "unsupported PyErr_Format specifier");
-        return NULL;
-    }
-    char local[128];
-    char *message = local;
-    va_list args;
-    va_start(args, format);
-    int length = vsnprintf(local, sizeof local, format, args);
-    va_end(args);
-    if (length < 0) {
-        PyErr_SetString(PyExc_SystemError, "could not format exception");
-        return NULL;
-    }
-    if ((size_t)length >= sizeof local) {
-        size_t size = (size_t)length + 1;
-        message = (char *)malloc(size);
-        if (!message) return PyErr_NoMemory();
-        va_start(args, format);
-        vsnprintf(message, size, format, args);
-        va_end(args);
-    }
-    PyErr_SetString(exception, message);
-    if (message != local) free(message);
     return NULL;
 }
 

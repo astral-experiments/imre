@@ -148,18 +148,22 @@ full list of C operations.
 - `PyUnicode_AsUTF8AndSize` and `PyBytes_AsStringAndSize` return NUL-terminated data. The reported length counts bytes, including embedded NULs and excluding the terminator. Passing a null length pointer to the bytes accessor rejects embedded NULs.
 - `PyBytes_FromStringAndSize` copies the specified number of bytes from a C buffer. To fill a new result in place, pass a null source and get its writable buffer with `PyBytes_AsStringAndSize`. Finish writing before sharing the object.
 - `PyLong_FromUnsignedLongLong` preserves the full unsigned 64-bit range, including hash values with the top bit set.
-- `PyErr_Format` accepts `%s`, `%zd`, and `%%`. Other specifiers raise `SystemError`.
+- `PyErr_Format` accepts ASCII formats with `%zd`, `%%`, and UTF-8 strings for `%s`. Unsupported formats or encodings raise `SystemError`.
 - `Py_INCREF` and `Py_DECREF` let an extension retain arguments beyond the call. A retained list shares the original storage. Foreign writes preserve `list[int]` and a rejected write raises `TypeError`.
 - `PyObject_CallOneArg` invokes a retained integer callback, including a bound method. The callback can call the extension again. Its exceptions propagate to the Python caller.
 - A returned object transfers an owned reference. Imre validates it against the declared return type. A module can release retained references in its `m_free` hook.
 
-A borrowed data pointer stays valid while the extension holds the object.
-Use `Py_INCREF` on the object if you save its pointer for a later call.
-A string passed to C keeps a terminated UTF-8 copy and 56 bytes of metadata
-for subsequent calls on 64-bit targets. Imre also recycles one empty UTF-8
-buffer of up to 4 KiB between calls. A native bytes argument may need a
-terminated copy when C requests one. Imre can keep up to two recent bytes
-arguments and their copies until replaced or until module shutdown.
+A borrowed data pointer remains valid for the lifetime of its object.
+Use `Py_INCREF` if your extension needs to keep that object alive.
+A string’s first C call prepares its terminated UTF-8 view. A single
+allocation holds the data and a 64-byte header on supported 64-bit targets.
+Later calls reuse it for the string’s lifetime. The calling thread can
+keep one empty view with a data capacity of up to 256 bytes.
+
+Each native bytes object has one extra pointer.
+Its first `PyBytes_AsStringAndSize` call may allocate
+a terminated copy, shared until the last Python or C reference is released.
+The `y#` parser and bytes created by C need no copy.
 
 Extensions run on the calling thread with opaque handles.
 `Py_BEGIN_ALLOW_THREADS` and `Py_END_ALLOW_THREADS` delimit a C scope.

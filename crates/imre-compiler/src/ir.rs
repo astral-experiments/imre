@@ -531,6 +531,7 @@ impl std::fmt::Display for Type {
 }
 
 /// Metadata retained across a native call for recursion limits and error reporting.
+#[derive(Clone)]
 pub(crate) enum SourceFrame {
     Depth,
     Module(String),
@@ -1576,6 +1577,7 @@ pub(crate) enum Builtin {
         method: String,
         kinds: Vec<u8>,
         result_kind: u8,
+        origin: Option<Box<FixedOrigin>>,
     },
     StrEnumMember {
         class: usize,

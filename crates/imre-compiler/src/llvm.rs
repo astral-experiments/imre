@@ -428,6 +428,7 @@ fn emit_program(
                     method,
                     kinds,
                     result_kind,
+                    ..
                 } => {
                     extension_calls.insert((module, method, kinds, *result_kind));
                 }
@@ -5113,14 +5114,23 @@ impl Emitter<'_, '_> {
                 method,
                 kinds,
                 result_kind,
+                origin,
             } => {
                 let (export, cell) = export_names(module, method, kinds, *result_kind);
                 let export = self.output.global_ref(export);
                 let cell = self.output.global_ref(cell);
                 let words = self.argument_words(&args);
-                let word = self.checked_instruction(format!(
+                let word = self.instruction(format!(
                     "call i64 @imre_extension_invoke(ptr @{export}, ptr @{cell}, ptr {words})"
                 ));
+                // Every supported result except None has a nonzero native word.
+                // Invoke already checked C's return and pending exception together.
+                if returns == Type::None {
+                    self.check_error_at(origin.as_deref());
+                } else {
+                    let failed = self.instruction(format!("icmp eq i64 {word}, 0"));
+                    self.check_failed_at(&failed, origin.as_deref());
+                }
                 self.unpack_word(word, returns)
             }
             Builtin::StrEnumMember { class, member } => Value {

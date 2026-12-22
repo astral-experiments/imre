@@ -10,69 +10,36 @@ use crate::{
 };
 use num_bigint::BigInt;
 use smallvec::SmallVec;
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
-const TEXT: usize = 2;
+const BYTES: usize = 2;
+const TEXT: usize = 8;
+const TEXT_MASK: usize = MASK | TEXT;
 const LIST: usize = 4;
 const BIG_INT: usize = 6;
 const MASK: usize = 7;
 const _: () = assert!(
     align_of::<BigInt>() >= 8
         && align_of::<List>() >= 8
-        && align_of::<Utf8View>() >= 8
-        && align_of::<Boxed>() >= 8
+        && align_of::<Utf8View>() >= 16
+        && align_of::<Boxed>() >= 16
+        && align_of::<Bytes>() >= 8
 );
 
+#[repr(align(16))]
 pub(super) enum Boxed {
     Module(*const ModuleDef),
-    Tuple(SmallVec<[TupleItem; 2]>),
+    Tuple(SmallVec<[Owned; 2]>),
     IntCallback(*const usize),
-    Bytes {
-        owner: BytesOwner,
-        terminated: OnceCell<ByteSpan>,
-    },
-}
-
-pub(super) enum ByteSpan {
-    /// A C constructor reserved a terminator in its own Vec.
-    Original(*mut u8),
-    /// Native Python bytes don't guarantee space for a terminator.
-    Copy(Vec<u8>),
 }
 
 thread_local! {
     // Aliases to an existing callable must compare equal as PyObject pointers
     // while C owns it. Weak interning never prolongs the receiver's lifetime.
     static CALLBACKS: RefCell<HashMap<usize, Weak<Boxed>>> = RefCell::default();
-    static BYTE_HANDLES: RefCell<HashMap<usize, Weak<Boxed>>> = RefCell::default();
-    // Two-argument codecs often reuse both the key and the payload.
-    static RECENT_BYTES: RefCell<[Option<Rc<Boxed>>; 2]> = const { RefCell::new([None, None]) };
     static EMPTY_TUPLE: Cell<Option<Rc<Boxed>>> = const { Cell::new(None) };
-}
-
-/// Parsing y# needs the native slice. Parsing O exposes an object that C
-/// can retain and request a terminated view from. Both live with this tuple.
-pub(super) struct TupleItem {
-    bytes: Option<BytesOwner>,
-    object: OnceCell<Owned>,
-}
-
-impl TupleItem {
-    pub(super) fn as_py(&self) -> Py {
-        self.object
-            .get_or_init(|| {
-                let owner = self.bytes.as_ref().expect("only bytes are deferred");
-                // SAFETY: this slot owns the native allocation.
-                unsafe { Owned::bytes(BytesOwner::as_ptr(owner) as usize) }
-            })
-            .as_py()
-    }
-
-    pub(super) fn bytes(&self) -> Option<&[u8]> {
-        self.bytes.as_ref().map(|b| b.as_slice())
-    }
 }
 
 /// The compiler supplies one kind and one matching rooted word per argument.
@@ -89,22 +56,11 @@ pub(super) unsafe fn argument_tuple(
     };
     items.reserve(argc);
     for i in 0..argc {
-        // SAFETY: both arrays have argc entries.
-        let (kind, word) = unsafe { unpack(*kinds.add(i), *words.add(i)) };
-        // SAFETY: unpack selected the exact type of this live native word.
-        items.push(unsafe {
-            if kind == 2 {
-                TupleItem {
-                    bytes: Some(crate::acquire_bytes(word)),
-                    object: OnceCell::new(),
-                }
-            } else {
-                TupleItem {
-                    bytes: None,
-                    object: OnceCell::from(CallArg::exact(kind, word)?.into_owned()),
-                }
-            }
-        });
+        // SAFETY: both arrays have argc entries. Take one reference
+        // per native argument in case C retains the tuple.
+        unsafe {
+            items.push(CallArg::from_native(*kinds.add(i), *words.add(i))?.into_owned());
+        }
     }
     Some(tuple)
 }
@@ -125,7 +81,6 @@ pub(super) fn release_arguments(mut tuple: Rc<Boxed>) {
 
 pub(super) fn clear_argument_caches() {
     drop(EMPTY_TUPLE.take());
-    drop(RECENT_BYTES.take());
 }
 
 impl Drop for Boxed {
@@ -141,12 +96,8 @@ impl Drop for Boxed {
                 // alive until shutdown. Only the final owning reference gets here.
                 if let Some(free) = unsafe { (**def).free } {
                     // SAFETY: the C hook receives its still-live module pointer.
-                    unsafe { free(std::ptr::from_mut(self).cast()) };
+                    unsafe { super::free_module(free, std::ptr::from_mut(self).cast()) };
                 }
-            }
-            Self::Bytes { owner, .. } => {
-                let key = BytesOwner::as_ptr(owner).addr();
-                let _ = BYTE_HANDLES.try_with(|index| index.borrow_mut().remove(&key));
             }
             Self::Tuple(_) => {}
         }
@@ -166,6 +117,21 @@ fn unpack(kind: u8, word: usize) -> (u8, usize) {
 }
 
 impl Owned {
+    #[inline(never)]
+    unsafe fn callback(word: usize) -> Self {
+        let object = CALLBACKS.with_borrow_mut(|cache| {
+            if let Some(existing) = cache.get(&word).and_then(Weak::upgrade) {
+                return existing;
+            }
+            // SAFETY: the exact callable word points to a rooted native record.
+            unsafe { imre_record_retain(word as *const usize) };
+            let object = Rc::new(Boxed::IntCallback(word as *const usize));
+            cache.insert(word, Rc::downgrade(&object));
+            object
+        });
+        Self(Py(Rc::into_raw(object).cast_mut().cast()))
+    }
+
     pub(super) fn new(object: Boxed) -> Self {
         Self(Py(Rc::into_raw(Rc::new(object)).cast_mut().cast()))
     }
@@ -174,49 +140,9 @@ impl Owned {
         Self(Py::integer(value.into_raw()))
     }
 
-    pub(super) fn try_bytes(mut value: Bytes) -> Option<Self> {
-        value.try_reserve_exact(1).ok()?;
-        value.spare_capacity_mut()[0].write(0);
-        // C may fill the buffer of a just-constructed, unpublished value.
-        // This pointer stays stable: the handle owns the Vec and the native
-        // bytes API only observes its contents after the C method returns.
-        let terminated = OnceCell::from(ByteSpan::Original(value.as_mut_ptr()));
-        let owner = BytesOwner::try_new(value).ok()?;
-        let key = BytesOwner::as_ptr(&owner).addr();
-        let view = Rc::new(Boxed::Bytes { owner, terminated });
-        BYTE_HANDLES.with_borrow_mut(|index| index.insert(key, Rc::downgrade(&view)));
-        Some(Self(Py(Rc::into_raw(view).cast_mut().cast())))
-    }
-
-    unsafe fn bytes(word: usize) -> Self {
-        let value = RECENT_BYTES.with_borrow_mut(|slots| {
-            for i in 0..slots.len() {
-                if let Some(slot) = &slots[i]
-                    && let Boxed::Bytes { owner, .. } = &**slot
-                    && BytesOwner::as_ptr(owner).addr() == word
-                {
-                    let slot = slot.clone();
-                    slots.swap(0, i);
-                    return slot;
-                }
-            }
-            let value = BYTE_HANDLES.with_borrow_mut(|index| {
-                if let Some(view) = index.get(&word).and_then(Weak::upgrade) {
-                    return view;
-                }
-                // SAFETY: caller supplies the rooted pointer to a native bytes owner.
-                let owner = unsafe { crate::acquire_bytes(word) };
-                let view = Rc::new(Boxed::Bytes {
-                    owner,
-                    terminated: OnceCell::new(),
-                });
-                index.insert(word, Rc::downgrade(&view));
-                view
-            });
-            slots[1] = slots[0].replace(value.clone());
-            value
-        });
-        Self(Py(Rc::into_raw(value).cast_mut().cast()))
+    pub(super) fn try_bytes(value: Bytes) -> Option<Self> {
+        let root = BytesOwner::for_c(value).ok()?;
+        Some(Self(Py::bits(BytesOwner::into_raw(root) as usize | BYTES)))
     }
 
     pub(super) fn as_py(&self) -> Py {
@@ -243,8 +169,9 @@ impl Owned {
                     std::mem::forget(self);
                     Some(word)
                 }
-                2 | 6 if let Some(Boxed::Bytes { owner, .. }) = value.boxed() => {
-                    Some(BytesOwner::into_raw(owner.clone()) as usize | usize::from(kind == 6))
+                2 | 6 if let Some(bytes) = value.bytes() => {
+                    std::mem::forget(self);
+                    Some(bytes as usize | usize::from(kind == 6))
                 }
                 5 | 6 if let Some(view) = value.text() => {
                     let ptr = (*view).owner;
@@ -300,35 +227,19 @@ impl CallArg {
     }
 
     /// The compiler supplies a live word of the indicated exact native type.
+    #[inline]
     pub(super) unsafe fn from_native(kind: u8, word: usize) -> Option<Self> {
         let (kind, word) = unpack(kind, word);
-        // SAFETY: union unpacking leaves the exact native word.
-        unsafe { Self::exact(kind, word) }
-    }
-
-    unsafe fn exact(kind: u8, word: usize) -> Option<Self> {
         let value = match kind {
             0 => Py::NONE,
             1 => Py::integer(word),
-            // SAFETY: after unpacking the union these are exact rooted pointers.
-            2 => return Some(Self::Temporary(unsafe { Owned::bytes(word) })),
+            2 => Py::bits(word | BYTES),
             // SAFETY: kind 5 carries one live native string.
             5 => unsafe { Self::text(word)? },
             3 => Py::bits(word | LIST),
             4 => {
-                let object = CALLBACKS.with_borrow_mut(|cache| {
-                    if let Some(existing) = cache.get(&word).and_then(Weak::upgrade) {
-                        return existing;
-                    }
-                    // SAFETY: the exact callable word points to a rooted native record.
-                    unsafe { imre_record_retain(word as *const usize) };
-                    let object = Rc::new(Boxed::IntCallback(word as *const usize));
-                    cache.insert(word, Rc::downgrade(&object));
-                    object
-                });
-                return Some(Self::Temporary(Owned(Py(Rc::into_raw(object)
-                    .cast_mut()
-                    .cast()))));
+                // SAFETY: kind 4 carries a rooted callable record.
+                return Some(Self::Temporary(unsafe { Owned::callback(word) }));
             }
             _ => {
                 return extensions_error(
@@ -358,8 +269,8 @@ impl Drop for Owned {
 }
 
 impl Py {
-    // A text tag with a null payload is not a view.
-    pub(super) const NONE: Self = Self(std::ptr::without_provenance_mut(TEXT));
+    // A bytes tag with a null payload denotes None.
+    pub(super) const NONE: Self = Self(std::ptr::without_provenance_mut(BYTES));
 
     pub(super) fn bits(word: usize) -> Self {
         Self(std::ptr::with_exposed_provenance_mut(word))
@@ -380,10 +291,15 @@ impl Py {
         }
     }
 
+    pub(super) fn bytes(self) -> Option<*const Bytes> {
+        (self != Self::NONE && self.0.addr() & MASK == BYTES)
+            .then(|| self.0.map_addr(|a| a & !MASK).cast_const().cast())
+    }
+
     pub(super) fn text(self) -> Option<*const Utf8View> {
-        (self != Self::NONE && self.0.addr() & MASK == TEXT).then(|| {
+        (self.0.addr() & TEXT_MASK == TEXT).then(|| {
             self.0
-                .map_addr(|address| address & !MASK)
+                .map_addr(|address| address & !TEXT_MASK)
                 .cast_const()
                 .cast()
         })
@@ -400,7 +316,7 @@ impl Py {
 
     /// Caller roots this opaque PyObject for the entire returned reference.
     pub(super) unsafe fn boxed<'a>(self) -> Option<&'a Boxed> {
-        if self.0.is_null() || self.0.addr() & MASK != 0 || self.exception_kind().is_some() {
+        if self.0.is_null() || self.0.addr() & TEXT_MASK != 0 || self.exception_kind().is_some() {
             return None;
         }
         // SAFETY: all remaining valid untagged pointers are Rc<Boxed> payloads.
@@ -411,6 +327,9 @@ impl Py {
         if let Some(word) = self.int_word() {
             // SAFETY: the caller roots the integer through this acquisition.
             unsafe { imre_int_retain(word) };
+        } else if let Some(bytes) = self.bytes() {
+            // SAFETY: C roots a native bytes reference.
+            unsafe { crate::retain_bytes(bytes) };
         } else if let Some(view) = self.text() {
             // SAFETY: one existing C owner roots both allocations.
             unsafe {
@@ -429,6 +348,9 @@ impl Py {
         if let Some(word) = self.int_word() {
             // SAFETY: the caller transfers one integer reference.
             unsafe { imre_int_release(word) };
+        } else if let Some(bytes) = self.bytes() {
+            // SAFETY: C transfers a native bytes reference.
+            unsafe { crate::release_bytes(bytes) };
         } else if let Some(view) = self.text() {
             // SAFETY: C transfers the native count that roots the view.
             unsafe {

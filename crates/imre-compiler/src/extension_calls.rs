@@ -53,7 +53,8 @@ pub(crate) fn specialize(module: &mut Module) -> bool {
             let mut call = export.clone();
             // For a concrete argument, describe its native type directly so
             // the caller needn't create and destroy a tagged union.
-            if let Builtin::ExtensionCall { kinds, .. } = &mut call {
+            if let Builtin::ExtensionCall { kinds, origin, .. } = &mut call {
+                *origin = args.site.fixed().cloned().map(Box::new);
                 for (kind, value) in kinds.iter_mut().zip(&mut args.values) {
                     if *kind == TEXT_OR_BYTES
                         && let ExprKind::Builtin(Builtin::UnionInject, inner) = &mut value.kind

@@ -217,7 +217,6 @@ extern "C" fn imre_extension_clear() {
     if registry.phase.replace(Phase::Finalizing) == Phase::Finalizing {
         return;
     }
-    let pending = imre_error_take();
     let bindings = registry.bindings.take();
     for binding in &bindings {
         // SAFETY: only the entered scope publishes cells. Clear them all
@@ -228,13 +227,19 @@ extern "C" fn imre_extension_clear() {
     let modules = registry.modules.take();
     drop(modules);
     clear_argument_caches();
+    CURRENT.with_borrow_mut(Option::take);
+}
+
+unsafe fn free_module(free: unsafe extern "C" fn(*mut c_void), module: *mut c_void) {
+    let pending = imre_error_take();
+    // SAFETY: final owning reference; this module registered this hook.
+    unsafe { free(module) };
     // SAFETY: take transfers one reference or null. Set acquires, and release
     // consumes the reference that kept the original error alive across free hooks.
     unsafe {
         imre_error_set(pending);
         imre_object_release(pending);
     }
-    CURRENT.with_borrow_mut(Option::take);
 }
 
 // imre1 headers with inline accessors require this symbol at link time.
@@ -372,7 +377,7 @@ unsafe extern "C" fn imre_extension_invoke(
             };
             let tuple = Py(Rc::as_ptr(&args).cast_mut().cast());
             // SAFETY: method accepts borrowed module and tuple and transfers its result.
-            let result = unsafe { checked_result(f(module, tuple)) };
+            let result = unsafe { f(module, tuple) };
             release_arguments(args);
             result
         }
@@ -397,10 +402,12 @@ unsafe extern "C" fn imre_extension_invoke(
                 unsafe { words.add(index).cast::<Py>().write(py) };
             }
             // SAFETY: all slots now contain handles rooted by caller or temps.
-            unsafe { checked_result(f(module, words.cast(), argc as isize)) }
+            unsafe { f(module, words.cast(), argc as isize) }
         }
     };
-    result
+    drop(binding);
+    // SAFETY: both method conventions transfer one reference or return NULL.
+    unsafe { checked_result(result) }
         .and_then(|value| value.into_native(export.returns))
         .unwrap_or(0)
 }

@@ -1618,6 +1618,7 @@ fn lower_body(
                 .map(|p| kind(p.ty))
                 .collect::<StdResult<_, _>>()?,
             result_kind: kind(signature.returns)?,
+            origin: None,
         };
         (
             vec![Statement::Return(Expr {

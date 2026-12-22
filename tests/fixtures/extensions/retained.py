@@ -50,6 +50,16 @@ def keep_text(repeats: int) -> None:
     retainer.pin("é" * repeats, maximum)
 
 
+def keep_marker(label: str) -> int:
+    if label.startswith("keep"):
+        retainer.pin(label, maximum)
+    return len(label)
+
+
+def scan(data: bytes) -> list[int]:
+    return [keep_marker(x) for x in data.decode().split(":")]
+
+
 def main() -> None:
     try:
         retainer.describe()
@@ -64,6 +74,22 @@ def main() -> None:
         pass
     else:
         raise AssertionError("accepted a null bytes output pointer")
+    try:
+        retainer.buffer_bytes(b"", 7)
+    except ValueError as error:
+        assert str(error) == "��"
+    except SystemError as error:
+        assert "UTF-8" in str(error)
+    else:
+        raise AssertionError("missing formatted error")
+    # These buffers must keep their addresses for as long as Python owns
+    # them, even when C holds no references between calls.
+    payloads = [part * 17 for part in [b"a", b"b", b"c", b"d", b"e"]]
+    addresses = [retainer.buffer_address(data) for data in payloads]
+    assert len(set(addresses)) == len(payloads)
+    for i in range(len(payloads)):
+        assert addresses[i] == retainer.buffer_address(payloads[i])
+
     # Only C roots the text after the producing frame leaves.
     keep_text(80)
     assert retainer.read_span() == b"\xc3\xa9" * 80 + b"\0"
@@ -86,6 +112,12 @@ def main() -> None:
         assert str(error) == "embedded null byte"
     else:
         raise AssertionError("expected an embedded NUL error")
+
+    # Only C keeps the first field across later pulls and after scan returns.
+    marker = "λ\0" * 40
+    first, second, tail = scan(("keep" + marker + ":next" + marker + ":").encode())
+    assert first == second == 84 and tail == 0
+    assert retainer.read_span() == ("keep" + marker + "\0").encode()
 
     assert retainer.buffer_bytes(b"a\x00\xff", 0) == b"a\x00\xff"
     assert retainer.buffer_bytes(b"", 1) == b""
