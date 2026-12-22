@@ -2978,6 +2978,8 @@ struct Checker<'a> {
     returns: Type,
     /// Inferred owners can acquire a new storage layout at an outermost plain assignment.
     inferred_owners: HashSet<usize>,
+    /// Local list layouts chosen without element evidence during this inference pass.
+    defaulted_lists: HashSet<usize>,
     /// Targets whose old layout cannot be read on an empty loop exit.
     terminal_loop_targets: HashSet<TextRange>,
     /// Annotations constrain later assignments to the same lexical slot.
@@ -3131,6 +3133,7 @@ impl<'a> Checker<'a> {
             caught_exceptions: Vec::new(),
             returns: Type::None,
             inferred_owners: HashSet::new(),
+            defaulted_lists: HashSet::new(),
             terminal_loop_targets: HashSet::new(),
             declared_slots: HashMap::new(),
             fixed_formals: Vec::new(),
@@ -8008,6 +8011,9 @@ impl<'a> Checker<'a> {
             self.declare_binding(name.id.as_str(), value.ty, target, existing.is_some(), None)?;
         if existing.is_none() {
             self.remember_inferred_owner(slot);
+            if self.inference.is_some() && self.defaulted_list(&value) {
+                self.defaulted_lists.insert(slot);
+            }
         } else if let Some(&declaration) = self.declared_slots.get(&slot) {
             self.declare_container(&value, declaration, target);
         }

@@ -184,29 +184,115 @@ impl Checker<'_> {
         )
     }
 
-    /// An unannotated helper's return can be unknown to ty even after Imre
-    /// has inferred its fields. Project a field from that native signature.
-    fn indexed_storage(&self, operand: &ast::Expr) -> Option<Type> {
-        let sub = operand.as_subscript_expr()?;
-        let owner = self.known_storage(&sub.value).or_else(|| {
-            let parsed = &self.graph.modules[self.module].parsed;
-            let call = self
-                .graph
-                .session
-                .assigned_call(self.module, &sub.value, parsed)?;
-            let Binding::Definition(id) = self.resolve(&call.func)? else {
-                return None;
-            };
-            Some(self.functions.get(&id)?.returns)
-        })?;
-        if let Some((_, value)) = self.types.mapping(owner) {
-            return Some(value);
+    fn iterated_layout(&self, ty: Type) -> Option<Type> {
+        self.types
+            .iteration_element(ty, false)
+            .or_else(|| self.types.homogeneous_tuple_element(ty))
+    }
+
+    /// Use a later write as context for an empty display. For example, in
+    /// `for row in rows(): out.extend(row)`, the element type comes from
+    /// iterating the native result of rows() twice. Neither call nor store
+    /// is lowered until its ordinary checked use.
+    fn insertion_value_layout(&self, value: &ast::Expr) -> Option<Type> {
+        use crate::analysis::StoredValue;
+        enum Projection<'a> {
+            Item,
+            Index(&'a ast::Expr),
+            Call(&'a str, &'a ast::ExprCall),
         }
-        let fields = self.types.fields(owner)?;
-        let ast::Number::Int(index) = &sub.slice.as_number_literal_expr()?.value else {
-            return None;
+
+        let session = &self.graph.session;
+        let parsed = &self.graph.modules[self.module].parsed;
+        let mut operand = value;
+        let mut path = Vec::new();
+        let source = loop {
+            if let Some(ty) = session.scalar_type(self.module, operand) {
+                break ty;
+            }
+            if session.has_string_layout(self.module, operand) {
+                break Type::Str;
+            }
+            match operand {
+                ast::Expr::Name(_) => {
+                    let rhs = match session.stored_value(self.module, operand, parsed)? {
+                        StoredValue::Parameter => break self.known_storage(operand)?,
+                        StoredValue::Expression(rhs) => rhs,
+                        StoredValue::IterationItem(iter) => {
+                            path.push(Projection::Item);
+                            iter
+                        }
+                    };
+                    // A back edge needs loop inference and could close a cycle.
+                    if rhs.end() > operand.start() {
+                        return None;
+                    }
+                    operand = rhs;
+                }
+                ast::Expr::Call(call) => {
+                    if let Some(Binding::Definition(id)) = self.resolve(&call.func) {
+                        let signature = self.functions.get(&id)?;
+                        break match self.inference {
+                            Some(state) => state.pending.borrow()[signature.id].returns?,
+                            None => signature.returns,
+                        };
+                    }
+                    let method = call.func.as_attribute_expr()?;
+                    path.push(Projection::Call(method.attr.as_str(), call));
+                    operand = &method.value;
+                }
+                ast::Expr::List(items) => {
+                    let (first, rest) = items.elts.split_first()?;
+                    let ty = session.scalar_type(self.module, first)?;
+                    if rest
+                        .iter()
+                        .any(|e| session.scalar_type(self.module, e) != Some(ty))
+                    {
+                        return None;
+                    }
+                    break self.types.list(ty);
+                }
+                ast::Expr::Tuple(fields) => {
+                    let fields = fields
+                        .elts
+                        .iter()
+                        .map(|e| session.scalar_type(self.module, e))
+                        .collect::<Option<_>>()?;
+                    break self.types.tuple(fields);
+                }
+                ast::Expr::Subscript(sub) if !sub.slice.is_slice_expr() => {
+                    path.push(Projection::Index(&sub.slice));
+                    if let Some(ty) = self.known_storage(&sub.value) {
+                        break ty;
+                    }
+                    operand = &sub.value;
+                }
+                _ => return None,
+            }
         };
-        fields.get(usize::try_from(index.as_i64()?).ok()?).copied()
+        path.into_iter()
+            .rev()
+            .try_fold(source, |ty, projection| match projection {
+                Projection::Item => self.iterated_layout(ty),
+                Projection::Call(name, call) if ty == Type::Str => {
+                    let (_, returns, _) = self.text_signature(name, call)?;
+                    Some(returns)
+                }
+                Projection::Call(..) => None,
+                Projection::Index(index) => {
+                    if let Some((_, value)) = self.types.mapping(ty) {
+                        return Some(value);
+                    }
+                    if let Some(fields) = self.types.fields(ty) {
+                        let ast::Number::Int(i) = &index.as_number_literal_expr()?.value else {
+                            return None;
+                        };
+                        return fields.get(usize::try_from(i.as_i64()?).ok()?).copied();
+                    }
+                    self.types.indexed_element(ty)
+                }
+            })
+            .filter(|&ty| ty != Type::Unrepresented)
     }
 
     /// Use the first indexed store as context for an unannotated dictionary.
@@ -278,17 +364,7 @@ impl Checker<'_> {
         };
         uses.visit_body(later);
         let (key, value) = uses.store?;
-        let item = |expr: &ast::Expr| {
-            let session = &self.graph.session;
-            session
-                .scalar_type(self.module, expr)
-                .or_else(|| {
-                    session
-                        .has_string_layout(self.module, expr)
-                        .then_some(Type::Str)
-                })
-                .or_else(|| self.indexed_storage(expr))
-        };
+        let item = |expr: &ast::Expr| self.insertion_value_layout(expr);
         let hashable = |expr| item(expr).filter(|&ty| self.types.hashable_key(ty));
         let key = hashable(key)?;
         let value = if self.empty_constructor(value, "set") {
@@ -355,6 +431,18 @@ impl Checker<'_> {
         set: bool,
         later: &[ast::Stmt],
     ) -> Option<Type> {
+        if let Some(ty) = self.single_insertion(name, set, later) {
+            return Some(ty);
+        }
+        if set {
+            return None;
+        }
+        let source = first_insertion(self, name, "extend", false, later)?.value;
+        let ty = self.insertion_value_layout(source)?;
+        self.iterated_layout(ty)
+    }
+
+    fn single_insertion(&self, name: &str, set: bool, later: &[ast::Stmt]) -> Option<Type> {
         // A fresh list replaced by the result of a text read has no append
         // sites. The subsequent checked assignment still validates the layout.
         if !set
@@ -383,34 +471,18 @@ impl Checker<'_> {
         if let Some(class) = insertion.class {
             return Some(Type::Class(class));
         }
+        if !set {
+            return self
+                .insertion_value_layout(insertion.value)
+                .or_else(|| self.appended_groups(insertion.value, insertion.for_loop?));
+        }
         if let Some(ty) = self.graph.session.scalar_type(self.module, insertion.value) {
             return Some(ty);
         }
-        if set && let Some(element) = self.intersection_element(name, later) {
+        if let Some(element) = self.intersection_element(name, later) {
             return Some(element);
         }
-        if !set && let ast::Expr::List(items) = insertion.value {
-            let (first, rest) = items.elts.split_first()?;
-            let ty = self.graph.session.scalar_type(self.module, first)?;
-            if rest
-                .iter()
-                .all(|item| self.graph.session.scalar_type(self.module, item) == Some(ty))
-            {
-                return Some(self.types.list(ty));
-            }
-        }
-        if !set && let ast::Expr::Tuple(fields) = insertion.value {
-            let fields = fields
-                .elts
-                .iter()
-                .map(|e| self.graph.session.scalar_type(self.module, e))
-                .collect::<Option<Vec<_>>>()?;
-            return Some(self.types.tuple(fields));
-        }
         let for_loop = insertion.for_loop?;
-        if !set {
-            return self.appended_groups(insertion.value, for_loop);
-        }
         if self.returns == Type::Unrepresented {
             return None;
         }
@@ -1013,6 +1085,8 @@ pub(super) struct Inference {
     pending: RefCell<Vec<Pending>>,
     /// A fully bound initializer call supplied this fixed callback to the physical formal.
     callback_arguments: RefCell<HashMap<(ModuleId, TextRange), Option<usize>>>,
+    /// An empty argument provides a container but no element evidence.
+    empty_list_arguments: RefCell<HashSet<(usize, usize)>>,
     /// An observed append that required wider storage for an incoming list.
     list_writes: RefCell<HashMap<(usize, usize), (Type, Type)>>,
     sequence_parameters: RefCell<HashMap<(usize, usize), SequenceParameter>>,
@@ -2124,6 +2198,14 @@ impl Inference {
                 if pending_field.is_none() && conflicting_returns.is_none() && !self.unresolved() {
                     break;
                 }
+                // Default only after concrete callers have had a chance to
+                // constrain these slots.
+                for (id, index) in self.empty_list_arguments.take() {
+                    self.learn_parameter(id, index, Type::ListInt);
+                }
+                if self.revision.get() != before {
+                    continue;
+                }
                 let mut reports = errors
                     .into_iter()
                     .filter_map(|(module, failure)| match failure {
@@ -2767,13 +2849,26 @@ impl Checker<'_> {
                     let value = argument.value(checker)?;
                     checker.keep_module_list_layout(&value);
                     if !can_stop || !checker.terminating_operand(&value) {
-                        inference.learn_parameter(signature.id, index, value.ty);
+                        if checker.defaulted_list(&value) {
+                            inference.empty_list_arguments.borrow_mut().insert((signature.id, index));
+                        } else {
+                            inference.learn_parameter(signature.id, index, value.ty);
+                        }
                     }
                     value
                 };
                 Ok(value)
             },
         )
+    }
+
+    pub(super) fn defaulted_list(&self, value: &Expr) -> bool {
+        value.ty == Type::ListInt
+            && match &value.kind {
+                ExprKind::List(items) => items.is_empty(),
+                ExprKind::Local(slot) => self.defaulted_lists.contains(slot),
+                _ => false,
+            }
     }
 }
 

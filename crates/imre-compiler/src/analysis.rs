@@ -107,6 +107,13 @@ pub(crate) struct Session {
     hint_reads: Cell<usize>,
 }
 
+/// The value at a read with one reaching store.
+pub(crate) enum StoredValue<'a> {
+    Parameter,
+    Expression(&'a Expr),
+    IterationItem(&'a Expr),
+}
+
 /// Diagnostic inputs from lowering. Only a selected graph can consume these
 /// scopes. Even a ty-clean file still owes Imre's explicit source contracts.
 pub(crate) struct SourceContract {
@@ -1600,23 +1607,29 @@ impl Session {
             .is_some()
     }
 
-    /// The call that supplies a name at this particular use.
-    pub(crate) fn assigned_call<'a>(
+    pub(crate) fn stored_value<'a>(
         &self,
         module: usize,
-        expression: &Expr,
+        name: &Expr,
         parsed: &'a ParsedModuleRef,
-    ) -> Option<&'a ruff_python_ast::ExprCall> {
-        expression.as_name_expr()?;
-        let def = self.sole_binding(module, expression)?;
-        let ty_python_core::definition::DefinitionKind::Assignment(assign) = def.kind(&self.db)
-        else {
-            return None;
-        };
-        if assign.unpack().is_some() {
-            return None;
+    ) -> Option<StoredValue<'a>> {
+        use ty_python_core::definition::{DefinitionKind, TargetKind};
+        name.as_name_expr()?;
+        let def = self.sole_binding(module, name)?;
+        match def.kind(&self.db) {
+            DefinitionKind::Parameter(_) | DefinitionKind::LambdaParameter(_) => {
+                Some(StoredValue::Parameter)
+            }
+            DefinitionKind::Assignment(assign) if assign.unpack().is_none() => {
+                Some(StoredValue::Expression(assign.value(parsed)))
+            }
+            DefinitionKind::For(binding)
+                if !binding.is_async() && matches!(binding.target_kind(), TargetKind::Single) =>
+            {
+                Some(StoredValue::IterationItem(binding.iterable(parsed)))
+            }
+            _ => None,
         }
-        assign.value(parsed).as_call_expr()
     }
 
     /// The read must reach one assignment in this method's defining class.

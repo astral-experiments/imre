@@ -659,7 +659,6 @@ impl Checker<'_> {
         name: &str,
         call: &ast::ExprCall,
     ) -> Result<Expr, String> {
-        use ParameterKind::PositionalOnly;
         if matches!(name, "startswith" | "endswith")
             && call.arguments.keywords.is_empty()
             && let [argument] = call.arguments.args.as_ref()
@@ -752,8 +751,34 @@ impl Checker<'_> {
                 ),
             });
         }
+        let (operation, returns, parameters) = self
+            .text_signature(name, call)
+            .expect("only supported text methods reach this binder");
+        let arguments =
+            self.arguments_with(call, &parameters, Some(receiver), |checker, i, arg| {
+                let parameter = &parameters[i];
+                if matches!(name, "find" | "index") && parameter.name == "start" {
+                    let bound = checker.optional_scalar_argument(arg, parameter.ty)?;
+                    // An Int is already the nonzero word accepted by the search ABI.
+                    Ok(match bound.kind {
+                        ExprKind::Present(value) if value.ty == Type::Int => *value,
+                        _ => bound,
+                    })
+                } else {
+                    checker.direct_argument(arg, parameter.ty, parameter.sign_only)
+                }
+            })?;
+        Ok(self.ordered_builtin(Builtin::Text(operation), returns, arguments))
+    }
+
+    pub(super) fn text_signature(
+        &self,
+        name: &str,
+        call: &ast::ExprCall,
+    ) -> Option<(TextOperation, Type, Vec<calls::Parameter>)> {
+        use ParameterKind::PositionalOnly;
         let optional_string = self.types.optional(Type::Str);
-        let (operation, returns, parameters) = match name {
+        Some(match name {
             "lower" => (TextOperation::Lower, Type::Str, vec![]),
             "upper" => (TextOperation::Upper, Type::Str, vec![]),
             "split" | "rsplit" => (
@@ -818,23 +843,8 @@ impl Checker<'_> {
                 self.types.tuple(vec![Type::Str; 3]),
                 vec![PositionalOnly.parameter("sep", Type::Str, None)],
             ),
-            _ => unreachable!("only supported text methods reach this binder"),
-        };
-        let arguments =
-            self.arguments_with(call, &parameters, Some(receiver), |checker, i, arg| {
-                let parameter = &parameters[i];
-                if matches!(name, "find" | "index") && parameter.name == "start" {
-                    let bound = checker.optional_scalar_argument(arg, parameter.ty)?;
-                    // An Int is already the nonzero word accepted by the search ABI.
-                    Ok(match bound.kind {
-                        ExprKind::Present(value) if value.ty == Type::Int => *value,
-                        _ => bound,
-                    })
-                } else {
-                    checker.direct_argument(arg, parameter.ty, parameter.sign_only)
-                }
-            })?;
-        Ok(self.ordered_builtin(Builtin::Text(operation), returns, arguments))
+            _ => return None,
+        })
     }
 
     /// Check each conditional arm in context and convert it to the requested scalar.
