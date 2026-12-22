@@ -230,3 +230,23 @@ fn only_unobserved_argument_tuples_are_reused() {
     assert_eq!(Rc::as_ptr(&next), address);
     clear_argument_caches();
 }
+
+#[test]
+fn empty_argument_tuple_keeps_only_small_buffers() {
+    clear_argument_caches();
+    let values = [Py::NONE; 9];
+    for n in [3, values.len()] {
+        // SAFETY: values contains at least n rooted handles.
+        release_arguments(unsafe { argument_tuple(values.as_ptr(), n) });
+        // SAFETY: no handles are read.
+        let tuple = unsafe { argument_tuple(std::ptr::null(), 0) };
+        let Boxed::Tuple(items) = &*tuple else {
+            unreachable!()
+        };
+        assert!(items.is_empty());
+        assert!(items.capacity() < values.len());
+        if n == 3 {
+            assert!(items.capacity() >= n);
+        }
+    }
+}

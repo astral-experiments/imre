@@ -179,3 +179,24 @@ fn indirect_request_fails_and_a_subsequent_bytes_export_pins_the_original() {
         assert!((*p).obj == Py::NULL);
     }
 }
+
+#[test]
+fn empty_bytes_export_has_a_real_address() {
+    use crate::BytesOwner;
+
+    let owner = BytesOwner::new(Vec::new());
+    let bytes = Py::bits(BytesOwner::as_ptr(&owner) as usize | 2);
+    let mut slot = std::mem::MaybeUninit::uninit();
+    let out = slot.as_mut_ptr();
+    // SAFETY: owner roots bytes. Successful acquisition initializes the slot.
+    unsafe {
+        assert_eq!(imre_py_object_get_buffer(bytes, out, 0), 0);
+        assert_eq!((*out).len, 0);
+        assert!(!(*out).buf.is_null());
+        assert_ne!(
+            (*out).buf,
+            std::ptr::NonNull::<u8>::dangling().as_ptr().cast()
+        );
+        imre_py_buffer_release(out);
+    }
+}
