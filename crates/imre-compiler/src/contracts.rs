@@ -1449,6 +1449,10 @@ pub(crate) const LIST_APPEND: RuntimeCall<StatusOrError, 2> = RuntimeCall {
     params: [INT_LIST, TAGGED_INT],
     result: StatusOrError,
 };
+pub(crate) const LIST_APPEND_OWNED: RuntimeCall<StatusOrError, 2> = RuntimeCall {
+    symbol: "imre_list_append_owned",
+    ..LIST_APPEND
+};
 pub(crate) const LIST_APPEND_PAIR: RuntimeCall<StatusOrError, 3> = RuntimeCall {
     symbol: "imre_list_append_pair",
     params: [INT_LIST, TAGGED_INT, TAGGED_INT],

@@ -7,9 +7,9 @@ use std::fmt::Write;
 
 use crate::borrows::{self, FunctionBorrows};
 use crate::contracts::{
-    BYTE_OUTPUT_APPEND, BYTE_OUTPUT_APPEND_PAIR, LIST_ADD_AT, LIST_APPEND, LIST_APPEND_PAIR,
-    LIST_BORROW, LIST_BORROW_INDEX, LIST_COPY_INDEX, LIST_GET, LIST_GET_INDEX, LIST_POP, LIST_SET,
-    LIST_SET_INDEX, WEAK_PROXY_TARGET, runtime_call_may_raise,
+    BYTE_OUTPUT_APPEND, BYTE_OUTPUT_APPEND_PAIR, LIST_ADD_AT, LIST_APPEND, LIST_APPEND_OWNED,
+    LIST_APPEND_PAIR, LIST_BORROW, LIST_BORROW_INDEX, LIST_COPY_INDEX, LIST_GET, LIST_GET_INDEX,
+    LIST_POP, LIST_SET, LIST_SET_INDEX, WEAK_PROXY_TARGET, runtime_call_may_raise,
 };
 use crate::effects::{self, ExceptionEffects};
 use crate::ir::{
@@ -10644,6 +10644,11 @@ impl Emitter<'_, '_> {
         if list.ty == Type::ByteOutput {
             self.runtime_call(&BYTE_OUTPUT_APPEND, [list, value]);
         } else if list.ty == Type::ListInt {
+            if !value.small_integer && matches!(item.ownership, Ownership::Owned) {
+                self.runtime_call(&LIST_APPEND_OWNED, [list, value]);
+                self.forget(value);
+                return;
+            }
             self.runtime_call(&LIST_APPEND, [list, value]);
         } else {
             let take = matches!(item.ownership, Ownership::Owned)
@@ -12677,6 +12682,7 @@ declare ptr @imre_list_update_view(ptr, ptr)
 declare void @imre_list_index_error(i64, i32) nounwind
 {LIST_COPY_INDEX}
 {LIST_APPEND}
+{LIST_APPEND_OWNED}
 {LIST_APPEND_PAIR}
 {LIST_POP}"
     )
@@ -13428,7 +13434,7 @@ print(show("x"))
         );
         assert_eq!(body.matches("call ptr @imre_list_new(").count(), 1);
         assert_eq!(body.matches("call i1 @imre_typed_interrupt(").count(), 2);
-        assert_eq!(body.matches("call i32 @imre_list_append(").count(), 2);
+        assert_eq!(body.matches("call i32 @imre_list_append_owned(").count(), 2);
     }
 
     #[test]
@@ -13623,7 +13629,7 @@ print(count)"
             "def make(value: int) -> list[int]:\n    return [value, value + 1, value - 1]\nprint(len(make(3)))",
         );
         assert_eq!(body.matches("call i32 @imre_list_append_pair(").count(), 1);
-        assert_eq!(body.matches("call i32 @imre_list_append(").count(), 1);
+        assert_eq!(body.matches("call i32 @imre_list_append_owned(").count(), 1);
     }
 
     #[test]
@@ -14734,6 +14740,15 @@ def total(text: str) -> int:
     }
 
     #[test]
+    fn integer_lists_take_temporaries_and_retain_borrowed_items() {
+        let body = function_body(
+            "def add(items: list[int], x: int) -> None:\n    items.append(x)\n    items.append(x * x)\n",
+        );
+        assert_eq!(body.matches("call i32 @imre_list_append_owned(").count(), 1);
+        assert_eq!(body.matches("call i32 @imre_list_append(").count(), 1);
+    }
+
+    #[test]
     fn string_lists_take_temporaries_and_retain_borrowed_items() {
         let body = function_body(
             "def add(items: list[str], name: str):\n    items.append(name + '!')\n    items.append(name)\n",
@@ -14788,7 +14803,7 @@ def total(text: str) -> int:
                 "def push(output: list[int], other: list[int], first: int, second: int) -> None:\n{statements}"
             ));
             assert!(!body.contains("call i32 @imre_list_append_pair("));
-            assert_eq!(body.matches("call i32 @imre_list_append(").count(), 2);
+            assert_eq!(body.matches("call i32 @imre_list_append").count(), 2);
         }
         let body = function_body(
             "def push(output: list[str], first: str, second: str) -> None:\n    output.append(first)\n    output.append(second)\n",

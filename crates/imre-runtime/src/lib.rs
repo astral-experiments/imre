@@ -2570,20 +2570,29 @@ fn grow_int_list(list: &mut IntWords, hint: &Cell<usize>) -> bool {
 
 #[inline(always)]
 fn try_append_int(list: &mut IntWords, value: &Int, hint: &Cell<usize>) -> bool {
+    push_int(list, hint, || value.clone())
+}
+
+#[inline(always)]
+fn push_int(list: &mut IntWords, hint: &Cell<usize>, acquire: impl FnOnce() -> Int) -> bool {
     if list.len() < list.capacity() {
-        list.push(value.clone());
+        list.push(acquire());
         return true;
     }
-    append_after_growth(list, value, hint)
+    append_after_growth(list, hint, acquire)
 }
 
 #[cold]
-fn append_after_growth(list: &mut IntWords, value: &Int, hint: &Cell<usize>) -> bool {
+fn append_after_growth(
+    list: &mut IntWords,
+    hint: &Cell<usize>,
+    acquire: impl FnOnce() -> Int,
+) -> bool {
     if !grow_int_list(list, hint) {
         objects::exceptions::sequence_allocation_failed();
         return false;
     }
-    list.push(value.clone());
+    list.push(acquire());
     true
 }
 
@@ -2599,6 +2608,21 @@ pub unsafe extern "C" fn imre_list_append(list: *const List, value: usize) -> i3
         owner
             .0
             .with_mut(|list| i32::from(try_append_int(list, &value, &owner.0.flags)))
+    }
+}
+
+/// # Safety
+/// Both operands are live. Nonzero status transfers the integer owner to the
+/// list. On error the caller still owns the integer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn imre_list_append_owned(list: *const List, value: usize) -> i32 {
+    // SAFETY: the caller roots the list. Growth and insertion cannot
+    // reenter the runtime, and no reference to list storage escapes.
+    unsafe {
+        let owner = &*list;
+        owner
+            .0
+            .with_mut(|list| i32::from(push_int(list, &owner.0.flags, || Int(value))))
     }
 }
 
@@ -4553,6 +4577,25 @@ mod tests {
             imre_int_release(tail);
             assert!(weak.upgrade().is_none());
         }
+    }
+
+    #[test]
+    fn appending_owned_integers_transfers_one_reference_even_across_growth() {
+        let big = crate::wide_owner(BigInt::from(1_u128 << 100));
+        let weak = Shared::downgrade(&big);
+        let list = imre_list_new();
+        // SAFETY: each successful append takes an independent owner.
+        unsafe {
+            for _ in 0..65 {
+                let item = Shared::into_raw(big.clone()) as usize;
+                assert_eq!(imre_list_append_owned(list, item), 1);
+            }
+            assert_eq!(Shared::strong_count(&big), 66);
+            drop(big);
+            assert!(weak.upgrade().is_some());
+            imre_list_release(list);
+        }
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]
