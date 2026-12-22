@@ -2,7 +2,9 @@
 //! list identity and allow PyList_GetItem to borrow the actual stored integer.
 
 use super::{ModuleDef, Py, extensions_error};
+use crate::objects::numeric::{self, NumericKind};
 use crate::objects::records::{imre_record_release, imre_record_retain};
+use crate::objects::{Object, imre_object_release, imre_object_retain};
 use crate::{
     Bytes, BytesOwner, Int, Kind, List, Str, imre_int_release, imre_int_retain, imre_list_release,
     imre_list_retain,
@@ -16,6 +18,7 @@ use std::rc::{Rc, Weak};
 const BYTES: usize = 2;
 const TEXT: usize = 8;
 const BOX_MASK: usize = MASK | TEXT;
+const NUMERIC: usize = 12;
 const LIST: usize = 4;
 const BIG_INT: usize = 6;
 const MASK: usize = 7;
@@ -63,9 +66,9 @@ pub(super) unsafe fn argument_tuple(args: *const Py, argc: usize) -> Rc<Boxed> {
 /// A tuple retained or returned by C keeps its original arguments and identity.
 pub(super) fn release_arguments(mut tuple: Rc<Boxed>) {
     if let Some(Boxed::Tuple(values)) = Rc::get_mut(&mut tuple) {
-        // Release all values and any spilled argument buffer before caching
-        // an empty allocation. Drops may reenter; no TLS borrow spans them.
-        if values.spilled() {
+        // Reuse small argument buffers, including spills from VARARGS calls
+        // with more than two operands. No TLS borrow spans operand drops.
+        if values.capacity() > 8 {
             *values = SmallVec::new();
         } else {
             values.clear();
@@ -173,6 +176,18 @@ impl Owned {
                     imre_record_retain(*record);
                     Some(*record as usize)
                 }
+                7..=9
+                    if let Some(object) = value.numeric()
+                        && matches!(
+                            (kind, numeric::kind(&*object)),
+                            (7, Some(NumericKind::Array))
+                                | (8, Some(NumericKind::FloatView))
+                                | (9, Some(NumericKind::ByteView))
+                        ) =>
+                {
+                    std::mem::forget(self);
+                    Some(object as usize)
+                }
                 _ => extensions_error(
                     Kind::TypeError,
                     "extension result does not match its declared type",
@@ -226,19 +241,22 @@ impl Py {
             .then(|| self.0.map_addr(|a| a & !MASK).cast_const().cast())
     }
 
-    pub(super) fn text(self) -> Option<*const Str> {
-        // SlotAlloc guarantees 16-byte alignment for native strings.
-        (self.0.addr() & BOX_MASK == TEXT)
+    // SlotAlloc aligns native strings, lists and numeric objects to 16 bytes.
+    fn aligned<T>(self, tag: usize) -> Option<*const T> {
+        (self.0.addr() & BOX_MASK == tag)
             .then(|| self.0.map_addr(|a| a & !BOX_MASK).cast_const().cast())
     }
 
+    pub(super) fn text(self) -> Option<*const Str> {
+        self.aligned(TEXT)
+    }
+
     pub(super) fn list(self) -> Option<*const List> {
-        (self.0.addr() & MASK == LIST).then(|| {
-            self.0
-                .map_addr(|address| address & !MASK)
-                .cast_const()
-                .cast()
-        })
+        self.aligned(LIST)
+    }
+
+    pub(super) fn numeric(self) -> Option<*const Object> {
+        self.aligned(NUMERIC)
     }
 
     /// Caller roots this opaque PyObject for the entire returned reference.
@@ -263,6 +281,9 @@ impl Py {
         } else if let Some(list) = self.list() {
             // SAFETY: this tag carries the original list, with no copied backing storage.
             unsafe { imre_list_retain(list) };
+        } else if let Some(object) = self.numeric() {
+            // SAFETY: the caller agrees to keep the numeric object alive during acquisition.
+            unsafe { imre_object_retain(object) };
         } else if !self.0.is_null() && self != Self::NONE && self.exception_kind().is_none() {
             // SAFETY: all remaining valid handles are independently counted boxed objects.
             unsafe { Rc::increment_strong_count(self.0.cast::<Boxed>()) };
@@ -282,6 +303,9 @@ impl Py {
         } else if let Some(list) = self.list() {
             // SAFETY: the caller transfers a reference to this exact native list.
             unsafe { imre_list_release(list) };
+        } else if let Some(object) = self.numeric() {
+            // SAFETY: the caller transfers one numeric object reference.
+            unsafe { imre_object_release(object) };
         } else if !self.0.is_null() && self != Self::NONE && self.exception_kind().is_none() {
             // SAFETY: the caller transfers one boxed-object reference.
             unsafe { Rc::decrement_strong_count(self.0.cast::<Boxed>()) };

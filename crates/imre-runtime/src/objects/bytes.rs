@@ -534,7 +534,7 @@ pub(super) fn write_quoted_repr(
 
 /// CPython shares the empty byte string and each possible one-byte field.
 /// Publish each entry only after both its buffer and owner are allocated.
-fn try_copied_bytes(data: &[u8]) -> Result<crate::BytesOwner> {
+pub(super) fn try_copied_bytes(data: &[u8]) -> Result<crate::BytesOwner> {
     use std::sync::OnceLock;
     static ALPHABET: [OnceLock<crate::BytesOwner>; 257] = [const { OnceLock::new() }; 257];
     let slot = match data {

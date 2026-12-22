@@ -3653,6 +3653,7 @@ mod tests {
             // retained owner keeps the original list live across the first release.
             unsafe {
                 let original = imre_list_new();
+                assert_eq!(original.addr() & 15, 0);
                 imre_list_retain(original);
                 imre_list_release(original);
                 assert!(LIST_HEADERS.with(|headers| headers.borrow().iter().all(Option::is_none)));

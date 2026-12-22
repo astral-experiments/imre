@@ -14,15 +14,40 @@ use std::ffi::{CStr, c_char, c_int, c_long, c_ulong, c_ulonglong, c_void};
 struct Token {
     _address: u8,
 }
-static EXCEPTIONS: [Token; 4] = [const { Token { _address: 0 } }; 4];
-const CLASSES: [Kind; 4] = [
+static EXCEPTIONS: [Token; 5] = [const { Token { _address: 0 } }; 5];
+const CLASSES: [Kind; 5] = [
     Kind::ValueError,
     Kind::RuntimeError,
     Kind::TypeError,
     Kind::SystemError,
+    Kind::BufferError,
 ];
 
 impl Py {
+    pub(super) unsafe fn type_name(self) -> &'static str {
+        // SAFETY: the caller roots the argument.
+        match unsafe { self.boxed() } {
+            Some(Boxed::Module(_)) => "module",
+            Some(Boxed::Tuple(_)) => "tuple",
+            Some(Boxed::IntCallback(_)) => "function",
+            _ if let Some(object) = self.numeric() => {
+                use crate::objects::numeric::{self, NumericKind};
+                // SAFETY: caller roots this numeric handle.
+                match numeric::kind(unsafe { &*object }) {
+                    Some(NumericKind::Array) => "array.array",
+                    Some(NumericKind::FloatView | NumericKind::ByteView) => "memoryview",
+                    None => unreachable!("invalid numeric object"),
+                }
+            }
+            _ if self.bytes().is_some() => "bytes",
+            _ if self.text().is_some() => "str",
+            _ if self.list().is_some() => "list",
+            _ if self.int_word().is_some() => "int",
+            _ if self == Py::NONE => "NoneType",
+            _ => "type",
+        }
+    }
+
     pub(super) fn exception_kind(self) -> Option<Kind> {
         let offset = self.0.addr().wrapping_sub(EXCEPTIONS.as_ptr().addr());
         if offset < size_of_val(&EXCEPTIONS) && offset.is_multiple_of(size_of::<Token>()) {
@@ -268,16 +293,7 @@ unsafe extern "C" fn imre_py_bytes_as_string_and_size(
     }
     let Some(root) = value.bytes() else {
         // SAFETY: the caller roots the argument.
-        let name = match unsafe { value.boxed() } {
-            Some(Boxed::Module(_)) => "module",
-            Some(Boxed::Tuple(_)) => "tuple",
-            Some(Boxed::IntCallback(_)) => "function",
-            _ if value.text().is_some() => "str",
-            _ if value.list().is_some() => "list",
-            _ if value.int_word().is_some() => "int",
-            _ if value == Py::NONE => "NoneType",
-            _ => "type",
-        };
+        let name = unsafe { value.type_name() };
         return extensions_error(Kind::TypeError, format!("expected bytes, {name} found"), -1);
     };
     // SAFETY: the caller holds the bytes handle throughout.
