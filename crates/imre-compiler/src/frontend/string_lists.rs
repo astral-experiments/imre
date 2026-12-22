@@ -453,7 +453,7 @@ impl Checker<'_> {
             return Ok(None);
         }
         Ok(Some(Expr {
-            ty: source.ty,
+            ty: self.types.list(Type::Str),
             kind: ExprKind::Builtin(Builtin::StringListSortSuffix(skip), vec![source]),
         }))
     }

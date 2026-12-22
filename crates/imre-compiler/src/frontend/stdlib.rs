@@ -424,6 +424,39 @@ impl Checker<'_> {
         Ok(Expr::scope(body, self.local(result), clear))
     }
 
+    pub(super) fn mutation_receiver(
+        &self,
+        value: Expr,
+        node: &impl Ranged,
+    ) -> Result<Expr, String> {
+        if let Some(name) = self.types.static_list_name(value.ty) {
+            return Err(error(
+                self.source,
+                node,
+                &format!(
+                    "runtime mutation of {name} is unsupported. Use list({name}) to make a mutable copy"
+                ),
+            ));
+        }
+        // Only the original JSON root owns a mutable list. Nested views may be shared.
+        if self.types.element(value.ty) == Some(Type::JsonObject) {
+            return Err(error(
+                self.source,
+                node,
+                "lists of read-only document object views cannot be mutated",
+            ));
+        }
+        if value.ty == Type::JsonRoot {
+            return Ok(json::select(
+                value,
+                self.types.list(Type::JsonValue),
+                None,
+                None,
+            ));
+        }
+        Ok(value)
+    }
+
     /// Bind reverse on an instance or as a descriptor. The receiver and
     /// every argument are evaluated before a rejected call raises TypeError.
     pub(super) fn sequence_reverse(
@@ -446,7 +479,7 @@ impl Checker<'_> {
         let (owner, descriptor, builtin) = match sequence {
             ReverseSequence::List => {
                 if let Some(value) = receiver.take() {
-                    receiver = Some(self.json_mutation_receiver(value, call)?);
+                    receiver = Some(self.mutation_receiver(value, call)?);
                 }
                 ("list", "list", Builtin::ListReverse)
             }
