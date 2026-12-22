@@ -18,50 +18,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import files
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "workspaces"
-IMPORTS = "from pathlib import Path\nfrom tempfile import TemporaryDirectory\n"
-REJECTED = {
-    "nullcontext_dormant_poison": "from contextlib import nullcontext\ndef dormant():\n    status: int = True",
-    "nullcontext_wrong_instance": "from contextlib import nullcontext\ndef consume(value: nullcontext[int]): pass\nconsume(True)",
-    "cleanup_option_bad_call": (
-        "def size(count: int) -> int:\n    return count\n"
-        "with TemporaryDirectory(delete=True):\n    size('bad')"
-    ),
-    "async_temporary_directory": "async def f() -> None:\n    async with TemporaryDirectory():\n        pass",
-    "async_shadowed_nullcontext": (
-        "from contextlib import nullcontext\n"
-        "async def f(nullcontext: int) -> None:\n    async with nullcontext():\n        pass"
-    ),
-    "constructor_value": "factory = TemporaryDirectory",
-    "manager_annotation": "def use(value: TemporaryDirectory) -> None:\n    pass",
-    "manual_enter": "print(TemporaryDirectory().__enter__())",
-    "manual_cleanup": "TemporaryDirectory().cleanup()",
-    "manager_attribute": "print(TemporaryDirectory().name)",
-    "unknown_option": "with TemporaryDirectory(encoding='utf-8'):\n    pass",
-    "wrong_directory": "with TemporaryDirectory(dir=1):\n    pass",
-    "bytes_directory": "with TemporaryDirectory(dir=b'.'):\n    pass",
-    "wrong_prefix": "with TemporaryDirectory(prefix=1):\n    pass",
-    "nullable_prefix": "with TemporaryDirectory(prefix=None):\n    pass",
-    "wrong_suffix": "with TemporaryDirectory(suffix=Path('tail')):\n    pass",
-    "unpacked_target": "with TemporaryDirectory() as (left, right):\n    pass",
-    "changed_target_type": "name: Path = Path('.')\nwith TemporaryDirectory() as name:\n    pass",
-    "mkdir_wrong_mode": "Path('a').mkdir(mode='700')",
-    "mkdir_bool_mode": "Path('a').mkdir(mode=True)",
-    "mkdir_wrong_parents": "Path('a').mkdir(parents='yes')",
-    "mkdir_wrong_exist_ok": "Path('a').mkdir(exist_ok=1)",
-    "mkdir_extra_argument": "Path('a').mkdir(0o700, True, False, True)",
-    "mkdir_duplicate": "Path('a').mkdir(0o700, mode=0o755)",
-    "mkdir_unknown_keyword": "Path('a').mkdir(follow_symlinks=False)",
-    "unlink_wrong_flag": "Path('a').unlink(missing_ok='yes')",
-    "unlink_extra_argument": "Path('a').unlink(True, False)",
-    "unlink_unknown_keyword": "Path('a').unlink(parents=True)",
-    "rmdir_argument": "Path('a').rmdir(True)",
-    "rmdir_keyword": "Path('a').rmdir(missing_ok=True)",
-    "replace_missing_target": "Path('a').replace()",
-    "replace_wrong_target": "Path('a').replace(1)",
-    "replace_optional_target": "def move(target: Path | None) -> Path:\n    return Path('a').replace(target)",
-    "replace_duplicate": "Path('a').replace('b', target='c')",
-    "replace_unknown_keyword": "Path('a').replace(destination='b')",
-}
 
 ENVIRONMENTS = {
     "default": {},
@@ -187,20 +143,6 @@ def main() -> None:
     checks = 0
     with tempfile.TemporaryDirectory(prefix="imre-workspaces-") as name:
         temporary = Path(name)
-        for label, source in REJECTED.items():
-            path = temporary / f"reject-{label}.py"
-            path.write_text(IMPORTS + source + "\n", encoding="utf-8")
-            result = files.run([compiler, "check", str(path)], temporary)
-            assert result.returncode == 1 and result.stderr, (label, result)
-            assert b"panicked" not in result.stderr and b"Sanitizer" not in result.stderr, (label, result.stderr)
-            checks += 1
-        shadow = temporary / "shadow"
-        shadow.mkdir()
-        (shadow / "tempfile.py").write_text("def TemporaryDirectory() -> str:\n    return 'local'\n")
-        (shadow / "main.py").write_text("from tempfile import TemporaryDirectory\nwith TemporaryDirectory() as name:\n    print(name)\n")
-        result = files.run([compiler, "check", str(shadow / "main.py")], temporary)
-        assert result.returncode == 1 and b"standard-library" in result.stderr, result.stderr
-        checks += 1
         sources = [*sorted(FIXTURES.glob("*.py")), FIXTURES / "imported" / "main.py"]
         for source in sources:
             label = source.stem if source.parent == FIXTURES else "imported"
@@ -229,7 +171,7 @@ def main() -> None:
                     observed = snapshot(native_dir)
                     assert observed == expected, (label, scenario, level, "filesystem effects differ", observed, expected)
                     checks += 1
-    print(f"Passed {checks} workspace checks ({len(REJECTED) + 1} rejections; optimization levels {args.opt_levels}; ASan={args.sanitize}; CPython 3.14+ oracle)")
+    print(f"Passed {checks} workspace checks (optimization levels {args.opt_levels}; ASan={args.sanitize}; CPython 3.14+ oracle)")
 
 
 if __name__ == "__main__":

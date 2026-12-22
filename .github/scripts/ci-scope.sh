@@ -22,10 +22,9 @@ if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
       scripts/bundle-linux-toolchain.py|scripts/prepare-shell-installer.py|\
       LICENSE-*|licenses/*|examples/conformance_report/upstream/LICENSE|crates/imre-runtime-jemalloc/*)
         RELEASE_ARTIFACTS=true ;;
-      # module_values also imports helpers from assignments, comprehensions and imports.
       .github/scripts/ci-thinlto-ld.lld|tests/lto.py|tests/programs/short_strings.py|\
-      tests/run_suites.py|tests/run_suites_children.py|tests/module_values.py|\
-      tests/fixtures/module_values/*|tests/assignments.py|tests/comprehensions.py|tests/imports.py)
+      tests/run_suites.py|tests/run_suites_children.py|tests/native.py|\
+      tests/fixtures/module_values/*|tests/cases/module_values.py)
         thinlto=true ;;
     esac
     case "$path" in

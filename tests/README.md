@@ -1,46 +1,65 @@
-# Testing native Imre
+# Tests
 
-Use the pinned Rust toolchain, Clang 18 and CPython 3.14.5. Some fixtures check
-the precise wording of errors or behavior that changed in Python 3.14.
+`tests/native.py` compiles programs with Imre and compares them with CPython.
 
 ```sh
-cargo test --workspace --locked
-cargo build --workspace --release --locked --features imre-compiler/verify-ir
-python3 -m pip install tomli==2.4.0
-
-logs=$(mktemp -d)
-IMREFLAGS=--no-cache python3 tests/run_suites.py --log-dir "$logs/native" -- \
-    --compiler target/release/imre --runtime target/release/libimre_runtime.a --clang clang-18
+cargo build --release --features imre-compiler/verify-ir
+python3 tests/native.py                      # everything
+python3 tests/native.py containers           # one topic
+python3 tests/native.py containers/dict_pop  # one case, or any prefix
+python3 tests/native.py --changed            # skip cases whose generated code already passed
+python3 tests/native.py --list
 ```
 
-The default suites run accepted programs at O0 and O3 against CPython and check
-rejections separately. Every suite writes its own log. To narrow a run, use
-`--suites differential classes` before `--` or `--opt-levels 3` after it.
-Give each run a new log directory.
+## Add a case
 
-When O0 is selected, `tests/differential.py` also builds with
-`--plain-native --opt-level 0` to bypass optional Imre optimizations.
-It compares the programs in `tests/programs`, runtime errors and selected
-specialization and ownership fixtures. Exit status and stdout must match
-CPython. All native variants must also agree on stderr, including any
-traceback frames. For rejected programs both build modes must reproduce
-the `imre check` diagnostic and leave no executable. To test a new
-optimization, add its fixture path to `SPECIALIZATIONS` in that suite.
+Put a small program in `tests/cases/TOPIC.py`, below a `#---` line that names it.
 
-The [Linux workflow](../.github/workflows/ci.yml) also exercises sockets,
-linking, the build cache, extension wheels, and application examples. It shows
-how to rebuild the runtime and run the same suites with AddressSanitizer or
-ThinLTO.
+```py
+#--- walrus_in_condition
+if (count := len("four")) > 3:
+    print(count)
+```
 
-Add every private runtime declaration in `llvm::write_declarations`, even for
-optional optimizations. [The ABI check](runtime_abi.py) compares this inventory
-with rustc's LLVM definitions in both directions on x86-64 Linux. It checks
-scalar signatures and global storage. CI also checks that both release
-archives export these symbols. Pointee layouts, ownership, call sites,
-target-specific extension attributes and the separate `Python.h` interface
-require independent tests.
+It must print, write and exit exactly as CPython does, at every optimization level.
 
-For a new operation, add a differential fixture to the relevant suite. If it
-has no native implementation, test the refusal and its diagnostic. For
-compiler-wide admission and incremental behavior, see the
-[native-only integration tests](../crates/imre-compiler/tests/native_only.rs).
+End in an exception, with CPython's message:
+
+```py
+#--- walrus_division
+#: raises ZeroDivisionError
+print((saved := 1 // 0))
+```
+
+Refuse a program, on this line and for this reason:
+
+```py
+#--- walrus_wrong_type
+value: int = 1
+print((value := "wrong"))  # error: expected int, got str
+```
+
+Write `# error: ?` and run `python3 tests/native.py --bless TOPIC/NAME` to fill in the message.
+Annotations are removed before the compiler reads the program.
+
+Put a longer program in `tests/fixtures/TOPIC/NAME.py`, or `NAME/main.py` if it has modules.
+
+| Marker | Meaning |
+| --- | --- |
+| `#+++ helper.py` | Another file of the same case |
+| `#: why TEXT` | What the case protects, when its name cannot say it |
+| `#: error FILE: TEXT` | A diagnostic that has no line in the case |
+| `#: also FLAG` | Repeat the case with a compiler flag |
+| `#: compiles` | Check the program without running it |
+| `#: cpython-raises NAME` | CPython refuses the program too |
+| `#: last-exception-only` | Known gap: Imre omits the exceptions that led to this one |
+
+## Update diagnostics
+
+After an intended change to a message, run `python3 tests/native.py --bless` and review `git diff tests/cases`.
+
+## Tests with their own setup
+
+Programs that need special processes, descriptors, permissions or directories keep a script, such as
+`tests/processes.py`. `SCRIPTS` in `tests/native.py` lists them, and they run in the same pool.
+`tests/run_suites.py` runs the socket, clock and terminal suites.

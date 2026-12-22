@@ -15,70 +15,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import files
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "paths"
-IMPORT = "from pathlib import Path\n"
-REJECTED = {
-    "missing_nested_walk_option": "def option(required: bool) -> bool:\n    return required\nPath('a').relative_to(walk_up=option())",
-    "missing_nested_constructor_value": "def required(x: int) -> int:\n    return x\nPath(wrong=required())",
-    "missing_nested_fspath_value": "import os\ndef required(x: int) -> str:\n    return 'a'\nos.fspath(required())",
-    "expanded_segments": "Path(*['a', 'b'])",
-    "wrong_join": "Path('a') / 1",
-    "unknown_nested_joinpath_value": "def real(x: int) -> int:\n    return x\nPath('a').joinpath(wrong=real(unknown=1))",
-    "with_name_type": "Path('a').with_name(Path('b'))",
-    "open_repeated_update": "Path('a').open('r++')",
-    "open_binary_encoding": "Path('a').open('rb', encoding='utf-8')",
-    "open_dynamic_mode": "mode = 'r'\nPath('a').open(mode)",
-    "open_other_errors": "open('a', errors='surrogateescape')",
-    "open_binary_policy": "open('a', 'rb', errors='backslashreplace')",
-    "mkdir_descriptor": "import os\nos.mkdir('new', dir_fd=3)",
-    "glob_dynamic": "import glob, sys\nglob.glob(sys.argv[1])",
-    "glob_no_recursion": "import glob\nglob.glob('**/*.h')",
-    "glob_extra_wildcard": "import glob\nglob.glob('include/*/**/thing', recursive=True)",
-    "glob_root": "import glob\nglob.glob('*.h', root_dir='include')",
-    "os_walk_bytes": "import os\nlist(os.walk(b'a'))",
-    "listdir_index": (
-        "import os\nclass FD:\n"
-        "    def __index__(self) -> int: return 3\n"
-        "    def __fspath__(self) -> str: return '.'\n"
-        "os.listdir(FD())"
-    ),
-    "os_walk_error_handler": "import os\nlist(os.walk('.', onerror=print))",
-    "chdir_fd": "import os\nos.chdir(3)",
-    "disk_usage_fd": "import shutil\nshutil.disk_usage(1)",
-    "open_repeated_mode": "Path('a').open('r', mode='w')",
-    "incorrect_union_alias": "from typing import Union\nTextPath = Union[Path, str]\ndef f(p: TextPath) -> None:\n    p = Path(p)\n    p = 12\nf('a')",
-    "path_narrowing_in_loop": "def f(p: Path | str) -> None:\n    p = Path(p)\n    for i in range(2):\n        print(p.name)\n        p = 'a'\nf('b')",
-    "invalid_union_member": "from typing import Union, Literal\nBad = Union[str, Literal]",
-    "wrong_annotation": "value: Path = 'a'",
-    "wrong_list_element": "values: list[Path] = [Path('a'), 'b']",
-    "wrong_field_write": "class Item:\n    path: Path\n    def __init__(self, path: Path) -> None:\n        self.path = path\nitem = Item(Path('a'))\nitem.path = 'b'",
-    "optional_access": "value: Path | None = None\nprint(value.name)",
-    "mutable_attribute": "value = Path('a')\nvalue.name = 'b'",
-    "unknown_attribute": "print(Path('a').drives)",
-    "path_index": "print(Path('a')[0])",
-    "path_length": "print(len(Path('a')))",
-    "mixed_flavor_order": "from pathlib import PureWindowsPath\nprint(Path('a') < PureWindowsPath('b'))",
-    "windows_sort": "from pathlib import PureWindowsPath\nsorted([PureWindowsPath('b'), PureWindowsPath('a')])",
-    "mixed_path_set": "values: set[Path] = {Path('a'), 'a'}",
-    "mixed_path_dict_key": "values: dict[Path, int] = {Path('a'): 1, 'a': 2}",
-    "which_mode_type": "import shutil\nshutil.which('tool', mode='x')",
-    "path_constructor_value": "constructor = Path\nprint(constructor('a'))",
-    "subclass": "class Custom(Path):\n    pass",
-    "reversed_iterator": "for value in reversed(Path('.').iterdir()):\n    print(value)",
-    "iterdir_arguments": "for value in Path('.').iterdir(1):\n    print(value)",
-    "predicate_positional": "print(Path('.').exists(False))",
-    "predicate_unknown_keyword": "print(Path('.').is_dir(follow_links=False))",
-    "read_argument": "Path('a').read_text(1, encoding='utf-8')",
-    "unsupported_method": "Path('.').expanduser()",
-    "realpath_bytes": "import os\nos.path.realpath(b'.')",
-    "resolve_integer_strict": "Path('.').resolve(strict=1)",
-    "resolve_optional_strict": "strict: bool | None = None\nPath('.').resolve(strict=strict)",
-    "resolve_extra_argument": "Path('.').resolve(True, False)",
-    "resolve_extra_keyword": "Path('.').resolve(missing_ok=True)",
-    "resolve_duplicate_strict": "Path('.').resolve(True, strict=False)",
-    "absolute_argument": "Path('.').is_absolute(True)",
-    "builtin_class_pattern": "match Path('a'):\n    case Path():\n        print(1)",
-    "unsupported_import": "from pathlib import Win32Path\nWin32Path('a')",
-}
 
 # Native paths retain Imre's Unicode-scalar string domain. Unix surrogateescape
 # names cannot be represented; exercise the explicit boundary and retry cleanup.
@@ -218,20 +154,6 @@ def main() -> None:
     assert version.stdout.strip() == b"True", "path validation requires a CPython 3.14+ oracle; pass --python"
     with tempfile.TemporaryDirectory(prefix="imre-paths-") as directory:
         temporary = Path(directory)
-        for name, source in REJECTED.items():
-            path = temporary / f"reject-{name}.py"
-            path.write_text(IMPORT + source + "\n", encoding="utf-8")
-            result = files.run([compiler, "check", str(path)], temporary)
-            assert result.returncode == 1 and result.stderr, (name, result)
-            assert b"panicked" not in result.stderr and b"Sanitizer" not in result.stderr, (name, result.stderr)
-            checks += 1
-        shadow = temporary / "shadow"
-        shadow.mkdir()
-        (shadow / "pathlib.py").write_text("def value() -> int:\n    return 1\n")
-        (shadow / "main.py").write_text(IMPORT + "print(Path('a'))\n")
-        result = files.run([compiler, "check", str(shadow / "main.py")], temporary)
-        assert result.returncode == 1 and b"standard-library" in result.stderr, result.stderr
-        checks += 1
         for name, source in sources:
             if args.fixture and name not in args.fixture:
                 continue
@@ -281,7 +203,7 @@ def main() -> None:
                                 *flags, "--opt-level", level, "-o", binary], check=True)
                 check_fnmatch_allocation(binary)
                 checks += 1
-    print(f"Passed {checks} path checks ({len(REJECTED) + 1} rejections; optimization levels {args.opt_levels}; ASan={args.sanitize}; CPython 3.14+ oracle)")
+    print(f"Passed {checks} path checks (optimization levels {args.opt_levels}; ASan={args.sanitize}; CPython 3.14+ oracle)")
 
 
 if __name__ == "__main__":
