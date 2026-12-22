@@ -161,9 +161,10 @@ allocation holds the data and a 24-byte header on supported 64-bit targets.
 Later calls reuse it for the string’s lifetime. The calling thread can
 keep one empty view with a data capacity of up to 256 bytes.
 
-Each native bytes object has one extra pointer.
-Its first `PyBytes_AsStringAndSize` call may allocate
-a terminated copy, shared until the last Python or C reference is released.
+When a native bytes buffer has spare capacity, Imre writes a trailing NUL
+there. For a full, nonempty buffer, the first `PyBytes_AsStringAndSize` call
+allocates a terminated copy shared until the last Python or C reference is released.
+This leaves the native bytes header size unchanged.
 The `y#` parser and bytes created by C need no copy.
 
 Extensions run on the calling thread with opaque handles.

@@ -128,7 +128,7 @@ impl Owned {
         Self(Py::integer(value.into_raw()))
     }
 
-    pub(super) fn try_bytes(value: Bytes) -> Option<Self> {
+    pub(super) fn try_bytes(value: Vec<u8>) -> Option<Self> {
         let root = BytesOwner::for_c(value).ok()?;
         Some(Self(Py::bits(BytesOwner::into_raw(root) as usize | BYTES)))
     }

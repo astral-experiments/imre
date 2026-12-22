@@ -161,7 +161,7 @@ impl Archive {
     }
 
     /// Reopen the archive to read one exact resource from this cached directory.
-    pub(crate) fn import_data(&self, name: &Str) -> Result<Bytes> {
+    pub(crate) fn import_data(&self, name: &Str) -> Result<Vec<u8>> {
         if let Some(entry) = self.by_name.get(name) {
             let path = self.filename.as_ref().ok_or_else(|| {
                 Error::new(Kind::ValueError, "zipimport requires a path-backed archive")
@@ -169,7 +169,7 @@ impl Archive {
             return member::read_import_data(path, &entry.zip_info());
         }
         if self.contains_import(name) {
-            return Ok(Bytes::new());
+            return Ok(Vec::new());
         }
         Err(Error::from_errno(
             Kind::OSError,

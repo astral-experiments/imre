@@ -18,7 +18,7 @@ enum OwnedSpelling {
     WholeText(crate::StrOwner),
     WholeBytes(crate::BytesOwner),
     Text(Str),
-    Bytes(Bytes),
+    Bytes(Vec<u8>),
 }
 
 impl OwnedSpelling {

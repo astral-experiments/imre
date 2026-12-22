@@ -26,7 +26,7 @@ pub(super) use buffered::decode_text_lines;
 use buffered::{Input, Output};
 
 /// Append a raw read result before its caller advances the input cursor.
-pub(crate) fn append_read_bytes(out: &mut Bytes, bytes: &[u8]) -> Result<()> {
+pub(crate) fn append_read_bytes(out: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
     out.try_reserve(bytes.len())
         .map_err(|_| Error::allocation())?;
     out.extend_from_slice(bytes);
@@ -35,7 +35,7 @@ pub(crate) fn append_read_bytes(out: &mut Bytes, bytes: &[u8]) -> Result<()> {
 
 /// Copy the available prefix up to the requested limit, including the first LF for a line.
 pub(crate) fn append_read_ahead(
-    out: &mut Bytes,
+    out: &mut Vec<u8>,
     available: &[u8],
     limit: usize,
     line: bool,
@@ -350,7 +350,7 @@ impl FileState {
         Ok(file)
     }
 
-    pub(crate) fn read_size(&mut self, value: &Int) -> Result<Bytes> {
+    pub(crate) fn read_size(&mut self, value: &Int) -> Result<Vec<u8>> {
         // GzipFile checks its own closed state before forwarding the argument
         // to BufferedReader. A plain BufferedWriter validates a C int first.
         if self.kind == FileKind::Member {
@@ -390,7 +390,7 @@ impl FileState {
             return self.read_bytes(usize::try_from(size).ok());
         }
         if size == 0 && matches!(self.stream, Some(Stream::UnreadGzip { .. })) {
-            return Ok(Bytes::new());
+            return Ok(Vec::new());
         }
         self.input()?.read_bytes(usize::try_from(size).ok())
     }
@@ -975,11 +975,11 @@ pub(crate) fn read_path_text(path: &str) -> Result<Str> {
     path_text::read(path, None, None, None)
 }
 
-pub(super) fn read_path_bytes(path: &str) -> Result<Bytes> {
+pub(super) fn read_path_bytes(path: &str) -> Result<Vec<u8>> {
     read_path(path, Ok)
 }
 
-fn read_path<T>(path: &str, decode: impl FnOnce(Bytes) -> Result<T>) -> Result<T> {
+fn read_path<T>(path: &str, decode: impl FnOnce(Vec<u8>) -> Result<T>) -> Result<T> {
     let (mut file, metadata) = open_file(path, 0)?;
     let mut bytes = Vec::new();
     // Path owns the descriptor until close and consumes it to EOF.

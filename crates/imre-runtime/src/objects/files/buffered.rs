@@ -9,7 +9,7 @@ use smallvec::SmallVec;
 
 use super::super::codecs::{Codec, StrEncoder, decode_utf8_chunk, incomplete_utf8};
 use super::gzip::GzipDecoder;
-use super::{Bytes, Error, Kind, Result, Str, decode_text, errno_error};
+use super::{Error, Kind, Result, Str, decode_text, errno_error};
 use crate::{BinaryOutput, StrOwner};
 
 struct TextEncoder {
@@ -429,7 +429,7 @@ impl Input {
         self.raw.read(bytes).map_err(errno_error)
     }
 
-    pub(super) fn read_bytes(&mut self, size: Option<usize>) -> Result<Bytes> {
+    pub(super) fn read_bytes(&mut self, size: Option<usize>) -> Result<Vec<u8>> {
         let mut bytes = Vec::new();
         if let Some(limit) = size {
             // A positive buffered read reserves its requested bytes object.
@@ -468,7 +468,7 @@ impl Input {
 
     /// Match BufferedReader's raw request sizes after short reads, including
     /// gzip member boundaries where looking one byte further can raise an error.
-    fn read_sized(&mut self, bytes: &mut Bytes, limit: usize) -> io::Result<()> {
+    fn read_sized(&mut self, bytes: &mut Vec<u8>, limit: usize) -> io::Result<()> {
         let buffered = limit.min(self.raw.buffer().len());
         bytes.extend_from_slice(&self.raw.buffer()[..buffered]);
         self.raw.consume(buffered);
@@ -509,11 +509,11 @@ impl Input {
         Ok(())
     }
 
-    pub(super) fn binary_line(&mut self) -> Result<Bytes> {
+    pub(super) fn binary_line(&mut self) -> Result<Vec<u8>> {
         self.binary_line_limited(None)
     }
 
-    pub(super) fn binary_line_limited(&mut self, size: Option<usize>) -> Result<Bytes> {
+    pub(super) fn binary_line_limited(&mut self, size: Option<usize>) -> Result<Vec<u8>> {
         let mut bytes = Vec::new();
         (&mut self.raw)
             .take(size.map_or(u64::MAX, |n| n as u64))

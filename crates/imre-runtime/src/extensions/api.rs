@@ -199,8 +199,9 @@ unsafe extern "C" fn imre_py_parse_bytes(
     // SAFETY: Python.h's argument tuple roots immutable bytes until the C
     // method returns; y# promises two writable out-pointers of these types.
     unsafe {
-        data.write((*bytes).as_ptr().cast());
-        length.write((*bytes).len() as isize);
+        let bytes = &*bytes;
+        data.write(bytes.as_ptr().cast());
+        length.write(bytes.len() as isize);
     }
     1
 }
@@ -285,7 +286,7 @@ unsafe extern "C" fn imre_py_bytes_as_string_and_size(
         return extensions_error(Kind::ValueError, "embedded null byte", -1);
     }
     // SAFETY: this same handle roots the returned C buffer.
-    let Ok(pointer) = (unsafe { crate::BytesOwner::c_buffer(root) }) else {
+    let Ok(pointer) = owner.c_buffer() else {
         return Error::memory_error().returning(-1);
     };
     // SAFETY: C supplies writable output pointers, with an optional length.

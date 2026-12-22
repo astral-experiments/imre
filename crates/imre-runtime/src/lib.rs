@@ -602,7 +602,7 @@ fn try_str_buffer(bytes: usize) -> Option<Str> {
 }
 
 /// Immutable byte storage; native handles share ownership and expose no mutable view.
-pub type Bytes = Vec<u8>;
+pub use bytes_owner::Bytes;
 /// CPython's variable-size bytes header, cached hash and trailing NUL also need to fit.
 pub(crate) const MAX_BYTES_LEN: usize = isize::MAX as usize - (4 * size_of::<usize>() + 1);
 

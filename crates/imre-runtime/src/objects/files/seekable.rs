@@ -10,7 +10,7 @@ pub(crate) struct Memory {
     position: u64,
 }
 
-fn copied(data: &[u8]) -> Result<Bytes> {
+fn copied(data: &[u8]) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     bytes
         .try_reserve_exact(data.len())
@@ -34,7 +34,7 @@ impl Memory {
 
     // A failed __init__ resets the logical length while prior exports retain their full span.
 
-    pub(crate) fn storage_mut(&mut self) -> Result<&mut Vec<u8>> {
+    pub(crate) fn storage_mut(&mut self) -> Result<&mut Bytes> {
         if crate::BytesOwner::get_mut(&mut self.data).is_none() {
             self.data =
                 crate::BytesOwner::try_new(copied(&self.data)?).map_err(|_| Error::allocation())?;
@@ -46,7 +46,7 @@ impl Memory {
         self.bytes().get(self.position as usize..).unwrap_or(&[])
     }
 
-    pub(crate) fn read(&mut self, size: Option<usize>) -> Result<Bytes> {
+    pub(crate) fn read(&mut self, size: Option<usize>) -> Result<Vec<u8>> {
         let data = self.remaining();
         let end = size.unwrap_or(usize::MAX).min(data.len());
         let result = copied(&data[..end])?;
@@ -63,16 +63,18 @@ impl Memory {
             .checked_add(bytes.len())
             .ok_or_else(Error::allocation)?;
         let old_size = self.size;
-        let data = self.storage_mut()?;
-        if end > data.len() {
-            data.try_reserve(end - data.len())
-                .map_err(|_| Error::allocation())?;
-            data.resize(end, 0);
-        }
-        if start > old_size {
-            data[old_size..start].fill(0);
-        }
-        data[start..end].copy_from_slice(bytes);
+        self.storage_mut()?.edit(|data| {
+            if end > data.len() {
+                data.try_reserve(end - data.len())
+                    .map_err(|_| Error::allocation())?;
+                data.resize(end, 0);
+            }
+            if start > old_size {
+                data[old_size..start].fill(0);
+            }
+            data[start..end].copy_from_slice(bytes);
+            Ok::<_, Error>(())
+        })?;
         self.size = old_size.max(end);
         self.position = end as u64;
         Ok(())
@@ -169,7 +171,7 @@ impl FileState {
         }
     }
 
-    pub(in crate::objects) fn read_bytes(&mut self, limit: Option<usize>) -> Result<Bytes> {
+    pub(in crate::objects) fn read_bytes(&mut self, limit: Option<usize>) -> Result<Vec<u8>> {
         match self.kind {
             FileKind::BinaryRandom => match self.stream.as_mut() {
                 Some(Stream::Random(file)) => file.read_bytes(limit),
@@ -198,7 +200,7 @@ impl FileState {
         memory.seek_memory(offset, whence)
     }
 
-    pub(crate) fn read_line_bytes(&mut self) -> Result<Bytes> {
+    pub(crate) fn read_line_bytes(&mut self) -> Result<Vec<u8>> {
         match self.kind {
             FileKind::BinaryRandom => match self.stream.as_mut() {
                 Some(Stream::Random(file)) => file.readline(),
