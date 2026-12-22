@@ -156,11 +156,12 @@ also runs one pass with the same startup, input, and output. The runner
 alternates which process runs first, subtracts the paired times, and divides
 by the number of additional calls.
 
-Use the **fresh** result to estimate the cost of hashing a catalog once
-from bytes in memory. Each pass decodes UTF-8, splits the catalog, hashes
-each target once and stores the IDs. Imre pays for creating and releasing
-the C string views on each pass. Rust validates UTF-8 each time and hashes
-borrowed slices. Both the warm and fresh runs must produce the same 6,338 IDs.
+The **fresh** job starts with the extracted French targets in memory as
+UTF-8 bytes. Each pass decodes and splits those bytes, hashes each target
+once and stores the IDs. The timing includes Imre creating and releasing
+the C string views on each pass and excludes PO parsing and database writes.
+Rust validates UTF-8 each time and hashes borrowed slices. Both the warm
+and fresh runs must produce the same 6,338 IDs.
 
 The **warm** jobs reuse their inputs. For single-part hashes and bulk bytes,
 the subtraction removes any first-pass cost of making a NUL-terminated copy.
