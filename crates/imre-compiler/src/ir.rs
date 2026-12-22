@@ -531,6 +531,7 @@ impl std::fmt::Display for Type {
 }
 
 /// Metadata retained across a native call for recursion limits and error reporting.
+#[derive(Clone)]
 pub(crate) enum SourceFrame {
     Depth,
     Module(String),
@@ -1574,8 +1575,9 @@ pub(crate) enum Builtin {
     ExtensionCall {
         module: String,
         method: String,
-        kinds: Vec<u8>,
-        result_kind: u8,
+        kinds: Vec<crate::extension_calls::Kind>,
+        result_kind: crate::extension_calls::Kind,
+        origin: Option<Box<FixedOrigin>>,
     },
     StrEnumMember {
         class: usize,
@@ -2108,6 +2110,12 @@ pub(crate) enum Builtin {
     SysGetFrameModuleName,
     SysGetRecursionLimit,
     SysContextAwareWarnings,
+    /// An immediately consumed generator. Resolve to the enclosed join once
+    /// call-graph analysis determines whether Python frames are observable.
+    GeneratorJoin {
+        module: String,
+        render: Box<Builtin>,
+    },
     GeneratorFrameEnter(String),
     GeneratorFrameLeave,
     SysSetRecursionLimit,
@@ -2438,10 +2446,10 @@ impl Builtin {
         )
     }
 
-    /// Position of a read-only key that can borrow a stack tuple for the call.
+    /// Position of a tuple that a builtin can read from caller-owned scratch.
     pub(crate) fn tuple_probe_index(&self) -> Option<usize> {
         match self {
-            Self::DictGetDefault | Self::DictTryGet(_) => Some(1),
+            Self::DictGetDefault | Self::DictTryGet(_) | Self::StringJoin => Some(1),
             Self::DictContains | Self::SetContains => Some(0),
             _ => None,
         }

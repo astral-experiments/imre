@@ -406,7 +406,22 @@ impl Emitter<'_, '_> {
                 args.site.fixed(),
             );
         }
-        let mut values = self.call_operands(args);
+        // Only later arguments can rebind a local before this call consumes it.
+        // Bound repeated walks when a call has many arguments.
+        let mut values: Vec<_> = args
+            .values
+            .iter()
+            .enumerate()
+            .map(|(i, arg)| {
+                let later = &args.values[i + 1..];
+                self.operand_preserving(arg, |slot| {
+                    later.len() <= ir::STACK_USE_GUIDELINE
+                        && later
+                            .iter()
+                            .all(|e| ir::expression_preserves_local(e, slot))
+                })
+            })
+            .collect();
         self.transfer_call_operands(&mut values);
         let inputs: Vec<_> = args
             .order
@@ -480,6 +495,23 @@ impl Emitter<'_, '_> {
 #[cfg(test)]
 mod tests {
     use crate::{CompileOptions, compile};
+
+    #[test]
+    fn only_a_later_write_needs_to_preserve_an_owner() {
+        let source = include_str!("../../../../tests/fixtures/calls/borrow_duration.py");
+        let llvm = compile(source, &CompileOptions::default()).unwrap();
+        let retains = |name| {
+            llvm.split_once(name)
+                .unwrap()
+                .1
+                .split_once("\n}")
+                .unwrap()
+                .0
+                .matches("call void @imre_str_retain(")
+                .count()
+        };
+        assert_eq!(retains("@fn_1(") + 1, retains("@fn_2("));
+    }
 
     #[test]
     fn known_infallible_target_avoids_dispatch_and_redundant_callable_owners() {

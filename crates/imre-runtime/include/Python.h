@@ -21,6 +21,7 @@ extern "C" {
 typedef struct ImrePyObject PyObject;
 typedef intptr_t Py_ssize_t;
 typedef PyObject *(*PyCFunction)(PyObject *, PyObject *);
+#define _PyCFunction_CAST(func) ((PyCFunction)(void (*)(void))(func))
 typedef struct PyMethodDef {
     const char *ml_name;
     PyCFunction ml_meth;
@@ -29,6 +30,10 @@ typedef struct PyMethodDef {
 } PyMethodDef;
 
 #define METH_VARARGS 0x0001
+#define METH_FASTCALL 0x0080
+/* Imre runs the extension on the calling thread without an interpreter lock. */
+#define Py_BEGIN_ALLOW_THREADS {
+#define Py_END_ALLOW_THREADS }
 #define PyModuleDef_HEAD_INIT 0
 typedef struct PyModuleDef {
     int m_base;
@@ -42,13 +47,16 @@ typedef struct PyModuleDef {
     void (*m_free)(void *);
 } PyModuleDef;
 
-PyObject *imre_py_module_create(PyModuleDef *);
+PyObject *imre_py_module_create_v2(PyModuleDef *);
 PyObject *imre_py_none(void);
 void imre_py_incref(PyObject *);
 void imre_py_decref(PyObject *);
 PyObject *imre_py_long_from_unsigned_long(unsigned long);
 PyObject *imre_py_long_from_long(long);
+PyObject *imre_py_long_from_unsigned_long_long(unsigned long long);
 PyObject *imre_py_bytes_from_string_and_size(const char *, Py_ssize_t);
+int imre_py_bytes_as_string_and_size(PyObject *, char **, Py_ssize_t *);
+const char *imre_py_unicode_as_utf8_and_size(PyObject *, Py_ssize_t *);
 PyObject *imre_py_list_get_item(PyObject *, Py_ssize_t);
 int imre_py_list_set_item(PyObject *, Py_ssize_t, PyObject *);
 int imre_py_list_append(PyObject *, PyObject *);
@@ -56,12 +64,15 @@ Py_ssize_t imre_py_list_size(PyObject *);
 PyObject *imre_py_call_one_arg(PyObject *, PyObject *);
 PyObject *imre_py_exception_class(int);
 void imre_py_set_error(PyObject *, const char *);
+PyObject *imre_py_err_format(PyObject *, const char *, ...);
 int imre_py_parse_count(PyObject *, size_t);
 PyObject *imre_py_tuple_item(PyObject *, size_t);
 int imre_py_parse_unsigned_long(PyObject *, unsigned long *);
 int imre_py_parse_bytes(PyObject *, const char **, Py_ssize_t *);
+int imre_py_parse_unsigned_long_at(PyObject *, size_t, unsigned long *);
+int imre_py_parse_bytes_at(PyObject *, size_t, const char **, Py_ssize_t *);
 
-#define PyModule_Create imre_py_module_create
+#define PyModule_Create imre_py_module_create_v2
 #define Py_None imre_py_none()
 #define Py_INCREF imre_py_incref
 #define Py_DECREF imre_py_decref
@@ -76,7 +87,10 @@ static inline void imre_py_clear(PyObject **slot) {
 #define Py_RETURN_NONE return Py_None
 #define PyLong_FromUnsignedLong imre_py_long_from_unsigned_long
 #define PyLong_FromLong imre_py_long_from_long
+#define PyLong_FromUnsignedLongLong imre_py_long_from_unsigned_long_long
 #define PyBytes_FromStringAndSize imre_py_bytes_from_string_and_size
+#define PyBytes_AsStringAndSize imre_py_bytes_as_string_and_size
+#define PyUnicode_AsUTF8AndSize imre_py_unicode_as_utf8_and_size
 #define PyList_GetItem imre_py_list_get_item
 #define PyList_SetItem imre_py_list_set_item
 #define PyList_Append imre_py_list_append
@@ -87,6 +101,20 @@ static inline void imre_py_clear(PyObject **slot) {
 #define PyExc_ValueError imre_py_exception_class(8)
 #define PyExc_SystemError imre_py_exception_class(16)
 #define PyErr_SetString imre_py_set_error
+#define PyErr_Format imre_py_err_format
+
+/* The v2 create symbol guarantees these handle tags.
+   A bytes tag with no payload denotes None. */
+enum { IMRE_HANDLE_MASK = 7, IMRE_BYTES_TAG = 2, IMRE_BOX_MASK = 15, IMRE_TEXT_TAG = 8 };
+
+static inline int PyBytes_Check(PyObject *obj) {
+    uintptr_t bits = (uintptr_t)obj;
+    return (bits & IMRE_HANDLE_MASK) == IMRE_BYTES_TAG && bits != IMRE_BYTES_TAG;
+}
+
+static inline int PyUnicode_Check(PyObject *obj) {
+    return ((uintptr_t)obj & IMRE_BOX_MASK) == IMRE_TEXT_TAG;
+}
 
 /* Consume varargs using the C compiler's own va_list convention. */
 static inline int PyArg_ParseTuple(PyObject *args, const char *format, ...) {
@@ -106,16 +134,15 @@ static inline int PyArg_ParseTuple(PyObject *args, const char *format, ...) {
     size_t i = 0;
     int ok = 1;
     for (p = format; i < count && ok; ++p, ++i) {
-        PyObject *item = imre_py_tuple_item(args, i);
         if (*p == 'O') {
-            *va_arg(outputs, PyObject **) = item;
+            *va_arg(outputs, PyObject **) = imre_py_tuple_item(args, i);
         } else if (*p == 'k') {
-            ok = imre_py_parse_unsigned_long(item, va_arg(outputs, unsigned long *));
+            ok = imre_py_parse_unsigned_long_at(args, i, va_arg(outputs, unsigned long *));
         } else {
             ++p;
             const char **data = va_arg(outputs, const char **);
             Py_ssize_t *length = va_arg(outputs, Py_ssize_t *);
-            ok = imre_py_parse_bytes(item, data, length);
+            ok = imre_py_parse_bytes_at(args, i, data, length);
         }
     }
     va_end(outputs);

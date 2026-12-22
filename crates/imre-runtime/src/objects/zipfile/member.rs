@@ -7,7 +7,7 @@ use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use zlib_rs::{Inflate, InflateFlush, Status as InflateStatus};
 
 use super::super::{
-    Bytes, Str, bytes,
+    Str, bytes,
     exceptions::{Error, Kind, Result, string_repr},
     files,
 };
@@ -33,7 +33,7 @@ fn deflate_error(message: &str) -> Error {
 }
 
 /// Read exactly the cached compressed byte count using the current local header.
-pub(super) fn read_import_data(path: &str, info: &Info) -> Result<Bytes> {
+pub(super) fn read_import_data(path: &str, info: &Info) -> Result<Vec<u8>> {
     let (mut file, _) = files::open_file(path, 0)?;
     let seek_error = |_| {
         Error::new(
@@ -134,9 +134,9 @@ pub(in crate::objects) struct Member {
     packed_left: u64,
     left: u64,
     decoder: Decoder,
-    packed: Bytes,
+    packed: Vec<u8>,
     packed_pos: usize,
-    buffer: Bytes,
+    buffer: Vec<u8>,
     pos: usize,
     eof: bool,
     crc: Option<Crc>,
@@ -425,7 +425,7 @@ impl Member {
     /// ZipExtFile reads compressed input before zlib checks the output limit.
     /// Discard those new bytes in bounded blocks, keeping the inflater's existing tail.
     #[cold]
-    fn oversized_deflate_read(&mut self) -> Result<Bytes> {
+    fn oversized_deflate_read(&mut self) -> Result<Vec<u8>> {
         self.buffer.clear();
         self.pos = 0;
         let pending = self.packed.len() - self.packed_pos;
@@ -444,7 +444,7 @@ impl Member {
         ))
     }
 
-    pub(in crate::objects) fn read(&mut self, size: Option<usize>) -> Result<Bytes> {
+    pub(in crate::objects) fn read(&mut self, size: Option<usize>) -> Result<Vec<u8>> {
         let mut out = Vec::new();
         let limit = size.unwrap_or(usize::MAX);
         while out.len() < limit {
@@ -475,7 +475,7 @@ impl Member {
         Ok(out)
     }
 
-    pub(in crate::objects) fn readline(&mut self) -> Result<Bytes> {
+    pub(in crate::objects) fn readline(&mut self) -> Result<Vec<u8>> {
         let mut out = Vec::new();
         loop {
             let cached = out.is_empty() && self.pos < self.buffer.len();

@@ -907,32 +907,61 @@ impl Checker<'_> {
             order[0] = 0;
         }
         let mut packed = Vec::new();
+        let trailing = !has_unpacking(call) && call.arguments.keywords.is_empty();
         let mut forwarded = None;
+        let pack_element = pack.and_then(|i| {
+            let ty = params[i].ty;
+            self.types
+                .var_tuple_element(ty)
+                .or_else(|| self.types.element(ty))
+        });
+        let ordinary = |i: usize| params.get(i).is_some_and(|p| p.kind.accepts_positional());
         let source_pack = self.positional_pack.as_ref().map(|(_, slot)| *slot);
         let mut extra = Vec::new();
         let mut positional = 0;
         for (at, arg) in call.arguments.args.iter().enumerate() {
-            // After the fixed arguments, a trailing list supplies the whole pack.
-            // Only the caller's bound pack is private. Capture a mutable list
-            // before a subsequent keyword expression can change its elements.
+            // Forward immutable packs directly. Match when CPython consumes a
+            // starred list: after keywords for f(*xs, ...), before for f(a, *xs, ...).
             if let ast::Expr::Starred(star) = arg
                 && let Some(index) = pack
-                && index == positional
-                && self.types.element(params[index].ty).is_some()
+                && !ordinary(positional)
+                && let Some(element) = pack_element
                 && packed.is_empty()
                 && at + 1 == call.arguments.args.len()
                 && let Some(name) = star.value.as_name_expr()
                 && let Some(&slot) = self.names.get(name.id.as_str())
-                && (source_pack == Some(slot) || self.locals[slot] == params[index].ty)
+                && (source_pack == Some(slot)
+                    || self.locals[slot] == params[index].ty
+                    || self.types.element(self.locals[slot]) == Some(element))
             {
-                let value =
-                    self.expr_expected_from(&star.value, params[index].ty, declaration(index))?;
-                let value = if source_pack == Some(slot) {
-                    value
+                let ty = params[index].ty;
+                let is_list = self.types.element(self.locals[slot]).is_some();
+                let expected = if is_list {
+                    self.types.list(element)
                 } else {
-                    self.list_snapshot(value)
+                    ty
                 };
-                forwarded = Some(if let Some(scope) = scope.as_deref_mut() {
+                let mut value =
+                    self.expr_expected_from(&star.value, expected, declaration(index))?;
+                let mut stage = scope
+                    .as_deref_mut()
+                    .filter(|_| !call.arguments.keywords.is_empty());
+                if at == 0
+                    && let Some(scope) = stage.take()
+                {
+                    value = scope.hold(self, value);
+                }
+                if is_list {
+                    if matches!(ty, Type::VarTuple(_)) {
+                        value = Expr {
+                            ty,
+                            kind: ExprKind::Builtin(Builtin::IterableTuple, vec![value]),
+                        };
+                    } else if source_pack != Some(slot) {
+                        value = self.list_snapshot(value);
+                    }
+                }
+                forwarded = Some(if let Some(scope) = stage {
                     scope.hold(self, value)
                 } else {
                     value
@@ -943,21 +972,18 @@ impl Checker<'_> {
                             input: Supplied<'_>,
                             scope: Option<&mut ArgumentScope>|
              -> Result<(), String> {
-                let ordinary = params
-                    .get(positional)
-                    .is_some_and(|p| p.kind.accepts_positional());
-                if !ordinary {
+                if !ordinary(positional) {
                     let index = pack.ok_or_else(|| {
                         error(checker.source, arg, "too many positional arguments")
                     })?;
-                    let value = if let Some(element) = checker.types.element(params[index].ty) {
+                    let value = if let Some(element) = pack_element {
                         input.checked(checker, element, false, declaration(index))?
                     } else if default_owner.is_none() {
                         check(checker, index, input)?
                     } else {
                         input.value(checker)?
                     };
-                    packed.push(if let Some(scope) = scope {
+                    packed.push(if let Some(scope) = scope.filter(|_| !trailing) {
                         scope.hold(checker, value)
                     } else {
                         value
@@ -986,6 +1012,14 @@ impl Checker<'_> {
             }
         }
         if let Some(index) = pack {
+            // A trailing group of local reads needs no staging. Capture other
+            // operands as usual, so even an all-literal pack gets a fresh tuple.
+            if trailing
+                && let Some(scope) = scope.as_deref_mut()
+                && !packed.iter().all(|v| matches!(v.kind, ExprKind::Local(_)))
+            {
+                packed = packed.into_iter().map(|v| scope.hold(self, v)).collect();
+            }
             order[index + offset] = values.len();
             let value = if let Some(forwarded) = forwarded {
                 forwarded
@@ -998,7 +1032,9 @@ impl Checker<'_> {
                 let ty = self.types.tuple(packed.iter().map(|arg| arg.ty).collect());
                 // A source function shares its inferred pack across calls. A builtin
                 // consumes this call's checked tuple directly.
-                if let Some((function, skip)) = default_owner {
+                if pack_element.is_none()
+                    && let Some((function, skip)) = default_owner
+                {
                     let expected = if let Some(inference) = self.inference {
                         inference.learn_parameter(function, index + skip, ty);
                         inference.parameter(function, index + skip)
@@ -1013,9 +1049,14 @@ impl Checker<'_> {
                         ));
                     }
                 }
-                Expr {
+                let tuple = Expr {
                     ty,
                     kind: ExprKind::Tuple(packed),
+                };
+                if pack_element.is_some() {
+                    self.coerce(tuple, params[index].ty, call)?
+                } else {
+                    tuple
                 }
             };
             values.push(value);

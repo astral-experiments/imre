@@ -52,6 +52,7 @@ revision and toolchain, and check the input pins and CPU.
 | uv trampoline versions | Run the [version check](https://github.com/astral-sh/uv/blob/0c1b869685cb586f0eca1fcaeb91721732fe9c4f/.github/workflows/test-windows-trampolines.yml#L37) on both workspaces’ lockfiles. Both pin `windows` 0.61.3. Substituting the trampoline lockfile from uv 0.6.0 (0.59.0) must report the mismatch on stderr and exit 1. |
 | uv lockfile changes | Run the [fork PR check](https://github.com/astral-sh/uv/blob/0c1b869685cb586f0eca1fcaeb91721732fe9c4f/.github/workflows/ci.yml#L170) on a local Git history of three upstream `Cargo.lock` snapshots. Accept [#23527](https://github.com/astral-sh/uv/pull/23527), which reuses `indexmap`, and an empty diff. Reject the `reflink-copy` upgrade in [#23754](https://github.com/astral-sh/uv/pull/23754) with the package diagnostic on stdout and exit 1. |
 | BEDTools genome coverage test | The upstream generator writes a million SAM records to a file. |
+| Weblate translation hashes | Compute signed translation IDs with the unchanged [Weblate hash module](https://github.com/WeblateOrg/weblate/blob/4e13717397dfb3ce3de0e4b2d2591e2cf2da9224/weblate/utils/hash.py) and its native dependency, [siphashc 2.9.1](https://github.com/WeblateOrg/siphashc/tree/059f5cedf3d6c7d9376c969fac7e2fa66a8e4f63). See [inputs and timing](#weblate-and-siphashc). |
 | [libvirt translation checker](https://github.com/libvirt/libvirt/blob/1ee0aa4abda91f1d0f28be72c6a005552ffb031a/scripts/check-pot.py) | Check libvirt's release template. Verify the exact diagnostics for three broken format placeholders and the handling of a truncated message. |
 | SciPy special functions | Run [`convert.py`](https://github.com/scipy/scipy/blob/7eb5bd728c158c40aaec4dbece59ba65fc7545d2/scipy/special/utils/convert.py) on two pairs of [Boost.Math 1.65.1 tables](https://github.com/boostorg/math/tree/5d12dab37383cf1e52539bb1d15180d462a681f5/test). Verify all 1,570 Bessel and incomplete beta rows in `scipy-boost` and all 6,200 noncentral beta and chi-squared rows in `scipy-boost-6200`. The [Rust reference](scipy-boost.rs) processes one table per file and preserves the original decimal spellings. An incorrect second row count must leave the first file intact, produce no second file and report the mismatch. |
 | vcflib VCF to BED | Run [`vcf2bed.py`](https://github.com/vcflib/vcflib/blob/b6f022c3980b754bb901d1a70766dd3d6e3cf990/scripts/vcf2bed.py) unchanged on two upstream samples. Verify all 21,058 BED records for scaffold612 and all 6,109 for the chromosome 22 sample. |
@@ -119,10 +120,78 @@ with `-Es` so the driver can import its sibling. Timings include the driver.
 The JSON records both file hashes. These jobs do not count toward standalone
 script coverage.
 
+### Weblate and siphashc
+
+```sh
+python benchmarks/oss/run.py --workload weblate-hash --samples 12 --output hashes.json
+```
+
+The driver makes the [two calls used on a Weblate translation unit](https://github.com/WeblateOrg/weblate/blob/4e13717397dfb3ce3de0e4b2d2591e2cf2da9224/weblate/trans/models/unit.py#L3750-L3757), importing `calculate_hash` from the
+original module in isolation. A Weblate server and database aren't needed.
+The runner builds the C wrapper for each Python runtime and links the same
+optimized SipHash object into CPython's extension, the standalone Imre program,
+and a [Rust loop](weblate-hash.rs). Imre uses an external [type stub](siphashc/siphashc.pyi).
+You'll need the reference CPython's development headers and `ar`.
+
+| Job | Argument passed to the hash function |
+|---|---|
+| French targets | Each of the 6,338 translations, including empty ones |
+| French targets, fresh | The same translations, decoded and split anew on each pass |
+| French content | Each source and its context as two separate arguments |
+| French content with context | The 322 French entries whose context is nonempty |
+| libvirt message IDs | Each of 11,275 source messages from libvirt’s release template |
+| libvirt content | The same messages with an empty context as the second argument |
+| Bulk | The entire French catalog as one bytes argument to siphashc |
+
+Preparation excludes the metadata header and obsolete entries and joins
+plural forms with [Weblate's separator](https://github.com/WeblateOrg/weblate/blob/4e13717397dfb3ce3de0e4b2d2591e2cf2da9224/weblate/trans/util.py#L124-L138).
+Each target or content run must reproduce the full ordered vector of signed IDs. Separate
+checks cover the unsigned hashes of the singular message IDs, zero and three
+parts, mixed text and bytes, embedded NULs, and invalid key lengths.
+
+Each program reads its input bytes once. Each catalog sample covers at least
+half a million hashes after subtracting the one-pass control.
+The bulk job hashes its input 256 times. To estimate time per call, each sample
+also runs one pass with the same startup, input, and output. The runner
+alternates which process runs first, subtracts the paired times, and divides
+by the number of additional calls.
+
+The **fresh** job starts with the extracted French targets in memory as
+UTF-8 bytes. Each pass decodes and splits those bytes, hashes each target
+once and stores the IDs. The timing includes Imre creating and releasing
+the C string views on each pass and excludes PO parsing and database writes.
+Rust validates UTF-8 each time and hashes borrowed slices. Both the warm
+and fresh runs must produce the same 6,338 IDs.
+
+The **warm** jobs reuse their inputs. For single-part hashes and bulk bytes,
+the subtraction removes any first-pass cost of making a NUL-terminated copy.
+For two-part hashes it includes joining the strings and preparing the result
+for C on every call.
+
+Throughput counts the prepared input once per pass.
+Compile time and payback assume the extension is already installed.
+The loop goals are 2× CPython's speed for catalog hashes and at least CPython’s
+throughput for the bulk job. Rust ratios are reported alongside both.
+
+**Middle half** shows how speedup varied across rounds. Within each
+round we subtract each engine's one-pass time and divide CPython's
+result by Imre's. We report the 25th–75th percentiles of those ratios.
+A range of 1.7–2.2× straddles the 2× goal. A range that crosses 1×
+means that each engine was faster in some rounds.
+
+The goal uses the ratio of each engine's median time per hash. Those
+medians can come from different rounds, so their ratio can fall outside
+the paired range.
+
+If subtraction gives zero or less for either engine, that round can't
+give a meaningful ratio. The table then shows how many rounds were usable
+for the range. Fewer than two usable rounds leave it unresolved. All rounds
+still count toward the medians and the goal.
+
 ## Reading the timings
 
 Jobs use one warmup and six samples per implementation on a pinned CPU.
-Verkko node coverage uses 12 samples. The short uv and Ruff release
+Verkko node coverage and Weblate use 12 samples. The short uv and Ruff release
 checksum jobs use 30 samples. Use `--samples`
 to override these defaults. Wall time includes process
 startup, file I/O and shutdown. The GPU jobs launch a **fresh process for each header**
@@ -388,8 +457,8 @@ set its `workload` name in `survey.toml` and add the corresponding job
 in `workloads.toml` with reviewed inputs and output checks. The runner
 reuses the original source pin for the timed job.
 
-Both modes accept 21/30 survey scripts. The catalog runs 119 timed jobs
-covering 90 standalone scripts and two modules imported by local drivers.
+Both modes accept 21/30 survey scripts. The catalog runs 125 timed jobs
+covering 90 standalone scripts and three modules imported by local drivers.
 Of the standalone scripts, 21 come from the survey, 26 from the independent
 sample, 27 from the challenge and 16 appear only in the catalog.
 

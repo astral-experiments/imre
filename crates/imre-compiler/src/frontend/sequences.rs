@@ -16,8 +16,11 @@ pub(super) fn check_reads(
 ) -> Result<bool, String> {
     let mut reads = Reads {
         parameter,
-        empty_tuple_default,
-        pack: false,
+        access: if empty_tuple_default {
+            Access::DefaultSequence
+        } else {
+            Access::Sequence
+        },
         tuple_reads: !empty_tuple_default,
         graph,
         module,
@@ -40,20 +43,25 @@ pub(super) fn check_reads(
     }
 }
 
-/// A variadic tuple can use homogeneous backend storage when the body only
-/// observes its elements. Tuple identity, slicing, mutation, and escape remain
-/// unsupported rather than exposing the private list that carries the values.
-pub(super) fn check_pack_reads(
+/// Forwarding a bound pack can borrow it if the callee cannot observe its identity.
+pub(super) fn pack_layout(
     function: &ast::StmtFunctionDef,
     parameter: &str,
+    element: Type,
+    types: &Types,
     graph: &SourceGraph,
     module: ModuleId,
     source: &str,
-) -> Result<(), String> {
+) -> Result<Type, String> {
+    let (access, ty) = if element == Type::ObjectValue {
+        // The native percent formatter consumes a list of tagged objects.
+        (Access::ObjectPack, types.list(element))
+    } else {
+        (Access::TuplePack, types.var_tuple(element))
+    };
     let mut reads = Reads {
         parameter,
-        empty_tuple_default: false,
-        pack: true,
+        access,
         tuple_reads: false,
         graph,
         module,
@@ -65,17 +73,30 @@ pub(super) fn check_pack_reads(
         Err(diagnostic_message(
             source,
             expr,
-            "a variadic positional parameter supports iteration, expansion, and len",
+            match reads.access {
+                Access::TuplePack => {
+                    "a variadic positional parameter supports truth tests, integer reads, iteration, expansion, and len"
+                }
+                _ => {
+                    "a variadic object parameter supports truth tests, iteration, expansion, and len"
+                }
+            },
         ))
     } else {
-        Ok(())
+        Ok(ty)
     }
+}
+
+enum Access {
+    Sequence,
+    DefaultSequence,
+    TuplePack,
+    ObjectPack,
 }
 
 struct Reads<'a, 'ast> {
     parameter: &'a str,
-    empty_tuple_default: bool,
-    pack: bool,
+    access: Access,
     tuple_reads: bool,
     graph: &'a SourceGraph,
     module: ModuleId,
@@ -84,6 +105,23 @@ struct Reads<'a, 'ast> {
 }
 
 impl Reads<'_, '_> {
+    fn pack(&self) -> bool {
+        matches!(self.access, Access::TuplePack | Access::ObjectPack)
+    }
+
+    fn condition(&mut self, test: &ast::Expr) {
+        if !self.pack() {
+            return;
+        }
+        if let ast::Expr::BoolOp(op) = test {
+            for value in &op.values {
+                self.condition(value);
+            }
+        } else {
+            self.allow(test);
+        }
+    }
+
     fn allow(&mut self, expr: &ast::Expr) -> bool {
         if matches!(expr, ast::Expr::Name(name) if name.id == self.parameter) {
             self.allowed.insert(expr.range());
@@ -104,14 +142,37 @@ impl<'ast> Visitor<'ast> for Reads<'_, 'ast> {
             self.visit_parameters(&nested.parameters);
             return;
         }
-        if let ast::Stmt::For(loop_) = stmt {
-            self.allow(&loop_.iter);
+        match stmt {
+            ast::Stmt::For(loop_) => {
+                self.allow(&loop_.iter);
+            }
+            ast::Stmt::While(s) => self.condition(&s.test),
+            ast::Stmt::Assert(s) => self.condition(&s.test),
+            ast::Stmt::If(s) => {
+                self.condition(&s.test);
+                for test in s
+                    .elif_else_clauses
+                    .iter()
+                    .filter_map(|clause| clause.test.as_ref())
+                {
+                    self.condition(test);
+                }
+            }
+            ast::Stmt::Match(s) => {
+                for guard in s.cases.iter().filter_map(|case| case.guard.as_ref()) {
+                    self.condition(guard);
+                }
+            }
+            _ => {}
         }
         walk_stmt(self, stmt);
     }
 
     fn visit_comprehension(&mut self, clause: &'ast ast::Comprehension) {
         self.allow(&clause.iter);
+        for test in &clause.ifs {
+            self.condition(test);
+        }
         walk_comprehension(self, clause);
     }
 
@@ -132,10 +193,19 @@ impl<'ast> Visitor<'ast> for Reads<'_, 'ast> {
             return;
         }
         match expr {
-            ast::Expr::BinOp(binary) if self.pack && binary.op == ast::Operator::Mod => {
+            ast::Expr::If(s) => self.condition(&s.test),
+            ast::Expr::UnaryOp(s) if s.op == ast::UnaryOp::Not => self.condition(&s.operand),
+            ast::Expr::Call(call)
+                if self.pack()
+                    && self.graph.reads_builtin(self.module, &call.func, "bool")
+                    && let [arg] = call.arguments.args.as_ref() =>
+            {
+                self.condition(arg);
+            }
+            ast::Expr::BinOp(binary) if self.pack() && binary.op == ast::Operator::Mod => {
                 self.allow(&binary.right);
             }
-            ast::Expr::Starred(star) if self.pack && star.ctx == ast::ExprContext::Load => {
+            ast::Expr::Starred(star) if self.pack() && star.ctx == ast::ExprContext::Load => {
                 self.allow(&star.value);
             }
             ast::Expr::Name(name)
@@ -145,8 +215,14 @@ impl<'ast> Visitor<'ast> for Reads<'_, 'ast> {
             }
             ast::Expr::Subscript(subscript)
                 if subscript.ctx == ast::ExprContext::Load
-                    && !self.empty_tuple_default
-                    && !self.pack =>
+                    && matches!(self.access, Access::TuplePack)
+                    && !subscript.slice.is_slice_expr() =>
+            {
+                self.allow(&subscript.value);
+            }
+            ast::Expr::Subscript(subscript)
+                if subscript.ctx == ast::ExprContext::Load
+                    && matches!(self.access, Access::Sequence) =>
             {
                 if self.allow(&subscript.value) && self.tuple_reads {
                     // An integer read returns the declared item. A slice exposes the container.

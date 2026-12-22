@@ -7,9 +7,9 @@ use std::fmt::Write;
 
 use crate::borrows::{self, FunctionBorrows};
 use crate::contracts::{
-    BYTE_OUTPUT_APPEND, BYTE_OUTPUT_APPEND_PAIR, LIST_ADD_AT, LIST_APPEND, LIST_APPEND_PAIR,
-    LIST_BORROW, LIST_BORROW_INDEX, LIST_COPY_INDEX, LIST_GET, LIST_GET_INDEX, LIST_POP, LIST_SET,
-    LIST_SET_INDEX, WEAK_PROXY_TARGET, runtime_call_may_raise,
+    BYTE_OUTPUT_APPEND, BYTE_OUTPUT_APPEND_PAIR, LIST_ADD_AT, LIST_APPEND, LIST_APPEND_OWNED,
+    LIST_APPEND_PAIR, LIST_BORROW, LIST_BORROW_INDEX, LIST_COPY_INDEX, LIST_GET, LIST_GET_INDEX,
+    LIST_POP, LIST_SET, LIST_SET_INDEX, WEAK_PROXY_TARGET, runtime_call_may_raise,
 };
 use crate::effects::{self, ExceptionEffects};
 use crate::ir::{
@@ -30,6 +30,7 @@ mod conditionals;
 mod contextvars;
 mod decimal_rows;
 mod disabled_logging;
+mod extensions;
 mod finally;
 mod int_buffers;
 mod integer_regions;
@@ -377,6 +378,12 @@ pub(crate) fn emit(
 
 const BRANCH_WEIGHTS: &str = "\n!0 = !{!\"branch_weights\", i32 1, i32 2000}\n!1 = !{!\"branch_weights\", i32 2000, i32 1}\n";
 
+fn export_names(module: &str, method: &str, argc: usize, result: u8) -> (String, String) {
+    // Quoting also admits Python identifiers outside LLVM's ASCII alphabet.
+    let name = format!("extension.export.{module}.{method}.{argc}.{result}");
+    (format!("\"{name}\""), format!("\"{name}.binding\""))
+}
+
 fn emit_program(
     module: &Module,
     ranges: &RangeFacts<'_>,
@@ -389,6 +396,7 @@ fn emit_program(
     let mut literal_globals = vec![None; module.globals.len()];
     let mut read_globals = vec![false; module.globals.len()];
     let mut extension_modules = BTreeSet::new();
+    let mut extension_calls = BTreeSet::new();
     let mut uses_regex_positions = false;
     let mut uses_regex_purge = false;
     let mut uses_sys_argv = false;
@@ -410,6 +418,15 @@ fn emit_program(
                 Builtin::RegexPurge => uses_regex_purge = true,
                 Builtin::ExtensionImport(name) => {
                     extension_modules.insert(name.clone());
+                }
+                Builtin::ExtensionCall {
+                    module,
+                    method,
+                    kinds,
+                    result_kind,
+                    ..
+                } => {
+                    extension_calls.insert((module, method, kinds.len(), *result_kind as u8));
                 }
                 Builtin::GlobalGet(slot)
                 | Builtin::MutableGlobalGet(slot)
@@ -637,6 +654,26 @@ fn emit_program(
     }
     for name in extension_modules {
         writeln!(emitter.output.common(), "declare ptr @PyInit_{name}()").unwrap();
+    }
+    // All units share a descriptor and a TLS binding per exact signature.
+    // Matches extensions::Export in the runtime.
+    for (slot, (module, method, argc, result_kind)) in extension_calls.into_iter().enumerate() {
+        let output = &mut emitter.output;
+        let name = format!("extension.name.{slot}");
+        output.byte_constant(
+            output.entry,
+            &name,
+            &method.bytes().chain([0]).collect::<Vec<_>>(),
+        );
+        let (export, cell) = export_names(module, method, argc, result_kind);
+        output
+            .global(output.entry, &cell, "thread_local global", "ptr")
+            .push_str("null\n");
+        writeln!(
+            output.global(output.entry, &export, "constant", "{ ptr, ptr, i32, i32 }"),
+            "{{ ptr @PyInit_{module}, ptr @{name}, i32 {argc}, i32 {result_kind} }}",
+        )
+        .unwrap();
     }
 
     for declaration in module.types.exception_declarations().iter() {
@@ -1295,6 +1332,16 @@ impl Emitter<'_, '_> {
     /// Earlier operands of a call or operator must survive a later `:=` write.
     /// Stable caller roots also protect projections in edge-preserving functions.
     fn operand(&mut self, expression: &Expr) -> Operand {
+        self.operand_preserving(expression, |_| false)
+    }
+
+    /// A consumer can also borrow a locally rebound slot if it proves no
+    /// writer runs between loading the slot and consuming this operand.
+    fn operand_preserving(
+        &mut self,
+        expression: &Expr,
+        preserves: impl FnOnce(usize) -> bool,
+    ) -> Operand {
         if self.plain_native {
             return Operand {
                 value: self.expr(expression),
@@ -1308,7 +1355,7 @@ impl Emitter<'_, '_> {
                 ownership: Ownership::Borrowed,
             }
         } else if let ExprKind::Local(slot) = &expression.kind
-            && !self.expression_rebound[*slot]
+            && (!self.expression_rebound[*slot] || preserves(*slot))
         {
             let mut value = self.borrow_slot(*slot);
             value.small_integer |= self.ranges.integer(expression).is_some();
@@ -5053,14 +5100,31 @@ impl Emitter<'_, '_> {
                 method,
                 kinds,
                 result_kind,
+                origin,
             } => {
-                let method_name = self.byte_array(method.bytes().chain([0]).collect());
-                let kind_bytes = self.byte_array(kinds.clone());
-                let words = self.argument_words(&args);
-                let word = self.checked_instruction(format!(
-                    "call i64 @imre_extension_call(ptr @PyInit_{module}, ptr @{method_name}, ptr @{kind_bytes}, ptr {words}, i64 {}, i32 {result_kind})",
-                    args.len()
+                let (export, cell) = export_names(module, method, kinds.len(), *result_kind as u8);
+                let export = self.output.global_ref(export);
+                let cell = self.output.global_ref(cell);
+                let mut callbacks = Vec::new();
+                let words = self.mapped_argument_words(&args, |out, i, word| {
+                    out.extension_handle(word, kinds[i], &mut callbacks)
+                });
+                let word = self.instruction(format!(
+                    "call i64 @imre_extension_invoke(ptr @{export}, ptr @{cell}, ptr {words})"
                 ));
+                // Vector construction is infallible. Release our temporary C
+                // references before branching on success or failure.
+                for handle in callbacks {
+                    self.line(format!("call void @imre_py_decref(ptr {handle})"));
+                }
+                // Every supported result except None has a nonzero native word.
+                // Invoke already checked C's return and pending exception together.
+                if returns == Type::None {
+                    self.check_error_at(origin.as_deref());
+                } else {
+                    let failed = self.instruction(format!("icmp eq i64 {word}, 0"));
+                    self.check_failed_at(&failed, origin.as_deref());
+                }
                 self.unpack_word(word, returns)
             }
             Builtin::StrEnumMember { class, member } => Value {
@@ -6540,6 +6604,7 @@ impl Emitter<'_, '_> {
                     small_integer: false,
                 }
             }
+            Builtin::GeneratorJoin { .. } => unreachable!("unresolved generator frame"),
             Builtin::GeneratorFrameEnter(name) => {
                 match self.module.source_frames.iter().flatten().next() {
                     Some(ir::SourceFrame::Module(_)) => {
@@ -9892,9 +9957,18 @@ impl Emitter<'_, '_> {
 
     /// Store evaluated operands in their native word representations for a borrowed ABI call.
     fn argument_words(&mut self, args: &[Operand]) -> String {
+        self.mapped_argument_words(args, |_, _, value| value)
+    }
+
+    fn mapped_argument_words(
+        &mut self,
+        args: &[Operand],
+        mut map: impl FnMut(&mut Self, usize, String) -> String,
+    ) -> String {
         let words = self.entry_alloca(format!("[{} x i64]", args.len()));
         for (i, arg) in args.iter().enumerate() {
             let word = self.word(&arg.value);
+            let word = map(self, i, word);
             let slot = self.instruction(format!("getelementptr i64, ptr {words}, i64 {i}"));
             self.line(format!("store i64 {word}, ptr {slot}"));
         }
@@ -10585,6 +10659,11 @@ impl Emitter<'_, '_> {
         if list.ty == Type::ByteOutput {
             self.runtime_call(&BYTE_OUTPUT_APPEND, [list, value]);
         } else if list.ty == Type::ListInt {
+            if !value.small_integer && matches!(item.ownership, Ownership::Owned) {
+                self.runtime_call(&LIST_APPEND_OWNED, [list, value]);
+                self.forget(value);
+                return;
+            }
             self.runtime_call(&LIST_APPEND, [list, value]);
         } else {
             let take = matches!(item.ownership, Ownership::Owned)
@@ -11249,7 +11328,9 @@ declare ptr @imre_format_object(i32, i64, ptr)
 declare i1 @imre_extension_enter()
 declare void @imre_extension_import(ptr)
 declare void @imre_extension_clear()
-declare i64 @imre_extension_call(ptr, ptr, ptr, ptr, i64, i32)
+declare ptr @imre_extension_callback(i64)
+declare void @imre_py_decref(ptr)
+declare i64 @imre_extension_invoke(ptr, ptr, ptr)
 declare void @imre_byte_output_reserve_window(ptr, i64, i64, i64, i64, ptr)
 declare i32 @imre_byte_output_grow_window(ptr, i64, i64, i64, ptr)
 declare ptr @imre_byte_output_finish_window(ptr, ptr)
@@ -11547,6 +11628,7 @@ declare i64 @imre_math_perm(i64, i64)
 declare i64 @imre_math_factorial(i64)
 declare i64 @imre_int_bit_count(i64)
 declare i64 @imre_int_low_word(i64) nounwind
+declare i64 @imre_int_offset(i64, i64)
 declare i64 @imre_int_bit_length(i64)
 declare i64 @imre_int_hash(i64)
 declare double @imre_int_float(i64)
@@ -12217,6 +12299,7 @@ declare ptr @imre_heap_select(ptr, i32, i64, i32)
 declare ptr @imre_heap_merge(ptr, i64, i32, i32)
 declare void @imre_sort_keys_by_comparator(ptr, i32, ptr, i32, ptr, ptr, i32, i32, i32)
 declare ptr @imre_str_join(ptr, ptr)
+declare ptr @imre_str_join_tuple(ptr, ptr)
 declare ptr @imre_str_join_ints(ptr, ptr)
 declare ptr @imre_str_join_int_range(ptr, i64, i64, i64)
 declare ptr @imre_join_buffer_new(ptr)
@@ -12624,6 +12707,7 @@ declare ptr @imre_list_update_view(ptr, ptr)
 declare void @imre_list_index_error(i64, i32) nounwind
 {LIST_COPY_INDEX}
 {LIST_APPEND}
+{LIST_APPEND_OWNED}
 {LIST_APPEND_PAIR}
 {LIST_POP}"
     )
@@ -13375,7 +13459,7 @@ print(show("x"))
         );
         assert_eq!(body.matches("call ptr @imre_list_new(").count(), 1);
         assert_eq!(body.matches("call i1 @imre_typed_interrupt(").count(), 2);
-        assert_eq!(body.matches("call i32 @imre_list_append(").count(), 2);
+        assert_eq!(body.matches("call i32 @imre_list_append_owned(").count(), 2);
     }
 
     #[test]
@@ -13570,7 +13654,7 @@ print(count)"
             "def make(value: int) -> list[int]:\n    return [value, value + 1, value - 1]\nprint(len(make(3)))",
         );
         assert_eq!(body.matches("call i32 @imre_list_append_pair(").count(), 1);
-        assert_eq!(body.matches("call i32 @imre_list_append(").count(), 1);
+        assert_eq!(body.matches("call i32 @imre_list_append_owned(").count(), 1);
     }
 
     #[test]
@@ -14681,6 +14765,15 @@ def total(text: str) -> int:
     }
 
     #[test]
+    fn integer_lists_take_temporaries_and_retain_borrowed_items() {
+        let body = function_body(
+            "def add(items: list[int], x: int) -> None:\n    items.append(x)\n    items.append(x * x)\n",
+        );
+        assert_eq!(body.matches("call i32 @imre_list_append_owned(").count(), 1);
+        assert_eq!(body.matches("call i32 @imre_list_append(").count(), 1);
+    }
+
+    #[test]
     fn string_lists_take_temporaries_and_retain_borrowed_items() {
         let body = function_body(
             "def add(items: list[str], name: str):\n    items.append(name + '!')\n    items.append(name)\n",
@@ -14735,7 +14828,7 @@ def total(text: str) -> int:
                 "def push(output: list[int], other: list[int], first: int, second: int) -> None:\n{statements}"
             ));
             assert!(!body.contains("call i32 @imre_list_append_pair("));
-            assert_eq!(body.matches("call i32 @imre_list_append(").count(), 2);
+            assert_eq!(body.matches("call i32 @imre_list_append").count(), 2);
         }
         let body = function_body(
             "def push(output: list[str], first: str, second: str) -> None:\n    output.append(first)\n    output.append(second)\n",

@@ -1143,7 +1143,15 @@ Calls can expand a fixed tuple literal or local with `*args`, and a dictionary w
 
 A direct call to a compiled source function can use one trailing `**mapping` after positional and named arguments. A typed dictionary with string keys can fill positional-or-keyword and keyword-only parameters when its values fit their declared types. The call uses current entries and checks duplicate, unexpected and missing arguments before entering the function. A typed `**fields: T` parameter receives a fresh plain dictionary of remaining entries in insertion order. For `record(prefix="default", /, **fields)`, a mapping entry named `prefix` goes into `fields`.
 
-A function or method can declare homogeneous positional arguments such as `*args: str`. The body can iterate, check the length or expand the values into a fresh list. Indexing and slicing the pack are outside this subset. Returning the pack, mutating it, or observing its concrete storage is unsupported. Untyped `**kwargs` parameters and variable-length positional spreading into an ordinary fixed call remain unsupported.
+In a function or method declared with `*parts: str`, `if parts` tests whether any
+arguments were supplied, so even a single empty string makes it true. Integer
+indexing follows tuple rules, including negative indices and `IndexError`.
+The same applies to other concrete element types. You can also iterate over the
+arguments, call `len(parts)`, or forward them to another variadic function.
+An `Any` or `object` element annotation still excludes indexing. Slicing,
+returning the whole pack, and observing its identity are unsupported.
+Untyped `**kwargs` and variable-length positional spreading into a fixed
+signature remain unsupported.
 
 Builtins and methods accept specific keywords. `open` accepts `encoding="utf-8"`, `sum` accepts `start`, `zip` accepts `strict`, and both `sorted` and `list.sort` accept `key` and `reverse`.
 

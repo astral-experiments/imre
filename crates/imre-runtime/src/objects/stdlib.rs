@@ -736,21 +736,43 @@ pub unsafe extern "C" fn imre_str_join(separator: *const Str, values: *const Obj
                 Err(error) => return error.returning(std::ptr::null()),
             };
             values.check_kind(3);
-            if let [word] = values.values.as_slice() {
-                let value = *word as *const Str;
-                StrOwner::increment_strong_count(value);
-                return value;
-            }
-            let parts = values
-                .values
-                .iter()
-                .map(|&word| (&*(word as *const Str)).as_str());
-            let Some(result) = join_native_parts(separator, parts.len(), parts) else {
-                return Error::memory_error().returning(std::ptr::null());
-            };
-            super::finish(own_joined(result).map(StrOwner::into_raw), std::ptr::null())
+            join_strings(separator, &values.values)
         })
     }
+}
+
+/// # Safety
+/// The separator and every field of the tuple are rooted exact strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn imre_str_join_tuple(
+    separator: *const Str,
+    tuple: *const usize,
+) -> *const Str {
+    // SAFETY: the descriptor gives the extent of the immutable string fields.
+    unsafe {
+        let n = super::records::descriptor(tuple).length;
+        join_strings(&*separator, std::slice::from_raw_parts(tuple, n))
+    }
+}
+
+/// # Safety
+/// All words refer to strings that live for at least as long as the slice.
+#[inline]
+unsafe fn join_strings(separator: &Str, words: &[usize]) -> *const Str {
+    if let &[word] = words {
+        let value = word as *const Str;
+        // SAFETY: the sole input is rooted; the caller takes an independent owner.
+        unsafe { StrOwner::increment_strong_count(value) };
+        return value;
+    }
+    let parts = words.iter().map(|&word| {
+        // SAFETY: the container roots each of its string fields.
+        unsafe { (&*(word as *const Str)).as_str() }
+    });
+    let Some(result) = join_native_parts(separator, parts.len(), parts) else {
+        return Error::memory_error().returning(std::ptr::null());
+    };
+    super::finish(own_joined(result).map(StrOwner::into_raw), std::ptr::null())
 }
 
 /// Parse a decimal format width or field index using Python's Unicode decimal digits.

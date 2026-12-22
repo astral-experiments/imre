@@ -715,6 +715,27 @@ impl Emitter<'_, '_> {
             self.line(format!("store i64 {updated}, ptr {slot}"));
             return Some(self.tag_small(&updated));
         }
+        if matches!(op, Binary::Add | Binary::Subtract)
+            && left.ty == Type::Int
+            && right.ty == Type::Int
+            && let ExprKind::Int(digits) = &right.kind
+            && right.tagged_integer_literal().is_none()
+        {
+            let n: i128 = digits.parse().ok()?;
+            let delta = if matches!(op, Binary::Subtract) {
+                n.checked_neg()?
+            } else {
+                n
+            };
+            let delta = i64::try_from(delta).ok()?;
+            let value = self.operand(left);
+            let word = self.instruction(format!(
+                "call i64 @imre_int_offset(i64 {}, i64 {delta})",
+                value.value.operand
+            ));
+            self.release_operand(&value);
+            return Some(self.unpack_word(word, Type::Int));
+        }
         None
     }
 

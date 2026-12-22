@@ -5,7 +5,7 @@ use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 
 use super::super::exceptions::Result;
-use super::{Bytes, Error, FileState, Kind, Stream, close_file, errno_error};
+use super::{Error, FileState, Kind, Stream, close_file, errno_error};
 
 pub(crate) struct Random<F = File> {
     file: F,
@@ -178,7 +178,7 @@ impl<F: Read + Write + Seek> Random<F> {
         Ok(())
     }
 
-    pub(crate) fn read_bytes(&mut self, limit: Option<usize>) -> Result<Bytes> {
+    pub(crate) fn read_bytes(&mut self, limit: Option<usize>) -> Result<Vec<u8>> {
         let mut result = Vec::new();
         if let Some(size) = limit {
             if size > crate::MAX_BYTES_LEN {
@@ -212,7 +212,7 @@ impl<F: Read + Write + Seek> Random<F> {
         Ok(offset)
     }
 
-    pub(super) fn readline(&mut self) -> Result<Bytes> {
+    pub(super) fn readline(&mut self) -> Result<Vec<u8>> {
         let mut result = Vec::new();
         self.read_until(b'\n', &mut result).map_err(errno_error)?;
         Ok(result)

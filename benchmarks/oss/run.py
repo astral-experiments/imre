@@ -18,11 +18,12 @@ import tomllib
 from collections import Counter
 from dataclasses import replace
 from pathlib import Path
-from statistics import geometric_mean, median
+from statistics import geometric_mean, median, quantiles
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import survey
+import weblate
 import workloads
 from benchmark import executable, pin_cpu, sha256
 
@@ -256,6 +257,29 @@ def engine_order(commands, sample):
     return order if sample % 2 else order[::-1]
 
 
+def matched_deltas(long, control):
+    return (a - b for a, b in zip(long, control, strict=True))
+
+
+def ns_per_call(long, control, extra_calls):
+    """Subtract the matched control before taking the median."""
+    return median(matched_deltas(long, control)) / extra_calls
+
+
+def format_speedup_spread(wall, control):
+    """Compare engines within each sample round. Both do the same call count."""
+    cp, im = (matched_deltas(wall[k], control[k]) for k in ("cpython", "imre"))
+    ratios = [a / b for a, b in zip(cp, im, strict=True) if a > 0 and b > 0]
+    spread = "unresolved"
+    if len(ratios) >= 2:
+        low, _, high = quantiles(ratios, method="inclusive")
+        spread = f"{low:.2f}–{high:.2f}×"
+    total = len(wall["imre"])
+    if len(ratios) < total:
+        spread += f" ({len(ratios)}/{total} usable)"
+    return spread
+
+
 def measure(args, spec, work, cache):
     pin = cache.raw(spec["source"], spec["sha256"])
     relative = Path(spec["source"].split("/", 3)[3])
@@ -270,6 +294,18 @@ def measure(args, spec, work, cache):
         shutil.copyfile(HERE / driver, source)
     binary = source.with_name("native")
     flags = ["--quiet", "--opt-level", "3", "--runtime", args.runtime]
+    kernel = None
+    if spec["name"] == "weblate-hash":
+        kernel, cc = weblate.build_siphashc(
+            args.compiler, spec["extension"], work, cache
+        )
+        extension = dict(
+            spec["extension"],
+            cc=cc,
+            kernel_sha256=sha256(kernel),
+            stub_sha256=sha256(weblate.STUB),
+        )
+        flags.extend(["--extension-path", work])
     if args.clang:
         flags.extend(["--clang", args.clang])
     start = time.perf_counter_ns()
@@ -297,6 +333,8 @@ def measure(args, spec, work, cache):
     rustc = None
     for job in workloads.prepare(spec, work, cache):
         metadata = {}
+        if kernel:
+            metadata["extension"] = extension
         if driver:
             metadata.update(driver=driver, driver_sha256=sha256(source))
         if job.input_pins:
@@ -343,6 +381,8 @@ def measure(args, spec, work, cache):
                         "-o",
                         rust,
                     ]
+                    if kernel:
+                        build.extend(["-C", f"link-arg={kernel}"])
                 start = time.perf_counter_ns()
                 subprocess.run(build, stdout=subprocess.PIPE, check=True, timeout=120)
                 rust_compile_ns = time.perf_counter_ns() - start
@@ -352,7 +392,9 @@ def measure(args, spec, work, cache):
                 ).strip()
             metadata["rustc"] = rustc
             metadata["rust_compile_ns"] = rust_compile_ns
-            if spec["name"] == "verkko-coverage" or job.name in (
+            if spec["name"] == "weblate-hash":
+                metadata["speedup_goal"] = 1 if job.name.endswith("-bulk") else 2
+            elif spec["name"] == "verkko-coverage" or job.name in (
                 "galaxy-fastq-64x",
                 "galaxy-fastq-150bp",
             ):
@@ -386,8 +428,17 @@ def measure(args, spec, work, cache):
                 verify_case(case, commands, work) for case in job.checks
             ]
         wall = {key: [] for key in commands}
+        if repeats := job.repetitions:
+            one_pass = job.with_passes(1)
+            job = job.with_passes(repeats.passes)
+            control = {key: [] for key in commands}
+            timed = [(job, wall), (one_pass, control)]
+            metadata["input_bytes"] *= repeats.passes
+        else:
+            timed = [(job, wall)]
         samples = args.samples or spec.get("samples", 6)
         for sample in range(-1, samples):
+            timed.reverse()  # Alternate which member of a matched pair runs first.
             for key in engine_order(commands, sample):
                 if launcher and sample < 0:
                     # Measure the fresh child with wait4 on the discarded warmup.
@@ -398,9 +449,22 @@ def measure(args, spec, work, cache):
                         raise ValueError(f"invalid peak RSS for {job.name} ({key})")
                     metadata.setdefault("peak_rss_kib", {})[key] = kib
                     continue
-                ns = invoke(job, commands[key], work)
-                if sample >= 0:
-                    wall[key].append(ns)
+                for case, times in timed:
+                    ns = invoke(case, commands[key], work)
+                    if sample >= 0:
+                        times[key].append(ns)
+        if repeats:
+            extra = (repeats.passes - 1) * repeats.calls_per_pass
+            costs = {k: ns_per_call(wall[k], control[k], extra) for k in commands}
+            imre = costs["imre"]
+            metadata["loop"] = dict(
+                passes=repeats.passes,
+                calls_per_pass=repeats.calls_per_pass,
+                control_wall_ns=control,
+                ns_per_call=costs,
+                goal_met=imre > 0
+                and costs["cpython"] / imre >= metadata["speedup_goal"],
+            )
         if "rust_time_goal" in metadata:
             native = median(wall["imre"])
             metadata["goals_met"] = (
@@ -474,6 +538,32 @@ def report(result):
                 f"| {link(job['source'], label)} | {job['calls']} | "
                 f"{cp / 1e6:.2f} | {native / 1e6:.2f} | {speed} | {cost / 1e6:.0f} | {payback} |"
             )
+    loops = [job for job in result["jobs"] if "loop" in job]
+    if loops:
+        print("\n### Extension call loops\n")
+        print(
+            "Median ns per hash after subtracting a matched one-pass run. "
+            "Warm jobs reuse the input. Fresh catalogs include decoding and splitting "
+            "on every pass. Both include storing the IDs. "
+            "The range shows the middle half of paired CPython / Imre speedups.\n"
+        )
+        print(
+            "| Job | Input | CPython | Imre | Rust | CPython / Imre | Middle half | Imre / Rust | CPython goal |"
+        )
+        print("|---|---|---:|---:|---:|---:|---:|---:|---:|")
+        for job in loops:
+            loop = job["loop"]
+            cp, im, rs = (loop["ns_per_call"][k] for k in ("cpython", "imre", "rust"))
+            speed = f"{cp / im:.2f}×" if min(cp, im) > 0 else "unresolved"
+            ratio = f"{im / rs:.2f}×" if min(im, rs) > 0 else "unresolved"
+            goal = "met" if loop["goal_met"] else "**missed**"
+            inputs = "Fresh" if job["name"].endswith("-fresh") else "Warm"
+            spread = format_speedup_spread(job["wall_ns"], loop["control_wall_ns"])
+            print(
+                f"| {job['name']} | {inputs} | {cp:.1f} | {im:.1f} | {rs:.1f} | {speed} | "
+                f"{spread} | {ratio} | {job['speedup_goal']}× {goal} |"
+            )
+        print()
     cli = [job for job in result["jobs"] if "latency_ns" in job]
     if cli:
         print("\n### Native CLI latency\n")

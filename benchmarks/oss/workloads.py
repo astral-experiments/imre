@@ -5,6 +5,7 @@ import csv
 import errno
 import gzip
 import json
+import math
 import os
 import re
 import shutil
@@ -14,6 +15,7 @@ from hashlib import sha256
 from pathlib import Path
 
 import gpu
+import weblate
 
 LPA = (
     "pangenome/odgi/fb43f0817d8f3b81ce854f111d6daed8c4c8cbf4/test/LPA.gfa",
@@ -29,6 +31,14 @@ PANGENOMES = {
         "d4e37769721af8a50f278e783f502584214386e577cbda31b578c44cb64ddfe7",
     ),
 }
+
+
+@dataclass(frozen=True)
+class Repetitions:
+    """Repeat a batch in one process. One pass produces the same output."""
+
+    passes: int
+    calls_per_pass: int
 
 
 @dataclass
@@ -49,9 +59,13 @@ class Job:
     input_pins: dict[str, dict[str, str]] = field(default_factory=dict)
     checks: tuple["Job", ...] = ()
     python_only: bool = False  # Acceptance input outside the Rust reference's domain.
+    repetitions: Repetitions | None = None
     traceback: str = (
         ""  # Untimed checks can require an exact traceback or the final line.
     )
+
+    def with_passes(self, passes):
+        return replace(self, calls=[[*args, str(passes)] for args in self.calls])
 
 
 def graph_inputs(work, name, cache):
@@ -674,10 +688,68 @@ def scipy_boost(spec, work, cache):
     yield stage(spec["larger"], "6200")
 
 
+def weblate_hash(spec, work, cache):
+    edges = Job(
+        "siphashc-arguments", [["edges"]], {"stdout": spec["edges"]}, python_only=True
+    )
+    for catalog in spec["catalog"]:
+        pin = {k: catalog[k] for k in ("source", "sha256")}
+        data = cache.raw(pin["source"], pin["sha256"]).read_bytes()
+        messages = list(weblate.messages(data.decode()))
+        if len(messages) != catalog["messages"]:
+            raise ValueError(f"Unexpected message count for {pin['source']}")
+
+        def stage(case):
+            name = f"{spec['name']}-{catalog['name']}-{case}"
+            path = work / name
+            rows, mode = messages, case
+            if case == "with-context":
+                rows = [msg for msg in messages if msg.get("msgctxt")]
+                mode = "content"
+            if mode == "bulk":
+                payload = data
+                repeats = Repetitions(256, 1)
+            else:
+                fields = list(weblate.hash_inputs(rows, mode))
+                if any("\0" in f for f in fields):
+                    raise ValueError(f"{name} contains a NUL field separator")
+                payload = "\0".join(fields).encode()
+                # At least half a million timed hashes after the one-pass control.
+                passes = 1 + math.ceil(500_000 / len(rows))
+                repeats = Repetitions(passes, len(rows))
+            path.write_bytes(payload)
+            command = ["single" if mode in ("msgid", "target") else mode, name]
+            if mode == "raw":
+                command.append("1")
+            return Job(
+                name,
+                [command],
+                {"ids": catalog[case], "stdout": sha256(b"").hexdigest()},
+                inputs=(path,),
+                input_pins={name: pin},
+                repetitions=repeats if mode != "raw" else None,
+            )
+
+        single = stage(catalog["single"])
+        yield replace(single, checks=(stage("raw"),))
+        if catalog["single"] == "target":
+            yield replace(
+                single, name=single.name + "-fresh", calls=[["fresh", single.name]]
+            )
+        yield stage("content")
+        if "with-context" in catalog:
+            yield stage("with-context")
+        if "bulk" in catalog:
+            yield replace(stage("bulk"), checks=(edges,))
+
+
 def prepare(spec, work, cache):
     owner, project, rev, _ = spec["source"].split("/", 3)
     repo = f"{owner}/{project}"
     name = spec["name"]
+    if name == "weblate-hash":
+        yield from weblate_hash(spec, work, cache)
+        return
     if name == "scipy-boost":
         yield from scipy_boost(spec, work, cache)
         return

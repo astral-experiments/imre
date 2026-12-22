@@ -1291,7 +1291,9 @@ fn lower_graph(
         }
         ExprKind::Builtin(Builtin::SysGetFrameModuleName, _) => names = true,
         ExprKind::Builtin(Builtin::SysSetRecursionLimit, _) => count = true,
-        ExprKind::Builtin(Builtin::GeneratorFrameEnter(_), _) => generator_sites += 1,
+        ExprKind::Builtin(Builtin::GeneratorFrameEnter(_) | Builtin::GeneratorJoin { .. }, _) => {
+            generator_sites += 1
+        }
         _ => {}
     };
     let mut validate_calls = |functions: &[ir::Function]| -> StdResult<(), Diagnostic> {
@@ -1391,18 +1393,17 @@ fn lower_graph(
         || count
         || source_functions + generator_sites > 1000
         || !recursive_functions.is_empty();
-    if generator_sites != 0 && !track_frames {
+    if generator_sites != 0 {
         for function in functions.iter_mut().chain([&mut entry]) {
-            ir::walk_expressions_mut(&mut function.body, &mut |value| {
-                if matches!(
-                    value.kind,
-                    ExprKind::Builtin(
-                        Builtin::GeneratorFrameEnter(_) | Builtin::GeneratorFrameLeave,
-                        _
-                    )
-                ) {
-                    value.kind = ExprKind::None;
+            ir::walk_expressions_mut(&mut function.body, &mut |value| match value.kind {
+                ExprKind::Builtin(
+                    Builtin::GeneratorFrameEnter(_) | Builtin::GeneratorFrameLeave,
+                    _,
+                ) if !track_frames => value.kind = ExprKind::None,
+                ExprKind::Builtin(Builtin::GeneratorJoin { .. }, _) => {
+                    row_joins::resolve_generator(value, &mut function.locals, track_frames)
                 }
+                _ => {}
             });
         }
     }
@@ -1604,17 +1605,12 @@ fn lower_body(
     let mut cannot_return = false;
     let (mut body, falls_through) = if module.archive.is_some() {
         let args = params.iter().map(|&slot| checker.local(slot)).collect();
-        let kind = |ty| match ty {
-            Type::None => Ok(0),
-            Type::Int => Ok(1),
-            Type::Bytes => Ok(2),
-            Type::ListInt => Ok(3),
-            Type::Callable(_) if types.signature(ty) == Some((vec![Type::Int], Type::Int)) => Ok(4),
-            _ => Err(error(
+        let kind = |ty| {
+            crate::extension_calls::kind(types, ty).ok_or_else(|| error(
                 &module.source,
                 definition,
-                "native declarations currently support None, int, bytes, list[int], and Callable[[int], int]",
-            )),
+                "native declarations support None, int, str, bytes, str | bytes, list[int], and Callable[[int], int]",
+            ))
         };
         let call = Builtin::ExtensionCall {
             module: module.name.rsplit('.').next().unwrap().to_owned(),
@@ -1625,6 +1621,7 @@ fn lower_body(
                 .map(|p| kind(p.ty))
                 .collect::<StdResult<_, _>>()?,
             result_kind: kind(signature.returns)?,
+            origin: None,
         };
         (
             vec![Statement::Return(Expr {
@@ -2039,8 +2036,15 @@ annotation_in_class(value, graph,module,classes,types,owner)
         // call can instead determine the exact (possibly heterogeneous) tuple.
         let ty = if let Some(annotation) = pack.annotation() {
             let element = pack_element(annotation)?;
-            sequences::check_pack_reads(function, pack.name.as_str(), graph, module, source)?;
-            Some(types.list(element))
+            Some(sequences::pack_layout(
+                function,
+                pack.name.as_str(),
+                element,
+                types,
+                graph,
+                module,
+                source,
+            )?)
         } else {
             None
         };
@@ -3870,6 +3874,7 @@ impl<'a> Checker<'a> {
         }
         if expected == Type::StringIterable
             && (self.types.element(value.ty) == Some(Type::Str)
+                || self.types.var_tuple_element(value.ty) == Some(Type::Str)
                 || self
                     .types
                     .fields(value.ty)
@@ -8225,6 +8230,9 @@ impl<'a> Checker<'a> {
         }
         if op == ast::Operator::Pow {
             let (operation, ty) = self.power_operation(&left, &right, false, node)?;
+            if let Some(literal) = powers::constant_integer_power(&left, &right) {
+                return Ok(literal);
+            }
             return Ok(Expr {
                 ty,
                 kind: ExprKind::Builtin(

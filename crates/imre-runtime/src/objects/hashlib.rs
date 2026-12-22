@@ -336,7 +336,7 @@ impl State {
     }
 
     // Match the non-OpenSSL SHAKE provider's unsigned-long conversion and squeeze limit.
-    pub(crate) fn xof_digest(&self, length: &Int) -> Result<Bytes> {
+    pub(crate) fn xof_digest(&self, length: &Int) -> Result<Vec<u8>> {
         let length = length.big();
         if length.is_negative() {
             return Err(Error::new(Kind::ValueError, "Cannot convert negative int"));

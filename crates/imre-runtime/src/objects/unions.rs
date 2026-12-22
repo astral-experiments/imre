@@ -160,7 +160,7 @@ pub unsafe extern "C" fn imre_union_truthy(value: usize) -> u32 {
     unsafe {
         u32::from(match value & 7 {
             0 => !(*(word as *const Str)).is_empty(),
-            1 => !(*(word as *const Bytes)).is_empty(),
+            1 => !(&*(word as *const Bytes)).is_empty(),
             2 => object(word as *const Object).0.with(|s| match s {
                 super::Storage::Set(set) => !set.is_empty(),
                 super::Storage::ByteArray(bytes) => !bytes.is_empty(),
@@ -225,7 +225,7 @@ mod tests {
     #[test]
     fn tagged_members_keep_exact_owners_and_truth_values() {
         let text = StrOwner::new(Str::from("text"));
-        let bytes = crate::BytesOwner::new(Bytes::new());
+        let bytes = crate::BytesOwner::default();
         let text_word = StrOwner::as_ptr(&text) as usize;
         let bytes_word = crate::BytesOwner::as_ptr(&bytes) as usize | 1;
         // SAFETY: both locals root their exact tagged payloads throughout.

@@ -851,6 +851,7 @@ impl Builtin {
             | Self::SysStreamFlush { .. }
             | Self::SysGetFrameModuleName
             | Self::SysSetRecursionLimit
+            | Self::GeneratorJoin { .. }
             | Self::GeneratorFrameEnter(_)
             | Self::RaiseException
             | Self::SystemExitNew { .. }
@@ -972,6 +973,9 @@ impl Builtin {
             _ => false,
         };
         let valid = match self {
+            Self::GeneratorJoin { .. } => false, // Only valid before frame resolution.
+            Self::StringJoin => matches!(args, [sep, sequence]
+                if text(sep.ty) && types.is_string_sequence(sequence.ty) && result == Type::Str),
             Self::JoinInts(_) => matches!(args, [sep, list]
                 if text(sep.ty) && list.ty == Type::ListInt && result == Type::Str),
             Self::JoinFixedRow(_) => matches!(args, [sep, fields @ ..]
@@ -1447,6 +1451,10 @@ pub(crate) const LIST_APPEND: RuntimeCall<StatusOrError, 2> = RuntimeCall {
     symbol: "imre_list_append",
     params: [INT_LIST, TAGGED_INT],
     result: StatusOrError,
+};
+pub(crate) const LIST_APPEND_OWNED: RuntimeCall<StatusOrError, 2> = RuntimeCall {
+    symbol: "imre_list_append_owned",
+    ..LIST_APPEND
 };
 pub(crate) const LIST_APPEND_PAIR: RuntimeCall<StatusOrError, 3> = RuntimeCall {
     symbol: "imre_list_append_pair",

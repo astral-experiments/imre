@@ -154,6 +154,16 @@ impl Int {
         self.0 & (prefix_words::TAG | 1) == prefix_words::TAG
     }
 
+    fn as_i128(&self) -> Option<i128> {
+        if let Some(n) = self.as_small() {
+            Some(i128::from(n))
+        } else if self.is_prefix() {
+            prefix_words::short(self)
+        } else {
+            self.big().to_i128()
+        }
+    }
+
     fn bits(&self) -> u64 {
         if let Some(n) = self.as_small() {
             u64::from(u64::BITS - n.unsigned_abs().leading_zeros())
@@ -592,7 +602,7 @@ fn try_str_buffer(bytes: usize) -> Option<Str> {
 }
 
 /// Immutable byte storage; native handles share ownership and expose no mutable view.
-pub type Bytes = Vec<u8>;
+pub use bytes_owner::Bytes;
 /// CPython's variable-size bytes header, cached hash and trailing NUL also need to fit.
 pub(crate) const MAX_BYTES_LEN: usize = isize::MAX as usize - (4 * size_of::<usize>() + 1);
 
@@ -640,8 +650,8 @@ pub(crate) fn compact_bytes(bytes: &mut Vec<u8>) {
     // length and exact allocation layout without any intervening allocation.
     *bytes = unsafe { Vec::from_raw_parts(data, len, capacity) };
 }
-/// All byte handles crossing the native ABI point into this strong owner.
-pub(crate) type BytesOwner = triomphe::Arc<Bytes>;
+mod bytes_owner;
+pub(crate) use bytes_owner::BytesOwner;
 
 /// The caller roots a byte handle for the duration of this ownership increment.
 unsafe fn acquire_bytes(word: usize) -> BytesOwner {
@@ -649,7 +659,7 @@ unsafe fn acquire_bytes(word: usize) -> BytesOwner {
         fail("TypeError", "unexpected null runtime handle");
     }
     // SAFETY: the caller supplies the data pointer of a live BytesOwner.
-    unsafe { triomphe::ArcBorrow::from_ptr(word as *const Bytes) }.clone_arc()
+    unsafe { BytesOwner::acquire(word as *const Bytes) }
 }
 
 unsafe fn retain_bytes(value: *const Bytes) {
@@ -1094,6 +1104,21 @@ pub unsafe extern "C" fn imre_int_binary(a: usize, b: usize, op: u32) -> usize {
     // SAFETY: both handles are borrowed by the ABI call.
     let (a, b) = unsafe { (Int::borrow(a), Int::borrow(b)) };
     finish(integer_binary(&a, &b, op).map(Int::into_raw), 1)
+}
+
+/// Add a signed machine immediate without materializing a second Python integer.
+///
+/// # Safety
+/// The caller roots a canonical integer for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn imre_int_offset(word: usize, delta: i64) -> usize {
+    // SAFETY: word is borrowed from the generated caller.
+    let n = unsafe { Int::borrow(word) };
+    if let Some(result) = n.as_i128().and_then(|x| x.checked_add(i128::from(delta))) {
+        prefix_words::scalar(result).into_raw()
+    } else {
+        Int::new(n.big().as_ref() + delta).into_raw()
+    }
 }
 
 /// Arithmetic shared by fixed-layout and runtime-discovered Python modules.
@@ -2545,20 +2570,29 @@ fn grow_int_list(list: &mut IntWords, hint: &Cell<usize>) -> bool {
 
 #[inline(always)]
 fn try_append_int(list: &mut IntWords, value: &Int, hint: &Cell<usize>) -> bool {
+    push_int(list, hint, || value.clone())
+}
+
+#[inline(always)]
+fn push_int(list: &mut IntWords, hint: &Cell<usize>, acquire: impl FnOnce() -> Int) -> bool {
     if list.len() < list.capacity() {
-        list.push(value.clone());
+        list.push(acquire());
         return true;
     }
-    append_after_growth(list, value, hint)
+    append_after_growth(list, hint, acquire)
 }
 
 #[cold]
-fn append_after_growth(list: &mut IntWords, value: &Int, hint: &Cell<usize>) -> bool {
+fn append_after_growth(
+    list: &mut IntWords,
+    hint: &Cell<usize>,
+    acquire: impl FnOnce() -> Int,
+) -> bool {
     if !grow_int_list(list, hint) {
         objects::exceptions::sequence_allocation_failed();
         return false;
     }
-    list.push(value.clone());
+    list.push(acquire());
     true
 }
 
@@ -2574,6 +2608,21 @@ pub unsafe extern "C" fn imre_list_append(list: *const List, value: usize) -> i3
         owner
             .0
             .with_mut(|list| i32::from(try_append_int(list, &value, &owner.0.flags)))
+    }
+}
+
+/// # Safety
+/// Both operands are live. Nonzero status transfers the integer owner to the
+/// list. On error the caller still owns the integer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn imre_list_append_owned(list: *const List, value: usize) -> i32 {
+    // SAFETY: the caller roots the list. Growth and insertion cannot
+    // reenter the runtime, and no reference to list storage escapes.
+    unsafe {
+        let owner = &*list;
+        owner
+            .0
+            .with_mut(|list| i32::from(push_int(list, &owner.0.flags, || Int(value))))
     }
 }
 
@@ -4528,6 +4577,25 @@ mod tests {
             imre_int_release(tail);
             assert!(weak.upgrade().is_none());
         }
+    }
+
+    #[test]
+    fn appending_owned_integers_transfers_one_reference_even_across_growth() {
+        let big = crate::wide_owner(BigInt::from(1_u128 << 100));
+        let weak = Shared::downgrade(&big);
+        let list = imre_list_new();
+        // SAFETY: each successful append takes an independent owner.
+        unsafe {
+            for _ in 0..65 {
+                let item = Shared::into_raw(big.clone()) as usize;
+                assert_eq!(imre_list_append_owned(list, item), 1);
+            }
+            assert_eq!(Shared::strong_count(&big), 66);
+            drop(big);
+            assert!(weak.upgrade().is_some());
+            imre_list_release(list);
+        }
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]
