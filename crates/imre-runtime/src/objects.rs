@@ -1876,7 +1876,7 @@ fn owned_split_field(source: &StrOwner, range: std::ops::Range<usize>) -> Result
 }
 
 fn owned_line(source: &StrOwner, range: std::ops::Range<usize>) -> Result<StrOwner, Error> {
-    text::split_part(source, &source[range])
+    text::split_part(source, &source[range]).map_err(|_| Error::memory_error())
 }
 
 impl LineIterator {

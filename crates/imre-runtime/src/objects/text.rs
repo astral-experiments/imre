@@ -16,6 +16,7 @@ pub(super) use lowercase::lowercase_chars;
 pub(crate) use lowercase::{Case, case_map, python_islower, python_istitle};
 pub(crate) use normalization::Form;
 
+use allocator_api2::alloc::AllocError;
 use num_traits::{Signed, ToPrimitive};
 use std::fmt::Write;
 use std::mem::ManuallyDrop;
@@ -518,11 +519,17 @@ pub(super) fn owned_string(value: &str) -> StrOwner {
     owner
 }
 
-pub(super) fn try_owned_string(value: &str) -> Result<StrOwner> {
+type AllocResult<T> = std::result::Result<T, AllocError>;
+
+#[inline]
+fn allocate_string(value: &str) -> AllocResult<StrOwner> {
     owned_string_with(value, |text| {
-        let text = Str::try_new(text).map_err(|_| Error::allocation())?;
-        StrOwner::try_new(text).map_err(|_| Error::allocation())
+        StrOwner::try_new(Str::try_new(text).map_err(|_| AllocError)?)
     })
+}
+
+pub(super) fn try_owned_string(value: &str) -> Result<StrOwner> {
+    allocate_string(value).map_err(|_| Error::allocation())
 }
 
 fn owned_string_with<E>(
@@ -585,11 +592,12 @@ pub(super) fn push_part(parts: &mut Words, source: &StrOwner, value: &str) {
 }
 
 /// Eager splits and cursors share whole-input and short-string identities.
-pub(super) fn split_part(source: &StrOwner, part: &str) -> Result<StrOwner> {
+#[inline]
+pub(super) fn split_part(source: &StrOwner, part: &str) -> AllocResult<StrOwner> {
     if part.len() == source.len() {
         Ok(StrOwner::clone(source))
     } else {
-        try_owned_string(part).map_err(|_| Error::memory_error())
+        allocate_string(part)
     }
 }
 
@@ -598,8 +606,8 @@ fn whitespace_parts<'a>(
     source: &'a str,
     limit: usize,
     reverse: bool,
-    mut push: impl FnMut(&'a str) -> Result<()>,
-) -> Result<()> {
+    mut push: impl FnMut(&'a str) -> AllocResult<()>,
+) -> AllocResult<()> {
     let mut remaining = source;
     let mut splits = 0;
     loop {
@@ -640,8 +648,8 @@ fn byte_parts<'a>(
     separator: u8,
     limit: usize,
     reverse: bool,
-    mut push: impl FnMut(&'a str) -> Result<()>,
-) -> Result<()> {
+    mut push: impl FnMut(&'a str) -> AllocResult<()>,
+) -> AllocResult<()> {
     debug_assert!(separator.is_ascii());
     let boundaries = memchr::memchr_iter(separator, source.as_bytes());
     if reverse {
@@ -685,10 +693,7 @@ fn split_text(
     let limit = split_limit(maxsplit)?;
     let mut parts = Words::new(3);
     let push = |part: &str| {
-        parts
-            .values
-            .try_reserve(1)
-            .map_err(|_| Error::memory_error())?;
+        parts.values.try_reserve(1).map_err(|_| AllocError)?;
         let field = split_part(source, part)?;
         parts.values.push(StrOwner::into_raw(field) as usize);
         Ok(())
@@ -699,15 +704,16 @@ fn split_text(
         }
         let count = limit.saturating_add(1);
         if separator.len() == 1 {
-            byte_parts(source, separator.as_bytes()[0], limit, reverse, push)?;
+            byte_parts(source, separator.as_bytes()[0], limit, reverse, push)
         } else if reverse {
-            source.rsplitn(count, separator).try_for_each(push)?;
+            source.rsplitn(count, separator).try_for_each(push)
         } else {
-            source.splitn(count, separator).try_for_each(push)?;
+            source.splitn(count, separator).try_for_each(push)
         }
     } else {
-        whitespace_parts(source, limit, reverse, push)?;
+        whitespace_parts(source, limit, reverse, push)
     }
+    .map_err(|_| Error::memory_error())?;
     if reverse {
         parts.values.reverse();
     }
