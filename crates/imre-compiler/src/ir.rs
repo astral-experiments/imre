@@ -2789,6 +2789,7 @@ pub(crate) enum PathOperation {
     ContextExit,
     UnionText,
     Iterdir,
+    ListDir,
     Walk,
     Glob {
         recursive: bool,

@@ -73,30 +73,79 @@ pub(super) fn metadata(
     }
 }
 
-/// Snapshot names and the kernel's directory-entry types without looking up an inode.
-pub(super) fn directory_entry_types(
-    root: &str,
-) -> io::Result<Vec<(std::ffi::OsString, rustix::fs::FileType)>> {
+fn directory(
+    root: impl rustix::path::Arg,
+) -> rustix::io::Result<impl Iterator<Item = rustix::io::Result<rustix::fs::DirEntry>>> {
     use rustix::fs::{Dir, Mode, OFlags, open};
-    use std::os::unix::ffi::OsStringExt;
-
     let fd = open(
         root,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
     )?;
-    let mut entries = Vec::new();
-    for item in Dir::new(fd)? {
-        let entry = item?;
-        let name = entry.file_name().to_bytes();
-        if !matches!(name, b"." | b"..") {
-            entries.push((
-                std::ffi::OsString::from_vec(name.to_vec()),
+    Ok(Dir::new(fd)?.filter(
+        |item| !matches!(item, Ok(entry) if matches!(entry.file_name().to_bytes(), b"." | b"..")),
+    ))
+}
+
+/// Snapshot names and the kernel's directory-entry types without looking up an inode.
+pub(super) fn directory_entry_types(
+    root: &str,
+) -> io::Result<Vec<(std::ffi::OsString, rustix::fs::FileType)>> {
+    use std::os::unix::ffi::OsStringExt;
+    directory(root)?
+        .map(|item| {
+            let entry = item?;
+            Ok((
+                std::ffi::OsString::from_vec(entry.file_name().to_bytes().to_vec()),
                 entry.file_type(),
-            ));
+            ))
+        })
+        .collect()
+}
+
+/// # Safety
+/// A non-null path is a rooted str (tag 0) or bytes (tag 1).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn imre_os_listdir(path: *const (), tag: u32) -> *const super::Object {
+    let list = || -> Result<_> {
+        // An omitted or None path selects "." without attaching a filename to errors.
+        let argument = if path.is_null() {
+            None
+        } else {
+            // SAFETY: the caller supplies a rooted handle matching the tag.
+            Some(unsafe { syscall_path(path, tag, "listdir", "path") }?)
+        };
+        let root = argument.as_ref().map_or(c".", |(path, _)| path.as_c_str());
+        let failure = |err: rustix::io::Errno| {
+            errno_with_filenames(
+                err.into(),
+                argument.as_ref().map(|(_, name)| name.clone()),
+                None,
+            )
+        };
+        let mut names = super::Words::new(if tag == 1 { 8 } else { 3 });
+        for item in directory(root).map_err(failure)? {
+            let entry = item.map_err(failure)?;
+            let name = entry.file_name();
+            names
+                .values
+                .try_reserve(1)
+                .map_err(|_| Error::allocation())?;
+            names.values.push(if tag == 1 {
+                crate::BytesOwner::into_raw(super::bytes::owned_input(name.to_bytes())?) as usize
+            } else {
+                let text = name.to_str().map_err(|_| {
+                    Error::new(
+                        Kind::UnicodeDecodeError,
+                        "directory entry is not valid UTF-8",
+                    )
+                })?;
+                StrOwner::into_raw(StrOwner::new(Str::from(text))) as usize
+            });
         }
-    }
-    Ok(entries)
+        Ok(crate::ObjectOwner::into_raw(names.into_object()))
+    };
+    finish(list(), std::ptr::null())
 }
 
 macro_rules! descriptor_constants {

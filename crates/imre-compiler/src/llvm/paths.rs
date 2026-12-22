@@ -342,6 +342,23 @@ impl Emitter<'_, '_> {
                     small_integer: false,
                 }
             }
+            PathOperation::ListDir => {
+                let value = &args[0].value;
+                let path = if value.ty == Type::None {
+                    "null"
+                } else {
+                    &value.operand
+                };
+                let bytes = u32::from(value.ty == Type::Bytes);
+                let operand = self.checked_pointer(format!(
+                    "call ptr @imre_os_listdir(ptr {path}, i32 {bytes})"
+                ));
+                self.owned(Value {
+                    ty: returns,
+                    operand,
+                    small_integer: false,
+                })
+            }
             PathOperation::Walk => {
                 let row = self.module.types.cursor_element(returns).unwrap();
                 let layout = self.output.record_layout(row);

@@ -296,6 +296,7 @@ impl Builtin {
                     | PathOperation::TemporaryFile
                     | PathOperation::CleanupTemporaryDirectory
                     | PathOperation::Iterdir
+                    | PathOperation::ListDir
                     | PathOperation::Walk
                     | PathOperation::Glob { .. } => true,
                     PathOperation::ContextNew

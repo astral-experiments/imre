@@ -1573,6 +1573,13 @@ use native payloads (`None`, booleans, integers, strings, bytes and
 supported tuples). `get_map`, arbitrary data objects and automatic `fileno()`
 conversion are outside this selector subset. Pass a socket's integer `fileno()`.
 
+On Unix, `os.listdir(path=None)` returns a list of entry names in filesystem
+order, excluding `.` and `..`. Omit the path or pass `None` for the current
+directory. Pass a string, bytes, a native path, or an object whose
+`__fspath__()` returns a fixed string or bytes type. Bytes paths preserve raw
+names. Text paths raise `UnicodeDecodeError` for names that aren't valid UTF-8.
+File descriptors are unsupported.
+
 On Unix, `os.walk(top, topdown=True, onerror=None, followlinks=False)`
 accepts text and native paths. It returns a lazy, single-pass iterator
 of `(str, list[str], list[str])` rows, preserving the directory spelling.

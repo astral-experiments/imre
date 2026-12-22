@@ -12545,6 +12545,9 @@ impl<'a> Checker<'a> {
             Some(Binding::Intrinsic(Intrinsic::Named("glob.glob"))) => {
                 return self.glob_names(call);
             }
+            Some(Binding::Intrinsic(Intrinsic::Named("os.listdir"))) => {
+                return self.os_listdir(call);
+            }
             Some(Binding::Intrinsic(Intrinsic::Named("os.walk"))) => return self.os_walk(call),
             Some(Binding::Intrinsic(Intrinsic::Named(name))) => {
                 if let Some(member) = name.strip_prefix("math.")
@@ -13224,17 +13227,8 @@ impl<'a> Checker<'a> {
             if receiver.is_none()
                 && binding.is_none()
                 && let ast::Expr::Name(module) = attribute.value.as_ref()
-                && let Some(Binding::IntrinsicModule(standard)) = self.resolve(&attribute.value)
+                && let Some(Binding::IntrinsicModule(_)) = self.resolve(&attribute.value)
             {
-                if standard == crate::modules::IntrinsicModule::Os
-                    && attribute.attr.as_str() == "listdir"
-                {
-                    return Err(self.classified_error(
-                        Kind::UnsupportedRepresentation,
-                        attribute,
-                        "os.listdir has no native implementation. For a text path, iterate over pathlib.Path(path).iterdir() and use each entry's name",
-                    ));
-                }
                 return Err(self
                     .unsupported_builtin(&format!("{}.{}", module.id, attribute.attr), attribute));
             }

@@ -26,7 +26,7 @@ impl ClassInfo<'_> {
         self.source_method(id, "__repr__")
     }
 
-    fn source_method(
+    pub(super) fn source_method(
         &self,
         id: usize,
         name: &str,

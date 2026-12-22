@@ -1046,6 +1046,81 @@ impl Checker<'_> {
         self.ordered_builtin(Builtin::Path(kind), returns, arguments)
     }
 
+    pub(super) fn os_listdir(&mut self, call: &ast::ExprCall) -> Result<Expr, String> {
+        calls::reject_unpacking(call, self.source)?;
+        let arg = match (
+            call.arguments.args.as_slice(),
+            call.arguments.keywords.as_slice(),
+        ) {
+            ([], []) => None,
+            ([path], []) => Some(path),
+            ([], [kw]) if kw.arg.as_deref() == Some("path") => Some(&kw.value),
+            _ => {
+                return Err(error(
+                    self.source,
+                    call,
+                    "os.listdir accepts one optional path",
+                ));
+            }
+        };
+        let path = if let Some(arg) = arg {
+            let value = self.expr(arg)?;
+            // CPython prefers __index__ to __fspath__ for this API. Inspect
+            // source methods even when reachable checking hasn't lowered them.
+            let supported = match value.ty {
+                Type::Class(id) => self
+                    .classes
+                    .declarations
+                    .concrete_layouts(id)
+                    .all(|layout| {
+                        self.classes.source_method(layout, "__index__").is_none()
+                            && self.classes.source_method(layout, "__fspath__").is_some()
+                    }),
+                ty => matches!(
+                    ty,
+                    Type::None
+                        | Type::Str
+                        | Type::Bytes
+                        | Type::Path
+                        | Type::PurePath(_)
+                        | Type::StrLiteral(_)
+                        | Type::StrEnum(_)
+                ),
+            };
+            if !supported {
+                return Err(error(
+                    self.source,
+                    arg,
+                    "os.listdir requires a fixed text or bytes path, or None. File descriptors are unsupported",
+                ));
+            }
+            self.graph.checked_overload(self.module, call.range());
+            if value.ty == Type::None {
+                value
+            } else {
+                self.syscall_fspath(value, arg, "listdir", "path")?
+            }
+        } else {
+            Expr::none()
+        };
+        let element = match path.ty {
+            Type::Str | Type::None => Type::Str,
+            Type::Bytes => Type::Bytes,
+            _ => {
+                return Err(error(
+                    self.source,
+                    call,
+                    "os.listdir requires a fixed str or bytes path result",
+                ));
+            }
+        };
+        Ok(operation(
+            PathOperation::ListDir,
+            self.types.list(element),
+            vec![path],
+        ))
+    }
+
     pub(super) fn os_walk(&mut self, call: &ast::ExprCall) -> Result<Expr, String> {
         let params = [
             parameter("top", Type::Str, None),
