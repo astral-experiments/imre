@@ -15817,7 +15817,11 @@ print(choose("x"))
             .err()
             .expect("the two suites require different storage");
         assert_eq!(report.kind, super::Kind::UnsupportedRepresentation);
-        assert!(crate::check(source).unwrap_err().contains("fixed type"));
+        let error = crate::check(source).unwrap_err();
+        assert!(
+            error.contains("expected bytes, got str") && error.contains("\"prefix\""),
+            "{error}"
+        );
     }
 
     #[test]
