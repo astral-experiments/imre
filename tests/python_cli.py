@@ -332,10 +332,14 @@ print(p is sys.path, paths == sliced == p + ["extra"], "extra" in sys.path)
         # Search explicit directories without running site hooks or executable .pth files.
         site = root / "packages"
         site.mkdir()
-        (site / "helper.py").write_text("def value(n: int) -> int: return n + 1\n")
+        (site / "helper.py").write_text(
+            "import math\ndef value(n: int) -> int: return n + 1\n"
+            "def unused() -> int: return math.Missing()\n"
+        )
         script.write_text("from helper import value\nprint(value(41))\n")
         search = {"PYTHONPATH": str(site)}
         ok(script, extra=search, expected=b"42\n")
+        refused(script, extra=search | {"IMREFLAGS": "--all-definitions"}, message=b"Missing")
         refused("-I", script, extra=search, message=b"helper")
         marker = root / "executed"
         (site / "sitecustomize.py").write_text(f"open({str(marker)!r}, 'w').close()\n")

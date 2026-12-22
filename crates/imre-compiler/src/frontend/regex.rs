@@ -2,8 +2,8 @@
 
 use super::*;
 use imre_regex::flags::{
-    ASCII as ASCII_FLAG, MULTILINE as MULTILINE_FLAG, UNICODE as UNICODE_FLAG,
-    VERBOSE as VERBOSE_FLAG,
+    ASCII as ASCII_FLAG, IGNORECASE as IGNORECASE_FLAG, MULTILINE as MULTILINE_FLAG,
+    UNICODE as UNICODE_FLAG, VERBOSE as VERBOSE_FLAG,
 };
 use ruff_python_ast::UnaryOp;
 
@@ -360,7 +360,7 @@ impl Checker<'_> {
             return Err(self.unsupported_builtin("re.DEBUG", flags));
         }
         let bits = self.fixed_flags(flags).ok_or_else(|| {
-            error(self.source, flags, "fixed regex flags must be literal integers or re.ASCII, re.MULTILINE, re.VERBOSE or re.UNICODE, optionally combined with |")
+            error(self.source, flags, "fixed regex flags must be literal integers or re.ASCII, re.IGNORECASE, re.MULTILINE, re.VERBOSE or re.UNICODE, optionally combined with |")
         })?;
         if bits & ASCII_FLAG != 0 && bits & UNICODE_FLAG != 0 {
             return Err(error(
@@ -389,6 +389,7 @@ impl Checker<'_> {
     fn fixed_flags(&self, expression: &ast::Expr) -> Option<i64> {
         match self.resolve(expression) {
             Some(Binding::Intrinsic(Intrinsic::RegexVerbose)) => return Some(VERBOSE_FLAG),
+            Some(Binding::Intrinsic(Intrinsic::RegexIgnoreCase)) => return Some(IGNORECASE_FLAG),
             Some(Binding::Intrinsic(Intrinsic::RegexUnicode)) => return Some(UNICODE_FLAG),
             Some(Binding::Intrinsic(Intrinsic::RegexMultiline)) => return Some(MULTILINE_FLAG),
             Some(Binding::Intrinsic(Intrinsic::RegexAscii)) => return Some(ASCII_FLAG),
@@ -410,7 +411,13 @@ impl Checker<'_> {
                     return None;
                 };
                 let bits = value.as_i64()?;
-                (bits & !(ASCII_FLAG | MULTILINE_FLAG | UNICODE_FLAG | VERBOSE_FLAG) == 0)
+                (bits
+                    & !(ASCII_FLAG
+                        | IGNORECASE_FLAG
+                        | MULTILINE_FLAG
+                        | UNICODE_FLAG
+                        | VERBOSE_FLAG)
+                    == 0)
                     .then_some(bits)
             }
             _ => None,
@@ -445,15 +452,19 @@ impl Checker<'_> {
                 (
                     std::borrow::Cow::Borrowed(literal.value.to_str()),
                     unpacking::string(literal.value.to_str()),
-                    if ascii {
-                        imre_regex::Alphabet::Ascii
-                    } else {
-                        imre_regex::Alphabet::Unicode
+                    match (ascii, flags & IGNORECASE_FLAG != 0) {
+                        (false, false) => imre_regex::Alphabet::Unicode,
+                        (false, true) => imre_regex::Alphabet::UnicodeIgnoreCase,
+                        (true, false) => imre_regex::Alphabet::Ascii,
+                        (true, true) => imre_regex::Alphabet::AsciiIgnoreCase,
                     },
                     Type::RegexPattern,
                 )
             }
             ast::Expr::BytesLiteral(literal) => {
+                if flags & IGNORECASE_FLAG != 0 {
+                    return Err(self.unsupported_builtin("bytes regex with re.IGNORECASE", pattern));
+                }
                 if flags & UNICODE_FLAG != 0 {
                     return Err(error(
                         self.source,
@@ -789,7 +800,7 @@ impl Checker<'_> {
                         "a runtime MULTILINE search requires a compiled pattern",
                     ));
                 }
-                if flags & ASCII_FLAG != 0 {
+                if flags & (ASCII_FLAG | IGNORECASE_FLAG) != 0 {
                     return Err(self.unsupported_builtin(
                         if anchored { "re.match" } else { "re.search" },
                         call,

@@ -743,8 +743,8 @@ Word escapes (`\w`, `\W`) use Python's Unicode alphanumeric characters plus unde
 
 `re.compile` accepts a literal text or bytes pattern with fixed flags. For text,
 Unicode matching is the default. Supported flags include `re.VERBOSE`, `re.ASCII`,
-`re.MULTILINE`, and `re.UNICODE` for text. The compiler rejects unsupported
-patterns and incompatible flag combinations.
+`re.MULTILINE`, and, for text, `re.UNICODE` and `re.IGNORECASE` (`re.I`).
+The compiler rejects unsupported patterns and incompatible flag combinations.
 
 `re.search`, `re.match`, and `re.fullmatch` accept a literal or a compiled pattern
 and a subject. A compiled pattern also has the corresponding methods. `match`
@@ -1128,7 +1128,7 @@ print(adjust(8))
 print(adjust(8, label="orders", offset=2))
 ```
 
-Defaults must be `int`, `float`, `bool`, `str`, `bytes`, or `None` literals. A number may have one unary `+` or `-`; integers include arbitrary-precision hexadecimal, octal, and binary literals. Ordinary string/bytes-literal rules also apply to defaults. Each default must fit its parameter's exact type: `True` is not an `int` default, and `None` requires `None` or an optional annotation. Mutable containers, tuples, names, calls, arithmetic expressions, and f-strings cannot be defaults, even in an unused function. Literal defaults do not require mutable module state or a general function-object representation.
+Defaults can be `int`, `float`, `bool`, `str`, `bytes`, or `None` literals. A default can also name a scalar literal assigned once at module scope earlier in the same file, as in `ALPHABET = b"01"` followed by `def encode(value, alphabet=ALPHABET): ...`. A number may have one unary `+` or `-`; integers include arbitrary-precision hexadecimal, octal, and binary literals. Ordinary string/bytes-literal rules also apply to defaults. Each default must fit its parameter's exact type: `True` is not an `int` default, and `None` requires `None` or an optional annotation. Imre rejects mutable containers, tuples, calls, arithmetic expressions, and f-strings as defaults in compiled functions.
 
 The receiver of an instance call evaluates first. Supplied arguments then evaluate once in source order, independently of parameter order; a failure prevents later arguments and the callee from running. The compiler applies each parameter's exact type context to its argument, including empty containers and optional values, and retains evaluated values across later mutations and failures. Named arguments lower to ordinary positional native calls.
 
@@ -1242,6 +1242,7 @@ The compiler computes field offsets and the unpacked tuple type.
 Formats support byte order and alignment prefixes `@ = < > !`, repeat
 counts, and padding `x`. Fields can be integers (`bBhHiIlLqQ` and native
 `nN`), floats (`fd`), booleans (`?`), or immutable bytes (`cs`).
+`struct.calcsize` also accepts the native pointer code `P`.
 
 The compiler rejects dynamic formats, other codes, mutable buffers, and
 mismatched argument types or counts. Layouts have at most 256 fields and
@@ -2385,7 +2386,7 @@ comparing compiled programs with CPython.
 | Command | Default | Override |
 | --- | --- | --- |
 | `imre build`, `imre run` | Definitions reachable from the entry point and module initialization | `--all-definitions` |
-| `imre -c` | Reachable definitions | `IMREFLAGS=--all-definitions` unless isolated with `-I` |
+| `imre script.py`, `imre -c` | Reachable definitions | `IMREFLAGS=--all-definitions` unless isolated with `-I` |
 | `imre check` (including `--watch`) | All definitions in loaded modules | `--reachable-only` |
 
 Imre can skip branches guarded by direct comparisons of
@@ -2396,8 +2397,9 @@ An unused helper may contain an unsupported call. If your program starts
 calling the helper, the build fails at that call. Imports must resolve,
 and each reachable call needs a native implementation. Decorators, default
 arguments and class bodies can run code during import and are still checked.
-Imre can omit storage for unreferenced first-party module literals when
-their keys are statically hashable and their annotations contain only static types.
+Imre can skip an unread module value when it can verify that its initializer
+has no observable effects. For example, it still checks the syntax of an
+unused compiled regex.
 
 ### Closed entry profiles
 

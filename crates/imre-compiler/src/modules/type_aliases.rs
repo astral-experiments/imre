@@ -56,10 +56,36 @@ pub(super) fn static_type(modules: &[SourceModule], module: ModuleId, value: &as
                     && !modules[module].bindings.contains_key(n.id.as_str())
             });
             let binding = resolve_binding(modules, module, &s.value);
+            let argument = |arg: &ast::Expr| match arg {
+                ast::Expr::Tuple(_) | ast::Expr::EllipsisLiteral(_) => false,
+                ast::Expr::StringLiteral(text) => {
+                    ruff_python_stdlib::identifiers::is_identifier(text.value.to_str())
+                }
+                _ => match resolve_binding(modules, module, arg) {
+                    Some(Binding::Definition(id)) => matches!(
+                        &modules[id.module].parsed.syntax().body[id.statement],
+                        ast::Stmt::ClassDef(c) if c.arguments.is_none() && c.decorator_list.is_empty()
+                    ),
+                    _ => static_type(modules, module, arg),
+                },
+            };
+            if binding == Some(Binding::Intrinsic(Intrinsic::Named("typing.Tuple"))) {
+                return match &*s.slice {
+                    ast::Expr::Tuple(items) => match items.elts.as_slice() {
+                        [item, ast::Expr::EllipsisLiteral(_)] => argument(item),
+                        items => items.iter().all(argument),
+                    },
+                    item => argument(item),
+                };
+            }
+            if binding == Some(Binding::Intrinsic(Intrinsic::Callable)) {
+                return matches!(&*s.slice, ast::Expr::Tuple(items)
+                    if matches!(items.elts.as_slice(), [ast::Expr::List(params), result]
+                        if params.elts.iter().all(argument) && argument(result)));
+            }
             if binding == Some(Binding::Intrinsic(Intrinsic::Union)) {
-                // Unlike list[T], Union evaluates and validates its parameters.
-                // Limit aliases to concrete names and None. Avoid forward
-                // references, calls and invalid forms such as Union[()].
+                // Union hashes its parameters. A class with a custom metaclass
+                // could run user code here, even when the alias is never read.
                 let ast::Expr::Tuple(items) = &*s.slice else {
                     return false;
                 };
@@ -67,9 +93,10 @@ pub(super) fn static_type(modules: &[SourceModule], module: ModuleId, value: &as
                     && items.elts.iter().all(|value| {
                         match resolve_binding(modules, module, value) {
                             Some(Binding::Intrinsic(Intrinsic::Path)) => true,
-                            None => {
+                            None | Some(Binding::Definition(_)) => {
                                 value.is_none_literal_expr()
-                                    || value.is_name_expr() && static_type(modules, module, value)
+                                    || (value.is_name_expr() || value.is_subscript_expr())
+                                        && argument(value)
                             }
                             _ => false,
                         }
@@ -83,7 +110,8 @@ pub(super) fn static_type(modules: &[SourceModule], module: ModuleId, value: &as
             let arity = match binding {
                 Some(Binding::Intrinsic(Intrinsic::Mapping | Intrinsic::TYPING_MAPPING)) => 2,
                 Some(Binding::Intrinsic(
-                    Intrinsic::Iterable
+                    Intrinsic::Named("typing.List")
+                    | Intrinsic::Iterable
                     | Intrinsic::Iterator
                     | Intrinsic::TYPING_SEQUENCE
                     | Intrinsic::NominalClass("collections.abc.Sequence")
@@ -95,14 +123,7 @@ pub(super) fn static_type(modules: &[SourceModule], module: ModuleId, value: &as
                 ast::Expr::Tuple(t) => t.elts.as_slice(),
                 arg => std::slice::from_ref(arg),
             };
-            arguments.len() == arity
-                && arguments.iter().all(|arg| match arg {
-                    ast::Expr::Tuple(_) => false,
-                    ast::Expr::StringLiteral(text) => {
-                        ruff_python_stdlib::identifiers::is_identifier(text.value.to_str())
-                    }
-                    _ => static_type(modules, module, arg),
-                })
+            arguments.len() == arity && arguments.iter().all(argument)
         }
         _ => false,
     }

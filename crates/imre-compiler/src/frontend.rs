@@ -1785,7 +1785,12 @@ fn signature(
             matches!(value, ast::Expr::Subscript(subscript) if annotations::sequence_annotation(graph.resolve(module, &subscript.value))));
         let empty_sequence = sequence
             && matches!(parameter.default.as_deref(), Some(ast::Expr::Tuple(tuple)) if tuple.elts.is_empty());
-        let default = parameter.default.as_deref();
+        let default = parameter.default.as_deref().map(|value| {
+            graph
+                .earlier_initializer(module, value)
+                .filter(|expr| expr.is_literal_expr())
+                .unwrap_or(value)
+        });
         let capture = method.filter(|_| origin.is_none()).and_then(|context| {
             let class = &classes.definitions[context.class];
             let crate::classes::MethodSource::Parsed(parsed, _) =
@@ -1898,9 +1903,7 @@ annotation_in_class(value, graph,module,classes,types,owner)
                     }
                 })
                 .or_else(|| stub.map(Ok))
-                .or_else(|| parameter
-                    .default
-                    .as_deref()
+                .or_else(|| default
                     .filter(|value| !empty_sequence && !matches!(value, ast::Expr::Dict(dict) if dict.items.is_empty() && parameter.annotation().is_some()))
                     .map(|value| {
                         if sentinel {
@@ -1939,9 +1942,7 @@ annotation_in_class(value, graph,module,classes,types,owner)
         // fills every slot before ordinary lowering can construct executable IR.
         let ty = ty.unwrap_or(Type::None);
         let kind = ParameterKind::fixed(&function.parameters, index);
-        let default = parameter
-            .default
-            .as_deref()
+        let default = default
             .map(|value| {
                 if types.payload(ty).unwrap_or(ty) == Type::ReadOnlyObjectMapping
                     && matches!(value, ast::Expr::Dict(d) if d.items.is_empty())
@@ -12147,6 +12148,10 @@ impl<'a> Checker<'a> {
                     && (matches!(
                         self.resolve(target),
                         Some(Binding::Intrinsic(Intrinsic::BytesIo | Intrinsic::StringIo))
+                    ) || matches!(
+                        self.resolve(target),
+                        Some(Binding::TypeAlias(owner, index))
+                            if matches!(self.graph.modules[owner].aliases[index], crate::modules::TypeAlias::NewType(_))
                     ) || target.as_name_expr().is_some_and(|name| {
                         annotations::is_builtin_type(name.id.as_str())
                             && self.unshadowed_builtin(target, name.id.as_str())
