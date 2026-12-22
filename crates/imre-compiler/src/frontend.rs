@@ -1289,7 +1289,9 @@ fn lower_graph(
         }
         ExprKind::Builtin(Builtin::SysGetFrameModuleName, _) => names = true,
         ExprKind::Builtin(Builtin::SysSetRecursionLimit, _) => count = true,
-        ExprKind::Builtin(Builtin::GeneratorFrameEnter(_), _) => generator_sites += 1,
+        ExprKind::Builtin(Builtin::GeneratorFrameEnter(_) | Builtin::GeneratorJoin { .. }, _) => {
+            generator_sites += 1
+        }
         _ => {}
     };
     let mut validate_calls = |functions: &[ir::Function]| -> StdResult<(), Diagnostic> {
@@ -1389,18 +1391,17 @@ fn lower_graph(
         || count
         || source_functions + generator_sites > 1000
         || !recursive_functions.is_empty();
-    if generator_sites != 0 && !track_frames {
+    if generator_sites != 0 {
         for function in functions.iter_mut().chain([&mut entry]) {
-            ir::walk_expressions_mut(&mut function.body, &mut |value| {
-                if matches!(
-                    value.kind,
-                    ExprKind::Builtin(
-                        Builtin::GeneratorFrameEnter(_) | Builtin::GeneratorFrameLeave,
-                        _
-                    )
-                ) {
-                    value.kind = ExprKind::None;
+            ir::walk_expressions_mut(&mut function.body, &mut |value| match value.kind {
+                ExprKind::Builtin(
+                    Builtin::GeneratorFrameEnter(_) | Builtin::GeneratorFrameLeave,
+                    _,
+                ) if !track_frames => value.kind = ExprKind::None,
+                ExprKind::Builtin(Builtin::GeneratorJoin { .. }, _) => {
+                    row_joins::resolve_generator(value, &mut function.locals, track_frames)
                 }
+                _ => {}
             });
         }
     }

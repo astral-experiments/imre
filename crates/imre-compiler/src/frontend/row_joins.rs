@@ -192,42 +192,66 @@ impl RowJoin<'_> {
         self.render(checker, op, fields);
     }
 
-    fn render(&mut self, checker: &mut Checker<'_>, op: Builtin, mut args: Vec<Expr>) {
-        let generator = self.source.is_generator_expr();
-        let mut scope = calls::ArgumentScope::default();
-        args.insert(0, self.separator.clone());
-        // Evaluate effects in the caller before entering the generator.
-        if generator
-            && let Some(last) = args
-                .iter()
-                .rposition(|e| !matches!(e.kind, ExprKind::Local(_) | ExprKind::Str(_)))
-        {
-            for arg in &mut args[..=last] {
-                *arg = scope.hold(checker, std::mem::replace(arg, Expr::none()));
+    fn render(&mut self, checker: &Checker<'_>, op: Builtin, mut args: Vec<Expr>) {
+        let op = if self.source.is_generator_expr() {
+            Builtin::GeneratorJoin {
+                module: checker.runtime_module_name(checker.module).to_owned(),
+                render: Box::new(op),
             }
-        }
-        let conversions_can_raise = matches!(
-            op,
-            Builtin::JoinInts(_) | Builtin::JoinFixedRow(_) | Builtin::JoinIntRange(_)
-        );
-        let mut result = Expr {
+        } else {
+            op
+        };
+        args.insert(0, self.separator.clone());
+        self.result = Some(Expr {
             ty: Type::Str,
             kind: ExprKind::Builtin(op, args),
-        };
-        if generator {
-            // Even an empty generator consumes one frame. A digit-limit
-            // error comes from the generator while converting one of its items.
-            let mut body = Vec::new();
-            if conversions_can_raise {
-                let slot = checker.hidden(Type::Str);
-                body.push(Statement::Assign(slot, result));
-                scope.clear.push(slot);
-                result = checker.local(slot);
-            }
-            scope.body.push(checker.generator_frame(body));
-        }
-        self.result = Some(scope.finish(result));
+        });
     }
+}
+
+/// Expose the direct render operation to stream fusion in untracked programs.
+pub(super) fn resolve_generator(value: &mut Expr, locals: &mut Vec<Type>, track_frames: bool) {
+    let ExprKind::Builtin(Builtin::GeneratorJoin { module, render }, args) = &mut value.kind else {
+        return;
+    };
+    let render = std::mem::replace(render.as_mut(), Builtin::StringJoin);
+    if !track_frames {
+        value.kind = ExprKind::Builtin(render, std::mem::take(args));
+        return;
+    }
+
+    let mut body = Vec::new();
+    let mut clear = Vec::new();
+    let mut hold = |e: &mut Expr| {
+        let slot = locals.len();
+        let local = Expr::local(slot, e.ty);
+        locals.push(e.ty);
+        clear.push(slot);
+        Statement::Assign(slot, std::mem::replace(e, local))
+    };
+    // Evaluate effects in the caller before entering the generator.
+    if let Some(last) = args
+        .iter()
+        .rposition(|e| !matches!(e.kind, ExprKind::Local(_) | ExprKind::Str(_)))
+    {
+        body.extend(args[..=last].iter_mut().map(&mut hold));
+    }
+    let converts_in_frame = matches!(
+        render,
+        Builtin::JoinInts(_) | Builtin::JoinFixedRow(_) | Builtin::JoinIntRange(_)
+    );
+    let mut result = Expr {
+        ty: Type::Str,
+        kind: ExprKind::Builtin(render, std::mem::take(args)),
+    };
+    // Even an empty generator consumes a frame. Decimal conversion can
+    // also hit the digit limit while that frame is still active.
+    let mut steps = Vec::new();
+    if converts_in_frame {
+        steps.push(hold(&mut result));
+    }
+    body.push(pipelines::generator_frame(std::mem::take(module), steps));
+    *value = Expr::scope(body, result, clear);
 }
 
 #[cfg(test)]

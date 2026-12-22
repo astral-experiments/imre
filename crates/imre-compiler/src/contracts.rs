@@ -851,6 +851,7 @@ impl Builtin {
             | Self::SysStreamFlush { .. }
             | Self::SysGetFrameModuleName
             | Self::SysSetRecursionLimit
+            | Self::GeneratorJoin { .. }
             | Self::GeneratorFrameEnter(_)
             | Self::RaiseException
             | Self::SystemExitNew { .. }
@@ -971,6 +972,7 @@ impl Builtin {
             _ => false,
         };
         let valid = match self {
+            Self::GeneratorJoin { .. } => false, // Only valid before frame resolution.
             Self::StringJoin => matches!(args, [sep, sequence]
                 if text(sep.ty) && types.is_string_sequence(sequence.ty) && result == Type::Str),
             Self::JoinInts(_) => matches!(args, [sep, list]

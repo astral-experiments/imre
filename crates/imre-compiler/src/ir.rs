@@ -2109,6 +2109,12 @@ pub(crate) enum Builtin {
     SysGetFrameModuleName,
     SysGetRecursionLimit,
     SysContextAwareWarnings,
+    /// An immediately consumed generator. Resolve to the enclosed join once
+    /// call-graph analysis determines whether Python frames are observable.
+    GeneratorJoin {
+        module: String,
+        render: Box<Builtin>,
+    },
     GeneratorFrameEnter(String),
     GeneratorFrameLeave,
     SysSetRecursionLimit,

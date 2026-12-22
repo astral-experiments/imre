@@ -14,6 +14,23 @@ use crate::modules::Adapter;
 mod adapters;
 mod groupby;
 
+/// Balance a generator frame on every exit from the body.
+pub(super) fn generator_frame(module: String, mut body: Vec<Statement>) -> Statement {
+    let marker = |builtin| {
+        Statement::Expr(Expr {
+            ty: Type::None,
+            kind: ExprKind::Builtin(builtin, Vec::new()),
+        })
+    };
+    body.insert(0, marker(Builtin::GeneratorFrameEnter(module)));
+    Statement::Try {
+        body,
+        handlers: Vec::new(),
+        orelse: Vec::new(),
+        finalbody: vec![marker(Builtin::GeneratorFrameLeave)],
+    }
+}
+
 /// Recognize a forward split with a literal one-byte separator and no limit.
 fn byte_split_source(source: &Iteration) -> Option<(&Expr, u8)> {
     let Iteration::Container {
@@ -2914,25 +2931,8 @@ impl<'s> Checker<'s> {
     }
 
     /// Run one prepared generator step or an equivalent callback-free bulk operation.
-    pub(super) fn generator_frame(&self, mut body: Vec<Statement>) -> Statement {
-        let module = if self.module == self.graph.entry {
-            "__main__"
-        } else {
-            &self.graph.modules[self.module].name
-        };
-        let marker = |builtin| {
-            Statement::Expr(Expr {
-                ty: Type::None,
-                kind: ExprKind::Builtin(builtin, Vec::new()),
-            })
-        };
-        body.insert(0, marker(Builtin::GeneratorFrameEnter(module.to_owned())));
-        Statement::Try {
-            body,
-            handlers: Vec::new(),
-            orelse: Vec::new(),
-            finalbody: vec![marker(Builtin::GeneratorFrameLeave)],
-        }
+    pub(super) fn generator_frame(&self, body: Vec<Statement>) -> Statement {
+        generator_frame(self.runtime_module_name(self.module).to_owned(), body)
     }
 
     /// Convert StopIteration escaping suspended generator code, retaining its cause.

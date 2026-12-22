@@ -6604,6 +6604,7 @@ impl Emitter<'_, '_> {
                     small_integer: false,
                 }
             }
+            Builtin::GeneratorJoin { .. } => unreachable!("unresolved generator frame"),
             Builtin::GeneratorFrameEnter(name) => {
                 match self.module.source_frames.iter().flatten().next() {
                     Some(ir::SourceFrame::Module(_)) => {

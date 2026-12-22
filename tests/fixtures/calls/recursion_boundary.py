@@ -11,6 +11,9 @@ def descend(mode: str, fields: tuple[str, ...]) -> str:
         try:
             if mode == "strings":
                 return "+".join(x for x in fields)
+            if mode == "outer":
+                # IndexError takes precedence over entering the generator.
+                return "+".join(x for x in (fields[0],))
             if mode == "decimal":
                 return "+".join(str(byte) for byte in b"AB")
             if mode == "one":
@@ -20,7 +23,9 @@ def descend(mode: str, fields: tuple[str, ...]) -> str:
             return "+".join(fields)
         except RecursionError:
             return "no frame available"
+        except IndexError:
+            return "missing input"
 
 
-for mode in ["direct", "strings", "decimal", "one", "two"]:
+for mode in ["direct", "strings", "outer", "decimal", "one", "two"]:
     print(mode, descend(mode, ()), descend(mode, ("x", "y")))
