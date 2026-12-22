@@ -834,6 +834,27 @@ pub(crate) enum Adapter {
     StarMap,
 }
 
+/// A literal attribute query on these sealed names is constant.
+pub(crate) fn has_sys_attribute(
+    call: &ast::ExprCall,
+    resolve: impl FnOnce(&ast::Expr) -> Option<Binding>,
+) -> bool {
+    let [owner, ast::Expr::StringLiteral(attr)] = call.arguments.args.as_slice() else {
+        return false;
+    };
+    resolve(owner) == Some(Binding::IntrinsicModule(IntrinsicModule::Sys))
+        && matches!(
+            IntrinsicModule::Sys.symbol(attr.value.to_str()),
+            Some(Binding::Intrinsic(
+                Intrinsic::SysIntern { .. }
+                    | Intrinsic::SysEncoding(_)
+                    | Intrinsic::SysImplementation
+                    | Intrinsic::SysException
+                    | Intrinsic::SysExit
+            ))
+        )
+}
+
 impl IntrinsicModule {
     fn named(name: &str) -> Option<Self> {
         match name {
@@ -4377,9 +4398,6 @@ impl<'a> Loader<'a> {
             initialization: self.initialization,
             errno_names: self.errno_names,
         };
-        if reachable_only {
-            graph.exclude_other_implementations();
-        }
         let exclusions = (0..graph.modules.len())
             .map(|module| (module, graph.entry_profile.ranges(module).collect()))
             .collect::<Vec<_>>();
@@ -4450,7 +4468,7 @@ impl<'a> Loader<'a> {
         let mut field_separators = Vec::new();
         let mut runtime_classes = Vec::new();
         for (index, statement) in suite.iter().enumerate() {
-            if is_entry && self.command_path.assignment == Some(index) {
+            if is_entry && self.command_path.prelude.contains(&index) {
                 continue;
             }
             if self.modules[id].archive.is_some() && !native_declaration(statement) {

@@ -668,26 +668,6 @@ impl Checker<'_> {
         })
     }
 
-    /// Nested array projections may be shared by independent document views.
-    /// Only the original root list exposes the existing mutable Python list.
-    pub(super) fn json_mutation_receiver(
-        &self,
-        value: Expr,
-        node: &impl Ranged,
-    ) -> Result<Expr, String> {
-        if self.types.element(value.ty) == Some(Type::JsonObject) {
-            return Err(error(
-                self.source,
-                node,
-                "lists of read-only document object views cannot be mutated",
-            ));
-        }
-        if value.ty == Type::JsonRoot {
-            return Ok(select(value, self.types.list(Type::JsonValue), None, None));
-        }
-        Ok(value)
-    }
-
     pub(super) fn json_get(
         &mut self,
         receiver: Expr,

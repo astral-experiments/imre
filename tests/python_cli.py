@@ -28,6 +28,14 @@ def check_command_path(root, ok, refused):
     prefix = f"import sys; sys.path = [{decoded}] + sys.path; "
     query = "from reports.query import main; main()"
     ok("-I", "-B", "-c", prefix + query, expected=f"{first} 42\n".encode())
+    ok("-I", "-c",
+       f"import os as fs, sys; sys.path = [fs.fsdecode({os.fsencode(root)!r})"
+       f" + {('/' + first.name)!r}] + sys.path; " + query,
+       expected=f"{first} 42\n".encode())
+    ok("-I", "-c",
+       "from os import fsdecode as decode; import sys; "
+       f"sys.path = [decode(filename={os.fsencode(first)!r})] + sys.path; " + query,
+       expected=f"{first} 42\n".encode())
     ok("-S", "-c",
        f"import sys as s\ns.path = [{str(first)!r}, {str(other)!r}] + s.path\n"
        f"{query}\nprint(s.path[1:][0], s.path[2] == '')",
@@ -40,6 +48,9 @@ def check_command_path(root, ok, refused):
             message=b"literal")
     refused("-I", "-c", f"import sys as __import__; __import__.path = [{decoded}] + __import__.path",
             message=b"literal")
+    refused("-I", "-c", prefix.replace('"os"', "sys.argv[1]") + query, "os", message=b"literal")
+    refused("-I", "-c", prefix.replace(decoded, r"__import__('os').fsdecode(b'/\xff')") + query,
+            message=b"UTF-8")
     refused("-I", "-c", "print(0); " + prefix + query, message=b"imports must precede")
 
 
@@ -272,8 +283,21 @@ def main():
         check_installation_paths(imre, root, run)
         refused("-c", "import sysconfig, sys; print(sysconfig.get_path(sys.argv[1]))",
                 "stdlib", message=b"sysconfig requires a literal name")
-        refused("-c", "import sys; sys.path.append('.')", message=b"mutation of sys.path")
-        refused("-c", "import sys; sys.path[0] = '.'", message=b"mutation of sys.path")
+        for write in ("sys.path.append('.')", "p[0] = '.'", "p += ['.']", "list.reverse(p)",
+                      "p.sort()", "other = p; other.append('.')"):
+            refused("-c", "import sys; p = sys.path; " + write, message=b"mutation of sys.path")
+        refused("-c", "from importlib.machinery import EXTENSION_SUFFIXES; "
+                "suffixes = EXTENSION_SUFFIXES; suffixes.clear()",
+                message=b"mutation of importlib.machinery.EXTENSION_SUFFIXES")
+        ok("-S", "-c", """
+import sys
+p = sys.path
+paths = list(p)
+paths.append("extra")
+sliced = p[:]
+sliced.append("extra")
+print(p is sys.path, paths == sliced == p + ["extra"], "extra" in sys.path)
+""", expected=b"True True False\n")
 
         # After -c or the file, option-like tokens are program arguments.
         source = "import sys; print(sys.orig_argv[1], sys.argv[0], sys.argv[1]); print(input())"

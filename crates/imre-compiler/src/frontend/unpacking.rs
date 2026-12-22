@@ -746,7 +746,6 @@ impl Checker<'_> {
     ) -> Result<(), String> {
         let statement = 'place: {
             if let ast::Expr::Subscript(subscript) = target {
-                self.check_search_path_mutation(&subscript.value)?;
                 if let Some(ty) = self.environ_item_type(&subscript.value) {
                     let bytes = ty == Type::Bytes;
                     let value = self.coerce(value, ty, target)?;
@@ -855,7 +854,7 @@ impl Checker<'_> {
                     } else {
                         None
                     };
-                let receiver = self.json_mutation_receiver(receiver, subscript)?;
+                let receiver = self.mutation_receiver(receiver, subscript)?;
                 if matches!(receiver.ty, Type::ListInt | Type::List(_))
                     && let ast::Expr::Slice(slice) = &*subscript.slice
                 {

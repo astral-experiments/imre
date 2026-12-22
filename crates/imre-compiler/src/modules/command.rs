@@ -1,10 +1,13 @@
 //! Resolve a literal sys.path prefix before loading a command's imports.
 
-use super::{Binding, Intrinsic, IntrinsicModule, Loader, ModuleId, PathBuf, Session, ast};
+use super::{
+    Binding, Intrinsic, IntrinsicModule, Loader, ModuleId, PathBuf, Range, Session, ast,
+    namespace_root, resolve_binding, resolve_members,
+};
 
 #[derive(Default)]
 pub(super) struct CommandPath {
-    pub(super) assignment: Option<usize>,
+    pub(super) prelude: Range<usize>,
     pub(super) paths: Vec<PathBuf>,
 }
 
@@ -19,30 +22,43 @@ impl Loader<'_> {
     }
 
     pub(super) fn prepare_command_path(&mut self, entry: ModuleId) -> Result<(), String> {
-        // A preceding read, import, or rebinding could observe the old path.
+        // Only sealed imports can precede a path change. Resolve aliases just as
+        // we do for the rest of the command, before extending the search roots.
         let parsed = self.modules[entry].parsed.clone();
         let suite = parsed.suite();
         let start = usize::from(crate::frontend::docstring_literal(suite).is_some());
-        let [ast::Stmt::Import(import), ast::Stmt::Assign(assign), ..] = &suite[start..] else {
+        let sealed = |stmt: &&ast::Stmt| match stmt {
+            ast::Stmt::Import(import) => import
+                .names
+                .iter()
+                .all(|alias| matches!(alias.name.as_str(), "sys" | "os")),
+            ast::Stmt::ImportFrom(import) => {
+                import.level == 0 && import.module.as_deref() == Some("os")
+            }
+            _ => false,
+        };
+        let at = start + suite[start..].iter().take_while(sealed).count();
+        let Some(ast::Stmt::Assign(assign)) = suite.get(at) else {
             return Ok(());
         };
-        let [alias] = import.names.as_slice() else {
+        let [ast::Expr::Attribute(target)] = assign.targets.as_slice() else {
             return Ok(());
         };
-        if import.is_lazy || alias.name.as_str() != "sys" {
+        if target.attr.as_str() != "path" {
             return Ok(());
         }
-        let name = alias.asname.as_ref().unwrap_or(&alias.name).as_str();
-        let is_path = |expr: &ast::Expr| {
-            matches!(expr, ast::Expr::Attribute(attr) if attr.attr.as_str() == "path"
-                && matches!(&*attr.value, ast::Expr::Name(base) if base.id.as_str() == name))
-        };
-        if !matches!(assign.targets.as_slice(), [target] if is_path(target)) {
+        for (index, stmt) in suite[..at].iter().enumerate().skip(start) {
+            self.import(entry, index, stmt)
+                .map_err(|err| self.modules[entry].error(stmt, &err))?;
+        }
+        self.command_path.prelude = start..at;
+        if resolve_binding(&self.modules, entry, &target.value)
+            != Some(Binding::IntrinsicModule(IntrinsicModule::Sys))
+        {
             return Ok(());
         }
-        let module = &self.modules[entry];
         let invalid = || {
-            module.error(
+            self.modules[entry].error(
                 assign,
                 "prepend a literal list of absolute directories with sys.path = [...] + sys.path",
             )
@@ -53,15 +69,20 @@ impl Loader<'_> {
         let ast::Expr::List(list) = &*add.left else {
             return Err(invalid());
         };
-        if add.op != ast::Operator::Add || !is_path(&add.right) {
+        if add.op != ast::Operator::Add
+            || resolve_binding(&self.modules, entry, &add.right)
+                != Some(Binding::Intrinsic(Intrinsic::SysPath))
+        {
             return Err(invalid());
         }
         let mut roots = Vec::new();
         let mut paths = Vec::new();
         for element in &list.elts {
-            let path = literal_path(element, name)
-                .filter(|p| p.is_absolute())
-                .ok_or_else(invalid)?;
+            let path = PathBuf::from(self.constant_string(entry, element)?);
+            let module = &self.modules[entry];
+            if !path.is_absolute() {
+                return Err(module.error(element, "sys.path entries must be absolute directories"));
+            }
             let directory = self.fs.canonicalize(&path).map_err(|err| {
                 module.error(
                     element,
@@ -77,13 +98,8 @@ impl Loader<'_> {
             roots.push(directory);
             paths.push(path);
         }
-        if list.elts.iter().any(ast::Expr::is_call_expr) {
-            self.reject_stdlib_shadow("os")?;
-        }
-        self.command_path = CommandPath {
-            assignment: Some(start + 1),
-            paths,
-        };
+        self.command_path.prelude.end = at + 1;
+        self.command_path.paths = paths;
         if !roots.is_empty() {
             self.archive_roots += roots.len();
             self.search_roots.splice(..0, roots);
@@ -97,34 +113,60 @@ impl Loader<'_> {
         }
         Ok(())
     }
-}
 
-/// Accept strings and literal paths decoded through the sealed os.fsdecode.
-fn literal_path(expr: &ast::Expr, sys_name: &str) -> Option<PathBuf> {
-    if let ast::Expr::StringLiteral(path) = expr {
-        return Some(path.value.to_str().into());
+    /// Fold side-effect-free string expressions before resolving imports.
+    fn constant_string(&mut self, entry: ModuleId, expr: &ast::Expr) -> Result<String, String> {
+        match expr {
+            ast::Expr::StringLiteral(text) => Ok(text.value.to_string()),
+            ast::Expr::BinOp(add) if add.op == ast::Operator::Add => {
+                let mut text = self.constant_string(entry, &add.left)?;
+                text.push_str(&self.constant_string(entry, &add.right)?);
+                Ok(text)
+            }
+            ast::Expr::Call(call)
+                if call.arguments.len() == 1
+                    && let Some(arg) = call.arguments.find_argument_value("filename", 0)
+                    && self.constant_binding(entry, &call.func)
+                        == Some(Binding::Intrinsic(Intrinsic::FsDecode)) =>
+            {
+                self.reject_stdlib_shadow("os")?;
+                if let ast::Expr::BytesLiteral(bytes) = arg {
+                    String::from_utf8(bytes.value.bytes().collect()).map_err(|_| {
+                        self.modules[entry].error(arg, "sys.path bytes must be valid UTF-8")
+                    })
+                } else {
+                    self.constant_string(entry, arg)
+                }
+            }
+            _ => Err(self.modules[entry].error(
+                expr,
+                "expected a literal string or a constant path expression",
+            )),
+        }
     }
-    let call = expr.as_call_expr()?;
-    let method = call.func.as_attribute_expr()?;
-    let import = method.value.as_call_expr()?;
-    if sys_name == "__import__"
-        || import.func.as_name_expr()?.id.as_str() != "__import__"
-        || !import.arguments.keywords.is_empty()
-        || !call.arguments.keywords.is_empty()
-    {
-        return None;
+
+    /// Resolve a sealed module referenced by name or a literal builtin import.
+    fn constant_binding(&self, entry: ModuleId, expr: &ast::Expr) -> Option<Binding> {
+        let Some(call) = namespace_root(expr).as_call_expr() else {
+            return resolve_binding(&self.modules, entry, expr);
+        };
+        if call.func.as_name_expr()?.id.as_str() != "__import__"
+            || self.modules[entry].bindings.contains_key("__import__")
+            || call.arguments.len() != 1
+        {
+            return None;
+        }
+        let name = call
+            .arguments
+            .find_positional(0)?
+            .as_string_literal_expr()?;
+        let module = IntrinsicModule::named(name.value.to_str())?;
+        resolve_members(
+            &self.modules,
+            entry,
+            expr,
+            Binding::IntrinsicModule(module),
+            &mut |_, _| {},
+        )
     }
-    let [ast::Expr::StringLiteral(module)] = import.arguments.args.as_ref() else {
-        return None;
-    };
-    let [ast::Expr::BytesLiteral(bytes)] = call.arguments.args.as_ref() else {
-        return None;
-    };
-    let provider = IntrinsicModule::named(module.value.to_str())?;
-    if provider.symbol(method.attr.as_str()) != Some(Binding::Intrinsic(Intrinsic::FsDecode)) {
-        return None;
-    }
-    String::from_utf8(bytes.value.bytes().collect())
-        .ok()
-        .map(PathBuf::from)
 }

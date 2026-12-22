@@ -11,20 +11,6 @@ fn path_string(path: &Path, source: &str, node: &impl Ranged) -> Result<Expr> {
 }
 
 impl Checker<'_> {
-    pub(super) fn check_search_path_mutation(&self, receiver: &ast::Expr) -> Result<()> {
-        match self.resolve(receiver) {
-            Some(Binding::Intrinsic(Intrinsic::SysPath)) => {
-                Err(self.unsupported_builtin("runtime mutation of sys.path", receiver))
-            }
-            Some(Binding::Intrinsic(Intrinsic::ExtensionSuffixes)) => Err(self
-                .unsupported_builtin(
-                    "runtime mutation of importlib.machinery.EXTENSION_SUFFIXES",
-                    receiver,
-                )),
-            _ => Ok(()),
-        }
-    }
-
     pub(super) fn installation_path(&self, symbol: Intrinsic, node: &impl Ranged) -> Result<Expr> {
         let Some(layout) = &self.graph.python_layout else {
             return Err(self.unsupported_builtin("interpreter installation paths", node));

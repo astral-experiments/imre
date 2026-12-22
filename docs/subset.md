@@ -1460,16 +1460,16 @@ Invalid UTF-8 raises `UnicodeDecodeError`, matching `UnicodeError` and `ValueErr
 In command mode, each `-O` raises `sys.flags.optimize` by one. `PYTHONOPTIMIZE` can raise that level unless `-I` ignores it. At level one or higher, `__debug__` is false and assertions do not evaluate their conditions or messages. At level two or higher, the module docstring is `None`. File builds use level zero, including when LLVM code generation uses `--opt-level 3`.
 
 A `-c` command can start with `import sys; sys.path = ['/opt/lib'] + sys.path`
-to search explicit directories first, even with `-I`. Each entry must be an
-existing absolute directory given as a string literal or a UTF-8 bytes literal
-decoded with `__import__('os').fsdecode(...)`. Imre resolves these paths at
-compile time.
+to search explicit directories first, even with `-I`. Each entry must name an
+existing absolute directory. Imre resolves string literals, concatenation and
+`os.fsdecode` of UTF-8 bytes at compile time. You can import `sys` and `os`
+before the assignment.
 
 Commands and directly launched scripts report the launcher's installation
 through `sys.prefix`, `sys.exec_prefix`, and their `base_` counterparts.
 In a virtual environment, `sys.executable` keeps the launcher path and
-`sys._base_executable` identifies the underlying interpreter. `sys.path` is a
-snapshot of the compiler's search roots. `site.getsitepackages()` also lists
+`sys._base_executable` identifies the underlying interpreter. `sys.path` lists
+the compiler's search roots. `site.getsitepackages()` also lists
 installation directories that have yet to be created.
 
 `sysconfig.get_path()` and `get_paths()` accept literal arguments for the
@@ -1477,7 +1477,8 @@ installation directories that have yet to be created.
 `base`, `platbase`, and `installed_base`. `get_config_var()` reports Imre's
 installation variables and returns `None` for unknown names.
 `importlib.machinery.EXTENSION_SUFFIXES` lists the native archive suffixes
-in import order.
+in import order. Imre rejects runtime changes to this list and `sys.path`,
+including through aliases. Use `list(sys.path)` for a mutable copy.
 
 ## Command-line options
 

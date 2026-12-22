@@ -445,21 +445,7 @@ impl Checker<'_> {
                 kind: ExprKind::Builtin(Builtin::BuiltinsHasLast, vec![]),
             }));
         }
-        if hasattr
-            && let [module, ast::Expr::StringLiteral(attr)] = call.arguments.args.as_slice()
-            && let Some(Binding::IntrinsicModule(namespace @ crate::modules::IntrinsicModule::Sys)) =
-                self.resolve(module)
-            && matches!(
-                namespace.symbol(attr.value.to_str()),
-                Some(Binding::Intrinsic(
-                    Intrinsic::SysIntern { .. }
-                        | Intrinsic::SysEncoding(_)
-                        | Intrinsic::SysImplementation
-                        | Intrinsic::SysException
-                        | Intrinsic::SysExit
-                ))
-            )
-        {
+        if hasattr && crate::modules::has_sys_attribute(call, |expr| self.resolve(expr)) {
             return Ok(Some(Expr::boolean(true)));
         }
         match binding {

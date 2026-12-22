@@ -1,6 +1,6 @@
 //! A bounded entry profile keeps the original Python tests and traps excluded branches.
 
-use super::{Binding, Intrinsic, IntrinsicModule, ModuleId, SourceGraph, SourceModule};
+use super::{ModuleId, SourceModule};
 use ruff_python_ast as ast;
 use ruff_python_ast::visitor::{Visitor, walk_stmt};
 use ruff_text_size::{Ranged, TextRange, TextSize};
@@ -84,92 +84,6 @@ impl Profile {
             .flatten()
             .filter(move |((owner, _), _)| *owner == module)
             .map(|(_, (range, _))| *range)
-    }
-}
-
-/// A native executable has one Python implementation. Resolve the import before
-/// pruning a suite so that a local named `sys` still takes the ordinary path.
-impl SourceGraph {
-    pub(super) fn exclude_other_implementations(&mut self) {
-        struct Guards<'a> {
-            graph: &'a SourceGraph,
-            module: ModuleId,
-            skipped: Vec<TextRange>,
-        }
-        impl Guards<'_> {
-            fn condition(&self, expr: &ast::Expr) -> Option<bool> {
-                match expr {
-                    ast::Expr::Call(call)
-                        if self.graph.reads_builtin(self.module, &call.func, "hasattr")
-                            && call.arguments.keywords.is_empty()
-                            && let [owner, ast::Expr::StringLiteral(attr)] =
-                                call.arguments.args.as_ref()
-                            && attr.value.to_str() == "implementation"
-                            && self.graph.resolve(self.module, owner)
-                                == Some(Binding::IntrinsicModule(IntrinsicModule::Sys)) =>
-                    {
-                        Some(true)
-                    }
-                    ast::Expr::BoolOp(op) if op.op == ast::BoolOp::And => {
-                        for value in &op.values {
-                            if !self.condition(value)? {
-                                return Some(false);
-                            }
-                        }
-                        Some(true)
-                    }
-                    ast::Expr::Compare(test)
-                        if let [op @ (ast::CmpOp::Eq | ast::CmpOp::NotEq)] = test.ops.as_ref()
-                            && let [ast::Expr::Attribute(attr), ast::Expr::StringLiteral(text)]
-                            | [ast::Expr::StringLiteral(text), ast::Expr::Attribute(attr)] =
-                                test.operands.as_ref()
-                            && attr.attr.as_str() == "name"
-                            && self.graph.resolve(self.module, &attr.value)
-                                == Some(Binding::Intrinsic(Intrinsic::SysImplementation)) =>
-                    {
-                        Some((text.value.to_str() == "imre") == (*op == ast::CmpOp::Eq))
-                    }
-                    _ => None,
-                }
-            }
-        }
-        impl<'a> Visitor<'a> for Guards<'_> {
-            fn visit_stmt(&mut self, stmt: &'a ast::Stmt) {
-                if let ast::Stmt::If(branch) = stmt
-                    && let Some(taken) = self.condition(&branch.test)
-                {
-                    let dead = if !taken {
-                        Some(&branch.body)
-                    } else if let [other] = branch.elif_else_clauses.as_slice()
-                        && other.test.is_none()
-                    {
-                        Some(&other.body)
-                    } else {
-                        None
-                    };
-                    if let Some(body) = dead
-                        && let (Some(first), Some(last)) = (body.first(), body.last())
-                    {
-                        self.skipped.push(TextRange::new(first.start(), last.end()));
-                    }
-                }
-                walk_stmt(self, stmt);
-            }
-        }
-        for (module, source) in self.modules.iter().enumerate() {
-            let mut guards = Guards {
-                graph: self,
-                module,
-                skipped: Vec::new(),
-            };
-            guards.visit_body(&source.parsed.syntax().body);
-            for range in guards.skipped {
-                self.entry_profile.suites.get_or_insert_default().insert(
-                    (module, range.start()),
-                    (range, "unexpected Python implementation".into()),
-                );
-            }
-        }
     }
 }
 
@@ -259,38 +173,6 @@ mod tests {
             )
             .unwrap_or_else(|error| panic!("{name}: {error}"));
         }
-    }
-
-    #[test]
-    fn implementation_guards_require_the_resolved_sys_module() {
-        let source = r#"
-import sys as runtime
-
-def other() -> None:
-    print(globals())
-
-def run() -> None:
-    if hasattr(runtime, "implementation") and runtime.implementation.name == "imre":
-        print("native")
-    else:
-        other()
-    if "imre" != runtime.implementation.name:
-        other()
-
-run()
-"#;
-        let options = CompileOptions {
-            reachable_only: true,
-            ..Default::default()
-        };
-        crate::compile(source, &options).unwrap();
-        assert!(crate::compile(source, &CompileOptions::default()).is_err());
-        let live = source.replace("== \"imre\"", "== \"cpython\"");
-        assert!(crate::compile(&live, &options).is_err());
-
-        let shadowed = source.replace("def run()", "def run(runtime)");
-        let graph = super::super::SourceGraph::single_with_mode(&shadowed, true).unwrap();
-        assert_eq!(graph.entry_profile.ranges(graph.entry).count(), 0);
     }
 
     #[test]

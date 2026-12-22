@@ -4171,6 +4171,12 @@ impl<'a> Checker<'a> {
         self.expr_expected_if(expression, expected, |_, ty| alternative == Some(ty))
     }
 
+    fn sequence_operand(&mut self, operand: &ast::Expr, expected: Type) -> Result<Expr, String> {
+        self.expr_expected_if(operand, expected, |checker, ty| {
+            checker.types.sequence_layout(ty) == expected
+        })
+    }
+
     /// Preserve a permitted alternative for a caller that supplies its own conversion.
     fn expr_expected_if(
         &mut self,
@@ -4210,7 +4216,8 @@ impl<'a> Checker<'a> {
         let coerce = |checker: &mut Self, value, ty, site: &ast::Expr| {
             coerce(checker, value, ty, site).map_err(|e| e.expected_from(declaration, site.range()))
         };
-        let mut concrete = self.types.payload(expected).unwrap_or(expected);
+        let target = self.types.payload(expected).unwrap_or(expected);
+        let mut concrete = self.types.sequence_layout(target);
 
         if declaration.is_some()
             && let Some(value) = self.tomllib_expression(expression, Some(concrete))?
@@ -4577,11 +4584,9 @@ impl<'a> Checker<'a> {
             ast::Expr::BinOp(binary)
                 if binary.op == ast::Operator::Add && self.types.element(concrete).is_some() =>
             {
-                {
-                    let left = self.expr_expected(&binary.left, concrete)?;
-                    let right = self.expr_expected(&binary.right, concrete)?;
-                    self.binary_expr(binary.op, left, right, binary)
-                }?
+                let left = self.sequence_operand(&binary.left, concrete)?;
+                let right = self.sequence_operand(&binary.right, concrete)?;
+                self.binary_expr(binary.op, left, right, binary)?
             }
             ast::Expr::BinOp(binary)
                 if binary.op == ast::Operator::Mult && self.types.element(concrete).is_some() =>
@@ -4592,7 +4597,7 @@ impl<'a> Checker<'a> {
                     self.expr(&binary.left)?
                 };
                 let right = if left.ty == Type::Int {
-                    self.expr_expected(&binary.right, concrete)?
+                    self.sequence_operand(&binary.right, concrete)?
                 } else {
                     self.expr_expected(&binary.right, Type::Int)?
                 };
@@ -4928,7 +4933,7 @@ impl<'a> Checker<'a> {
                 "slicing requires a concrete list, string, or bytes",
             ));
         }
-        let ty = receiver.ty;
+        let ty = self.types.sequence_layout(receiver.ty);
         let mut args = vec![receiver];
         // A full slice of a general list has only one source operand. The fixed
         // ABI supplies its omitted bounds when the receiver is emitted.
@@ -6461,10 +6466,8 @@ impl<'a> Checker<'a> {
             }
             ast::Stmt::AugAssign(assign) => {
                 if let ast::Expr::Subscript(target) = &*assign.target {
-                    self.check_search_path_mutation(&target.value)?;
                     let list = self.expr(&target.value)?;
-
-                    let list = self.json_mutation_receiver(list, target)?;
+                    let list = self.mutation_receiver(list, target)?;
                     let (key, element) = if let Some(mapping) = self.types.mapping(list.ty) {
                         mapping
                     } else {
@@ -6553,6 +6556,7 @@ impl<'a> Checker<'a> {
                     let left = self.expr(&assign.target)?;
 
                     if assign.op == ast::Operator::Add && self.types.element(left.ty).is_some() {
+                        let left = self.mutation_receiver(left, &*assign.target)?;
                         // Check the same inserted items as extend. Python owns the in-place
                         // update and writes the original list back even if the RHS rebinds it.
                         let declaration = self.value_declaration(&left);
@@ -7762,15 +7766,24 @@ impl<'a> Checker<'a> {
         mut arm: Option<&mut Vec<Statement>>,
     ) -> Result<bool, String> {
         let clauses = &branch.elif_else_clauses;
-        let conditions =
-            statements::if_clauses(branch).map_while(|(test, body)| Some((test?, body)));
+        let conditions = self
+            .graph
+            .if_clauses(self.module, branch, self.graph.reachable_only());
+        let mut otherwise = None;
         let mut remaining_imports = self.suite_imports;
         let mut else_field = None;
         let mut joined = None;
         let mut falls_at_cutoff = None;
         let mut exit_fixed = false;
         let mut last_test = branch.test.as_ref();
-        for (index, (test, body)) in conditions.enumerate() {
+        for (index, (test, body, taken)) in conditions.enumerate() {
+            if taken == Some(false) {
+                continue;
+            }
+            let Some(test) = test.filter(|_| taken.is_none()) else {
+                otherwise = Some(body);
+                break;
+            };
             // A literal true takes the remaining suites' import paths.
             let imports = match test.as_boolean_literal_expr() {
                 Some(literal) => literal.value && std::mem::take(&mut remaining_imports),
@@ -7870,11 +7883,11 @@ impl<'a> Checker<'a> {
                 exit_fixed = joined.is_some();
             }
         }
-        let no_falls = if let Some(tail) = clauses.last().filter(|c| c.test.is_none()) {
+        let no_falls = if let Some(tail) = otherwise {
             let guards = self.present_fields.len();
-            self.enter_namespace_guards(last_test, false, &tail.body);
-            self.guard_return_field(&tail.body, else_field);
-            let result = self.lower_if_suite(&tail.body, arm, remaining_imports);
+            self.enter_namespace_guards(last_test, false, tail);
+            self.guard_return_field(tail, else_field);
+            let result = self.lower_if_suite(tail, arm, remaining_imports);
             self.present_fields.truncate(guards);
             result?
         } else {
@@ -8167,7 +8180,6 @@ impl<'a> Checker<'a> {
             } else if matches!(&right.kind, ExprKind::List(items) if items.is_empty()) {
                 right.ty = left.ty;
             }
-            self.expect(left.ty, right.ty, binary)?;
         }
         if self.types.is_counter(left.ty) && self.types.is_counter(right.ty) {
             return self.counter_math(binary.op, left, right, false, binary);
@@ -8263,16 +8275,20 @@ impl<'a> Checker<'a> {
                 return Err(self.unsupported_builtin("collections.deque repetition", node));
             }
             if let Some(sequence) = Type::repeated_sequence(left, right) {
-                return Ok((Binary::Multiply, sequence));
+                return Ok((Binary::Multiply, self.types.sequence_layout(sequence)));
             }
         }
         if op == ast::Operator::Add {
             if matches!(left, Type::Deque(_)) {
                 return Err(self.unsupported_builtin("collections.deque concatenation", node));
             }
-            if left == right
-                && (matches!(left, Type::Str | Type::Bytes) || self.types.element(left).is_some())
-            {
+            let left = self.types.sequence_layout(left);
+            let right = self.types.sequence_layout(right);
+            if self.types.element(left).is_some() {
+                self.expect(left, right, node)?;
+                return Ok((Binary::Add, left));
+            }
+            if left == right && matches!(left, Type::Str | Type::Bytes) {
                 return Ok((Binary::Add, left));
             }
             let optional_str = |ty| self.types.payload(ty) == Some(Type::Str);
@@ -9059,7 +9075,9 @@ impl<'a> Checker<'a> {
                     let suffixes = imre_ast::NATIVE_ARCHIVE_EXTENSIONS
                         .map(|ext| unpacking::string(format!(".{ext}")));
                     return Ok(Expr {
-                        ty: self.types.list(Type::Str),
+                        ty: self
+                            .types
+                            .static_strings("importlib.machinery.EXTENSION_SUFFIXES"),
                         kind: ExprKind::List(suffixes.into()),
                     });
                 }
@@ -9096,7 +9114,7 @@ impl<'a> Checker<'a> {
                     };
                     if config == Intrinsic::SysPath {
                         return Ok(Expr {
-                            ty: self.types.list(Type::Str),
+                            ty: self.types.static_strings("sys.path"),
                             kind: ExprKind::List(values),
                         });
                     }
@@ -9886,7 +9904,8 @@ impl<'a> Checker<'a> {
                     return Ok(scope.finish(result));
                 }
                 for (&op, pair) in compare.ops.iter().zip(values.windows(2)) {
-                    let (ty, right) = (pair[0].ty, pair[1].ty);
+                    let ty = self.types.sequence_layout(pair[0].ty);
+                    let right = self.types.sequence_layout(pair[1].ty);
                     if matches!(
                         op,
                         ast::CmpOp::Lt | ast::CmpOp::LtE | ast::CmpOp::Gt | ast::CmpOp::GtE
@@ -10744,6 +10763,7 @@ impl<'a> Checker<'a> {
                 }
                 if attribute.attr.as_str() == "reverse" && self.types.element(receiver.ty).is_some()
                 {
+                    let receiver = self.mutation_receiver(receiver, attribute)?;
                     return Ok(self.builtin_callable(
                         Some(receiver),
                         Builtin::ListReverse,
@@ -11843,8 +11863,7 @@ impl<'a> Checker<'a> {
             };
             let receiver = self.expr(owner)?;
             if self.unshadowed_builtin(&method.value, "list") {
-                self.check_search_path_mutation(owner)?;
-                let receiver = self.json_mutation_receiver(receiver, owner)?;
+                let receiver = self.mutation_receiver(receiver, owner)?;
                 if self.types.element(receiver.ty).is_none() {
                     return Err(error(self.source, owner, "list.clear requires a list"));
                 }
@@ -13461,9 +13480,9 @@ impl<'a> Checker<'a> {
             }
             let receiver = if matches!(
                 attribute.attr.as_str(),
-                "append" | "pop" | "extend" | "sort" | "clear" | "reverse"
+                "append" | "insert" | "remove" | "pop" | "extend" | "sort" | "clear" | "reverse"
             ) {
-                self.json_mutation_receiver(receiver, call)?
+                self.mutation_receiver(receiver, call)?
             } else {
                 receiver
             };
@@ -14206,12 +14225,6 @@ impl<'a> Checker<'a> {
                 }
                 return Err(self.unsupported_call(call));
             };
-            if matches!(
-                attribute.attr.as_str(),
-                "append" | "insert" | "remove" | "pop" | "extend" | "sort" | "clear" | "reverse"
-            ) {
-                self.check_search_path_mutation(&attribute.value)?;
-            }
             let append = if self.joined_lines.writes_buffer(call.range()) {
                 Builtin::JoinBufferAppend
             } else {

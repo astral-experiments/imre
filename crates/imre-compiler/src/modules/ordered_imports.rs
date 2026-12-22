@@ -193,6 +193,16 @@ impl<'ast> Visitor<'ast> for SourceReads<'_> {
             {
                 self.visit_expr(&guard.test);
             }
+            ast::Stmt::If(branch) if self.graph.reachable_only() => {
+                for (test, body, taken) in self.graph.if_clauses(self.owner, branch, true) {
+                    if let (Some(test), None) = (test, taken) {
+                        self.visit_expr(test);
+                    }
+                    if taken != Some(false) {
+                        self.visit_body(body);
+                    }
+                }
+            }
             ast::Stmt::FunctionDef(def) => {
                 for decorator in &def.decorator_list {
                     self.visit_expr(&decorator.expression);

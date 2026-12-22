@@ -573,8 +573,13 @@ impl Checker<'_> {
                 op == ast::CmpOp::IsNot,
             ));
         }
-        // Empty tuples share one identity. An exact int is never a bool singleton.
-        let identical = if [left.ty, right.ty] == [self.types.tuple(Vec::new()); 2] {
+        // Static module lists and empty tuples each have a single identity.
+        let identical = if let (Some(a), Some(b)) = (
+            self.types.static_list_name(left.ty),
+            self.types.static_list_name(right.ty),
+        ) {
+            Some(a == b)
+        } else if [left.ty, right.ty] == [self.types.tuple(Vec::new()); 2] {
             Some(true)
         } else if matches!(
             (left.ty, right.ty),
