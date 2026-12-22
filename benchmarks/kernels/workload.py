@@ -1,20 +1,20 @@
 import sys
 import time
 
-running_total = 0
+total = 0
 
 
 def account(delta: int) -> None:
-    global running_total
-    running_total += delta
+    global total
+    total += delta
 
 
 def global_counter(seed: int, rounds: int) -> int:
-    global running_total
-    running_total = seed
+    global total
+    total = seed
     for i in range(rounds):
         account(i % 7)
-    return running_total
+    return total
 
 
 def long_keys(width: int, rounds: int) -> int:

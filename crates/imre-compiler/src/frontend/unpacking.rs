@@ -339,14 +339,21 @@ impl Checker<'_> {
         site: &impl Ranged,
         failure: Failure,
     ) -> Result<Expr> {
-        if !self.inferred_store_conflict(target, site, &failure) {
-            return Err(failure);
-        }
-        self.defer_layout_error(site);
-        if let Some(slot) = target
+        let Some(name) = target
             .as_name_expr()
-            .and_then(|name| self.stored_name(&name.id))
-        {
+            .filter(|_| self.inferred_store_conflict(target, site, &failure))
+        else {
+            return Err(failure);
+        };
+        let name = name.id.as_str();
+        self.unrepresented.borrow_mut().get_or_insert_with(|| {
+            failure
+                .classify(Kind::UnsupportedRepresentation)
+                .map_message(|detail| {
+                    format!("{detail}. Annotate {name:?} at its definition to allow both types, or use separate variables")
+                })
+        });
+        if let Some(slot) = self.stored_name(name) {
             self.locals[slot] = Type::Unrepresented;
         }
         Ok(Expr::unrepresented())
@@ -1899,6 +1906,24 @@ mod tests {
             error.contains("cannot assign a field or item of a read-only document view"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn rebinding_an_inferred_global_reports_the_type_of_the_rhs() {
+        let source = r#"output_name = None
+def configure():
+    global output_name
+    output_name = "release.txt"
+configure()
+print(output_name)"#;
+        let error = crate::check(source).unwrap_err();
+        assert!(
+            error.contains("4:19: Imre: expected None, got str")
+                && error.contains("Annotate \"output_name\" at its definition"),
+            "{error}"
+        );
+        let annotated = source.replace("output_name = None", "output_name: str | None = None");
+        crate::check(&annotated).unwrap();
     }
 
     #[test]

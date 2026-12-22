@@ -3363,7 +3363,11 @@ impl<'a> Checker<'a> {
                     && !self.comprehension_targets.contains(name)
                     && (self.module_scope
                         || !may_shadow()
-                            && self.graph.session.needs_mutable_slot(self.module, name))
+                            && self.graph.session.may_update_global(
+                                self.module,
+                                name,
+                                node.range(),
+                            ))
                 {
                     return Err(self.unsupported_global_target(name, node));
                 }
@@ -5985,6 +5989,7 @@ impl<'a> Checker<'a> {
             if let ast::Stmt::Assign(assignment) = statement
                 && let [ast::Expr::Name(name)] = assignment.targets.as_slice()
                 && !self.names.contains_key(name.id.as_str())
+                && self.global_assignment(statement).is_none()
             {
                 fresh = Some((name, &*assignment.value));
                 let later = &statements[index + 1..];
@@ -6217,6 +6222,9 @@ impl<'a> Checker<'a> {
                     if let [ast::Expr::Name(target)] = assign.targets.as_slice()
                         && self.missing_operation(error) =>
                 {
+                    if self.global_assignment(statement).is_some() {
+                        return Ok(true);
+                    }
                     // Only the representation of the store failed. Normal successors see
                     // its binding, including the type required by a prior declaration.
                     let name = target.id.as_str();
@@ -6275,12 +6283,7 @@ impl<'a> Checker<'a> {
             }
             return Ok(true);
         }
-        if let Some(first) = module.rebound_target(self.module, statement)
-            && (self.module_scope
-                || crate::modules::write_target(statement).is_some_and(|target| {
-                    self.graph.session.explicitly_global(self.module, target)
-                }))
-        {
+        if let Some(first) = self.global_assignment(statement) {
             body.push(self.replace_global(first, statement)?);
             return Ok(true);
         }
@@ -6419,7 +6422,7 @@ impl<'a> Checker<'a> {
                 let slot = if let Some(old) = replacement {
                     old
                 } else {
-                    let slot = self.declare(name.id.as_str(), ty, statement)?;
+                    let slot = self.declare(name.id.as_str(), ty, name)?;
                     self.bind_declared_type(slot, declaration);
                     if let Some(site) = list_site {
                         self.document_list_sites.insert(slot, site);
@@ -7565,7 +7568,7 @@ impl<'a> Checker<'a> {
                         }
                         _ => (Type::Unrepresented, &[][..]),
                     };
-                    let slot = self.declare(name.as_str(), ty, handler)?;
+                    let slot = self.declare(name.as_str(), ty, name)?;
                     self.assigned.insert(slot);
                     self.narrowed.remove_mut(&slot);
                     if let [kind] = kinds
@@ -9277,11 +9280,13 @@ impl<'a> Checker<'a> {
                             "this definition cannot be passed as a value. Call it directly",
                         ));
                     }
-                    return Err(error(
-                        self.source,
-                        expression,
-                        "name is not a local value; globals and first-class functions are unsupported",
-                    ));
+                    let reason = match self.graph.name_lookup(self.module, expression, name) {
+                        Some(crate::analysis::NameLookup::Slot) => {
+                            format!("{name:?} may be read before it is assigned")
+                        }
+                        _ => format!("cannot resolve the value of {name:?} at this read"),
+                    };
+                    return Err(error(self.source, expression, &reason));
                 };
                 return self.read_name_slot(expression, name.id.as_str(), slot);
             }

@@ -15,7 +15,8 @@ use ruff_text_size::{Ranged, TextRange};
 use ty_python_core::{
     SemanticIndex,
     definition::{Definition, DefinitionKind},
-    scope::{FileScopeId, NodeWithScopeKind},
+    scope::{FileScopeId, NodeWithScopeKind, ScopeKind},
+    symbol::ScopedSymbolId,
 };
 use ty_python_semantic::{
     Db, HasType, ResolvedDefinition, SemanticModel,
@@ -111,9 +112,7 @@ pub(super) fn reaching_declaration<'db>(
         let mut parents = index.ancestor_scopes(scope).skip(1);
         loop {
             let (id, outer) = parents.next()?;
-            if outer.kind() == ty_python_core::scope::ScopeKind::Class
-                && implicit_cell(symbol.name())
-            {
+            if outer.kind() == ScopeKind::Class && implicit_cell(symbol.name()) {
                 return None;
             }
             if !outer.kind().is_function_like() {
@@ -546,6 +545,59 @@ fn separate_frame(index: &SemanticIndex<'_>, scope: FileScopeId) -> bool {
     index.ancestor_scopes(scope).any(|(_, s)| !s.is_eager())
 }
 
+fn source_bindings<'db>(
+    db: &'db dyn Db,
+    index: &'db SemanticIndex<'db>,
+    scope: FileScopeId,
+) -> impl Iterator<Item = (ScopedSymbolId, &'db DefinitionKind<'db>)> {
+    index
+        .use_def_map(scope)
+        .definitions_with_usage()
+        .filter_map(move |(_, def, _)| {
+            let symbol = def.place(db).as_symbol()?;
+            match def.kind(db) {
+                DefinitionKind::LoopHeader(_) | DefinitionKind::NestedBindings(_) => None,
+                kind => Some((symbol, kind)),
+            }
+        })
+}
+
+/// Index the exact targets. An except clause, for example, can bind a global
+/// and contain a nested function that binds a local of the same name.
+#[salsa::tracked(returns(ref))]
+fn locals_shadowing_globals(db: &dyn Db, file: File) -> HashMap<TextRange, Name> {
+    let uses = module_uses(db, file);
+    let file = db.program_file(file);
+    let parsed = ruff_db::parsed::parsed_module(db, file.python_file(db)).load(db);
+    let index = ty_python_core::semantic_index(db, file);
+    let mut targets = HashMap::new();
+    for scope in index.scope_ids() {
+        let scope = scope.file_scope_id(db);
+        // A walrus inside a comprehension writes to the enclosing scope.
+        let Some((owner, body)) = index
+            .ancestor_scopes(scope)
+            .find(|(_, s)| s.kind() != ScopeKind::Comprehension)
+        else {
+            continue;
+        };
+        if !matches!(body.kind(), ScopeKind::Function | ScopeKind::Lambda) {
+            continue;
+        }
+        let symbols = index.place_table(scope);
+        let locals = index.place_table(owner);
+        for (id, kind) in source_bindings(db, index, scope) {
+            let name = symbols.symbol(id).name();
+            if (scope == owner || matches!(kind, DefinitionKind::NamedExpression(_)))
+                && uses.get(name).is_some_and(|u| u.nested_write)
+                && locals.symbol_by_name(name).is_some_and(|s| s.is_local())
+            {
+                targets.insert(kind.target_range(&parsed), name.clone());
+            }
+        }
+    }
+    targets
+}
+
 /// Find writes that can only use a local variable, such as a loop target.
 /// Keep a site for the diagnostic if a function needs that name as a global.
 #[salsa::tracked(returns(ref))]
@@ -583,16 +635,8 @@ fn local_only_stores(db: &dyn Db, file: File, start: usize) -> HashMap<Name, Tex
             continue;
         }
         let table = index.place_table(scope);
-        for (_, def, _) in index.use_def_map(scope).definitions_with_usage() {
-            let Some(id) = def.place(db).as_symbol() else {
-                continue;
-            };
-            let kind = def.kind(db);
-            if matches!(
-                kind,
-                DefinitionKind::LoopHeader(_) | DefinitionKind::NestedBindings(_)
-            ) || !index.symbol_resolves_to_global_scope(id, scope)
-            {
+        for (id, kind) in source_bindings(db, index, scope) {
+            if !index.symbol_resolves_to_global_scope(id, scope) {
                 continue;
             }
             let target = kind.target_range(&parsed);
@@ -629,6 +673,13 @@ impl Session {
         module_uses(&self.db, self.files[module])
             .get(name)
             .is_some_and(|u| u.needs_slot && u.nested_write)
+    }
+
+    pub(crate) fn may_update_global(&self, module: usize, name: &str, at: TextRange) -> bool {
+        self.needs_mutable_slot(module, name)
+            && locals_shadowing_globals(&self.db, self.files[module])
+                .get(&at)
+                .is_none_or(|local| local != name)
     }
 }
 

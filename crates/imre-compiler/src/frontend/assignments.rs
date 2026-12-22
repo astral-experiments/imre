@@ -416,7 +416,7 @@ impl Checker<'_> {
         } else {
             Cow::Owned(self.coerce(value.clone(), storage, expression)?)
         };
-        let slot = self.declare(name.id.as_str(), storage, expression)?;
+        let slot = self.declare(name.id.as_str(), storage, name)?;
         if let Some(&declaration) = self.declared_slots.get(&slot) {
             self.declare_container(&stored, declaration, expression);
         }
