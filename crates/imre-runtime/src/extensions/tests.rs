@@ -15,12 +15,17 @@ thread_local! {
     static REENTERED: Cell<bool> = const { Cell::new(false) };
     static FOUND_DURING_FREE: Cell<Py> = const { Cell::new(Py::NULL) };
     static RESET_DURING_INIT: Cell<bool> = const { Cell::new(false) };
+    static METHOD_CALLED: Cell<bool> = const { Cell::new(false) };
     static FIRST: Cell<*const Binding> = const { Cell::new(std::ptr::null()) };
     static SECOND: Cell<*const Binding> = const { Cell::new(std::ptr::null()) };
     static DEFINITION: ModuleDef = const { ModuleDef {
         base: 0, name: c"probe".as_ptr(), doc: std::ptr::null(), size: -1,
         methods: [
             MethodDef { name: EXPORT.name, function: Some(noop), flags: 1, doc: std::ptr::null() },
+            MethodDef {
+                name: c"noargs".as_ptr(), function: Some(noop), flags: 4, // METH_NOARGS
+                doc: std::ptr::null(),
+            },
             MethodDef { name: std::ptr::null(), function: None, flags: 0, doc: std::ptr::null() },
         ].as_ptr(),
         slots: std::ptr::null(), traverse: std::ptr::null(),
@@ -29,6 +34,7 @@ thread_local! {
 }
 
 unsafe extern "C" fn noop(_: Py, _: Py) -> Py {
+    METHOD_CALLED.set(true);
     Py::NONE
 }
 
@@ -160,6 +166,28 @@ fn initializer_cannot_publish_over_its_reentrant_replacement() {
     let active = lookup(&FIRST).unwrap();
     assert!(!FIRST.get().is_null(), "expected reentrant publication");
     check_deferred_free(active);
+}
+
+#[test]
+fn unsupported_convention_never_runs_or_populates_a_cell() {
+    const NOARGS: Export = Export {
+        name: c"noargs".as_ptr(),
+        ..EXPORT
+    };
+    thread_local! {
+        static CELL: Cell<*const Binding> = const { Cell::new(std::ptr::null()) };
+    }
+    assert!(imre_extension_enter());
+    for _ in 0..2 {
+        // SAFETY: this zero-argument export and its cell live through clear.
+        CELL.with(|cell| unsafe {
+            imre_extension_invoke(&NOARGS, cell.as_ptr(), std::ptr::null_mut())
+        });
+        assert!(take_matches(Kind::SystemError));
+        assert!(CELL.get().is_null());
+        assert!(!METHOD_CALLED.get());
+    }
+    imre_extension_clear();
 }
 
 #[test]

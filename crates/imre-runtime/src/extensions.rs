@@ -294,7 +294,11 @@ unsafe fn find_method(module: &Owned, name: &CStr) -> Option<Convention> {
                 }
                 _ => extensions_error(
                     Kind::SystemError,
-                    "expected a non-null METH_VARARGS or METH_FASTCALL method",
+                    format!(
+                        "extension method '{}' (flags {:#x}) must be non-null and use METH_VARARGS or METH_FASTCALL",
+                        name.to_string_lossy(),
+                        method.flags
+                    ),
                     None,
                 ),
             };
