@@ -861,6 +861,7 @@ impl Checker<'_> {
             || types
                 .iter()
                 .all(|ty| matches!(ty, Type::BytesIO | Type::StringIO | Type::BinaryIO))
+            || types.iter().copied().all(numeric::is_buffer)
             || types == [Type::ByteArray; 2]
             || types == [Type::Hash; 2])
         {

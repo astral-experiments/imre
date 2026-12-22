@@ -28,6 +28,7 @@ SPECIALIZATIONS = (
     "containers/guarded_lookups.py",
     "containers/packed_pair_table.py",
     "containers/index_proofs.py",
+    "containers/numeric_buffers.py",
     "dataclasses/copy_readers.py",
 )
 

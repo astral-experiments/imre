@@ -377,6 +377,39 @@ For simple filters and projections over a text stream or `enumerate(stream)`, Im
 
 `any` and `all` truth-test yielded values and return a boolean. `any` stops at the first true value and returns false for an empty input; `all` stops at the first false value and returns true for an empty input. Skipped elements, conversions, filters, and strict-zip probes do not execute. All source expressions still must type-check.
 
+## Passing numeric data to C
+
+Use `array` from the standard library to allocate aligned, writable storage.
+For example, Biopython's C motif scorer expects four doubles per matrix
+row and writes one float for each possible starting position in the sequence.
+
+```python
+from array import array
+from _pwm import calculate
+
+row = array("d", [1.0, -1.0, -1.0, -1.0])
+matrix = memoryview(row).cast("B").cast("d", shape=[1, 4])
+scores = array("f", [0.0, 0.0])
+calculate(b"AC", matrix, scores)
+assert scores[0] == 1.0
+assert scores[1] == -1.0
+```
+
+- Construct an array from a literal typecode (`"f"` or `"d"`) and a
+  `list[float]`. Read its elements with integer indices. Arrays and views
+  support `len` and `tobytes()`.
+- A view covers the whole array. Casting through `"B"` lets you supply
+  a shape without copying the data. Imre checks the shape against the byte
+  length at runtime. For a numeric cast, the compiler must be able to prove
+  that the format matches the original allocation.
+- Use `array[float]` and `memoryview[float]` in function and extension signatures.
+  These annotations accept either backing precision, so reshape data before
+  passing it through an annotated parameter.
+
+The compiler rejects resizing, slicing, read-only sources and storing
+arrays or views in other containers. See the
+[extension guide](extensions.md#the-c-boundary) for C ownership rules.
+
 ## Typed JSON boundaries
 
 `json.loads(text)` and `json.load(stream)` accept JSON arrays, objects, and

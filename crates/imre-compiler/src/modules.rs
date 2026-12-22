@@ -769,6 +769,7 @@ pub(crate) enum Intrinsic {
 }
 
 impl Intrinsic {
+    pub(crate) const ARRAY: Self = Self::NominalClass("array.array");
     pub(crate) const DATACLASS_FIELD: Self = Self::Named("dataclasses.field");
     pub(crate) const ARGUMENT_PARSER: Self = Self::Named("argparse.ArgumentParser");
     pub(crate) const REGEX_DEBUG: Self = Self::Named("re.DEBUG");
@@ -1196,7 +1197,7 @@ impl IntrinsicModule {
                     _ => return None,
                 })
             }
-            (Self::Array, "array") => Intrinsic::NominalClass("array.array"),
+            (Self::Array, "array") => Intrinsic::ARRAY,
             (Self::Numbers, "Number") => Intrinsic::Number,
             (Self::Numbers, "Rational") => Intrinsic::Named("numbers.Rational"),
             (Self::Ast, "parse") => Intrinsic::Named("ast.parse"),
@@ -4473,7 +4474,7 @@ impl<'a> Loader<'a> {
             }
             if self.modules[id].archive.is_some() && !native_declaration(statement) {
                 return Err(self.modules[id].error(statement,
-                    "native stubs allow type-only imports and fully annotated, required positional-only methods with an ellipsis body"));
+                    "native stubs allow type-only imports and fully annotated, required positional parameters with an ellipsis body"));
             }
             if let Some((name, slot)) = self.modules[id].import_config_slot(statement) {
                 self.bind(id, name, Binding::Intrinsic(slot), statement)?;
@@ -6457,26 +6458,26 @@ fn native_declaration(statement: &ast::Stmt) -> bool {
         ast::Stmt::Import(import) => import
             .names
             .iter()
-            .all(|a| matches!(a.name.as_str(), "typing" | "collections.abc")),
+            .all(|a| matches!(a.name.as_str(), "typing" | "collections.abc" | "array")),
         ast::Stmt::ImportFrom(import) => {
             import.level == 0
                 && import.names.iter().all(|a| {
                     matches!(
                         (import.module.as_ref().map(|m| m.as_str()), a.name.as_str()),
                         (Some("typing" | "collections.abc"), "Callable")
+                            | (Some("array"), "array")
                             | (Some("__future__"), "annotations")
                     )
                 })
         }
         ast::Stmt::Expr(doc) => matches!(&*doc.value, ast::Expr::StringLiteral(_)),
-        ast::Stmt::FunctionDef(f) => signature_declaration(f) && f.parameters.args.is_empty(),
+        ast::Stmt::FunctionDef(f) => signature_declaration(f),
         _ => false,
     }
 }
 
 /// Recognize a signature-only declaration that cannot run a Python body. Both native
-/// stubs and `TYPE_CHECKING` suites use required, annotated positional parameters;
-/// native stubs additionally restrict them to positional-only parameters.
+/// stubs and `TYPE_CHECKING` suites use required, annotated positional parameters.
 fn signature_declaration(function: &ast::StmtFunctionDef) -> bool {
     !function.is_async
         && function.type_params.is_none()
@@ -6921,7 +6922,7 @@ mod native_tests {
         assert!(error.contains("unsupported type annotation"), "{error}");
 
         for invalid in [
-            "def combine(data: bytes) -> int: ...",
+            "def combine(*, data: bytes) -> int: ...",
             "def combine(data: bytes = b'', /) -> int: ...",
             "def combine(*data: bytes) -> int: ...",
             "async def combine(data: bytes, /) -> int: ...",
