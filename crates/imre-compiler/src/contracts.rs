@@ -864,6 +864,7 @@ impl Builtin {
             | Self::SysStdlibModuleNames
             | Self::SysVersionInfo { .. }
             | Self::SysPlatform
+            | Self::PlatformText(_)
             | Self::SysStreamText { .. }
             | Self::SysEncoding(_)
             | Self::OsName

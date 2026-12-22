@@ -7,7 +7,7 @@ the old execution model. Executables run without a Python installation.
 
 ## What gets checked
 
-`imre build` and `imre run` check the definitions your executable can
+`imre build`, `imre run` and `imre -c` check the definitions your executable can
 reach. Importing one helper from a module doesn't require every unused
 function in that module to compile. Module initialization still counts.
 For example, Python evaluates a decorator's arguments when the function
@@ -16,8 +16,8 @@ is defined, even if the program never calls it.
 To check those same definitions without linking, use
 `imre check main.py --reachable-only`. To check **all** definitions in
 the import graph, use `imre check main.py`. You can also pass
-`--all-definitions` to `build` or `run`. Direct script launches,
-`-c` and the compiler library continue to check all definitions by default.
+`--all-definitions` to `build` or `run`. Direct script launches
+and the compiler library continue to check all definitions by default.
 
 Reachability is determined at compile time. A branch that none of your
 test inputs take can still prevent compilation. With an

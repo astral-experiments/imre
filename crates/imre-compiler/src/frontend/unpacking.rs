@@ -854,7 +854,7 @@ impl Checker<'_> {
                     } else {
                         None
                     };
-                let receiver = self.json_mutation_receiver(receiver, subscript)?;
+                let receiver = self.mutation_receiver(receiver, subscript)?;
                 if matches!(receiver.ty, Type::ListInt | Type::List(_))
                     && let ast::Expr::Slice(slice) = &*subscript.slice
                 {

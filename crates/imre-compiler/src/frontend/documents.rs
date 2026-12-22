@@ -85,9 +85,9 @@ pub(super) fn collects_lists(graph: &SourceGraph, module: ModuleId, expr: &ast::
     list_depth(graph, module, expr, 0) == Some(2)
 }
 
-/// A string-keyed display with different literal value types needs a tag on each
+/// A string-keyed display with different scalar value types needs a tag on each
 /// value. Homogeneous displays keep their ordinary unboxed storage.
-pub(super) fn mixed_scalar_fields(dict: &ast::ExprDict) -> bool {
+pub(super) fn mixed_scalar_fields(checker: &Checker<'_>, dict: &ast::ExprDict) -> bool {
     let mut first = None;
     let mut mixed = false;
     for item in &dict.items {
@@ -105,6 +105,17 @@ pub(super) fn mixed_scalar_fields(dict: &ast::ExprDict) -> bool {
             {
                 Type::Int
             }
+            ast::Expr::Name(name) => match checker
+                .names
+                .get(name.id.as_str())
+                .map(|&slot| checker.locals[slot])
+            {
+                Some(ty @ (Type::None | Type::Bool | Type::Int | Type::Str)) => ty,
+                _ => return false,
+            },
+            ast::Expr::Call(call) if checker.unshadowed_builtin(&call.func, "int") => Type::Int,
+            ast::Expr::Call(call) if checker.unshadowed_builtin(&call.func, "str") => Type::Str,
+            ast::Expr::Call(call) if checker.unshadowed_builtin(&call.func, "bool") => Type::Bool,
             _ => return false,
         };
         mixed |= *first.get_or_insert(kind) != kind;
