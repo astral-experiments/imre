@@ -36,15 +36,15 @@ pub(super) enum Boxed {
     IntCallback(*const usize),
 }
 
-#[derive(Default)]
-pub(super) struct ArgumentCache(Cell<Option<Rc<Boxed>>>);
-
 thread_local! {
     // Aliases to an existing callable must compare equal as PyObject pointers
     // while C owns it. Weak interning never prolongs the receiver's lifetime.
     static CALLBACKS: RefCell<HashMap<usize, Weak<Boxed>>> = RefCell::default();
-
 }
+
+/// Idle storage for calls of the same tuple capacity in one module.
+#[derive(Default)]
+pub(super) struct ArgumentCache(Cell<Option<Rc<Boxed>>>);
 
 #[derive(Default)]
 pub(super) struct TupleItems(SmallVec<[Py; 2]>);

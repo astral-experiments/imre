@@ -153,9 +153,15 @@ fn in_flight_call_survives_clear_and_mod_free_sees_new_registry() {
     assert!(imre_extension_enter());
     lookup(&FIRST).unwrap();
     let active = lookup(&FIRST).unwrap();
-    imre_extension_clear();
-    assert!(FIRST.get().is_null());
-    assert!(imre_extension_enter());
+    // SAFETY: the active binding owns the cache and this call has no arguments.
+    unsafe {
+        with_arguments(&active.root.arguments, std::ptr::null(), 0, |_| {
+            imre_extension_clear();
+            assert!(FIRST.get().is_null());
+            assert!(imre_extension_enter());
+            lookup(&FIRST).unwrap();
+        });
+    }
     check_deferred_free(active);
 }
 
