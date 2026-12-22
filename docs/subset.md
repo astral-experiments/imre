@@ -380,19 +380,15 @@ For simple filters and projections over a text stream or `enumerate(stream)`, Im
 ## Passing numeric data to C
 
 Use `array` from the standard library to allocate aligned, writable storage.
-For example, Biopython's C motif scorer expects four doubles per matrix
-row and writes one float for each possible starting position in the sequence.
+For example, this gives eight doubles a two-row shape without moving them.
 
 ```python
 from array import array
-from _pwm import calculate
 
-row = array("d", [1.0, -1.0, -1.0, -1.0])
-matrix = memoryview(row).cast("B").cast("d", shape=[1, 4])
-scores = array("f", [0.0, 0.0])
-calculate(b"AC", matrix, scores)
-assert scores[0] == 1.0
-assert scores[1] == -1.0
+values = array("d", [float(i) for i in range(8)])
+matrix = memoryview(values).cast("B").cast("d", shape=[2, 4])
+assert len(matrix) == 2
+assert matrix.tobytes() == values.tobytes()
 ```
 
 - Construct an array from a literal typecode (`"f"` or `"d"`) and a
@@ -407,8 +403,8 @@ assert scores[1] == -1.0
   passing it through an annotated parameter.
 
 The compiler rejects resizing, slicing, read-only sources and storing
-arrays or views in other containers. See the
-[extension guide](extensions.md#the-c-boundary) for C ownership rules.
+arrays or views in other containers. To pass a matrix like this to C and
+read back scores, [run the Biopython example](extensions.md#try-biopythons-motif-scorer).
 
 ## Typed JSON boundaries
 
