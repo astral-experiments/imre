@@ -6834,12 +6834,14 @@ mod native_tests {
             1
         );
 
-        fs::write(&stub, "def combine(data: str, /) -> int: ...\n").unwrap();
+        fs::write(&stub, "def combine(data: str | bytes, /) -> int: ...\n").unwrap();
+        crate::compile_file(&entry, None, &options).unwrap();
+        fs::write(&stub, "def combine(data: bytes, /) -> float: ...\n").unwrap();
         assert!(
             crate::compile_file(&entry, None, &options)
                 .err()
                 .unwrap()
-                .contains("native declarations currently support")
+                .contains("native declarations support")
         );
 
         fs::write(

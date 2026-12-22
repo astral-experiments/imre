@@ -377,6 +377,17 @@ pub(crate) fn emit(
 
 const BRANCH_WEIGHTS: &str = "\n!0 = !{!\"branch_weights\", i32 1, i32 2000}\n!1 = !{!\"branch_weights\", i32 2000, i32 1}\n";
 
+fn export_names(module: &str, method: &str, kinds: &[u8], result: u8) -> (String, String) {
+    // Quoting also admits Python identifiers outside LLVM's ASCII alphabet.
+    let mut name = format!("\"extension.export.{module}.{method}.r{result}");
+    for kind in kinds {
+        write!(name, ".{kind}").unwrap();
+    }
+    let cell = format!("{name}.binding\"");
+    name.push('"');
+    (name, cell)
+}
+
 fn emit_program(
     module: &Module,
     ranges: &RangeFacts<'_>,
@@ -389,6 +400,7 @@ fn emit_program(
     let mut literal_globals = vec![None; module.globals.len()];
     let mut read_globals = vec![false; module.globals.len()];
     let mut extension_modules = BTreeSet::new();
+    let mut extension_calls = BTreeSet::new();
     let mut uses_regex_positions = false;
     let mut uses_regex_purge = false;
     let mut uses_sys_argv = false;
@@ -410,6 +422,14 @@ fn emit_program(
                 Builtin::RegexPurge => uses_regex_purge = true,
                 Builtin::ExtensionImport(name) => {
                     extension_modules.insert(name.clone());
+                }
+                Builtin::ExtensionCall {
+                    module,
+                    method,
+                    kinds,
+                    result_kind,
+                } => {
+                    extension_calls.insert((module, method, kinds, *result_kind));
                 }
                 Builtin::GlobalGet(slot)
                 | Builtin::MutableGlobalGet(slot)
@@ -637,6 +657,36 @@ fn emit_program(
     }
     for name in extension_modules {
         writeln!(emitter.output.common(), "declare ptr @PyInit_{name}()").unwrap();
+    }
+    // All units share a descriptor and a TLS binding per exact signature.
+    // Matches extensions::Export in the runtime.
+    for (slot, (module, method, kinds, result_kind)) in extension_calls.into_iter().enumerate() {
+        let output = &mut emitter.output;
+        let (name, tags) = (
+            format!("extension.name.{slot}"),
+            format!("extension.tags.{slot}"),
+        );
+        output.byte_constant(
+            output.entry,
+            &name,
+            &method.bytes().chain([0]).collect::<Vec<_>>(),
+        );
+        output.byte_constant(output.entry, &tags, kinds);
+        let (export, cell) = export_names(module, method, kinds, result_kind);
+        output
+            .global(output.entry, &cell, "thread_local global", "ptr")
+            .push_str("null\n");
+        writeln!(
+            output.global(
+                output.entry,
+                &export,
+                "constant",
+                "{ ptr, ptr, ptr, i32, i32 }"
+            ),
+            "{{ ptr @PyInit_{module}, ptr @{name}, ptr @{tags}, i32 {}, i32 {result_kind} }}",
+            kinds.len(),
+        )
+        .unwrap();
     }
 
     for declaration in module.types.exception_declarations().iter() {
@@ -5064,12 +5114,12 @@ impl Emitter<'_, '_> {
                 kinds,
                 result_kind,
             } => {
-                let method_name = self.byte_array(method.bytes().chain([0]).collect());
-                let kind_bytes = self.byte_array(kinds.clone());
+                let (export, cell) = export_names(module, method, kinds, *result_kind);
+                let export = self.output.global_ref(export);
+                let cell = self.output.global_ref(cell);
                 let words = self.argument_words(&args);
                 let word = self.checked_instruction(format!(
-                    "call i64 @imre_extension_call(ptr @PyInit_{module}, ptr @{method_name}, ptr @{kind_bytes}, ptr {words}, i64 {}, i32 {result_kind})",
-                    args.len()
+                    "call i64 @imre_extension_invoke(ptr @{export}, ptr @{cell}, ptr {words})"
                 ));
                 self.unpack_word(word, returns)
             }
@@ -11258,7 +11308,7 @@ declare ptr @imre_format_object(i32, i64, ptr)
 declare i1 @imre_extension_enter()
 declare void @imre_extension_import(ptr)
 declare void @imre_extension_clear()
-declare i64 @imre_extension_call(ptr, ptr, ptr, ptr, i64, i32)
+declare i64 @imre_extension_invoke(ptr, ptr, ptr)
 declare void @imre_byte_output_reserve_window(ptr, i64, i64, i64, i64, ptr)
 declare i32 @imre_byte_output_grow_window(ptr, i64, i64, i64, ptr)
 declare ptr @imre_byte_output_finish_window(ptr, ptr)

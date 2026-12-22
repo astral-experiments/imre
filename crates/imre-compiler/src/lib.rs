@@ -8,6 +8,7 @@ mod digit_sums;
 mod effects;
 use imre_regex as fixed_regex;
 mod case_membership;
+mod extension_calls;
 mod frontend;
 use frontend::phase::Kind as LoweringKind;
 
@@ -651,6 +652,9 @@ fn checked_lower_with(
 }
 
 fn specialize(module: &mut ir::Module) -> Result<Vec<usize>, String> {
+    if extension_calls::specialize(module) {
+        verify_after(module, "direct extension calls")?;
+    }
     json_rows::specialize(module);
     json_predicates::specialize(module);
     verify_after(module, "private JSON record storage")?;

@@ -12,13 +12,16 @@ use std::ptr::NonNull;
 use allocator_api2::alloc::AllocError;
 use allocator_api2::boxed::Box;
 
+mod observers;
+use observers::Observers;
+pub(crate) use observers::Utf8View;
+
 // Keep string metadata in the low bits of the weak count without enlarging
 // short strings. The ASCII bit lets scans that already know the character
 // count translate offsets without a table lookup for every character.
 const CACHED: usize = 1;
 const ASCII: usize = 2;
 const FLAGS: usize = CACHED | ASCII;
-const WEAK_UNIT: usize = FLAGS + 1;
 
 #[repr(C)]
 struct Allocation<T> {
@@ -26,18 +29,19 @@ struct Allocation<T> {
     value: UnsafeCell<MaybeUninit<T>>,
     strong: Cell<usize>,
     // Strong owners collectively hold one weak count until the value drops.
-    weak: Cell<usize>,
+    weak: Observers,
 }
 
 impl<T> Allocation<T> {
     fn forget_metadata(&self) {
-        if self.weak.get() & FLAGS == 0 {
+        self.weak.detach_utf8();
+        if self.weak.flags() == 0 {
             return;
         }
-        if self.weak.get() & CACHED != 0 {
+        if self.weak.flags() & CACHED != 0 {
             crate::string_cache::forget(std::ptr::from_ref(self).addr());
         }
-        self.weak.set(self.weak.get() & !FLAGS);
+        self.weak.set_flags(0);
     }
 }
 
@@ -103,13 +107,7 @@ fn empty_slot<T>() -> Result<Box<MaybeUninit<Allocation<T>>>, AllocError> {
 fn release_weak<T>(pointer: NonNull<Allocation<T>>) {
     // SAFETY: the caller transfers a live weak count, including the implicit one.
     let allocation = unsafe { pointer.as_ref() };
-    let count = allocation.weak.get() - WEAK_UNIT;
-    debug_assert!(
-        count == 0 || count >= WEAK_UNIT,
-        "last owner must release its string metadata"
-    );
-    allocation.weak.set(count);
-    if count == 0 {
+    if allocation.weak.release() == 0 {
         if Layout::new::<Allocation<T>>() == Layout::new::<Allocation<crate::Str>>() {
             // SAFETY: the value was dropped and every owner and observer is gone.
             // The uninitialized box has the original allocation's size and alignment.
@@ -131,7 +129,7 @@ impl<T> Shared<T> {
         slot.write(Allocation {
             value: UnsafeCell::new(MaybeUninit::new(value)),
             strong: Cell::new(1),
-            weak: Cell::new(WEAK_UNIT),
+            weak: Observers::new(),
         });
         // SAFETY: write initialized every field above.
         Ok(Self(NonNull::from(Box::leak(unsafe {
@@ -203,7 +201,7 @@ impl<T> Shared<T> {
 
     pub(crate) fn downgrade(this: &Self) -> Weak<T> {
         // SAFETY: this strong owner keeps the allocation live.
-        increment(&unsafe { this.0.as_ref() }.weak, WEAK_UNIT);
+        unsafe { this.0.as_ref() }.weak.acquire();
         Weak(Some(this.0))
     }
 
@@ -243,12 +241,15 @@ impl<T> Shared<T> {
     fn unique(this: &mut Self, preserve_prefix: bool) -> Option<&mut T> {
         // SAFETY: this owner keeps the counters live.
         let allocation = unsafe { this.0.as_ref() };
-        if allocation.strong.get() == 1 && allocation.weak.get() & !FLAGS == WEAK_UNIT {
+        if allocation.strong.get() == 1 && allocation.weak.is_unique() {
             if !preserve_prefix {
                 allocation.forget_metadata();
-            } else if allocation.weak.get() & ASCII != 0 {
+            } else {
                 // An append preserves the old cursor but may introduce Unicode.
-                allocation.weak.set(allocation.weak.get() & !ASCII);
+                allocation.weak.detach_utf8();
+                if allocation.weak.flags() & ASCII != 0 {
+                    allocation.weak.set_flags(allocation.weak.flags() & !ASCII);
+                }
             }
             // SAFETY: there are no other owners or observers that could upgrade.
             Some(unsafe { (*allocation.value.get()).assume_init_mut() })
@@ -282,19 +283,19 @@ impl Shared<crate::Str> {
     #[inline]
     pub(crate) fn known_ascii(&self) -> bool {
         // SAFETY: the strong owner roots the allocation and its counters.
-        unsafe { self.0.as_ref() }.weak.get() & ASCII != 0
+        unsafe { self.0.as_ref() }.weak.flags() & ASCII != 0
     }
 
     pub(crate) fn mark_ascii(&self) {
         // SAFETY: the strong owner roots the allocation and its counters.
         let weak = &unsafe { self.0.as_ref() }.weak;
-        weak.set(weak.get() | ASCII);
+        weak.set_flags(weak.flags() | ASCII);
     }
 
     pub(crate) fn mark_cached(&self) {
         // SAFETY: the strong owner roots the allocation and its counters.
         let weak = &unsafe { self.0.as_ref() }.weak;
-        weak.set(weak.get() | CACHED);
+        weak.set_flags(weak.flags() | CACHED);
     }
 
     /// Every byte of the existing prefix must remain intact. All other
@@ -412,7 +413,7 @@ impl<T> Clone for Weak<T> {
     fn clone(&self) -> Self {
         if let Some(pointer) = self.0 {
             // SAFETY: this weak owner keeps the counter live.
-            increment(&unsafe { pointer.as_ref() }.weak, WEAK_UNIT);
+            unsafe { pointer.as_ref() }.weak.acquire();
         }
         Self(self.0)
     }

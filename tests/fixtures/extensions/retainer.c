@@ -5,12 +5,16 @@
 static PyObject *retained_list;
 static PyObject *retained_callback;
 static PyObject *retained_args;
+static PyObject *input;
+static const char *span;
+static Py_ssize_t size;
 
 static void clear_retained(void *module) {
     (void)module;
     Py_CLEAR(retained_list);
     Py_CLEAR(retained_callback);
     Py_CLEAR(retained_args);
+    Py_CLEAR(input);
 }
 
 static PyObject *remember(PyObject *self, PyObject *args) {
@@ -101,6 +105,18 @@ static PyObject *buffer_bytes(PyObject *self, PyObject *args) {
         ((volatile char *)local)[1] = 'y';
         return owned;
     }
+    if (mode == 5) {
+        PyObject *result = PyBytes_FromStringAndSize(NULL, length);
+        char *write;
+        Py_ssize_t size;
+        if (!result) return NULL;
+        if (PyBytes_AsStringAndSize(result, &write, &size) < 0) {
+            Py_DECREF(result);
+            return NULL;
+        }
+        for (Py_ssize_t i = 0; i < size; ++i) write[i] = data[size - 1 - i];
+        return result;
+    }
     return PyBytes_FromStringAndSize(data, length);
 }
 
@@ -128,7 +144,66 @@ static PyObject *pinned_value(PyObject *self, PyObject *args) {
     return value;
 }
 
+static PyObject *pin(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    if (nargs != 2)
+        return PyErr_Format(PyExc_TypeError, "pin received %zd arguments", nargs);
+    Py_ssize_t n;
+    const char *data;
+    if (PyUnicode_Check(args[0])) {
+        if (!(data = PyUnicode_AsUTF8AndSize(args[0], &n))) return NULL;
+    } else if (PyBytes_Check(args[0])) {
+        char *out;
+        if (PyBytes_AsStringAndSize(args[0], &out, &n) < 0) return NULL;
+        data = out;
+    } else {
+        return PyErr_Format(PyExc_TypeError, "expected str or bytes");
+    }
+    Py_INCREF(args[0]);
+    Py_CLEAR(input);
+    input = args[0];
+    span = data;
+    size = n;
+
+    PyObject *maximum = PyLong_FromUnsignedLongLong(UINT64_MAX);
+    if (!maximum) return NULL;
+    PyObject *result = PyObject_CallOneArg(args[1], maximum);
+    Py_DECREF(maximum);
+    if (!result) return NULL;
+    Py_DECREF(result);
+
+    /* The callback may have released or replaced our globals. Our two borrowed
+       operands and the entire original C span must still be live. */
+    if (data[n] != 0)
+        return PyErr_Format(PyExc_SystemError, "missing terminator after %zd bytes", n);
+    Py_INCREF(args[0]);
+    return args[0];
+}
+
+static PyObject *read_span(PyObject *self, PyObject *args) {
+    if (!PyArg_ParseTuple(args, "")) return NULL;
+    if (!input) return PyErr_Format(PyExc_RuntimeError, "no input");
+    return PyBytes_FromStringAndSize(span, size + 1);
+}
+
+static PyObject *describe(PyObject *self, PyObject *args) {
+    if (!PyArg_ParseTuple(args, "")) return NULL;
+    PyObject *obj = input ? input : Py_None;
+    const char *text;
+    if (PyBytes_Check(obj)) {
+        char *out;
+        if (PyBytes_AsStringAndSize(obj, &out, NULL) < 0) return NULL;
+        text = out;
+    } else {
+        text = PyUnicode_AsUTF8AndSize(obj, NULL);
+        if (!text) return NULL;
+    }
+    return PyErr_Format(PyExc_ValueError, "%zd bytes (%s) %%", size, text);
+}
+
 static PyMethodDef methods[] = {
+    {"pin", _PyCFunction_CAST(pin), METH_FASTCALL, NULL},
+    {"read_span", read_span, METH_VARARGS, NULL},
+    {"describe", describe, METH_VARARGS, NULL},
     {"remember", remember, METH_VARARGS, NULL},
     {"same", same, METH_VARARGS, NULL},
     {"first", first, METH_VARARGS, NULL},

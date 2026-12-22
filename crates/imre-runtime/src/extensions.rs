@@ -9,7 +9,7 @@ mod tests;
 use crate::objects::exceptions::{imre_error_pending, imre_error_set, imre_error_take};
 use crate::objects::imre_object_release;
 use crate::{Error, Kind};
-use handles::{Boxed, Owned, argument_tuple, clear_tuple_cache, release_arguments};
+use handles::{Boxed, CallArg, Owned, argument_tuple, clear_argument_caches, release_arguments};
 use smallvec::SmallVec;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -26,6 +26,29 @@ impl Py {
 
 type Init = unsafe extern "C" fn() -> Py;
 type Method = unsafe extern "C" fn(Py, Py) -> Py;
+type FastMethod = unsafe extern "C" fn(Py, *const Py, isize) -> Py;
+
+#[derive(Clone, Copy)]
+enum Convention {
+    VarArgs(Method),
+    FastCall(FastMethod),
+}
+
+/// One static descriptor per linked extension function, emitted with the stub.
+#[repr(C)]
+struct Export {
+    init: Init,
+    name: *const c_char,
+    kinds: *const u8,
+    argc: u32,
+    returns: u32,
+}
+
+#[derive(Clone)]
+struct Binding {
+    module: Rc<Owned>,
+    method: Convention,
+}
 
 /// Matches the declarations in the installed Python.h.
 #[repr(C)]
@@ -54,11 +77,25 @@ fn extensions_error<T>(kind: Kind, message: impl Into<crate::Str>, sentinel: T) 
     Error::new(kind, message).returning(sentinel)
 }
 
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    #[default]
+    Unscoped,
+    Entered,
+    Finalizing,
+}
+
 #[derive(Default)]
 struct Registry {
     // None marks an initializer on the stack. No borrow may cross a C call.
-    modules: RefCell<HashMap<usize, Option<Owned>>>,
-    finalizing: Cell<bool>,
+    modules: RefCell<HashMap<usize, Option<Rc<Owned>>>>,
+    bindings: RefCell<Vec<Published>>,
+    phase: Cell<Phase>,
+}
+
+struct Published {
+    cell: *mut *const Binding,
+    _owner: Rc<Binding>,
 }
 
 thread_local! {
@@ -66,14 +103,17 @@ thread_local! {
 }
 
 /// A checked entry borrows the enclosing interpreter when called reentrantly.
-/// Only the entry that installed a registry may clear it at shutdown.
+/// The entry that receives true must clear before returning. Generated TLS
+/// cells remain live on this thread throughout that scope.
 #[unsafe(no_mangle)]
 extern "C" fn imre_extension_enter() -> bool {
     CURRENT.with_borrow_mut(|slot| {
         if slot.is_some() {
             return false;
         }
-        *slot = Some(Rc::default());
+        let registry = Rc::<Registry>::default();
+        registry.phase.set(Phase::Entered);
+        *slot = Some(registry);
         true
     })
 }
@@ -105,10 +145,12 @@ unsafe fn checked_result(value: Py) -> Option<Owned> {
     }
 }
 
-unsafe fn module(init: Init) -> Option<Owned> {
-    // Direct users of the checked ABI own their registry until explicit clear.
-    let registry = CURRENT.with_borrow_mut(|slot| slot.get_or_insert_with(Rc::default).clone());
-    if registry.finalizing.get() {
+fn registry() -> Rc<Registry> {
+    CURRENT.with_borrow_mut(|slot| slot.get_or_insert_with(Rc::default).clone())
+}
+
+unsafe fn module(registry: &Registry, init: Init) -> Option<Rc<Owned>> {
+    if registry.phase.get() == Phase::Finalizing {
         return extensions_error(
             Kind::RuntimeError,
             "extension modules are shutting down",
@@ -139,7 +181,7 @@ unsafe fn module(init: Init) -> Option<Owned> {
     let loaded = unsafe { checked_result(init()) }.and_then(|result| {
         // SAFETY: this owned result stays rooted during inspection.
         if matches!(unsafe { result.as_py().boxed() }, Some(Boxed::Module(_))) {
-            Some(result)
+            Some(Rc::new(result))
         } else {
             extensions_error(
                 Kind::SystemError,
@@ -148,7 +190,7 @@ unsafe fn module(init: Init) -> Option<Owned> {
             )
         }
     });
-    {
+    if registry.phase.get() != Phase::Finalizing {
         let mut modules = registry.modules.borrow_mut();
         if let Some(module) = &loaded {
             modules.insert(key, Some(module.clone()));
@@ -162,7 +204,7 @@ unsafe fn module(init: Init) -> Option<Owned> {
 #[unsafe(no_mangle)]
 unsafe extern "C" fn imre_extension_import(init: Init) {
     // SAFETY: generated imports pass a live extension initializer function.
-    unsafe { module(init) };
+    unsafe { module(&registry(), init) };
 }
 
 /// Free hooks may call Python.h. Preserve the pending program exception and
@@ -172,13 +214,20 @@ extern "C" fn imre_extension_clear() {
     let Some(registry) = CURRENT.with_borrow(Clone::clone) else {
         return;
     };
-    if registry.finalizing.replace(true) {
+    if registry.phase.replace(Phase::Finalizing) == Phase::Finalizing {
         return;
     }
     let pending = imre_error_take();
+    let bindings = registry.bindings.take();
+    for binding in &bindings {
+        // SAFETY: only the entered scope publishes cells. Clear them all
+        // before releasing any owner, since a free hook may call any method.
+        unsafe { binding.cell.write(std::ptr::null()) };
+    }
+    drop(bindings);
     let modules = registry.modules.take();
     drop(modules);
-    clear_tuple_cache();
+    clear_argument_caches();
     // SAFETY: take transfers one reference or null. Set acquires, and release
     // consumes the reference that kept the original error alive across free hooks.
     unsafe {
@@ -186,6 +235,13 @@ extern "C" fn imre_extension_clear() {
         imre_object_release(pending);
     }
     CURRENT.with_borrow_mut(Option::take);
+}
+
+// imre1 headers with inline accessors require this symbol at link time.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn imre_py_module_create_v2(def: *const ModuleDef) -> Py {
+    // SAFETY: both symbols take the same static C definition.
+    unsafe { imre_py_module_create(def) }
 }
 
 #[unsafe(no_mangle)]
@@ -209,7 +265,9 @@ unsafe extern "C" fn imre_py_module_create(def: *const ModuleDef) -> Py {
 }
 
 /// Looks up a C method in a module's sentinel-terminated table.
-unsafe fn find_method(module: &Owned, name: &CStr) -> Option<Method> {
+unsafe fn find_method(module: &Owned, name: &CStr) -> Option<Convention> {
+    const METH_VARARGS: c_int = 1;
+    const METH_FASTCALL: c_int = 0x80;
     // SAFETY: the module cache accepts only module objects with a live definition.
     let Some(Boxed::Module(def)) = (unsafe { module.as_py().boxed() }) else {
         unreachable!()
@@ -225,14 +283,21 @@ unsafe fn find_method(module: &Owned, name: &CStr) -> Option<Method> {
         }
         // SAFETY: names in a valid PyMethodDef are NUL-terminated.
         if unsafe { CStr::from_ptr(method.name) } == name {
-            if method.flags != 1 || method.function.is_none() {
-                return extensions_error(
+            return match (method.function, method.flags) {
+                (Some(method), METH_VARARGS) => Some(Convention::VarArgs(method)),
+                (Some(method), METH_FASTCALL) => {
+                    // SAFETY: as in CPython, a FASTCALL entry casts the vector-taking
+                    // function to PyCFunction for storage. Restore its original type.
+                    Some(Convention::FastCall(unsafe {
+                        std::mem::transmute::<Method, FastMethod>(method)
+                    }))
+                }
+                _ => extensions_error(
                     Kind::SystemError,
-                    "extension method must use METH_VARARGS",
+                    "expected a non-null METH_VARARGS or METH_FASTCALL method",
                     None,
-                );
-            }
-            return method.function;
+                ),
+            };
         }
         // SAFETY: the current name was non-null and the array has a sentinel.
         entry = unsafe { entry.add(1) };
@@ -244,42 +309,94 @@ unsafe fn find_method(module: &Owned, name: &CStr) -> Option<Method> {
     )
 }
 
-/// Borrows exact native arguments, invokes C, and transfers an owned native
-/// result. The caller checks pending before interpreting the returned word.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn imre_extension_call(
-    init: Init,
-    name: *const c_char,
-    kinds: *const u8,
-    words: *const usize,
-    argc: usize,
-    returns: u32,
-) -> usize {
-    // SAFETY: compiler passes a linked PyInit and NUL-terminated method name.
-    let Some(module) = (unsafe { module(init) }) else {
-        return 0;
-    };
-    // SAFETY: generated import stubs keep the method name alive.
-    let Some(method) = (unsafe { find_method(&module, CStr::from_ptr(name)) }) else {
-        return 0;
-    };
-    let mut args = SmallVec::with_capacity(argc);
-    for index in 0..argc {
-        // SAFETY: parallel arrays contain exactly argc entries, with borrowed
-        // native handles of the compiler-verified type at each position.
-        let Some(value) = (unsafe { Owned::from_native(*kinds.add(index), *words.add(index)) })
-        else {
-            return 0;
-        };
-        args.push(value);
+#[cold]
+unsafe fn bind(export: &Export, cell: *mut *const Binding) -> Option<Binding> {
+    let registry = registry();
+    // SAFETY: compiler emits a linked initializer and a static NUL-terminated name.
+    let module = unsafe { module(&registry, export.init) }?;
+    // SAFETY: module owns the static method table. Its flags specify the C ABI.
+    let method = unsafe { find_method(&module, CStr::from_ptr(export.name)) }?;
+    let binding = Binding { module, method };
+    // PyInit may have cleared this registry and bound the method in a new
+    // one. An unscoped caller provides no cleanup point for its TLS cells.
+    if registry.phase.get() == Phase::Entered {
+        let owner = Rc::new(binding.clone());
+        let address = Rc::as_ptr(&owner);
+        registry.bindings.borrow_mut().push(Published {
+            cell,
+            _owner: owner,
+        });
+        // SAFETY: the caller supplied this export's writable TLS cell.
+        unsafe { cell.write(address) };
     }
-    let args = argument_tuple(args);
-    let tuple = Py(Rc::as_ptr(&args).cast_mut().cast());
-    // SAFETY: C receives two live borrowed objects and can retain either.
-    // Both are owned by this stack frame, even across reentrant callbacks.
-    let result = unsafe { checked_result(method(module.as_py(), tuple)) };
-    release_arguments(args);
+    Some(binding)
+}
+
+/// The compiler pairs each export with its own initially null, image-local
+/// TLS cell. Only this runtime may populate it. It outlives the entered scope.
+#[inline]
+unsafe fn acquire_binding(export: &Export, cell: *mut *const Binding) -> Option<Binding> {
+    // SAFETY: every populated cell borrows from Published. Clone roots the
+    // module without callbacks before any call that could clear the registry.
+    match unsafe { cell.read().as_ref() } {
+        Some(binding) => Some(binding.clone()),
+        // SAFETY: the export and cell satisfy this function's contract.
+        None => unsafe { bind(export, cell) },
+    }
+}
+
+/// Borrows exact native arguments and transfers an owned native result.
+/// Export is static. Its tags describe the live words rooted by the caller.
+/// The pairwise distinct word slots are scratch space for the argument vector.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn imre_extension_invoke(
+    export: &Export,
+    cell: *mut *const Binding,
+    words: *mut usize,
+) -> usize {
+    // SAFETY: the compiler supplied a matching descriptor and TLS cell.
+    let Some(binding) = (unsafe { acquire_binding(export, cell) }) else {
+        return 0;
+    };
+    let argc = export.argc as usize;
+    let module = binding.module.as_py();
+    let result = match binding.method {
+        Convention::VarArgs(f) => {
+            // SAFETY: the export describes all argc rooted native words.
+            let Some(args) = (unsafe { argument_tuple(export.kinds, words, argc) }) else {
+                return 0;
+            };
+            let tuple = Py(Rc::as_ptr(&args).cast_mut().cast());
+            // SAFETY: method accepts borrowed module and tuple and transfers its result.
+            let result = unsafe { checked_result(f(module, tuple)) };
+            release_arguments(args);
+            result
+        }
+        Convention::FastCall(f) => {
+            let mut temps = SmallVec::<[Owned; 2]>::new();
+            for index in 0..argc {
+                // SAFETY: both arrays have argc entries and exactly matching types.
+                let Some(value) =
+                    (unsafe { CallArg::from_native(*export.kinds.add(index), *words.add(index)) })
+                else {
+                    return 0;
+                };
+                let py = match value {
+                    CallArg::Borrowed(py) => py,
+                    CallArg::Temporary(owner) => {
+                        let py = owner.as_py();
+                        temps.push(owner);
+                        py
+                    }
+                };
+                // SAFETY: the local word slot has pointer size and alignment.
+                unsafe { words.add(index).cast::<Py>().write(py) };
+            }
+            // SAFETY: all slots now contain handles rooted by caller or temps.
+            unsafe { checked_result(f(module, words.cast(), argc as isize)) }
+        }
+    };
     result
-        .and_then(|result| result.native(returns))
+        .and_then(|value| value.into_native(export.returns))
         .unwrap_or(0)
 }

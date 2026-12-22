@@ -1602,17 +1602,12 @@ fn lower_body(
     let mut cannot_return = false;
     let (mut body, falls_through) = if module.archive.is_some() {
         let args = params.iter().map(|&slot| checker.local(slot)).collect();
-        let kind = |ty| match ty {
-            Type::None => Ok(0),
-            Type::Int => Ok(1),
-            Type::Bytes => Ok(2),
-            Type::ListInt => Ok(3),
-            Type::Callable(_) if types.signature(ty) == Some((vec![Type::Int], Type::Int)) => Ok(4),
-            _ => Err(error(
+        let kind = |ty| {
+            crate::extension_calls::kind(types, ty).ok_or_else(|| error(
                 &module.source,
                 definition,
-                "native declarations currently support None, int, bytes, list[int], and Callable[[int], int]",
-            )),
+                "native declarations support None, int, str, bytes, str | bytes, list[int], and Callable[[int], int]",
+            ))
         };
         let call = Builtin::ExtensionCall {
             module: module.name.rsplit('.').next().unwrap().to_owned(),
