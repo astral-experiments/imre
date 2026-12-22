@@ -18,6 +18,7 @@ python3.14 benchmarks/oss/run.py --output benchmarks/local/oss.json
 python3.14 benchmarks/oss/run.py --offline --survey-only --output benchmarks/local/checks.json
 python3.14 benchmarks/oss/run.py --latency-only --output benchmarks/local/latency.json
 python3.14 benchmarks/oss/run.py --workload sra-tools --output benchmarks/local/sra.json
+python3.14 benchmarks/oss/run.py --workload scipy-boost --output benchmarks/local/scipy.json
 python3.14 benchmarks/oss/run.py --workload graphaligner --output benchmarks/local/graph.json
 python3.14 benchmarks/oss/run.py --workload vcflib-bed --output benchmarks/local/vcflib.json
 python3.14 benchmarks/oss/run.py --workload odgi --output benchmarks/local/odgi.json
@@ -51,6 +52,8 @@ revision and toolchain, and check the input pins and CPU.
 | uv trampoline versions | Run the [version check](https://github.com/astral-sh/uv/blob/0c1b869685cb586f0eca1fcaeb91721732fe9c4f/.github/workflows/test-windows-trampolines.yml#L37) on both workspaces’ lockfiles. Both pin `windows` 0.61.3. Substituting the trampoline lockfile from uv 0.6.0 (0.59.0) must report the mismatch on stderr and exit 1. |
 | uv lockfile changes | Run the [fork PR check](https://github.com/astral-sh/uv/blob/0c1b869685cb586f0eca1fcaeb91721732fe9c4f/.github/workflows/ci.yml#L170) on a local Git history of three upstream `Cargo.lock` snapshots. Accept [#23527](https://github.com/astral-sh/uv/pull/23527), which reuses `indexmap`, and an empty diff. Reject the `reflink-copy` upgrade in [#23754](https://github.com/astral-sh/uv/pull/23754) with the package diagnostic on stdout and exit 1. |
 | BEDTools genome coverage test | The upstream generator writes a million SAM records to a file. |
+| [libvirt translation checker](https://github.com/libvirt/libvirt/blob/1ee0aa4abda91f1d0f28be72c6a005552ffb031a/scripts/check-pot.py) | Check libvirt's release template. Verify the exact diagnostics for three broken format placeholders and the handling of a truncated message. |
+| SciPy special functions | Run [`convert.py`](https://github.com/scipy/scipy/blob/7eb5bd728c158c40aaec4dbece59ba65fc7545d2/scipy/special/utils/convert.py) on two pairs of [Boost.Math 1.65.1 tables](https://github.com/boostorg/math/tree/5d12dab37383cf1e52539bb1d15180d462a681f5/test). Verify all 1,570 Bessel and incomplete beta rows in `scipy-boost` and all 6,200 noncentral beta and chi-squared rows in `scipy-boost-6200`. The [Rust reference](scipy-boost.rs) processes one table per file and preserves the original decimal spellings. An incorrect second row count must leave the first file intact, produce no second file and report the mismatch. |
 | vcflib VCF to BED | Run [`vcf2bed.py`](https://github.com/vcflib/vcflib/blob/b6f022c3980b754bb901d1a70766dd3d6e3cf990/scripts/vcf2bed.py) unchanged on two upstream samples. Verify all 21,058 BED records for scaffold612 and all 6,109 for the chromosome 22 sample. |
 | UCSC Virtual Geneticist | Run [`vgVariantToBed.py`](https://github.com/ucscGenomeBrowser/kent/blob/2b109d3fbe51afb2c24790f77e2e21986d360151/src/hg/makeDb/scripts/vgVariant/vgVariantToBed.py) on 8,192 synthetic variants. Check the escaped HTML in every BED row. A malformed variant must report its line number and preserve the preceding rows. |
 | ESPnet transcript cleanup | Prepare a proxy for TED-LIUM from 2,542 public TED transcripts. Split suffixes and sentence boundaries into 265,628 lines without timing metadata. |
@@ -303,6 +306,7 @@ Its projects, paths, revisions and checksums are unchanged.
 | Milestone 17 | 19/100 | 19/100 | 14/100 |
 | Milestone 18 | 23/100 | 23/100 | 20/100 |
 | Milestone 20 | 25/100 | 25/100 | 25/100 |
+| Empty-list inference (SciPy converter) | 26/100 | 26/100 | 26/100 |
 
 Milestone 18 adds six runtime checks from the frozen sample. The original
 projects, revisions, paths and script checksums are unchanged.
@@ -384,10 +388,10 @@ set its `workload` name in `survey.toml` and add the corresponding job
 in `workloads.toml` with reviewed inputs and output checks. The runner
 reuses the original source pin for the timed job.
 
-Both modes accept 21/30 survey scripts. The catalog runs 116 timed jobs
-covering 88 standalone scripts and two modules imported by local drivers.
-Of the standalone scripts, 21 come from the survey, 25 from the independent
-sample, 27 from the challenge and 15 appear only in the catalog.
+Both modes accept 21/30 survey scripts. The catalog runs 119 timed jobs
+covering 90 standalone scripts and two modules imported by local drivers.
+Of the standalone scripts, 21 come from the survey, 26 from the independent
+sample, 27 from the challenge and 16 appear only in the catalog.
 
 ## Milestone 17 challenge
 

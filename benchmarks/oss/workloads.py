@@ -621,10 +621,66 @@ def uv_locks(spec, work, cache):
         )
 
 
+def scipy_boost(spec, work, cache):
+    """Convert two disjoint sets of Boost.Math tables using the same binary."""
+    dest = Path("scipy/special/tests/data/boost")
+
+    def stage(dataset, subdir=""):
+        cwd = work / subdir
+        src = cwd / "boostmath/test"
+        src.mkdir(parents=True)
+        outputs = {"stdout": dataset["stdout"]}
+        pins = {}
+        for item in dataset["input"]:
+            path = src / Path(item["source"]).name
+            pins[path.name] = {k: item[k] for k in ("source", "sha256")}
+            shutil.copyfile(cache.raw(item["source"], item["sha256"]), path)
+            table = dest / f"{path.stem}_ipp" / f"{path.stem}.txt"
+            outputs[str(Path(subdir) / table)] = item["output_sha256"]
+        return Job(
+            spec["name"] + ("-" + subdir if subdir else ""),
+            [[]],
+            outputs,
+            cwd=cwd,
+            creates_directory=cwd / dest,
+            inputs=tuple(src / name for name in pins),
+            input_pins=pins,
+        )
+
+    primary = stage(spec)
+    bad = work / "bad"
+    bad_src = shutil.copytree(work / "boostmath/test", bad / "boostmath/test")
+    broken = bad_src / "ibeta_large_data.ipp"
+    broken.write_bytes(broken.read_bytes().replace(b", 1210>", b", 1211>", 1))
+    # This basename must be skipped even though it sorts before the bad table.
+    shutil.copyfile(broken, bad_src / "beta_small_data.ipp")
+    partial = {"stdout": spec["bad_count_stdout"]}
+    for table, digest in primary.outputs.items():
+        if table != "stdout":
+            partial[f"bad/{table}"] = (
+                None if Path(table).stem == broken.stem else digest
+            )
+    case = Job(
+        "scipy-boost-bad-count",
+        [[]],
+        partial,
+        cwd=bad,
+        creates_directory=bad / dest,
+        status=1,
+        stderr="ValueError: parsed data: 1210, expected 1211\n",
+        traceback="exact",
+    )
+    yield replace(primary, checks=(case,))
+    yield stage(spec["larger"], "6200")
+
+
 def prepare(spec, work, cache):
     owner, project, rev, _ = spec["source"].split("/", 3)
     repo = f"{owner}/{project}"
     name = spec["name"]
+    if name == "scipy-boost":
+        yield from scipy_boost(spec, work, cache)
+        return
     if name == "vcflib-bed":
         yield from vcflib_inputs(spec, work, cache)
         return
@@ -1069,6 +1125,38 @@ def prepare(spec, work, cache):
         (work / "src/stylesheet").mkdir(parents=True)
         (work / "_palette.scss").rename(work / "src/stylesheet/_palette.scss")
         job.cwd = work / "doc/tools"
+    elif name == "libvirt-pot":
+        template = work / "libvirt.pot"
+        job.inputs = (template,)
+        job.input_pins = {template.name: spec["input"][0]}
+        # Break two continuation lines in one message and a separate msgid.
+        data = template.read_bytes()
+        for placeholder, suffix in (
+            (b"%1$s", b"/libvirt/virtlockd.conf"),
+            (b"%2$s", b"/libvirt/virtlockd-sock"),
+            (b"%1$s", b" (help keyword"),
+        ):
+            data = data.replace(placeholder + suffix, b"%s" + suffix, 1)
+        (work / "bad.pot").write_bytes(data)
+        expected = (
+            b"src/locking/lock_daemon.c:756\n"
+            b"        %s/libvirt/virtlockd.conf\\n\n"
+            b"        %s/libvirt/virtlockd-sock\\n\n"
+            b"tools/virsh.c:466\ntools/virt-admin.c:1242\n"
+            b"   %s (help keyword '%2$s')\\n\n"
+        )
+        # A message without a closing msgstr is never reported by the checker.
+        (work / "truncated.pot").write_bytes(b'#, c-format\nmsgid "%s"')
+        job.checks = (
+            Job(
+                "non-positional-formats",
+                [["bad.pot"]],
+                {"stdout": sha256(expected).hexdigest()},
+                status=1,
+                stderr="Found 2 messages without permutable format strings!\n",
+            ),
+            Job("truncated-message", [["truncated.pot"]], outputs),
+        )
     elif name == "libvirt-merge":
         (work / "base").write_text(
             "[Unit]\nDescription=Daemon\n[Service]\nExecStart=/usr/sbin/libvirtd\n"
