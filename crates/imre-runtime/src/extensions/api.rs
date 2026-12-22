@@ -113,7 +113,7 @@ extern "C" fn imre_py_long_from_unsigned_long(value: c_ulong) -> Py {
 
 #[unsafe(no_mangle)]
 extern "C" fn imre_py_long_from_unsigned_long_long(value: c_ulonglong) -> Py {
-    Owned::integer(crate::prefix_words::scalar(i128::from(value))).into_py()
+    Owned::integer(crate::prefix_words::scalar(value)).into_py()
 }
 
 #[unsafe(no_mangle)]
