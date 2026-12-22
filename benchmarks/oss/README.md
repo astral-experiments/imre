@@ -149,8 +149,8 @@ Each target or content run must reproduce the full ordered vector of signed IDs.
 checks cover the unsigned hashes of the singular message IDs, zero and three
 parts, mixed text and bytes, embedded NULs, and invalid key lengths.
 
-Each program reads its input bytes once. A catalog run computes the vector 32 times.
-The 322-entry subset uses 640 passes to keep the call count comparable.
+Each program reads its input bytes once. Each catalog sample covers at least
+half a million hashes after subtracting the one-pass control.
 The bulk job hashes its input 256 times. To estimate time per call, each sample
 also runs one pass with the same startup, input, and output. The runner
 alternates which process runs first, subtracts the paired times, and divides
@@ -191,7 +191,7 @@ still count toward the medians and the goal.
 ## Reading the timings
 
 Jobs use one warmup and six samples per implementation on a pinned CPU.
-Verkko node coverage uses 12 samples. The short uv and Ruff release
+Verkko node coverage and Weblate use 12 samples. The short uv and Ruff release
 checksum jobs use 30 samples. Use `--samples`
 to override these defaults. Wall time includes process
 startup, file I/O and shutdown. The GPU jobs launch a **fresh process for each header**

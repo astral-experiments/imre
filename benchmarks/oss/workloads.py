@@ -5,6 +5,7 @@ import csv
 import errno
 import gzip
 import json
+import math
 import os
 import re
 import shutil
@@ -701,10 +702,10 @@ def weblate_hash(spec, work, cache):
         def stage(case):
             name = f"{spec['name']}-{catalog['name']}-{case}"
             path = work / name
-            rows, mode, passes = messages, case, 32
+            rows, mode = messages, case
             if case == "with-context":
                 rows = [msg for msg in messages if msg.get("msgctxt")]
-                mode, passes = "content", 640
+                mode = "content"
             if mode == "bulk":
                 payload = data
                 repeats = Repetitions(256, 1)
@@ -713,6 +714,8 @@ def weblate_hash(spec, work, cache):
                 if any("\0" in f for f in fields):
                     raise ValueError(f"{name} contains a NUL field separator")
                 payload = "\0".join(fields).encode()
+                # At least half a million timed hashes after the one-pass control.
+                passes = 1 + math.ceil(500_000 / len(rows))
                 repeats = Repetitions(passes, len(rows))
             path.write_bytes(payload)
             command = ["single" if mode in ("msgid", "target") else mode, name]

@@ -563,6 +563,7 @@ name = "weblate-hash"
 source = "WeblateOrg/weblate/4e13717397dfb3ce3de0e4b2d2591e2cf2da9224/weblate/utils/hash.py"
 sha256 = "6a559a56f6c9b593f24a08c5981a584ee18986acf25f4dd5c06dc544ce1eb6a5"
 driver = "weblate-hash.py"
+samples = 12
 edges = "61777829686c907c8c8782696f4b15440a71e8d0f09a2067b2a6477fb8d9670f"
 [script.extension]
 source = "WeblateOrg/siphashc/059f5cedf3d6c7d9376c969fac7e2fa66a8e4f63"
