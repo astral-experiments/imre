@@ -1069,6 +1069,8 @@ def scan(data: bytes) -> list[int]:
     return [score(x) for x in data.decode().split("\0")]
 def scan_bytes(data: bytes) -> list[int]:
     return [score(x.decode()) for x in data.split(b"\xff") if x]
+def sizes(data: bytes) -> int:
+    return sum(len(part) for row in data.split(b"\n") for part in row.split(b","))
 "#;
         for plain_native in [false, true] {
             let options = CompileOptions {
@@ -1087,7 +1089,7 @@ def scan_bytes(data: bytes) -> list[int]:
             );
             assert_eq!(llvm.contains("call ptr @imre_bytes_split("), plain_native);
             if !plain_native {
-                assert_eq!(llvm.matches("call i64 @imre_split_field_next(").count(), 2);
+                assert_eq!(llvm.matches("call i64 @imre_split_field_next(").count(), 4);
             }
         }
     }

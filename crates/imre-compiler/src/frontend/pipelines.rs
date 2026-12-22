@@ -231,6 +231,7 @@ impl ClauseLowering for GeneratorClauses<'_, '_> {
 
     fn input(&mut self, clause: &ast::Comprehension) -> Result<Prepared, String> {
         let source = self.checker.expansion_input(&clause.iter, None)?;
+        let source = self.checker.fuse_split(source);
         self.checker.prepare_iteration(source, &clause.iter, false)
     }
 
@@ -2778,6 +2779,7 @@ impl<'s> Checker<'s> {
             )),
             _ => None,
         });
+        let first = self.fuse_split(first);
         let mut first = self.prepare_iteration(first, generator, false)?;
         let first_private = self.locals.len();
         let scope = self.enter_comprehension(plan.collect_target_names::<Vec<_>>());
