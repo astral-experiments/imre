@@ -21,7 +21,10 @@ pub const MAX_GROUPS: u32 = if usize::BITS > 32 {
     isize::MAX as u32 / size_of::<usize>() as u32 / 2
 };
 
-/// The synthetic capture used to implement Python's terminal dollar before a final newline.
+/// The matcher consumes this suffix, but Python's group zero ends at its start.
+/// Keep the runtime's existing name for the final newline before a dollar
+/// anchor. The dot prevents collisions with Python capture names.
+pub const HIDDEN_SUFFIX: &str = "imre.eol";
 pub const FINAL_NEWLINE_ANCHOR: &str = r"(?P<imre.eol>\n)?\z";
 
 /// Translate Python's ASCII character classes inside or outside a bracket expression.
@@ -606,7 +609,7 @@ pub fn translate_pattern_with_line_mode(
     literal_guards: bool,
     multiline: bool,
 ) -> Result<FixedPattern, String> {
-    let mut parsed = regular_pattern(
+    translate_fixed(
         pattern,
         verbose,
         alphabet,
@@ -617,7 +620,35 @@ pub fn translate_pattern_with_line_mode(
             Assertions::Reject
         },
         multiline,
-    )?;
+    )
+}
+
+/// Only a direct text substitution can use a consuming lookahead suffix.
+pub fn translate_substitution(
+    pattern: &str,
+    verbose: bool,
+    alphabet: Alphabet,
+    multiline: bool,
+) -> Result<FixedPattern, String> {
+    translate_fixed(
+        pattern,
+        verbose,
+        alphabet,
+        false,
+        Assertions::Substitution,
+        multiline,
+    )
+}
+
+fn translate_fixed(
+    pattern: &str,
+    verbose: bool,
+    alphabet: Alphabet,
+    dotall: bool,
+    assertions: Assertions,
+    multiline: bool,
+) -> Result<FixedPattern, String> {
+    let mut parsed = regular_pattern(pattern, verbose, alphabet, dotall, assertions, multiline)?;
     // ASCII folding expands individual atoms. Unicode folding also needs the
     // engine's case-insensitive mode for both analysis and execution.
     if alphabet == Alphabet::UnicodeIgnoreCase {
@@ -643,6 +674,7 @@ pub fn compile_text(pattern: &str, verbose: bool) -> Result<(FixedPattern, Hir, 
 enum Assertions {
     Reject,
     LiteralGuards,
+    Substitution,
     ValidateOnly,
 }
 
@@ -703,6 +735,7 @@ fn skip_comment(input: &mut impl Iterator<Item = char>) -> Result<(), String> {
 struct TokenizedPattern {
     pub source: String,
     verbose: bool,
+    lookahead: bool,
     pub groups: Vec<Option<String>>,
 }
 
@@ -726,7 +759,11 @@ fn tokenize(
     let mut last_was_repeat = false;
     let mut may_backtrack = false;
     let mut outer_prefixes = Vec::new();
+    let mut lookahead = false;
     while let Some(c) = next_token(&mut input, verbose)? {
+        if lookahead && outer_prefixes.is_empty() {
+            return Err("positive lookahead must end the substitution pattern".into());
+        }
         let previous_repeat = std::mem::take(&mut last_was_repeat);
         match c {
             '(' => {
@@ -736,8 +773,10 @@ fn tokenize(
                     last_was_repeat = previous_repeat;
                     continue;
                 }
-                if assertions == Assertions::LiteralGuards
-                    && escapes.alphabet != Alphabet::UnicodeIgnoreCase
+                if matches!(
+                    assertions,
+                    Assertions::LiteralGuards | Assertions::Substitution
+                ) && escapes.alphabet != Alphabet::UnicodeIgnoreCase
                     && extension
                     && input.next_if_eq(&'!').is_some()
                 {
@@ -765,9 +804,15 @@ fn tokenize(
                 may_backtrack = false;
                 output.push('(');
                 if extension {
-                    // Lookahead has the same group syntax and capture numbering
-                    // as a non-capturing group. Only validation may discard it.
-                    if input.next_if_eq(&':').is_some()
+                    // Matching the suffix together with the prefix preserves
+                    // branch choice and greedy retries such as a+(?=a).
+                    if assertions == Assertions::Substitution
+                        && outer_prefixes.is_empty()
+                        && input.next_if_eq(&'=').is_some()
+                    {
+                        lookahead = true;
+                        write!(output, "?P<{HIDDEN_SUFFIX}>").unwrap();
+                    } else if input.next_if_eq(&':').is_some()
                         || (assertions == Assertions::ValidateOnly
                             && input.next_if(|c| matches!(c, '!' | '=')).is_some())
                     {
@@ -961,6 +1006,7 @@ fn tokenize(
     }
     Ok(TokenizedPattern {
         verbose,
+        lookahead,
         source: output,
         groups,
     })
@@ -1003,7 +1049,7 @@ impl TokenizedPattern {
         names: impl Iterator<Item = Option<&'a str>>,
     ) -> Result<(), String> {
         if names
-            .filter(|name| *name != Some("imre.eol"))
+            .filter(|name| *name != Some(HIDDEN_SUFFIX))
             .eq(self.groups.iter().map(Option::as_deref))
         {
             Ok(())
@@ -1030,6 +1076,30 @@ fn may_match_empty(hir: &Hir) -> bool {
     }
 }
 
+/// Count Unicode scalars, since the engine's length bounds count UTF-8 bytes.
+fn fixed_width(hir: &Hir) -> Option<usize> {
+    match hir.kind() {
+        HirKind::Empty | HirKind::Look(_) => Some(0),
+        HirKind::Literal(text) => Some(str::from_utf8(&text.0).ok()?.chars().count()),
+        HirKind::Class(_) => Some(1),
+        HirKind::Concat(parts) => parts
+            .iter()
+            .try_fold(0usize, |n, part| n.checked_add(fixed_width(part)?)),
+        HirKind::Alternation(branches) => {
+            let n = fixed_width(branches.first()?)?;
+            branches
+                .iter()
+                .skip(1)
+                .all(|branch| fixed_width(branch) == Some(n))
+                .then_some(n)
+        }
+        HirKind::Repetition(rep) if rep.max == Some(rep.min) => {
+            fixed_width(&rep.sub)?.checked_mul(rep.min as usize)
+        }
+        HirKind::Repetition(_) | HirKind::Capture(_) => None,
+    }
+}
+
 /// Check capture participation and the repetition restrictions of a fixed matcher.
 fn fixed_pattern(
     parsed: TokenizedPattern,
@@ -1037,6 +1107,21 @@ fn fixed_pattern(
     multiline: bool,
 ) -> Result<(FixedPattern, Hir, Regex), String> {
     let hir = fixed_hir(&parsed.source, bytes, multiline)?;
+    if parsed.lookahead {
+        let HirKind::Concat(parts) = hir.kind() else {
+            return Err("positive lookahead requires a consuming prefix".into());
+        };
+        let (tail, prefix) = parts.split_last().unwrap();
+        if prefix.iter().all(may_match_empty) {
+            return Err("positive lookahead requires a consuming prefix".into());
+        }
+        if !matches!(tail.kind(), HirKind::Capture(group)
+            if group.name.as_deref() == Some(HIDDEN_SUFFIX)
+                && fixed_width(&group.sub).is_some_and(|n| n > 0))
+        {
+            return Err("positive lookahead requires fixed width and no captures".into());
+        }
+    }
     let mut required = vec![false; parsed.groups.len()];
     required[0] = true;
     let mut nodes = vec![(&hir, true)];
@@ -1051,7 +1136,7 @@ fn fixed_pattern(
         }
         let always = match node.kind() {
             HirKind::Capture(capture) => {
-                // The hidden final-newline capture is beyond Python's group count.
+                // The hidden suffix is beyond Python's group count.
                 if let Some(required) = required.get_mut(capture.index as usize) {
                     *required = always;
                 }
@@ -1637,6 +1722,38 @@ mod tests {
         }
         for pattern in ["a(?!bc", "(?=a**)", "(?![z-a])", "(?![a&&b])"] {
             assert!(!valid_unused_pattern(pattern, false, Unicode));
+        }
+    }
+
+    #[test]
+    fn positive_lookahead_is_private_to_consuming_text_substitutions() {
+        use super::{Alphabet::Unicode, translate_substitution};
+
+        let parse = |source| translate_substitution(source, false, Unicode, false);
+        for source in [
+            r"([A-Z])(?=[A-Z][a-z])",
+            r"(?P<head>a+)(?=a)",
+            r"(x)(?=(?:a|é){2})",
+        ] {
+            let pattern = parse(source).unwrap();
+            assert_eq!(pattern.groups.len(), 2);
+            assert!(super::replacement(r"\2", &pattern.groups).is_err());
+            assert!(translate(source, false).is_err());
+            assert!(super::compile_text(source, false).is_err());
+        }
+        for source in [
+            "(?=a)",
+            "a*(?=b)",
+            "a(?=b)c",
+            "a(?=b)+",
+            "a(?=b+)",
+            "a(?=é|ab)",
+            "a(?=(b))",
+            "(a(?=b))",
+            "a|b(?=c)",
+            "a(?=b)(?=c)",
+        ] {
+            assert!(parse(source).is_err(), "{source}");
         }
     }
 

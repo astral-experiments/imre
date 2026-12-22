@@ -425,24 +425,15 @@ impl Checker<'_> {
     }
 
     pub(super) fn fixed_regex(&self, pattern: &ast::Expr, flags: i64) -> Result<Expr, String> {
-        let (spelling, pattern, ty) = self.parse_regex_literal(pattern, flags)?;
-        Ok(Expr {
-            ty,
-            kind: ExprKind::Builtin(
-                Builtin::RegexCompile {
-                    supplied_flags: u16::try_from(flags).expect("fixed regex flag bits"),
-                    pattern,
-                },
-                vec![spelling],
-            ),
-        })
+        self.parse_regex_literal(pattern, flags, false)
     }
 
     fn parse_regex_literal(
         &self,
         pattern: &ast::Expr,
         flags: i64,
-    ) -> Result<(Expr, std::sync::Arc<imre_regex::FixedPattern>, Type), String> {
+        substitution: bool,
+    ) -> Result<Expr, String> {
         let ascii = flags & ASCII_FLAG != 0;
         let verbose = flags & VERBOSE_FLAG != 0;
         let multiline = flags & MULTILINE_FLAG != 0;
@@ -492,14 +483,18 @@ impl Checker<'_> {
             }
         };
         let bytes_pattern = ty == Type::RegexBytesPattern;
-        let parsed = imre_regex::translate_pattern_with_line_mode(
-            &spelling,
-            verbose,
-            alphabet,
-            false,
-            !bytes_pattern,
-            multiline,
-        )
+        let parsed = if substitution {
+            imre_regex::translate_substitution(&spelling, verbose, alphabet, multiline)
+        } else {
+            imre_regex::translate_pattern_with_line_mode(
+                &spelling,
+                verbose,
+                alphabet,
+                false,
+                !bytes_pattern,
+                multiline,
+            )
+        }
         .map_err(|message| {
             if message == crate::fixed_regex::NEEDS_CLASS_WARNING {
                 return self.unsupported_builtin("regex class warning", pattern);
@@ -509,7 +504,16 @@ impl Checker<'_> {
         if ascii && !bytes_pattern && spelling.contains("(?u:") {
             return Err(self.unsupported_builtin("re.compile", pattern));
         }
-        Ok((literal, std::sync::Arc::new(parsed), ty))
+        Ok(Expr {
+            ty,
+            kind: ExprKind::Builtin(
+                Builtin::RegexCompile {
+                    supplied_flags: u16::try_from(flags).expect("fixed regex flag bits"),
+                    pattern: std::sync::Arc::new(parsed),
+                },
+                vec![literal],
+            ),
+        })
     }
 
     pub(super) fn compile_regex(&mut self, call: &ast::ExprCall) -> Result<Expr, String> {
@@ -716,7 +720,7 @@ impl Checker<'_> {
                 },
             ));
         };
-        let pattern = self.fixed_regex(pattern, self.regex_flags(call, 3)?)?;
+        let pattern = self.parse_regex_literal(pattern, self.regex_flags(call, 3)?, true)?;
         self.pattern_sub(call, pattern, replacement, text, counted)
     }
 

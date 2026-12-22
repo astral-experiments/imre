@@ -636,6 +636,7 @@ impl Reachable {
         });
         let mut instances = HashMap::new();
         let mut registrations = HashMap::new();
+        let mut tuples = indexmap::IndexMap::new();
         for (module, source) in graph.modules.iter().enumerate() {
             let mut plain_bases = HashSet::new();
             for (statement, node) in source.parsed.syntax().body.iter().enumerate() {
@@ -668,6 +669,11 @@ impl Reachable {
                         }
                     }
                     _ if graph.imported_main_guard(module, node) => {}
+                    ast::Stmt::Assign(assign)
+                        if let Some(input) = tuple_extension(graph, id, assign, &tuples) =>
+                    {
+                        tuples.insert(id, input);
+                    }
                     ast::Stmt::Assign(assign)
                         if let Some(class) = plain_instance(graph, id, assign, &plain_bases) =>
                     {
@@ -935,6 +941,13 @@ impl Reachable {
                 break;
             }
         }
+        // An unused concatenation needn't keep its operands alive. Inputs
+        // always precede their users, so one backwards pass is sufficient.
+        for (id, input) in tuples.iter().rev() {
+            if found.value_reads.contains(id) {
+                found.value_reads.insert(*input);
+            }
+        }
         for (module, source) in graph.modules.iter().enumerate() {
             let skipped = &mut found.skipped[module];
             skipped.extend(graph.entry_profile.ranges(module));
@@ -951,6 +964,7 @@ impl Reachable {
                         .is_some_and(|name| source.bindings.get(name) == Some(&Binding::Value(id)))
                     && (super::module_value(node).is_some_and(|v| {
                         inert_literal(v)
+                            || tuples.contains_key(&id)
                             || inert_pattern(graph, module, v)
                             || inert_default_dict(graph, module, v)
                     }) || instances
@@ -1113,12 +1127,67 @@ impl SourceGraph {
     }
 }
 
-/// The empty mapping stores the factory without invoking it.
+/// An earlier tuple plus a literal prefix or suffix cannot dispatch to user
+/// code. Requiring a literal on one side also rules out exponential doubling.
+fn tuple_extension(
+    graph: &SourceGraph,
+    id: DefinitionId,
+    assign: &ast::StmtAssign,
+    tuples: &indexmap::IndexMap<DefinitionId, DefinitionId>,
+) -> Option<DefinitionId> {
+    let ast::Expr::BinOp(add) = assign.value.as_ref() else {
+        return None;
+    };
+    let source = &graph.modules[id.module];
+    if add.op != ast::Operator::Add
+        || id.module == graph.entry
+        || source.rebound_values.contains(&id.statement)
+        || !matches!(assign.targets.as_slice(), [ast::Expr::Name(target)]
+            if source.bindings.get(target.id.as_str()) == Some(&Binding::Value(id)))
+    {
+        return None;
+    }
+    let (name, literal) = if add.left.is_name_expr() {
+        (&*add.left, &*add.right)
+    } else {
+        (&*add.right, &*add.left)
+    };
+    if !literal.is_tuple_expr() || !inert_literal(literal) {
+        return None;
+    }
+    let prior = graph.earlier_initializer(id.module, name)?;
+    let Binding::Value(input) = graph.resolve(id.module, name)? else {
+        return None;
+    };
+    (tuples.contains_key(&input) || prior.is_tuple_expr() && inert_literal(prior)).then_some(input)
+}
+
+/// The constructor stores the factory without invoking it. A literal
+/// initializer must still have hashable keys and effect-free values.
 fn inert_default_dict(graph: &SourceGraph, module: ModuleId, value: &ast::Expr) -> bool {
-    matches!(value, ast::Expr::Call(call)
-        if graph.resolve(module, &call.func) == Some(Binding::Intrinsic(Intrinsic::DefaultDict))
-            && call.arguments.keywords.is_empty()
-            && matches!(call.arguments.args.as_slice(), [factory @ ast::Expr::Lambda(_)] if inert_default(factory)))
+    let ast::Expr::Call(call) = value else {
+        return false;
+    };
+    if graph.resolve(module, &call.func) != Some(Binding::Intrinsic(Intrinsic::DefaultDict))
+        || !call.arguments.keywords.is_empty()
+    {
+        return false;
+    }
+    let factory = match call.arguments.args.as_slice() {
+        [factory] => factory,
+        [factory, initial @ ast::Expr::Dict(_)] if inert_literal(initial) => factory,
+        _ => return false,
+    };
+    match factory {
+        ast::Expr::Lambda(_) => inert_default(factory),
+        ast::Expr::Name(name) => {
+            matches!(
+                name.id.as_str(),
+                "bool" | "int" | "str" | "list" | "dict" | "set" | "tuple"
+            ) && graph.reads_builtin(module, factory, name.id.as_str())
+        }
+        _ => false,
+    }
 }
 
 /// An unused pattern still has to be valid at import time. Only fold strings
@@ -1957,6 +2026,35 @@ if __name__ == "__main__":
         assert!(check("import library\n", "TABLE = {([],): 'value'}\n").is_err());
         assert!(check("import library\n", "TABLE = [globals()]\n").is_err());
         assert!(check("import library\n", "TABLE: missing() = []\n").is_err());
+
+        let body = r#"from collections import defaultdict
+A = ("a",)
+B = ("b",) + A
+C = B + ("c",)
+D = defaultdict(bool, {"key": True})
+"#;
+        check("import library\nprint(library.A[0])\n", body).unwrap();
+        assert!(crate::check_file_with_options(&entry, None, &CompileOptions::default()).is_err());
+        for read in ["B", "C", "D"] {
+            assert!(
+                check(
+                    &format!("import library\nprint(len(library.{read}))\n"),
+                    body
+                )
+                .is_err()
+            );
+        }
+        for change in [
+            body.replace("B =", "A = 4\nB ="),
+            body.replace(r#"B + ("c",)"#, "B + B"),
+            body.replace(r#"("b",)"#, "(globals(),)"),
+            body.replace(r#"("c",)"#, "[1]"),
+            body.replace("True", "globals()"),
+            body.replace("\"key\"", "([],)"),
+            body.replace("bool,", "lambda x=globals(): x,"),
+        ] {
+            assert!(check("import library\n", &change).is_err(), "{change}");
+        }
 
         let body = "class Marker:\n    def __hash__(self): return globals()\nTOKEN = Marker()\ndef read(): return TOKEN\n";
         check("import library\n", body).unwrap();
