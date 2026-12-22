@@ -105,6 +105,7 @@ pub(crate) struct Session {
     pub(crate) root: PathBuf,
     extension_roots: Vec<PathBuf>,
     hint_reads: Cell<usize>,
+    limited_hints_at: Cell<Option<salsa::Revision>>,
 }
 
 /// The value at a read with one reaching store.
@@ -112,11 +113,6 @@ pub(crate) enum StoredValue<'a> {
     Parameter,
     Expression(&'a Expr),
     IterationItem(&'a Expr),
-}
-
-pub(crate) enum InsertionHint {
-    Scalar(crate::ir::Type),
-    NeedsContext,
 }
 
 /// Diagnostic inputs from lowering. Only a selected graph can consume these
@@ -1073,6 +1069,7 @@ impl Session {
             root: PathBuf::from(root),
             extension_roots: extension_roots.to_vec(),
             hint_reads: Cell::new(0),
+            limited_hints_at: Cell::new(None),
         })
     }
 
@@ -2146,8 +2143,23 @@ impl Session {
         READING_LAYOUT_HINT.set(previous);
         match inferred {
             Ok(ty) => ty,
-            Err(payload) if payload.is::<LayoutHintLimit>() => None,
-            Err(payload) => std::panic::resume_unwind(payload),
+            Err(payload) => {
+                let revision = salsa::plumbing::current_revision(&self.db);
+                if payload.is::<LayoutHintLimit>() {
+                    self.limited_hints_at.set(Some(revision));
+                    None
+                } else if self.limited_hints_at.get() == Some(revision)
+                    && matches!(
+                        payload.downcast_ref(),
+                        Some(salsa::Cancelled::PropagatedPanic)
+                    )
+                {
+                    // A second hint can depend on the same cycle we just abandoned.
+                    None
+                } else {
+                    std::panic::resume_unwind(payload)
+                }
+            }
         }
     }
 
@@ -2223,29 +2235,20 @@ impl Session {
         .map(|(_, ty)| ty)
     }
 
-    /// Stop looking for hints if the scope's type query didn't converge.
-    pub(crate) fn insertion_hint(&self, module: usize, value: &Expr) -> Option<InsertionHint> {
+    pub(crate) fn insertion_scalar(&self, module: usize, value: &Expr) -> Option<crate::ir::Type> {
         use ty_python_semantic::types::{KnownClass, ProgramEnvironment, Type as Ty, UnionType};
-        if matches!(value, Expr::List(_) | Expr::Tuple(_)) {
-            return Some(InsertionHint::NeedsContext);
-        }
         let ty = self.inferred_layout_type(module, value)?;
         if matches!(ty, Ty::Never | Ty::Divergent(_)) {
             return None;
         }
         let env = ProgramEnvironment::from_file(self.db.program_file(self.files[module]));
         if let Some(ty) = Self::scalar_layout(&self.db, &env, ty, ScalarMatch::Assignable) {
-            return Some(InsertionHint::Scalar(ty));
+            return Some(ty);
         }
         // Truth-narrowed intersections can also have a fixed string layout.
         let text = KnownClass::Str.to_instance(&self.db, &env);
-        Some(
-            if UnionType::from_two_elements(&self.db, &env, ty, text) == text {
-                InsertionHint::Scalar(crate::ir::Type::Str)
-            } else {
-                InsertionHint::NeedsContext
-            },
-        )
+        (UnionType::from_two_elements(&self.db, &env, ty, text) == text)
+            .then_some(crate::ir::Type::Str)
     }
 
     /// Recognize the canonical tuple[str, ...] type across calls, attributes and names.
