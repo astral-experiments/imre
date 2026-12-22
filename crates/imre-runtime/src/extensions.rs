@@ -10,7 +10,7 @@ mod tests;
 use crate::objects::exceptions::{imre_error_pending, imre_error_set, imre_error_take};
 use crate::objects::imre_object_release;
 use crate::{Error, Kind};
-use handles::{Boxed, Owned, argument_tuple, clear_argument_caches, release_arguments};
+use handles::{Boxed, Owned, clear_argument_caches, with_arguments};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_int, c_void};
@@ -385,19 +385,15 @@ unsafe extern "C" fn imre_extension_invoke(
     let module = binding.module.as_py();
     let result = match binding.method {
         Convention::VarArgs(f) => {
-            // SAFETY: all argc handles borrow live roots in the caller.
-            let args = unsafe { argument_tuple(args, argc) };
-            let tuple = Py(Rc::as_ptr(&args).cast_mut().cast());
-            // SAFETY: method accepts borrowed module and tuple and transfers its result.
-            let result = unsafe {
-                match f {
+            // SAFETY: the caller roots every argument through reentry. C borrows
+            // the tuple and module, and transfers a reference to its result.
+            unsafe {
+                with_arguments(args, argc, |tuple| match f {
                     TupleMethod::Positional(f) => f(module, tuple),
-                    // The compiler bound all keyword arguments into positional slots.
+                    // Every keyword has been bound to a positional slot.
                     TupleMethod::Keywords(f) => f(module, tuple, Py::NULL),
-                }
-            };
-            release_arguments(args);
-            result
+                })
+            }
         }
         Convention::FastCall(f) => {
             // SAFETY: caller built and rooted the argument vector.

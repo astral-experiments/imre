@@ -216,37 +216,17 @@ fn c_results_obey_the_pending_exception_contract() {
 
 #[test]
 fn only_unobserved_argument_tuples_are_reused() {
-    // SAFETY: both arrays are empty.
-    let empty = || unsafe { argument_tuple(std::ptr::null(), 0) };
     clear_argument_caches();
-    let args = empty();
-    let retained = Rc::clone(&args);
-    release_arguments(args);
-    let independent = empty();
-    assert!(!Rc::ptr_eq(&independent, &retained));
-    let address = Rc::as_ptr(&independent);
-    release_arguments(independent);
-    let next = empty();
-    assert_eq!(Rc::as_ptr(&next), address);
-    clear_argument_caches();
-}
-
-#[test]
-fn empty_argument_tuple_keeps_only_small_buffers() {
-    clear_argument_caches();
-    let values = [Py::NONE; 9];
-    for n in [3, values.len()] {
-        // SAFETY: values contains at least n rooted handles.
-        release_arguments(unsafe { argument_tuple(values.as_ptr(), n) });
-        // SAFETY: no handles are read.
-        let tuple = unsafe { argument_tuple(std::ptr::null(), 0) };
-        let Boxed::Tuple(items) = &*tuple else {
-            unreachable!()
-        };
-        assert!(items.is_empty());
-        assert!(items.capacity() < values.len());
-        if n == 3 {
-            assert!(items.capacity() >= n);
-        }
+    // SAFETY: all argument vectors are empty. Retain the first tuple
+    // across its call, exactly as C would with Py_INCREF.
+    unsafe {
+        let retained = with_arguments(std::ptr::null(), 0, |tuple| {
+            tuple.retain();
+            Owned::take(tuple)
+        });
+        let prior = with_arguments(std::ptr::null(), 0, |t| t.0);
+        assert_ne!(prior, retained.as_py().0);
+        assert_eq!(prior, with_arguments(std::ptr::null(), 0, |t| t.0));
     }
+    clear_argument_caches();
 }

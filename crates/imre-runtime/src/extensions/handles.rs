@@ -32,7 +32,7 @@ const _: () = assert!(
 #[repr(align(16))]
 pub(super) enum Boxed {
     Module(*const ModuleDef),
-    Tuple(SmallVec<[Owned; 2]>),
+    Tuple(TupleItems),
     IntCallback(*const usize),
 }
 
@@ -43,38 +43,69 @@ thread_local! {
     static EMPTY_TUPLE: Cell<Option<Rc<Boxed>>> = const { Cell::new(None) };
 }
 
-/// The caller roots all argc handles for the duration of the call.
-pub(super) unsafe fn argument_tuple(args: *const Py, argc: usize) -> Rc<Boxed> {
-    let mut tuple = EMPTY_TUPLE
-        .take()
-        .unwrap_or_else(|| Rc::new(Boxed::Tuple(SmallVec::new())));
-    let Some(Boxed::Tuple(items)) = Rc::get_mut(&mut tuple) else {
-        unreachable!("only unique empty argument tuples enter the cache");
-    };
-    items.reserve(argc);
-    for i in 0..argc {
-        // SAFETY: each handle borrows a live root. Acquire for the tuple.
-        unsafe {
-            let value = *args.add(i);
-            value.retain();
-            items.push(Owned(value));
-        }
+#[derive(Default)]
+pub(super) struct TupleItems(SmallVec<[Py; 2]>);
+
+impl TupleItems {
+    pub(super) fn as_slice(&self) -> &[Py] {
+        &self.0
     }
-    tuple
 }
 
-/// A tuple retained or returned by C keeps its original arguments and identity.
-pub(super) fn release_arguments(mut tuple: Rc<Boxed>) {
-    if let Some(Boxed::Tuple(values)) = Rc::get_mut(&mut tuple) {
-        // Reuse small argument buffers, including spills from VARARGS calls
-        // with more than two operands. No TLS borrow spans operand drops.
-        if values.capacity() > 8 {
-            *values = SmallVec::new();
-        } else {
-            values.clear();
+impl Drop for TupleItems {
+    fn drop(&mut self) {
+        for &item in &self.0 {
+            // SAFETY: CallArguments clears borrowed items or acquires
+            // independent references before the final Rc can be dropped.
+            unsafe { item.release() }
         }
-        drop(EMPTY_TUPLE.replace(Some(tuple)));
     }
+}
+
+struct CallArguments(Option<Rc<Boxed>>);
+
+impl Drop for CallArguments {
+    fn drop(&mut self) {
+        let mut tuple = self.0.take().unwrap();
+        if let Some(Boxed::Tuple(items)) = Rc::get_mut(&mut tuple) {
+            items.0.clear();
+            if items.0.capacity() > 8 {
+                items.0 = SmallVec::new();
+            }
+            drop(EMPTY_TUPLE.replace(Some(tuple)));
+        } else if let Boxed::Tuple(items) = &*tuple {
+            // The extension kept this tuple. Give it its own references
+            // before control returns to the native caller.
+            for &item in items.as_slice() {
+                // SAFETY: the native caller still roots the original handles.
+                unsafe { item.retain() }
+            }
+        }
+    }
+}
+
+/// Caller roots all argc handles until the function returns, including
+/// through reentry. Only a tuple that outlives the call needs to own them.
+pub(super) unsafe fn with_arguments<T>(
+    args: *const Py,
+    argc: usize,
+    call: impl FnOnce(Py) -> T,
+) -> T {
+    let tuple = EMPTY_TUPLE
+        .take()
+        .unwrap_or_else(|| Rc::new(Boxed::Tuple(TupleItems::default())));
+    let mut guard = CallArguments(Some(tuple));
+    let tuple = guard.0.as_mut().unwrap();
+    let Some(Boxed::Tuple(items)) = Rc::get_mut(tuple) else {
+        unreachable!("expected an unshared, empty tuple")
+    };
+    if argc != 0 {
+        // SAFETY: the compiler supplied argc rooted handles.
+        items
+            .0
+            .extend_from_slice(unsafe { std::slice::from_raw_parts(args, argc) });
+    }
+    call(Py(Rc::as_ptr(tuple).cast_mut().cast()))
 }
 
 pub(super) fn clear_argument_caches() {
@@ -309,6 +340,25 @@ impl Py {
         } else if !self.0.is_null() && self != Self::NONE && self.exception_kind().is_none() {
             // SAFETY: the caller transfers one boxed-object reference.
             unsafe { Rc::decrement_strong_count(self.0.cast::<Boxed>()) };
+        }
+    }
+}
+
+#[test]
+fn the_cached_tuple_keeps_only_small_argument_buffers() {
+    clear_argument_caches();
+    let values = [Py::NONE; 9];
+    for n in [3, values.len()] {
+        // SAFETY: values contains n rooted handles.
+        unsafe { with_arguments(values.as_ptr(), n, |_| ()) };
+        let tuple = EMPTY_TUPLE.take().unwrap();
+        let Boxed::Tuple(items) = &*tuple else {
+            unreachable!()
+        };
+        assert!(items.as_slice().is_empty());
+        assert!(items.0.capacity() < values.len());
+        if n == 3 {
+            assert!(items.0.capacity() >= n);
         }
     }
 }

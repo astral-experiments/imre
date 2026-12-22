@@ -156,10 +156,11 @@ unsafe extern "C" fn imre_py_bytes_from_string_and_size(data: *const c_char, siz
 unsafe extern "C" fn imre_py_parse_items(args: Py, count: usize) -> *const Py {
     // SAFETY: an extension must pass a rooted argument tuple.
     if let Some(Boxed::Tuple(values)) = unsafe { args.boxed() } {
+        let values = values.as_slice();
         if values.len() == count {
-            // Owned is transparent over Py. The tuple is immutable as long
+            // The tuple is immutable as long
             // as the caller roots it, including across converter reentry.
-            return values.as_ptr().cast();
+            return values.as_ptr();
         }
         return extensions_error(
             Kind::TypeError,
@@ -186,9 +187,9 @@ unsafe extern "C" fn imre_py_parse_count(args: Py, count: usize) -> c_int {
 unsafe extern "C" fn imre_py_tuple_item(args: Py, index: usize) -> Py {
     // SAFETY: Python.h's format parser holds its argument tuple during this read.
     if let Some(Boxed::Tuple(values)) = unsafe { args.boxed() }
-        && let Some(value) = values.get(index)
+        && let Some(value) = values.as_slice().get(index)
     {
-        return value.as_py();
+        return *value;
     }
     extensions_error(
         Kind::IndexError,
@@ -420,8 +421,8 @@ unsafe extern "C" fn imre_py_call_one_arg(callable: Py, argument: Py) -> Py {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::extensions::{argument_tuple, release_arguments};
-    use std::{ptr, rc::Rc};
+    use crate::extensions::with_arguments;
+    use std::ptr;
 
     #[test]
     fn an_empty_y_hash_argument_has_a_valid_c_address() {
@@ -439,12 +440,16 @@ mod tests {
         let bytes = Owned::try_bytes(b"\0a\xff".to_vec()).unwrap();
         // SAFETY: the handle owns the native bytes.
         let expected = unsafe { &*bytes.as_py().bytes().unwrap() }.as_ptr().cast();
-        // SAFETY: one borrowed handle rooted by bytes.
-        let tuple = unsafe { argument_tuple(&bytes.as_py(), 1) };
-        let retained = tuple.clone();
+        // SAFETY: bytes roots the argument. Transfer an extra C tuple
+        // reference out of the call, then drop the caller's only root.
+        let retained = unsafe {
+            with_arguments(&bytes.as_py(), 1, |tuple| {
+                tuple.retain();
+                Owned::take(tuple)
+            })
+        };
         drop(bytes);
-        release_arguments(tuple);
-        let args = Py(Rc::as_ptr(&retained).cast_mut().cast());
+        let args = retained.as_py();
 
         // SAFETY: retained roots the tuple and item. All outputs are writable.
         unsafe {
