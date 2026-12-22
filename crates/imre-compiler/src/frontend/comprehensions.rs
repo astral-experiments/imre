@@ -283,6 +283,7 @@ impl ClauseLowering for Checker<'_> {
         _: Output<'_>,
         body: impl FnOnce(&mut Self) -> Result<(Vec<Expr>, Vec<Statement>), String>,
     ) -> Result<Vec<Statement>, String> {
+        let input = self.fuse_split(input);
         self.lower_iteration_after(
             (target, None),
             input,
@@ -1056,6 +1057,29 @@ async def invalid(values: list[int]) -> int:
         let contextual = "def gather(mapping: dict[str, int], text: str) -> list[int | None]:\n    return [mapping[c] for c in text]\n";
         let llvm = compile(contextual, &CompileOptions::default()).unwrap();
         assert!(!llvm.contains("call ptr @imre_dict_gather_str_int"));
+    }
+
+    #[test]
+    fn comprehensions_can_consume_split_fields_one_at_a_time() {
+        let source = r#"
+def score(label: str) -> int:
+    print(label)
+    return len(label)
+def scan(data: bytes) -> list[int]:
+    return [score(x) for x in data.decode().split("\0")]
+"#;
+        for plain_native in [false, true] {
+            let options = CompileOptions {
+                plain_native,
+                ..CompileOptions::default()
+            };
+            let llvm = compile(source, &options).unwrap();
+            assert_eq!(
+                llvm.contains("call ptr @imre_str_split_byte_iter("),
+                !plain_native
+            );
+            assert_eq!(llvm.contains("call ptr @imre_str_split("), plain_native);
+        }
     }
 
     #[test]

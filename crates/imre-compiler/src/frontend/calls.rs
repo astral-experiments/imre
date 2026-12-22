@@ -907,6 +907,7 @@ impl Checker<'_> {
             order[0] = 0;
         }
         let mut packed = Vec::new();
+        let trailing = !has_unpacking(call) && call.arguments.keywords.is_empty();
         let mut forwarded = None;
         let pack_element = pack.and_then(|i| {
             let ty = params[i].ty;
@@ -982,7 +983,7 @@ impl Checker<'_> {
                     } else {
                         input.value(checker)?
                     };
-                    packed.push(if let Some(scope) = scope {
+                    packed.push(if let Some(scope) = scope.filter(|_| !trailing) {
                         scope.hold(checker, value)
                     } else {
                         value
@@ -1011,6 +1012,14 @@ impl Checker<'_> {
             }
         }
         if let Some(index) = pack {
+            // A trailing group of local reads needs no staging. Capture other
+            // operands as usual, so even an all-literal pack gets a fresh tuple.
+            if trailing
+                && let Some(scope) = scope.as_deref_mut()
+                && !packed.iter().all(|v| matches!(v.kind, ExprKind::Local(_)))
+            {
+                packed = packed.into_iter().map(|v| scope.hold(self, v)).collect();
+            }
             order[index + offset] = values.len();
             let value = if let Some(forwarded) = forwarded {
                 forwarded

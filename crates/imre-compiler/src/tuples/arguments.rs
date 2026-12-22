@@ -133,6 +133,11 @@ pub(crate) fn scalarize_arguments(module: &mut Module) -> Vec<usize> {
     }
     let mut origins = Vec::new();
     for (id, f) in readers.variants {
+        if !module.source_frames.is_empty() {
+            // A variant enters the same Python frame. Keep main's entry last.
+            let frame = module.source_frames[id].clone();
+            module.source_frames.insert(module.functions.len(), frame);
+        }
         module.functions.push(f);
         origins.push(id);
     }
@@ -162,10 +167,44 @@ mod tests {
     }
 
     #[test]
-    fn forwarding_fields_only_reconstructs_a_tuple_for_a_borrowed_join() {
+    fn variants_still_enter_their_python_frames() {
         let mut module = lower(include_str!(
-            "../../../../tests/fixtures/calls/pack_reads.py"
+            "../../../../tests/fixtures/calls/recursion_boundary.py"
         ));
+        assert!(!module.source_frames.is_empty());
+        assert_eq!(scalarize_arguments(&mut module).len(), 2);
+        crate::verify::module(&module).unwrap();
+    }
+
+    #[test]
+    fn trailing_local_arguments_need_no_temporary_owners() {
+        let module = lower(
+            "def length(*parts: str) -> int: return len(parts)\n\
+             def size(a: str, b: str) -> int: return length(a, b)\nsize('x', 'y')\n",
+        );
+        let caller = &module.functions[1];
+        let (_, writes) = caller.local_uses();
+        assert_eq!(writes.iter().sum::<usize>(), caller.params.len());
+    }
+
+    #[test]
+    fn forwarding_fields_only_reconstructs_a_tuple_for_a_borrowed_join() {
+        let mut module = lower(
+            r#"
+def row(*fields: str) -> str:
+    if len(fields) == 1:
+        return fields[-1]
+    return ",".join(x for x in fields)
+
+def relay(*fields: str) -> str:
+    return row(*fields)
+
+def check(x: str) -> None:
+    print(relay(x), relay(x, x))
+
+check("header")
+"#,
+        );
         let count = module.functions.len();
         assert_eq!(scalarize_arguments(&mut module).len(), 4);
         crate::verify::module(&module).unwrap();

@@ -41,6 +41,10 @@ def prefixed(prefix: int, /, *values: int, later: int) -> None:
 def snapshot(numbers: list[int]) -> None:
     first(*numbers, later=change(numbers))
     prefixed(0, *numbers, later=change(numbers))
+    value = numbers[0]
+    first(value, value, later=(value := value + 1))
+    text = str(value)
+    print(combine(text, (text := text + "!")))
 
 
 print(forward(), forward(""), forward("α", "β", "γ"))

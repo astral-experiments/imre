@@ -38,22 +38,17 @@ fn fixed_fields(items: &[Expr]) -> Option<Vec<Expr>> {
 
 /// Only elide a slice immediately consumed by decimal formatting. The
 /// separator, source and bounds must still evaluate once, in that order.
-fn decimal_join(separator: Expr, bytes: Expr, bound: Type) -> Expr {
+fn decimal_fields(bytes: Expr, bound: Type) -> Vec<Expr> {
     let unit_step = |step: &Expr| {
         crate::ir::omitted(step)
             || matches!(&step.kind, ExprKind::Present(n) if n.tagged_integer_literal() == Some(1))
     };
-    let args = match bytes.kind {
+    match bytes.kind {
         ExprKind::Builtin(Builtin::Slice, mut parts) if unit_step(&parts[3]) => {
             parts.pop();
-            parts.insert(0, separator);
             parts
         }
-        _ => vec![separator, bytes, Expr::absent(bound), Expr::absent(bound)],
-    };
-    Expr {
-        ty: Type::Str,
-        kind: ExprKind::Builtin(Builtin::JoinDecimalBytes, args),
+        _ => vec![bytes, Expr::absent(bound), Expr::absent(bound)],
     }
 }
 
@@ -151,13 +146,7 @@ impl RowJoin<'_> {
         if let Some(JoinSource::Strings(values)) = source {
             // With no intervening code, iteration preserves the exact strings.
             if matches!(yielded.kind, ExprKind::Local(i) if i == target) {
-                self.result = Some(Expr {
-                    ty: Type::Str,
-                    kind: ExprKind::Builtin(
-                        Builtin::StringJoin,
-                        vec![self.separator.clone(), values],
-                    ),
-                });
+                self.render(checker, Builtin::StringJoin, vec![values]);
             }
             return;
         }
@@ -173,11 +162,8 @@ impl RowJoin<'_> {
         let generator = self.source.is_generator_expr();
         if let Some(JoinSource::Bytes(bytes)) = source {
             if generator || self.source.is_list_comp_expr() {
-                self.result = Some(decimal_join(
-                    self.separator.clone(),
-                    bytes,
-                    checker.types.optional(Type::Int),
-                ));
+                let fields = decimal_fields(bytes, checker.types.optional(Type::Int));
+                self.render(checker, Builtin::JoinDecimalBytes, fields);
             }
             return;
         }
@@ -203,28 +189,42 @@ impl RowJoin<'_> {
                 return;
             }
         };
+        self.render(checker, op, fields);
+    }
+
+    fn render(&mut self, checker: &mut Checker<'_>, op: Builtin, mut args: Vec<Expr>) {
+        let generator = self.source.is_generator_expr();
         let mut scope = calls::ArgumentScope::default();
-        let args = std::iter::once(self.separator.clone())
-            .chain(fields)
-            .map(|arg| {
-                if generator {
-                    scope.hold(checker, arg)
-                } else {
-                    arg
-                }
-            })
-            .collect();
+        args.insert(0, self.separator.clone());
+        // Evaluate effects in the caller before entering the generator.
+        if generator
+            && let Some(last) = args
+                .iter()
+                .rposition(|e| !matches!(e.kind, ExprKind::Local(_) | ExprKind::Str(_)))
+        {
+            for arg in &mut args[..=last] {
+                *arg = scope.hold(checker, std::mem::replace(arg, Expr::none()));
+            }
+        }
+        let conversions_can_raise = matches!(
+            op,
+            Builtin::JoinInts(_) | Builtin::JoinFixedRow(_) | Builtin::JoinIntRange(_)
+        );
         let mut result = Expr {
             ty: Type::Str,
             kind: ExprKind::Builtin(op, args),
         };
         if generator {
-            let slot = checker.hidden(Type::Str);
-            scope
-                .body
-                .push(checker.generator_frame(vec![Statement::Assign(slot, result)]));
-            scope.clear.push(slot);
-            result = checker.local(slot);
+            // Even an empty generator consumes one frame. A digit-limit
+            // error comes from the generator while converting one of its items.
+            let mut body = Vec::new();
+            if conversions_can_raise {
+                let slot = checker.hidden(Type::Str);
+                body.push(Statement::Assign(slot, result));
+                scope.clear.push(slot);
+                result = checker.local(slot);
+            }
+            scope.body.push(checker.generator_frame(body));
         }
         self.result = Some(scope.finish(result));
     }
