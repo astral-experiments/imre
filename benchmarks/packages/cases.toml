@@ -102,10 +102,31 @@ print(total)
 '''
 
 [inflection.underscore]
-output = "http_request\n"
+required = "wheel"
+output = """http_request
+user_id
+xml_parser_api
+http2_server
+o_auth2_token
+x509_certificate
+already_snake
+user_name
+480000
+"""
 source = '''
 from inflection import underscore
-print(underscore("HTTPRequest"))
+
+names = [
+    "HTTPRequest", "userID", "XMLParserAPI", "HTTP2Server",
+    "OAuth2Token", "X509Certificate", "already_snake", "User-Name",
+]
+for name in names:
+    print(underscore(name))
+total = 0
+for _ in range(5_000):
+    for name in names:
+        total += len(underscore(name))
+print(total)
 '''
 
 [iniconfig.IniConfig]
@@ -132,10 +153,33 @@ print(comments)
 '''
 
 [mdurl.encode]
-output = "hello%20world\n"
+required = "wheel"
+output = """hello%20world
+/docs/api-v1
+https://example.com/a%20b?q=two%20words#top
+/caf%C3%A9/%E6%9D%B1%E4%BA%AC
+cats/%F0%9F%90%88
+/items?tag=a+b&n=1
+/bad%252G/end%25
+a%2fb%3F
+a%2520b
+780000
+"""
 source = '''
 from mdurl import encode
-print(encode("hello world"))
+
+urls = [
+    "hello world", "/docs/api-v1", "https://example.com/a%20b?q=two words#top",
+    "/café/東京", "cats/🐈", "/items?tag=a+b&n=1", "/bad%2G/end%", "a%2fb%3F",
+]
+for url in urls:
+    print(encode(url))
+print(encode("a%20b", keep_escaped=False))
+total = 0
+for _ in range(5_000):
+    for url in urls:
+        total += len(encode(url))
+print(total)
 '''
 
 [more-itertools.chunked]

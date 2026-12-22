@@ -223,3 +223,15 @@ def unused() -> None:
 #--- regex_bytes_ignorecase
 import re
 re.compile(b"x", re.IGNORECASE)  # error: bytes regex with re.IGNORECASE has no fixed native implementation for these operands. Rewrite this operation with supported concrete types
+
+#--- sub_nullable_lookahead
+import re
+re.sub("x*(?=y)", "!", "xy")  # error: unsupported regex group, assertion, or inline flag
+
+#--- sub_variable_lookahead
+import re
+re.sub("x(?=y+)", "!", "xy")  # error: unsupported regex group, assertion, or inline flag
+
+#--- sub_hidden_group
+import re
+re.sub("(x)(?=y)", r"\2", "xy")  # error: unsupported regex group, assertion, or inline flag

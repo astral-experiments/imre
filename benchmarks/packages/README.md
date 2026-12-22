@@ -40,6 +40,11 @@ in milliseconds and the ratio of CPython's median to Imre's. Use `--samples N`
 to change the number of runs per engine (default 4). Timings include startup and
 imports and exclude compilation. Single-call examples mainly measure startup.
 
+`inflection.underscore` and `mdurl.encode` each transform eight inputs 5,000
+times. The identifiers mix acronyms, digits and separators. The URLs include
+Unicode, valid escapes and malformed escapes. Each program prints the distinct
+examples and the total length of the 40,000 results.
+
 The byte workloads read a 256 KiB file generated with `Random(0).randbytes`
 before timing. Base58 encodes 16,384 separate 16-byte identifiers. FNV-1a
 hashes 8 MiB in 32 passes, using each result as the next seed. Its
