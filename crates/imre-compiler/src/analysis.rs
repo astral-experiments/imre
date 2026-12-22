@@ -114,6 +114,11 @@ pub(crate) enum StoredValue<'a> {
     IterationItem(&'a Expr),
 }
 
+pub(crate) enum InsertionHint {
+    Scalar(crate::ir::Type),
+    NeedsContext,
+}
+
 /// Diagnostic inputs from lowering. Only a selected graph can consume these
 /// scopes. Even a ty-clean file still owes Imre's explicit source contracts.
 pub(crate) struct SourceContract {
@@ -2218,19 +2223,29 @@ impl Session {
         .map(|(_, ty)| ty)
     }
 
-    /// A fixed field needs every possible result to fit its storage. Adding a proven
-    /// string subtype to `str` leaves `str`, including a truth-narrowed intersection.
-    pub(crate) fn has_string_layout(&self, module: usize, value: &Expr) -> bool {
+    /// Stop looking for hints if the scope's type query didn't converge.
+    pub(crate) fn insertion_hint(&self, module: usize, value: &Expr) -> Option<InsertionHint> {
         use ty_python_semantic::types::{KnownClass, ProgramEnvironment, Type as Ty, UnionType};
-        let Some(ty) = self.inferred_layout_type(module, value) else {
-            return false;
-        };
+        if matches!(value, Expr::List(_) | Expr::Tuple(_)) {
+            return Some(InsertionHint::NeedsContext);
+        }
+        let ty = self.inferred_layout_type(module, value)?;
         if matches!(ty, Ty::Never | Ty::Divergent(_)) {
-            return false;
+            return None;
         }
         let env = ProgramEnvironment::from_file(self.db.program_file(self.files[module]));
+        if let Some(ty) = Self::scalar_layout(&self.db, &env, ty, ScalarMatch::Assignable) {
+            return Some(InsertionHint::Scalar(ty));
+        }
+        // Truth-narrowed intersections can also have a fixed string layout.
         let text = KnownClass::Str.to_instance(&self.db, &env);
-        ty == text || UnionType::from_two_elements(&self.db, &env, ty, text) == text
+        Some(
+            if UnionType::from_two_elements(&self.db, &env, ty, text) == text {
+                InsertionHint::Scalar(crate::ir::Type::Str)
+            } else {
+                InsertionHint::NeedsContext
+            },
+        )
     }
 
     /// Recognize the canonical tuple[str, ...] type across calls, attributes and names.

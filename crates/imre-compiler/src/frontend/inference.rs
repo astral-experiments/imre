@@ -195,7 +195,7 @@ impl Checker<'_> {
     /// iterating the native result of rows() twice. Neither call nor store
     /// is lowered until its ordinary checked use.
     fn insertion_value_layout(&self, value: &ast::Expr) -> Option<Type> {
-        use crate::analysis::StoredValue;
+        use crate::analysis::{InsertionHint, StoredValue};
         enum Projection<'a> {
             Item,
             Index(&'a ast::Expr),
@@ -207,11 +207,8 @@ impl Checker<'_> {
         let mut operand = value;
         let mut path = Vec::new();
         let source = loop {
-            if let Some(ty) = session.scalar_type(self.module, operand) {
+            if let InsertionHint::Scalar(ty) = session.insertion_hint(self.module, operand)? {
                 break ty;
-            }
-            if session.has_string_layout(self.module, operand) {
-                break Type::Str;
             }
             match operand {
                 ast::Expr::Name(_) => {
