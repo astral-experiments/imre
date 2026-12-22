@@ -40,8 +40,11 @@ thread_local! {
     // Aliases to an existing callable must compare equal as PyObject pointers
     // while C owns it. Weak interning never prolongs the receiver's lifetime.
     static CALLBACKS: RefCell<HashMap<usize, Weak<Boxed>>> = RefCell::default();
-    static EMPTY_TUPLE: Cell<Option<Rc<Boxed>>> = const { Cell::new(None) };
 }
+
+/// Idle storage for calls of the same tuple capacity in one module.
+#[derive(Default)]
+pub(super) struct ArgumentCache(Cell<Option<Rc<Boxed>>>);
 
 #[derive(Default)]
 pub(super) struct TupleItems(SmallVec<[Py; 2]>);
@@ -62,17 +65,17 @@ impl Drop for TupleItems {
     }
 }
 
-struct CallArguments(Option<Rc<Boxed>>);
+struct CallArguments<'a> {
+    tuple: Option<Rc<Boxed>>,
+    cache: &'a ArgumentCache,
+}
 
-impl Drop for CallArguments {
+impl Drop for CallArguments<'_> {
     fn drop(&mut self) {
-        let mut tuple = self.0.take().unwrap();
+        let mut tuple = self.tuple.take().unwrap();
         if let Some(Boxed::Tuple(items)) = Rc::get_mut(&mut tuple) {
             items.0.clear();
-            if items.0.capacity() > 8 {
-                items.0 = SmallVec::new();
-            }
-            drop(EMPTY_TUPLE.replace(Some(tuple)));
+            self.cache.0.set(Some(tuple));
         } else if let Boxed::Tuple(items) = &*tuple {
             // The extension kept this tuple. Give it its own references
             // before control returns to the native caller.
@@ -87,15 +90,20 @@ impl Drop for CallArguments {
 /// Caller roots all argc handles until the function returns, including
 /// through reentry. Only a tuple that outlives the call needs to own them.
 pub(super) unsafe fn with_arguments<T>(
+    cache: &ArgumentCache,
     args: *const Py,
     argc: usize,
     call: impl FnOnce(Py) -> T,
 ) -> T {
-    let tuple = EMPTY_TUPLE
+    let tuple = cache
+        .0
         .take()
         .unwrap_or_else(|| Rc::new(Boxed::Tuple(TupleItems::default())));
-    let mut guard = CallArguments(Some(tuple));
-    let tuple = guard.0.as_mut().unwrap();
+    let mut guard = CallArguments {
+        tuple: Some(tuple),
+        cache,
+    };
+    let tuple = guard.tuple.as_mut().unwrap();
     let Some(Boxed::Tuple(items)) = Rc::get_mut(tuple) else {
         unreachable!("expected an unshared, empty tuple")
     };
@@ -106,10 +114,6 @@ pub(super) unsafe fn with_arguments<T>(
             .extend_from_slice(unsafe { std::slice::from_raw_parts(args, argc) });
     }
     call(Py(Rc::as_ptr(tuple).cast_mut().cast()))
-}
-
-pub(super) fn clear_argument_caches() {
-    drop(EMPTY_TUPLE.take());
 }
 
 impl Drop for Boxed {
@@ -345,20 +349,29 @@ impl Py {
 }
 
 #[test]
-fn the_cached_tuple_keeps_only_small_argument_buffers() {
-    clear_argument_caches();
-    let values = [Py::NONE; 9];
-    for n in [3, values.len()] {
-        // SAFETY: values contains n rooted handles.
-        unsafe { with_arguments(values.as_ptr(), n, |_| ()) };
-        let tuple = EMPTY_TUPLE.take().unwrap();
+fn extension_calls_reuse_storage_without_inheriting_oversized_buffers() {
+    // This test exercises slot selection without loading a C module.
+    let module = super::LoadedModule::new(Owned(Py::NONE));
+    let values = [Py::NONE; 65];
+    let call = |argc: u32| {
+        let root = module.for_arity(argc);
+        let args = &values[..argc as usize];
+        // SAFETY: the slice contains argc immortal None handles.
+        unsafe { with_arguments(&root.arguments, args.as_ptr(), args.len(), |_| ()) };
+        let tuple = root.arguments.0.take().unwrap();
         let Boxed::Tuple(items) = &*tuple else {
             unreachable!()
         };
         assert!(items.as_slice().is_empty());
-        assert!(items.0.capacity() < values.len());
-        if n == 3 {
-            assert!(items.0.capacity() >= n);
-        }
+        assert!(items.0.capacity() >= args.len());
+        assert!(items.0.capacity() <= args.len().max(2).next_power_of_two());
+        let storage = items.0.as_ptr();
+        root.arguments.0.set(Some(tuple));
+        storage
+    };
+
+    let buffers: Vec<_> = (0..=65).map(call).collect();
+    for (n, storage) in buffers.into_iter().enumerate().rev() {
+        assert_eq!(call(n as u32), storage, "new buffer for {n} arguments");
     }
 }

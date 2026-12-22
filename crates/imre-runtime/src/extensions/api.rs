@@ -421,7 +421,7 @@ unsafe extern "C" fn imre_py_call_one_arg(callable: Py, argument: Py) -> Py {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::extensions::with_arguments;
+    use crate::extensions::{ArgumentCache, with_arguments};
     use std::ptr;
 
     #[test]
@@ -443,7 +443,7 @@ mod tests {
         // SAFETY: bytes roots the argument. Transfer an extra C tuple
         // reference out of the call, then drop the caller's only root.
         let retained = unsafe {
-            with_arguments(&bytes.as_py(), 1, |tuple| {
+            with_arguments(&ArgumentCache::default(), &bytes.as_py(), 1, |tuple| {
                 tuple.retain();
                 Owned::take(tuple)
             })
