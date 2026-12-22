@@ -193,10 +193,49 @@ give a meaningful ratio. The table then shows how many rounds were usable
 for the range. Fewer than two usable rounds leave it unresolved. All rounds
 still count toward the medians and the goal.
 
+### Biopython DNA motif scoring
+
+```sh
+python benchmarks/oss/run.py --workload biopython-pwm --output motifs.json
+```
+
+How much time does Python add when C scores a DNA sequence and Python selects the hits?
+The [driver](biopython-pwm.py) calls Biopython’s unchanged
+[`_pwm` scorer](https://github.com/biopython/biopython/blob/7a9c76cce8c6a58db791be2b12a135af210cedf2/Bio/motifs/_pwm.c)
+with a 12-by-4 matrix of doubles. The scorer writes a float32 score in place for every
+12-base window. The **scan** jobs measure that call. The **filter** jobs also build a list
+of the zero-based positions with scores ≥ 0. Each job reuses its matrix and score buffer.
+
+| Input from Biopython’s [NC_005816.1 plasmid fixture](https://github.com/biopython/biopython/blob/7a9c76cce8c6a58db791be2b12a135af210cedf2/Tests/GenBank/NC_005816.fna) | Scores per call | Positions selected |
+|---|---:|---:|
+| 32 bases around the first hit (`[208:240]`) | 21 | 1 |
+| Complete 9,609-base sequence | 9,598 | 18 |
+
+We use the same SRF motif, pseudocount and background as Biopython’s
+[six-score test](https://github.com/biopython/biopython/blob/7a9c76cce8c6a58db791be2b12a135af210cedf2/Tests/test_motifs.py#L5104-L5122).
+The plasmid scan is our workload. A hit means the window met the log-odds threshold
+on the forward strand. It makes no claim about binding in this organism.
+An independent [scalar calculation](biopython.py) checks the full ordered score bytes
+and positions. Untimed cases cover the published scores, mixed and ambiguous bases,
+a sequence one base shorter than the motif, and a successful keyword call after
+a converter rejects a buffer.
+
+This tests the C scoring module. Biopython’s public Python wrapper requires NumPy.
+Our driver uses standard-library arrays and runs CPython with site packages disabled.
+Imre and the [Rust loop](biopython-pwm.rs) link the same object. A
+[C adapter](pwm/scorer.c) exposes the private scorer to Rust. The CPython build
+compiles the same source with CPython’s headers. Rust calls the scorer directly
+and reuses a vector for the hits.
+
+The loop table reports ns per scan, including hit selection for **filter**.
+It subtracts a matched one-pass control in each round, as for Weblate above.
+Our target is at least CPython’s speed in all four jobs. Throughput counts
+DNA bases scanned, one byte each. Compile time assumes the extension is already built.
+
 ## Reading the timings
 
 Jobs use one warmup and six samples per implementation on a pinned CPU.
-Verkko node coverage and Weblate use 12 samples. The short uv and Ruff release
+Verkko node coverage, Weblate and Biopython use 12 samples. The short uv and Ruff release
 checksum jobs use 30 samples. Use `--samples`
 to override these defaults. Wall time includes process
 startup, file I/O and shutdown. The GPU jobs launch a **fresh process for each header**

@@ -63,7 +63,10 @@ fn publish(block: Shared<Block>, index: usize) -> Int {
 /// A thread fills a partial block across calls. Each published integer
 /// independently owns its immutable slot, including after thread cleanup.
 #[inline]
-pub(super) fn scalar(value: i128) -> Int {
+pub(super) fn scalar(value: impl Into<i128>) -> Int {
+    // Preserve the source width for specialization. An unsigned C result
+    // never needs the negative or arbitrary-precision paths.
+    let value = value.into();
     if let Some(small) = i64::try_from(value).ok().and_then(Int::small) {
         return small;
     }

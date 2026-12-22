@@ -559,6 +559,24 @@ source = "GNOME/libadwaita/50e4639160e8fa82d10c9dfd9219171f8c90318d/src/styleshe
 sha256 = "6111c85f92220d87d0e8ca9d105a11d6fcffca4cbb000b49bc5e9ebf36dc9da9"
 
 [[script]]
+name = "biopython-pwm"
+source = "biopython/biopython/7a9c76cce8c6a58db791be2b12a135af210cedf2/Bio/motifs/_pwm.c"
+sha256 = "d6f3b352ed2d87e3597475dce746f822167244cd21407e22b6332f2014e7c788"
+driver = "biopython-pwm.py"
+samples = 12
+# All six published SRF scores, then all 9,598 scores in plasmid order.
+published_scores = "5298b1ac9480833863eff99a4efe00fd481dbdd58f86277683759e58ff716521"
+plasmid_scores = "3711c6943bf1c19e0e4d38c41611dcec9d90d8514e4bb4231cebd4100c8107ae"
+
+[script.motif]
+source = "biopython/biopython/7a9c76cce8c6a58db791be2b12a135af210cedf2/Tests/motifs/SRF.pfm"
+sha256 = "af2a4faa28b20e3412841f39192a7ef3b3c5c7fa812c58491cffc9be5c6d3484"
+
+[script.plasmid]
+source = "biopython/biopython/7a9c76cce8c6a58db791be2b12a135af210cedf2/Tests/GenBank/NC_005816.fna"
+sha256 = "ecf45b132b98f149284dd214eea45801d6bab2de084f8843f366351d80fd4a3f"
+
+[[script]]
 name = "weblate-hash"
 source = "WeblateOrg/weblate/4e13717397dfb3ce3de0e4b2d2591e2cf2da9224/weblate/utils/hash.py"
 sha256 = "6a559a56f6c9b593f24a08c5981a584ee18986acf25f4dd5c06dc544ce1eb6a5"

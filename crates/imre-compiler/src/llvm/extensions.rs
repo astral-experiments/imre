@@ -6,6 +6,7 @@ use crate::extension_calls::Kind;
 // Tags in imre-runtime/src/extensions/handles.rs.
 const TEXT: u8 = 8;
 const LIST: u8 = 4;
+const BUFFER: u8 = 12;
 const HEAP_INT: u8 = 6;
 const BYTES: u8 = 2;
 
@@ -31,6 +32,7 @@ impl Emitter<'_, '_> {
                 callbacks.push(handle.clone());
                 return self.instruction(format!("ptrtoint ptr {handle} to i64"));
             }
+            Kind::FloatArray | Kind::FloatView | Kind::ByteView => BUFFER,
             Kind::Text => TEXT,
             Kind::TextOrBytes => {
                 // A native str | bytes tags bytes in the low bit.

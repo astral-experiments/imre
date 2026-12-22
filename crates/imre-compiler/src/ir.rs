@@ -38,6 +38,22 @@ impl SysEncoding {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum FloatWidth {
+    Single,
+    Double,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum NumericOp {
+    Array,
+    View,
+    Cast,
+    Len,
+    Get,
+    ToBytes,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Type {
     Document(DocumentShape),
     /// Read-only nodes from the sealed unified-diff parser.
@@ -63,6 +79,11 @@ pub(crate) enum Type {
     ListInt,
     /// Native storage for a private append-only integer list consumed by bytes().
     ByteArray,
+    /// Constructors record the backing format. At a typed call boundary,
+    /// None admits either width and forbids casts that require knowing it.
+    FloatArray(Option<FloatWidth>),
+    FloatView(Option<FloatWidth>),
+    ByteView(Option<FloatWidth>),
     ByteOutput,
     /// Private, owning accumulator for a tuple display with runtime arity.
     TupleBuffer,
@@ -415,6 +436,15 @@ impl std::fmt::Display for Type {
             Self::FrozenStrings => "frozenset[str]",
             Self::ListInt => "list[int]",
             Self::ByteArray => "bytearray",
+            Self::FloatArray(None) => "array[float]",
+            Self::FloatView(None) => "memoryview[float]",
+            Self::ByteView(None) => "memoryview[int]",
+            Self::FloatArray(Some(FloatWidth::Double)) => "array('d')",
+            Self::FloatArray(Some(FloatWidth::Single)) => "array('f')",
+            Self::FloatView(Some(FloatWidth::Double)) => "numeric view of array('d')",
+            Self::FloatView(Some(FloatWidth::Single)) => "numeric view of array('f')",
+            Self::ByteView(Some(FloatWidth::Double)) => "byte view of array('d')",
+            Self::ByteView(Some(FloatWidth::Single)) => "byte view of array('f')",
             Self::ByteOutput => "private byte output",
             Self::TupleBuffer => "private tuple buffer",
             Self::CacheState(_) => "private function cache",
@@ -1529,6 +1559,7 @@ pub(crate) enum Builtin {
     /// A starred source list in a native list display.
     ListSpread,
     ByteArrayNew,
+    Numeric(NumericOp),
     ByteArrayAppend,
     ByteArrayExtend,
     ByteArrayReverse,
@@ -3548,6 +3579,10 @@ impl Statement {
             cause: cause.map(Box::new),
             origin: origin.map(Box::new),
         }))
+    }
+
+    pub(crate) fn operands<'a>(&'a self, mut visit: impl FnMut(&'a Expr)) {
+        statement_children!(self, visit, |_| {});
     }
 
     /// Visits nested suites in source order, excluding suites owned by expressions.

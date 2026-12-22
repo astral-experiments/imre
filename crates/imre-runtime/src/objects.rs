@@ -61,6 +61,7 @@ mod mappings;
 mod matching_fields;
 mod module_specs;
 mod namespaces;
+pub(crate) mod numeric;
 pub(crate) mod os;
 mod pair_tables;
 mod patchset;
@@ -199,6 +200,8 @@ enum Storage {
     MatchingFields(matching_fields::MatchingFields),
     BytesIterator(bytes::BytesIterator),
     ByteArray(Vec<u8>),
+    FloatArray(crate::Shared<numeric::View>),
+    MemoryView(crate::Shared<numeric::View>),
     ByteOutput(bytes::ByteOutput),
     TupleBuffer(Vec<OwnedWord>),
     SimpleNamespace(crate::ObjectOwner),

@@ -17,6 +17,7 @@ pub(super) fn displayable(ty: Type) -> bool {
 
 pub(super) fn native_len(ty: Type) -> Option<Builtin> {
     match ty {
+        ty if numeric::is_buffer(ty) => Some(Builtin::Numeric(ir::NumericOp::Len)),
         Type::Context => Some(Builtin::ContextVar(ir::ContextOperation::Len)),
         Type::JsonRoot | Type::JsonValue | Type::JsonObject => Some(Builtin::JsonLen),
         Type::Str

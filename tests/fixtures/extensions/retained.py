@@ -161,9 +161,11 @@ def main() -> None:
     assert retainer.replace_and_call(7) == 15
     print(f"{items[0]} {items[1]}")
     large = 100000000000000000000000000000000
-    retainer.pin_args(large)
+    first = items[0]
+    # Only C's retained tuple owns this computed integer across the callback.
+    retainer.pin_args(large + first)
     assert retainer.replace_and_call(large) == 2 * large + 1
-    assert retainer.pinned_value() == large
+    assert retainer.pinned_value() == large + first
 
     retainer.remember(items, failing)
     try:

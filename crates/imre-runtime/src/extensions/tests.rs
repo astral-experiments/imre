@@ -216,17 +216,17 @@ fn c_results_obey_the_pending_exception_contract() {
 
 #[test]
 fn only_unobserved_argument_tuples_are_reused() {
-    // SAFETY: both arrays are empty.
-    let empty = || unsafe { argument_tuple(std::ptr::null(), 0) };
     clear_argument_caches();
-    let args = empty();
-    let retained = Rc::clone(&args);
-    release_arguments(args);
-    let independent = empty();
-    assert!(!Rc::ptr_eq(&independent, &retained));
-    let address = Rc::as_ptr(&independent);
-    release_arguments(independent);
-    let next = empty();
-    assert_eq!(Rc::as_ptr(&next), address);
+    // SAFETY: all argument vectors are empty. Retain the first tuple
+    // across its call, exactly as C would with Py_INCREF.
+    unsafe {
+        let retained = with_arguments(std::ptr::null(), 0, |tuple| {
+            tuple.retain();
+            Owned::take(tuple)
+        });
+        let prior = with_arguments(std::ptr::null(), 0, |t| t.0);
+        assert_ne!(prior, retained.as_py().0);
+        assert_eq!(prior, with_arguments(std::ptr::null(), 0, |t| t.0));
+    }
     clear_argument_caches();
 }

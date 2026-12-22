@@ -15,6 +15,9 @@ pub(crate) enum Kind {
     Callback = 4,
     Text = 5,
     TextOrBytes = 6,
+    FloatArray = 7,
+    FloatView = 8,
+    ByteView = 9,
 }
 
 pub(crate) fn kind(types: &crate::types::Types, ty: Type) -> Option<Kind> {
@@ -22,6 +25,9 @@ pub(crate) fn kind(types: &crate::types::Types, ty: Type) -> Option<Kind> {
         Type::None => Some(Kind::None),
         Type::Int => Some(Kind::Int),
         Type::Bytes => Some(Kind::Bytes),
+        Type::FloatArray(_) => Some(Kind::FloatArray),
+        Type::ByteView(_) => Some(Kind::ByteView),
+        Type::FloatView(_) => Some(Kind::FloatView),
         Type::ListInt => Some(Kind::ListInt),
         Type::Callable(_) if types.signature(ty) == Some((vec![Type::Int], Type::Int)) => {
             Some(Kind::Callback)

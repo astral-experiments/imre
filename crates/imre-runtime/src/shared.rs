@@ -59,15 +59,25 @@ fn increment(count: &Cell<usize>, additional: usize) {
     );
 }
 
-// The fourth low bit of a string pointer identifies text in Python.h.
-// Align slots eligible for the string pool without rounding up their size.
+// Python.h distinguishes these three kinds by their low four bits. This
+// changes the allocation alignment without rounding up the requested size.
 const STRING_SLOT: Layout = Layout::new::<Allocation<crate::Str>>();
+const LIST_SLOT: Layout = Layout::new::<Allocation<crate::List>>();
+const OBJECT_SLOT: Layout = Layout::new::<Allocation<crate::objects::Object>>();
+const _: () = {
+    assert!(std::mem::offset_of!(Allocation<crate::Str>, value) == 0);
+    assert!(std::mem::offset_of!(Allocation<crate::List>, value) == 0);
+    assert!(std::mem::offset_of!(Allocation<crate::objects::Object>, value) == 0);
+};
 struct SlotAlloc;
 
 #[inline]
 fn slot_layout(layout: Layout) -> Layout {
-    let minimum = if layout == STRING_SLOT { 16 } else { 1 };
-    layout.align_to(minimum).expect("valid shared slot")
+    if layout == STRING_SLOT || layout == LIST_SLOT || layout == OBJECT_SLOT {
+        layout.align_to(16).expect("valid shared slot")
+    } else {
+        layout
+    }
 }
 
 // SAFETY: only alignment increases. Reporting the exact requested size
@@ -469,13 +479,20 @@ mod tests {
     }
 
     #[test]
+    fn c_handles_fit_their_tags_without_growing_the_allocations() {
+        for (original, size) in [(STRING_SLOT, 40), (LIST_SLOT, 56), (OBJECT_SLOT, 64)] {
+            let tagged = slot_layout(original);
+            assert_eq!(tagged.size(), original.size());
+            assert_eq!((tagged.size(), tagged.align()), (size, 16));
+        }
+    }
+
+    #[test]
     fn a_spare_slot_waits_for_the_last_weak_observer() {
         let first = Shared::new(crate::Str::new("abcdefgh"));
         assert_eq!(crate::string_cursor::length(&first), 8);
         assert!(first.known_ascii());
         let address = Shared::as_ptr(&first);
-        let slot = slot_layout(STRING_SLOT);
-        assert_eq!((slot.size(), slot.align()), (40, 16));
         assert_eq!(address.addr() & 15, 0);
         let weak = Shared::downgrade(&first);
         drop(first);

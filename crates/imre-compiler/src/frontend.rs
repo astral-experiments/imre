@@ -79,6 +79,7 @@ pub(crate) mod function_caches;
 pub(crate) mod function_scope;
 mod function_text;
 mod functools;
+mod numeric;
 pub(crate) use functools::attrgetter_lookup;
 mod hash_file;
 mod hashlib;
@@ -1323,8 +1324,10 @@ fn lower_graph(
                 graph,
                 owners.get(slot).copied().unwrap_or(graph.entry),
             )?;
+            let mut uses_buffers = false;
             let checked =
                 callables::validate_storage(function, &types, &mut dictionaries, |value| {
+                    uses_buffers |= numeric::is_buffer(value.ty);
                     match &value.kind {
                         ExprKind::Call(id, _) if !uncalled.is_empty() => {
                             uncalled.remove(id);
@@ -1343,6 +1346,10 @@ fn lower_graph(
                     }
                 });
             storage = storage.and(checked);
+            if uses_buffers {
+                let module = owners.get(slot).copied().unwrap_or(graph.entry);
+                numeric::validate(function, &graph.modules[module])?;
+            }
         }
         // An invalid coroutine adapter precedes a storage error anywhere in the program.
         callable_targets.deduplicate();
@@ -2344,6 +2351,7 @@ pub(crate) fn builtin_annotation(name: &str) -> Option<Type> {
         "bool" => Some(Type::Bool),
         "str" => Some(Type::Str),
         "bytes" => Some(Type::Bytes),
+        "memoryview" => Some(Type::ByteView(None)),
         "bytearray" => Some(Type::ByteArray),
         "BaseException" | "Exception" => Some(Type::Exception),
         "ImportError" => Some(Type::ImportException),
@@ -2505,6 +2513,7 @@ fn annotation_with_aliases(
         Some(Binding::Intrinsic(Intrinsic::Readiness(ir::Readiness::New))) => {
             return Ok(Type::Poll);
         }
+        Some(Binding::Intrinsic(Intrinsic::ARRAY)) => return Ok(Type::FloatArray(None)),
         Some(Binding::Intrinsic(Intrinsic::Deque)) => return Ok(types.deque(Type::Int)),
         Some(Binding::Intrinsic(Intrinsic::Counter)) => return Ok(types.counter(Type::Str)),
         Some(Binding::Intrinsic(Intrinsic::ChainMap)) => {
@@ -2697,6 +2706,19 @@ fn annotation_with_aliases(
             })
         }
         ast::Expr::Subscript(value) => match &*value.value {
+            ast::Expr::Name(name)
+                if name.id == "memoryview"
+                    && graph.resolve_type(module, &value.value).is_none() =>
+            {
+                match nested(&value.slice)? {
+                    Type::Float => Ok(Type::FloatView(None)),
+                    Type::Int => Ok(Type::ByteView(None)),
+                    _ => Err(invalid_at(
+                        &value.slice,
+                        "native memoryview elements must be float or int",
+                    )),
+                }
+            }
             item if matches!(
                 graph.resolve(module, item),
                 Some(Binding::Intrinsic(
@@ -2722,6 +2744,17 @@ fn annotation_with_aliases(
                     Type::Bytes => Ok(Type::BinaryIO),
                     _ => Err(invalid_at(&value.slice, "checked IO requires str or bytes")),
                 }
+            }
+            item if graph.resolve_type(module, item)
+                == Some(Binding::Intrinsic(Intrinsic::ARRAY)) =>
+            {
+                if nested(&value.slice)? != Type::Float {
+                    return Err(invalid_at(
+                        &value.slice,
+                        "only array[float] has native storage",
+                    ));
+                }
+                Ok(Type::FloatArray(None))
             }
             item if graph.resolve_type(module, item)
                 == Some(Binding::Intrinsic(Intrinsic::Deque)) =>
@@ -3781,7 +3814,13 @@ impl<'a> Checker<'a> {
         {
             return self.document_coerce(value, expected, node);
         }
-        if value.ty == Type::FrozenStrings && expected == Type::StringKeys {
+        if matches!(
+            (value.ty, expected),
+            (Type::FloatArray(Some(_)), Type::FloatArray(None))
+                | (Type::FloatView(Some(_)), Type::FloatView(None))
+                | (Type::ByteView(Some(_)), Type::ByteView(None))
+                | (Type::FrozenStrings, Type::StringKeys)
+        ) {
             return Ok(Expr {
                 ty: expected,
                 kind: ExprKind::Builtin(Builtin::RecordView, vec![value]),
@@ -10312,6 +10351,16 @@ impl<'a> Checker<'a> {
                         None,
                     ));
                 }
+                if matches!(list.ty, Type::FloatArray(_)) {
+                    let index = self.expr_expected(&subscript.slice, Type::Int)?;
+                    return Ok(Expr {
+                        ty: Type::Float,
+                        kind: ExprKind::Builtin(
+                            Builtin::Numeric(ir::NumericOp::Get),
+                            vec![list, index],
+                        ),
+                    });
+                }
                 if matches!(list.ty, Type::Str | Type::Bytes | Type::ByteArray) {
                     let index = self.expr_expected(&subscript.slice, Type::Int)?;
                     let (ty, builtin) = if list.ty == Type::Str {
@@ -12280,6 +12329,7 @@ impl<'a> Checker<'a> {
                 let args = self.arguments(call, &[parameter("path", Type::Str, None)], None)?;
                 return Ok(self.ordered_builtin(Builtin::ZipImportIndex, Type::ZipFile, args));
             }
+            Some(Binding::Intrinsic(Intrinsic::ARRAY)) => return self.float_array(call),
             Some(Binding::Intrinsic(Intrinsic::Deque)) => return self.deque_new(call, None),
             Some(Binding::Intrinsic(Intrinsic::Counter)) => return self.counter(call, None, None),
             Some(Binding::Intrinsic(Intrinsic::ChainMap)) => return self.chainmap(call, None),
@@ -13511,6 +13561,9 @@ impl<'a> Checker<'a> {
                 Type::TaskGroup | Type::EventLoop | Type::Task(_)
             ) {
                 return self.task_method(receiver, attribute, call);
+            }
+            if numeric::is_buffer(receiver.ty) {
+                return self.numeric_method(receiver, attribute.attr.as_str(), call);
             }
             if receiver.ty == Type::ByteArray {
                 let mut args = vec![receiver];
@@ -15146,6 +15199,25 @@ impl<'a> Checker<'a> {
                 }
                 let spec = if name == "bin" { "#b" } else { "#o" };
                 return self.literal_format_value(args.into_iter().next().unwrap(), spec, call);
+            }
+            "memoryview" => {
+                let [
+                    Expr {
+                        ty: Type::FloatArray(width),
+                        ..
+                    },
+                ] = args.as_slice()
+                else {
+                    return Err(error(
+                        self.source,
+                        call,
+                        "memoryview requires a writable native float array",
+                    ));
+                };
+                (
+                    Builtin::Numeric(ir::NumericOp::View),
+                    Type::FloatView(*width),
+                )
             }
             "bytearray" => {
                 if !matches!(

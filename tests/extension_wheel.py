@@ -191,7 +191,7 @@ def main() -> None:
         assert run(launcher, "-B", caller, extra_env=startup) == b"b'wheel'\n"
 
         programs = {}
-        for name in ("retained", "typed_write", "uncaught"):
+        for name in ("retained", "typed_write", "buffers", "uncaught"):
             path = app / f"{name}.py"
             shutil.copyfile(FIXTURES / path.name, path)
             success = name != "uncaught"
@@ -204,7 +204,7 @@ def main() -> None:
                 assert cp_output == b"7 8\ncallback failed\nno retained list\n19\n"
             elif name == "typed_write":
                 assert cp_output == b"stored b'foreign write'\n"
-                expected = b"rejected 42\nrejected result\n"
+                expected = b"rejected 42\nrejected result\nrejected byte view\n"
             assert b"retainer" in run(compiler, "check", path, success=False)
             for level in ("0", "3"):
                 binary = root / f"{name}-O{level}"

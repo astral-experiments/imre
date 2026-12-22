@@ -145,6 +145,9 @@ impl Type {
             | Self::Iterator
             | Self::Cursor(_)
             | Self::ByteArray
+            | Self::FloatArray(_)
+            | Self::FloatView(_)
+            | Self::ByteView(_)
             | Self::ByteOutput
             | Self::TupleBuffer
             | Self::Exception
@@ -4305,6 +4308,9 @@ impl Emitter<'_, '_> {
                 | Type::Iterator
                 | Type::Cursor(_)
                 | Type::ByteArray
+                | Type::FloatArray(_)
+                | Type::FloatView(_)
+                | Type::ByteView(_)
                 | Type::ByteOutput
                 | Type::TupleBuffer
                 | Type::Callable(_)
@@ -7006,6 +7012,29 @@ impl Emitter<'_, '_> {
             }
             Builtin::UrlsafeB64encode => {
                 self.call("imre_urlsafe_b64encode", Type::Bytes, &[&args[0].value])
+            }
+            Builtin::Numeric(op) => {
+                use ir::NumericOp;
+                let mut operands: Vec<_> = args.iter().map(|arg| &arg.value).collect();
+                let no_shape = Value {
+                    ty: Type::ListInt,
+                    operand: "null".into(),
+                    small_integer: false,
+                };
+                let symbol = match op {
+                    NumericOp::Array => "imre_float_array_new",
+                    NumericOp::View => "imre_memoryview_new",
+                    NumericOp::Cast => {
+                        if operands.len() == 2 {
+                            operands.push(&no_shape);
+                        }
+                        "imre_memoryview_cast"
+                    }
+                    NumericOp::Len => "imre_numeric_len",
+                    NumericOp::Get => "imre_float_array_get",
+                    NumericOp::ToBytes => "imre_numeric_tobytes",
+                };
+                self.call(symbol, returns, &operands)
             }
             Builtin::ByteArrayNew => match args.first() {
                 None => self.call("imre_bytearray_new", Type::ByteArray, &[]),
@@ -11721,6 +11750,12 @@ declare i64 @imre_bytes_get_index(ptr, i64)
 declare ptr @imre_bytes_slice(ptr, i64, i64, i64)
 declare ptr @imre_bytes_count(i64)
 declare ptr @imre_bytes_list(ptr)
+declare ptr @imre_float_array_new(ptr, ptr)
+declare ptr @imre_memoryview_new(ptr)
+declare ptr @imre_memoryview_cast(ptr, ptr, ptr)
+declare i64 @imre_numeric_len(ptr)
+declare double @imre_float_array_get(ptr, i64)
+declare ptr @imre_numeric_tobytes(ptr)
 declare ptr @imre_bytearray_new()
 declare i32 @imre_bytearray_append(ptr, i64)
 declare i32 @imre_bytearray_extend(ptr, ptr)
