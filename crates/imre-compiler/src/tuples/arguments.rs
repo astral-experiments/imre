@@ -28,6 +28,69 @@ fn unpack(args: &mut CallArgs, fields: Vec<Expr>) {
     args.values = fields;
 }
 
+// Resolve branches that select an assignment after substituting the known
+// arity. Do this in typed IR so ownership analysis can see a single definition.
+fn simplify_selections(f: &mut Function) {
+    use ir::Statement;
+    use ruff_python_ast::{CmpOp, UnaryOp};
+
+    fn constant_test(e: &Expr) -> Option<bool> {
+        match &e.kind {
+            ExprKind::Bool(b) => Some(*b),
+            ExprKind::Unary(UnaryOp::Not, arg) => Some(!constant_test(arg)?),
+            ExprKind::Builtin(Builtin::Bool, args) => constant_test(&args[0]),
+            ExprKind::Compare(args, ops) if let ([a, b], [op]) = (&**args, &**ops) => {
+                let (a, b) = (a.tagged_integer_literal()?, b.tagged_integer_literal()?);
+                Some(match op {
+                    CmpOp::Eq => a == b,
+                    CmpOp::NotEq => a != b,
+                    CmpOp::Lt => a < b,
+                    CmpOp::LtE => a <= b,
+                    CmpOp::Gt => a > b,
+                    CmpOp::GtE => a >= b,
+                    _ => return None,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    ir::rewrite_statements(&mut f.body, &mut |s| {
+        if let Statement::If(test, yes, no) = s
+            && let Some(choose_yes) = constant_test(test)
+        {
+            let live = if choose_yes { yes } else { no };
+            if matches!(live.as_slice(), [Statement::Assign(..)]) {
+                *s = live.pop().unwrap();
+            }
+        }
+    });
+
+    // The new scalar parameters are never rebound. Forward a copy when its
+    // sole use is an expression read dominated by this assignment.
+    let once = f.single_use_locals();
+    for i in (1..f.body.len()).rev() {
+        if let Statement::Assign(dst, value) = &f.body[i - 1]
+            && let ExprKind::Local(src) = value.kind
+            && once[*dst]
+            && f.params.contains(&src)
+            && f.locals[*dst] == f.locals[src]
+        {
+            let dst = *dst;
+            let mut forwarded = false;
+            ir::walk_expressions_mut(&mut f.body[i..=i], &mut |e| {
+                if matches!(e.kind, ExprKind::Local(s) if s == dst) {
+                    e.kind = ExprKind::Local(src);
+                    forwarded = true;
+                }
+            });
+            if forwarded {
+                f.body.remove(i - 1);
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct Readers {
     /// A failed or in-progress request has no variant. Recursive forwarding
@@ -100,6 +163,7 @@ impl Readers {
             }
             _ => {}
         });
+        simplify_selections(&mut f);
         if f.local_uses().0[pack] != 0 {
             return None;
         }
@@ -164,6 +228,52 @@ mod tests {
     fn lower(source: &str) -> Module {
         let graph = crate::modules::SourceGraph::single(source).unwrap();
         crate::frontend::lower(&graph).unwrap()
+    }
+
+    #[test]
+    fn known_arity_can_read_the_selected_field_without_an_owned_local() {
+        let mut module = lower(
+            "def size(*fields: bytes) -> int:
+    if not fields:
+        key = b''
+    elif len(fields) >= 2:
+        key = b'multiple'
+    else:
+        key = fields[0]
+    return len(key)
+def one(s: bytes) -> int: return size(s)
+one(b'x')
+",
+        );
+        assert_eq!(scalarize_arguments(&mut module).len(), 1);
+        let variant = module.functions.last().unwrap();
+        let [ir::Statement::Return(e)] = &*variant.body else {
+            panic!("the selected local was not forwarded");
+        };
+        assert!(matches!(&e.kind, ExprKind::Builtin(Builtin::Len, args)
+            if matches!(args[0].kind, ExprKind::Local(s) if s == variant.params[0])));
+    }
+
+    #[test]
+    fn conditional_reassignment_keeps_the_selected_local() {
+        let mut module = lower(
+            "def pick(*fields: str) -> str:
+    if len(fields) == 1:
+        value = fields[0]
+    else:
+        value = 'many'
+    if not value:
+        value = 'missing'
+    return value
+def one(s: str) -> str: return pick(s)
+one('')
+",
+        );
+        assert_eq!(scalarize_arguments(&mut module).len(), 1);
+        let variant = module.functions.last().unwrap();
+        assert!(matches!(variant.body[0], ir::Statement::Assign(..)));
+        assert!(matches!(variant.body[1], ir::Statement::If(..)));
+        crate::verify::module(&module).unwrap();
     }
 
     #[test]
