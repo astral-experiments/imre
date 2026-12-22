@@ -105,6 +105,11 @@ static PyObject *buffer_bytes(PyObject *self, PyObject *args) {
         ((volatile char *)local)[1] = 'y';
         return owned;
     }
+    if (mode == 6) {
+        PyObject *value;
+        if (!PyArg_ParseTuple(args, "Ok", &value, &mode)) return NULL;
+        if (PyBytes_AsStringAndSize(value, NULL, &length) < 0) return NULL;
+    }
     if (mode == 5) {
         PyObject *result = PyBytes_FromStringAndSize(NULL, length);
         char *write;

@@ -246,6 +246,13 @@ unsafe extern "C" fn imre_py_bytes_as_string_and_size(
     data: *mut *mut c_char,
     length: *mut isize,
 ) -> c_int {
+    if data.is_null() {
+        return extensions_error(
+            Kind::SystemError,
+            "PyBytes_AsStringAndSize requires a data output pointer",
+            -1,
+        );
+    }
     // SAFETY: C roots the object; a borrowed pointer expires with it.
     let boxed = unsafe { value.boxed() };
     let Some(Boxed::Bytes { owner, terminated }) = boxed else {

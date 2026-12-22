@@ -58,6 +58,12 @@ def main() -> None:
     else:
         raise AssertionError("None treated as text")
     assert retainer.buffer_bytes(b"a\0b\xff", 5) == b"\xffb\0a"
+    try:
+        retainer.buffer_bytes(b"valid", 6)
+    except SystemError:
+        pass
+    else:
+        raise AssertionError("accepted a null bytes output pointer")
     # Only C roots the text after the producing frame leaves.
     keep_text(80)
     assert retainer.read_span() == b"\xc3\xa9" * 80 + b"\0"
