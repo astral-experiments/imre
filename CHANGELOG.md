@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.2.1
+
+Released on 2026-12-22.
+
+`imre build` and `imre run` now skip unused function bodies by default.
+You can import a helper even if an unused function in the same module uses
+unsupported Python. To check every definition, pass `--all-definitions`
+or run `imre check`.
+
+- SciPy’s Boost table converter, libvirt’s translation checker, and uv’s
+  Cargo lockfile checks now compile unchanged. Compiled with Imre, the
+  checksum scripts from uv and Ruff reproduce their published release
+  manifests byte for byte.
+- Use `html.escape` and, on Unix, `os.listdir`.
+- A function can read a global assigned later in the file. If you call it
+  before the assignment, Imre points to the call.
+- Repeated string slices no longer rescan the text from the start each time.
+- After you edit one module, Imre can reuse compiled code from the others.
+  For uv’s catalog finder, this [cut rebuild time](https://github.com/astral-experiments/imre/pull/9256)
+  after an entry-script edit from 1.02 seconds to 0.51 seconds.
+
+[Full history for 0.2.1](https://github.com/astral-experiments/imre/compare/0.2.0...0.2.1)
+
 ## 0.2.0
 
 Released on 2026-12-14.
