@@ -826,6 +826,11 @@ def main():
         action="store_true",
         help="Only run jobs with native CLI latency measurements",
     )
+    subset.add_argument(
+        "--shard",
+        metavar="I/N",
+        help="Run one of N shares of the scripts; the first also checks the collections",
+    )
     p.add_argument("--cache", type=Path, default=HERE.parent / "local/oss")
     p.add_argument(
         "--offline", action="store_true", help="Require all pinned assets in the cache"
@@ -842,6 +847,12 @@ def main():
         p.error("use the reference CPython interpreter")
     if args.clang and args.latency_only:
         p.error("--clang disables caching and cannot measure CLI latency")
+    shard = 1
+    if args.shard:
+        shard, count = map(int, args.shard.split("/"))
+        if not 1 <= shard <= count:
+            p.error("--shard must be from 1/N to N/N")
+        specs = specs[shard - 1 :: count]
     os.environ.pop("IMREFLAGS", None)
     os.environ.pop("IMRE_ENCODED_FLAGS", None)
     args.compiler = executable(args.compiler)
@@ -865,7 +876,7 @@ def main():
         },
     }
     result["harness_sha256"]["../catalog_process_usage.c"] = sha256(USAGE)
-    if not args.workload and not args.latency_only:
+    if not args.workload and not args.latency_only and shard == 1:
         with tempfile.TemporaryDirectory() as tmp:
             result["survey"] = survey.run(scripts, args.compiler, Path(tmp), cache.raw)
             result["sample"] = survey.run(sample, args.compiler, Path(tmp), cache.raw)
