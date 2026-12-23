@@ -677,66 +677,6 @@ ERRORS = {
     ),
 }
 
-REJECTED = {
-    "csv_explicit_header": "import csv\ncsv.DictReader(['a'], ['name'])",
-    "csv_custom_restkey": "import csv\ncsv.DictReader(['a'], restkey='other')",
-    "csv_row_mutation": "import csv\nnext(csv.DictReader(['a','b']))['a'] = 'x'",
-    "csv_row_key": "import csv\nprint(next(csv.DictReader(['a','b']))[1])",
-    "sqlite_unicode_sql": "import sqlite3\ndb = sqlite3.connect(':memory:')\ndb.execute('\\u00a0select 1')",
-    "sqlite_returning_batch": "import sqlite3\ndb = sqlite3.connect(':memory:')\ndb.executemany('insert into t values (?) returning n', [(1,), (2,)])",
-    "sqlite_multiple_statements": "import sqlite3\ndb = sqlite3.connect(':memory:')\ndb.execute('select 1; select 2')\n",
-    "sqlite_dynamic_sql": "import sqlite3\ndef run(sql: str):\n    db = sqlite3.connect(':memory:')\n    db.execute(sql)\nrun('select 1')\n",
-    "sqlite_cursor_escapes": "import sqlite3\ndb = sqlite3.connect(':memory:')\ncursor = db.execute('select 1')\n",
-    "sqlite_named_parameters": "import sqlite3\ndb = sqlite3.connect(':memory:')\ndb.execute('select :n', {'n': 1})\n",
-    "sqlite_nested_parameter": "import sqlite3\ndb = sqlite3.connect(':memory:')\ndb.execute('select ?', ([1],))\n",
-    "sqlite_connection_options": "import sqlite3\nsqlite3.connect(':memory:', autocommit=True)\n",
-    "csv_writer_binary": "import csv, io\ncsv.writer(io.BytesIO())",
-    "csv_writer_numeric": "import csv, io\ncsv.writer(io.StringIO()).writerow([123])",
-    "csv_writer_option": "import csv, io\ncsv.writer(io.StringIO(), doublequote=False)",
-    "unchecked_memory_stream_cast": """
-        from io import BytesIO
-        from typing import cast
-        def read(objects: dict[str, object]) -> bytes:
-            return cast(BytesIO, objects["stream"]).read()
-    """,
-    "dynamic_mode": 'mode = "r"\nopen("input.txt", mode, encoding="utf-8")',
-    "binary_mode": 'open("input.txt", "rb", encoding="utf-8")',
-    "append_update": 'open("input.txt", "a+", encoding="utf-8")',
-    "encoding": 'open("input.txt", "r", encoding="latin1")',
-    "dynamic_encoding": 'encoding = "utf-8"\nopen("input.txt", "r", encoding=encoding)',
-    "escaped_file_target": (
-        'with open("input.txt", "rt") as f:\n    print(f.read())\n'
-        'with open("input.txt", "rb") as f:\n    print(f.read())\nprint(f.closed)'
-    ),
-    "unsupported_newline": 'open("input.txt", "r", encoding="utf-8", newline="other")',
-    "read_size": 'with open("input.txt", "r", encoding="utf-8") as stream:\n    stream.read(1)',
-    "readline_size": 'with open("input.txt", "r", encoding="utf-8") as stream:\n    stream.readline(2)',
-    "readlines_keyword": 'open("input.txt").readlines(hint=1)',
-    "readlines_float": 'open("input.txt").readlines(1.0)',
-    "binary_readlines": 'open("input.txt", "rb").readlines()',
-    "binary_writelines": 'open("output.txt", "wb").writelines([b"x"])',
-    "private_zip_index": 'from imre._zipimport import open_index\nopen_index("archive.zip")',
-    "zipimport_code": 'import zipimport\nzipimport.zipimporter("archive.zip").get_code("module")',
-    "gzip_text_codec": 'import gzip\ngzip.open("input.gz", "rt", encoding="latin1")',
-    "gzip_binary_encoding": 'import gzip\ngzip.open("input.gz", "rb", encoding="utf-8")',
-    "gzip_text_no_encoding": 'import gzip\ngzip.open("input.gz", "rt")',
-    "gzip_dynamic_mode": 'import gzip\nmode = "rt"\ngzip.open("input.gz", mode, encoding="utf-8")',
-    "seek": 'with open("input.txt", "r", encoding="utf-8") as stream:\n    stream.seek(0)',
-    "write_type": 'with open("output.txt", "w", encoding="utf-8") as stream:\n    stream.write(1)',
-    "closed_assignment": 'stream = open("input.txt", "r", encoding="utf-8")\nstream.closed = False',
-    "text_constructor": "from typing import TextIO\nTextIO()",
-    "decode_constructor": 'raise UnicodeDecodeError("not a valid constructor")',
-    "generic_context": "with [1] as values:\n    print(values[0])",
-    "tuple_target": 'with open("input.txt", "r", encoding="utf-8") as (left, right):\n    pass',
-    "attribute_target": 'from typing import TextIO\nclass Box:\n    stream: TextIO\n    def __init__(self, stream: TextIO) -> None:\n        self.stream = stream\nbox = Box(open("input.txt", "r", encoding="utf-8"))\nwith box.stream as box.stream:\n    pass',
-    "unknown_sys_member": "import sys\nprint(sys.missing_path_member)",
-    "io_unknown_member": "from io import TextCapture\nTextCapture()",
-    "string_io_binary_input": "from io import StringIO\nStringIO(b'input')",
-    "alias_rebind": 'from sys import argv\nargv = ["replacement"]',
-    "shadowed_module_member": "import sys\ndef f(sys: int) -> int:\n    return len(sys.argv)",
-    "optional_access": "from typing import TextIO\nstream: TextIO | None = None\nstream.read()",
-    "with_uninitialized": 'if False:\n    with open("input.txt", "r", encoding="utf-8") as stream:\n        pass\nprint(stream.closed)',
-}
 
 BRIDGE = """from sys import argv as arguments
 from typing import TextIO as Stream
@@ -814,7 +754,8 @@ def run(
         cwd=cwd,
         input=b"",
         capture_output=True,
-        timeout=timeout,
+        # The time a build takes depends on the linker and the machine.
+        timeout=None if command[1:2] == ["build"] else timeout,
         check=False,
         env=environment(),
         preexec_fn=descriptor_limit if limit_descriptors else None,
@@ -950,6 +891,14 @@ def broken_pipe(command: list[str], directory: Path) -> bytes:
             process.communicate(timeout=10)
 
 
+def parts() -> dict[str, Path | None]:
+    """The independent parts of this suite, with the program each one builds."""
+    fixtures = {path.stem: path for path in sorted((Path(__file__).parent / "fixtures/files").glob("*.py"))}
+    here = dict.fromkeys([*ACCEPTED, *ERRORS, "gzip_writer", "invalid_argument", "broken_pipe"])
+    assert not fixtures.keys() & here.keys()
+    return {**fixtures, **here}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", required=True, type=Path)
@@ -960,6 +909,7 @@ def main() -> None:
     parser.add_argument("--target")
     parser.add_argument("--opt-levels", nargs="+", default=["0", "3"])
     parser.add_argument("--sanitize", action="store_true")
+    parser.add_argument("--only", nargs="+", choices=list(parts()), default=list(parts()), help="run only these parts")
     args = parser.parse_args()
     compiler = str(args.compiler.resolve())
     flags = ["--runtime", str(args.runtime.resolve()), "--clang", args.clang]
@@ -976,32 +926,15 @@ def main() -> None:
             'gzip.open("out.gz", "wb")',
             'gzip.open("out.gz", mode="ab")',
             'gzip.GzipFile("out.gz", "xb")',
-        ):
+        ) if "gzip_writer" in args.only else ():
             path = temporary / "gzip_writer.py"
             path.write_text(f"import gzip\nwith {call} as f:\n    f.write(b'x')\n")
             result = run([compiler, "check", str(path)], temporary)
             assert result.returncode == 1 and result.stderr, (call, result.stderr)
             passed += 1
-        for name, source in REJECTED.items():
-            path = temporary / f"{name}.py"
-            path.write_text(dedent(source), encoding="utf-8")
-            result = run([compiler, "check", str(path)], temporary)
-            assert result.returncode == 1 and result.stderr, (name, result)
-            passed += 1
-        for module in ["sys", "io", "gzip", "zlib"]:
-            project = temporary / f"shadow-{module}"
-            project.mkdir()
-            (project / "main.py").write_text(f"import {module}\n")
-            (project / f"{module}.py").write_text("def value() -> int:\n    return 1\n")
-            result = run([compiler, "check", str(project / "main.py")], temporary)
-            assert result.returncode == 1 and b"standard-library" in result.stderr, (
-                module,
-                result.stderr,
-            )
-            passed += 1
         cases = [(name, source, None) for name, source in ACCEPTED.items()]
         for fixture in sorted((Path(__file__).parent / "fixtures/files").glob("*.py")):
-            if fixture.stem == "copy_file_range" and (
+            if fixture.stem == "copy_file_range" and fixture.stem in args.only and (
                 sys.platform != "linux"
                 or run([args.python, "-c", "import os, sys; sys.exit(not hasattr(os, 'copy_file_range'))"], temporary).returncode
             ):
@@ -1012,6 +945,8 @@ def main() -> None:
             (name, source, category) for name, (source, category) in ERRORS.items()
         ]
         for name, source, category in cases:
+            if name not in args.only:
+                continue
             project = temporary / name
             project.mkdir()
             path = project / "main.py"
@@ -1081,7 +1016,7 @@ def main() -> None:
         # deliberately rejects them. Check retry and cleanup at that explicit boundary.
         path = temporary / "invalid_argument.py"
         path.write_text(INVALID_ARGUMENT)
-        for level in args.opt_levels:
+        for level in args.opt_levels if "invalid_argument" in args.only else ():
             binary = temporary / f"invalid-argument-O{level}"
             built = run(
                 [
@@ -1101,31 +1036,32 @@ def main() -> None:
             check_result(actual, None, "invalid argument")
             assert actual.stdout == b"invalid UTF-8 argument\n" * 2, actual.stdout
             passed += 1
-        path = temporary / "broken_pipe.py"
-        path.write_text(BROKEN_PIPE)
-        reference = broken_pipe(
-            [args.python, "-I", str(path)], temporary / "pipe-cpython"
-        )
-        assert reference == f"ready\n{errno.EPIPE}\n{errno.EPIPE}\nTrue\n".encode(), reference
-        for level in args.opt_levels:
-            binary = temporary / f"broken-pipe-O{level}"
-            built = run(
-                [
-                    compiler,
-                    "build",
-                    str(path),
-                    "-o",
-                    str(binary),
-                    "--opt-level",
-                    level,
-                    *flags,
-                ],
-                temporary,
+        if "broken_pipe" in args.only:
+            path = temporary / "broken_pipe.py"
+            path.write_text(BROKEN_PIPE)
+            reference = broken_pipe(
+                [args.python, "-I", str(path)], temporary / "pipe-cpython"
             )
-            assert built.returncode == 0, built.stderr.decode()
-            actual = broken_pipe([str(binary)], temporary / f"pipe-imre-O{level}")
-            assert actual == reference, (level, actual, reference)
-            passed += 1
+            assert reference == f"ready\n{errno.EPIPE}\n{errno.EPIPE}\nTrue\n".encode(), reference
+            for level in args.opt_levels:
+                binary = temporary / f"broken-pipe-O{level}"
+                built = run(
+                    [
+                        compiler,
+                        "build",
+                        str(path),
+                        "-o",
+                        str(binary),
+                        "--opt-level",
+                        level,
+                        *flags,
+                    ],
+                    temporary,
+                )
+                assert built.returncode == 0, built.stderr.decode()
+                actual = broken_pipe([str(binary)], temporary / f"pipe-imre-O{level}")
+                assert actual == reference, (level, actual, reference)
+                passed += 1
     print(
         f"Passed {passed} file/argument checks (optimization levels {args.opt_levels}; ASan={args.sanitize})"
     )

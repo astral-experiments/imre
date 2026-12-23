@@ -37,7 +37,7 @@ Only the workload catalog is executed. Each script runs in a temporary
 directory and receives a minimal environment. This is **not a sandbox**.
 
 [CI](../../.github/workflows/ci.yml) publishes a job summary and the
-`upstream-python` artifact. Incorrect outputs, compiler crashes,
+`upstream-python-1` to `-3` artifacts, one for each `--shard`. Incorrect outputs, compiler crashes,
 unlocated rejections and failed builds of supported programs fail the job.
 Timing is advisory. To reproduce an individual result, use the recorded
 revision and toolchain, and check the input pins and CPU.

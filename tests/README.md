@@ -1,46 +1,92 @@
-# Testing native Imre
+# Tests
 
-Use the pinned Rust toolchain, Clang 18 and CPython 3.14.5. Some fixtures check
-the precise wording of errors or behavior that changed in Python 3.14.
+`tests/native.py` compiles programs with Imre and compares them with CPython.
 
 ```sh
-cargo test --workspace --locked
-cargo build --workspace --release --locked --features imre-compiler/verify-ir
-python3 -m pip install tomli==2.4.0
-
-logs=$(mktemp -d)
-IMREFLAGS=--no-cache python3 tests/run_suites.py --log-dir "$logs/native" -- \
-    --compiler target/release/imre --runtime target/release/libimre_runtime.a --clang clang-18
+cargo build --release --features imre-compiler/verify-ir
+python3 tests/native.py                      # everything
+python3 tests/native.py containers           # one topic
+python3 tests/native.py containers/dict_pop  # one case, or any prefix
+python3 tests/native.py --changed            # skip cases whose generated code already passed
+python3 tests/native.py --shard 1/4          # a quarter of everything, for one of four machines
+python3 tests/native.py --list
 ```
 
-The default suites run accepted programs at O0 and O3 against CPython and check
-rejections separately. Every suite writes its own log. To narrow a run, use
-`--suites differential classes` before `--` or `--opt-levels 3` after it.
-Give each run a new log directory.
+While you change the compiler, build with `--profile quick`. It is optimized, but rebuilds only what changed:
 
-When O0 is selected, `tests/differential.py` also builds with
-`--plain-native --opt-level 0` to bypass optional Imre optimizations.
-It compares the programs in `tests/programs`, runtime errors and selected
-specialization and ownership fixtures. Exit status and stdout must match
-CPython. All native variants must also agree on stderr, including any
-traceback frames. For rejected programs both build modes must reproduce
-the `imre check` diagnostic and leave no executable. To test a new
-optimization, add its fixture path to `SPECIALIZATIONS` in that suite.
+```sh
+cargo build --profile quick --features imre-compiler/verify-ir
+python3 tests/native.py --changed --compiler target/quick/imre --runtime target/quick/libimre_runtime.a
+```
 
-The [Linux workflow](../.github/workflows/ci.yml) also exercises sockets,
-linking, the build cache, extension wheels, and application examples. It shows
-how to rebuild the runtime and run the same suites with AddressSanitizer or
-ThinLTO.
+## Add a case
 
-Add every private runtime declaration in `llvm::write_declarations`, even for
-optional optimizations. [The ABI check](runtime_abi.py) compares this inventory
-with rustc's LLVM definitions in both directions on x86-64 Linux. It checks
-scalar signatures and global storage. CI also checks that both release
-archives export these symbols. Pointee layouts, ownership, call sites,
-target-specific extension attributes and the separate `Python.h` interface
-require independent tests.
+Put a small program in `tests/cases/TOPIC.py`, below a `#---` line that names it.
 
-For a new operation, add a differential fixture to the relevant suite. If it
-has no native implementation, test the refusal and its diagnostic. For
-compiler-wide admission and incremental behavior, see the
-[native-only integration tests](../crates/imre-compiler/tests/native_only.rs).
+```py
+#--- walrus_in_condition
+if (count := len("four")) > 3:
+    print(count)
+```
+
+It must print, write and exit exactly as CPython does, at every optimization level.
+
+End in an exception, with CPython's message:
+
+```py
+#--- walrus_division
+#: raises ZeroDivisionError
+print((saved := 1 // 0))
+```
+
+Refuse a program, on this line and for this reason:
+
+```py
+#--- walrus_wrong_type
+value: int = 1
+print((value := "wrong"))  # error: expected int, got str
+```
+
+Write `# error: ?` and run `python3 tests/native.py --bless TOPIC/NAME` to fill in the message.
+Annotations are removed before the compiler reads the program.
+
+Put a longer program in `tests/fixtures/TOPIC/NAME.py`, or `NAME/main.py` if it has modules.
+
+| Marker | Meaning |
+| --- | --- |
+| `#+++ helper.py` | Another file of the same case |
+| `#: why TEXT` | What the case protects, when its name cannot say it |
+| `#: error FILE: TEXT` | A diagnostic that has no line in the case |
+| `#: also FLAG` | Repeat the case with a compiler flag |
+| `#: compiles` | Check the program without running it |
+| `#: cpython-raises NAME` | CPython refuses the program too |
+| `#: last-exception-only` | Known gap: Imre omits the exceptions that led to this one |
+
+## When to add a case
+
+Add one when no existing case would fail without your change. Break the code on purpose to find out.
+Prefer a line in an existing program to a new program, and a new program to a new script.
+Another type, value or spelling that takes the same path through the compiler is not a new case.
+
+## Update diagnostics
+
+After an intended change to a message, run `python3 tests/native.py --bless` and review `git diff tests/cases`.
+
+## Tests with their own setup
+
+Programs that need special processes, descriptors, permissions or directories keep a script, such as
+`tests/processes.py`. `DIVIDED` in `tests/native.py` lists the scripts that hold many programs. Each
+program is a case of its own, so `processes/timeouts` runs alone. To add one, put it in the script's
+fixture directory. `SCRIPTS` lists the scripts that run whole.
+`tests/run_suites.py` runs the socket, clock and terminal suites.
+
+On Linux the runtime is linked once, as a shared library, because linking the archive into every
+program took about half of the build. Programs with a memory limit, the whole scripts and the wheel, cache and
+platform suites still link the archive.
+
+## CI
+
+`.github/workflows/ci.yml` builds Imre once and hands it to the jobs that need it, which run at the same
+time. `native`, `asan` and `upstream-python` are split with `--shard`; raise the number in `matrix` and in
+the command to split them further. Pull requests reuse the dependencies that `main` compiled. A change to
+prose alone runs only the Rust tests, which also check the documentation. `check` fails if any job failed.

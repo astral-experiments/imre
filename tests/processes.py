@@ -18,96 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import files
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "processes"
-IMPORTS = """import os
-import subprocess
-from subprocess import run, CompletedProcess, CalledProcessError, SubprocessError, TimeoutExpired
-from pathlib import Path
-"""
-CALL = "run(['command'], capture_output=True, encoding='utf-8')"
-REJECTED = {
-    "raw_environ": "run(['command'], capture_output=True, encoding='utf-8', env=os.environ)",
-    "rebound_async_capture": (
-        "import asyncio\nasync def outer() -> int:\n"
-        "    value = 1\n    async def read() -> int:\n        return value\n"
-        "    future = read()\n    value = 2\n    return await future\n"
-        "print(asyncio.run(outer()))"
-    ),
-    "platform_option_first_party_contract": (
-        "def needs_int(value: int) -> int:\n    return value\n"
-        "run(['command'], creationflags=0)\nprint(needs_int('wrong'))"
-    ),
-    "missing_args": "run(capture_output=True, encoding='utf-8')",
-    "duplicate_args": "run(['command'], args=['other'], capture_output=True, encoding='utf-8')",
-    "extra_positional": "run(['command'], True, capture_output=True, encoding='utf-8')",
-    "integer_args": "run([1], capture_output=True, encoding='utf-8')",
-    "optional_args": "args: list[str] | None = None\nrun(args, capture_output=True, encoding='utf-8')",
-    "expanded_args": "run(*[['command']], capture_output=True, encoding='utf-8')",
-    "expanded_kwargs": "run(['command'], capture_output=True, encoding='utf-8', **{'check': True})",
-    "dynamic_capture": "capture = True\nrun(['command'], capture_output=capture, encoding='utf-8')",
-    "other_encoding": "run(['command'], capture_output=True, encoding='latin-1')",
-    "dynamic_encoding": "encoding = 'utf-8'\nrun(['command'], capture_output=True, encoding=encoding)",
-    "dynamic_text": "text = True\nrun(['command'], capture_output=True, encoding='utf-8', text=text)",
-    "wrong_check": "run(['command'], capture_output=True, encoding='utf-8', check=1)",
-    "wrong_env": "run(['command'], capture_output=True, encoding='utf-8', env={'KEY': 1})",
-    "wrong_env_key": "run(['command'], capture_output=True, encoding='utf-8', env={1: 'value'})",
-    "environ_index_type": "print(os.environ[42])",
-    "environ_assignment_type": "os.environ['KEY'] = 42",
-    "environ_copy_args": "os.environ.copy(1)",
-    "environ_wrong_key": "print(os.getenv(1))",
-    "stored_run": "callback = run\ncallback(['command'])",
-    "construct_result": "CompletedProcess(['command'], 0, '', '')",
-    "construct_failure": "CalledProcessError(1, ['command'])",
-    "construct_parent_error": "SubprocessError('message')",
-    "construct_timeout": "TimeoutExpired(['command'], 1.0)",
-    "raise_timeout_class": "raise TimeoutExpired",
-    "timeout_annotation": "def seconds(error: TimeoutExpired) -> float:\n    return error.timeout",
-    "mixed_timeout_field": "try:\n    run(['command'], capture_output=True, text=True, timeout=1)\n    run(['command'], capture_output=True, text=True, timeout=1.0)\nexcept TimeoutExpired as error:\n    print(error.timeout)",
-    "boolean_timeout": "run(['command'], capture_output=True, encoding='utf-8', timeout=True)",
-    "string_timeout": "run(['command'], capture_output=True, encoding='utf-8', timeout='1.0')",
-    "optional_integer_timeout": "def launch(duration: int | None) -> None:\n    run(['command'], capture_output=True, encoding='utf-8', timeout=duration)",
-    "timeout_text_projection": "try:\n    " + CALL + "\nexcept TimeoutExpired as error:\n    text: str = error.stdout",
-    "timed_base_text_projection": "try:\n    run(['command'], capture_output=True, text=True, timeout=1.0, check=True)\nexcept SubprocessError as error:\n    text: str = error.stdout",
-    "timeout_returncode": "try:\n    " + CALL + "\nexcept TimeoutExpired as error:\n    print(error.returncode)",
-    "write_timeout_field": "try:\n    " + CALL + "\nexcept TimeoutExpired as error:\n    error.timeout = 1.0",
-    "failure_annotation": "def code(error: CalledProcessError) -> int:\n    return error.returncode",
-    "bytes_result": "result: CompletedProcess[bytes] = " + CALL,
-    "extra_type_arguments": "result: CompletedProcess[str, int] = " + CALL,
-    "unknown_result_attribute": "result = " + CALL + "\nprint(result.pid)",
-    "check_method_args": "result = " + CALL + "\nresult.check_returncode(1)",
-    "stored_check_method": "result = " + CALL + "\ncallback = result.check_returncode\ncallback()",
-    "optional_result": "result: CompletedProcess[str] | None = None\nprint(result.stdout)",
-    "result_subclass": "class Custom(CompletedProcess):\n    pass",
-}
-for name, value in {"args": "['other']", "returncode": "0", "stdout": "'text'", "stderr": "'text'"}.items():
-    REJECTED[f"write_{name}"] = f"result = {CALL}\nresult.{name} = {value}"
-REJECTED["write_error_field"] = "error: Exception = ValueError('message')\nerror.stdout = 'text'"
 
-REDIRECT = """from sys import stderr
-def redirect() -> None:
-    run(['command'], stdout=stderr, check=True)
-"""
-REJECTED["indirect_error_stream"] = REDIRECT + """try:
-    redirect()
-except CalledProcessError as error:
-    print(len(error.stderr))
-"""
-REJECTED["rebound_error_stream"] = REDIRECT + """try:
-    redirect()
-except CalledProcessError as redirected:
-    try:
-        run(['command'], capture_output=True, text=True, check=True)
-    except CalledProcessError as captured:
-        captured = redirected
-        print(len(captured.stderr))
-"""
-REJECTED["reraised_error_stream"] = REDIRECT + """try:
-    redirect()
-except CalledProcessError:
-    try:
-        raise
-    except CalledProcessError as again:
-        print(len(again.output))
-"""
 
 INVALID_ENV = r"""import os
 import subprocess
@@ -224,6 +135,12 @@ def unobserved_children(result):
     assert not re.search(rb"(?:Error|Sanitizer|panicked):", result.stderr), result
 
 
+def parts() -> dict[str, Path | None]:
+    """The independent parts of this suite, with the program each one builds."""
+    programs = {path.stem: path for path in sorted(FIXTURES.glob("*.py")) if path.name != "child.py"}
+    return {**programs, "imported": FIXTURES / "imported" / "main.py", "invalid_environment": None}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", required=True, type=Path)
@@ -234,6 +151,7 @@ def main() -> None:
     parser.add_argument("--lto-linker", type=Path)
     parser.add_argument("--opt-levels", nargs="+", choices=["0", "1", "2", "3"], default=["0", "3"])
     parser.add_argument("--sanitize", action="store_true")
+    parser.add_argument("--only", nargs="+", choices=list(parts()), default=list(parts()), help="run only these parts")
     args = parser.parse_args()
     assert len(set(args.opt_levels)) == len(args.opt_levels)
     compiler = str(args.compiler.resolve())
@@ -258,10 +176,9 @@ def main() -> None:
             built = files.run([args.clang or "clang-18", str(FIXTURES / "signal.c"), "-o", str(signal_child)], temporary)
             files.check_result(built, None, "signal probe build")
             arguments = [python, str(FIXTURES / "child.py"), str(descriptor), str(signal_child)]
-            sources = [source for source in sorted(FIXTURES.glob("*.py")) if source.name != "child.py"]
-            sources.append(FIXTURES / "imported" / "main.py")
-            for source in sources:
-                name = source.stem if source.parent == FIXTURES else "imported"
+            for name, source in parts().items():
+                if source is None or name not in args.only:
+                    continue
                 # ASan reserves more address space than this test can allow.
                 if name == "pipe_buffer_allocation" and (args.sanitize or sys.platform != "linux"):
                     continue
@@ -296,7 +213,6 @@ def main() -> None:
                     built = files.run(
                         [compiler, "build", str(source), "--module-root", str(source.parent), "-o", str(binary), "--opt-level", level, *flags],
                         temporary,
-                        timeout=120 if args.lto_linker and not args.sanitize else 60,
                     )
                     files.check_result(built, None, f"build {name} O{level}")
                     native_dir = project / f"imre-O{level}" / "work"
@@ -313,37 +229,9 @@ def main() -> None:
                     binary.unlink()
                     assert snapshot(native_dir) == expected_files, (name, level, "filesystem effects differ")
                     checks += 1
-        for name, source in REJECTED.items():
-            path = temporary / f"reject-{name}.py"
-            path.write_text(IMPORTS + source + "\n", encoding="utf-8")
-            result = files.run([compiler, "check", str(path)], temporary)
-            assert result.returncode == 1 and result.stderr, (name, result)
-            assert b"panicked" not in result.stderr and b"Sanitizer" not in result.stderr, (name, result.stderr)
-            if name == "raw_environ":
-                assert b"environment mapping has no fixed native implementation" in result.stderr, result.stderr
-            if name == "platform_option_first_party_contract":
-                line = len((IMPORTS + source).splitlines())
-                assert f"{path}:{line}:17: Imre: expected int, got str".encode() in result.stderr, result.stderr
-            if name == "expanded_args":
-                assert b"argument unpacking requires a source-defined function or method" in result.stderr, result.stderr
-            if name == "expanded_kwargs":
-                assert b"no-matching-overload" in result.stderr, result.stderr
-            if name in {"boolean_timeout", "optional_integer_timeout"}:
-                assert b"integer literal or float | None" in result.stderr, (name, result.stderr)
-            if name == "mixed_timeout_field":
-                assert b"both int and float deadlines" in result.stderr, (name, result.stderr)
-            checks += 1
-        for module in ["subprocess", "os"]:
-            shadow = temporary / f"shadow-{module}"
-            shadow.mkdir()
-            (shadow / f"{module}.py").write_text("def value() -> int:\n    return 1\n")
-            (shadow / "main.py").write_text(f"import {module}\nprint({module}.value())\n")
-            result = files.run([compiler, "check", str(shadow / "main.py")], temporary)
-            assert result.returncode == 1 and b"standard-library" in result.stderr, result.stderr
-            checks += 1
         source = temporary / "invalid_environment.py"
         source.write_text(INVALID_ENV)
-        for level in args.opt_levels:
+        for level in args.opt_levels if "invalid_environment" in args.only else ():
             binary = temporary / f"invalid-environment-O{level}"
             built = files.run([compiler, "build", str(source), "-o", str(binary), "--opt-level", level, *flags], temporary)
             files.check_result(built, None, "build invalid environment boundary")
@@ -352,7 +240,7 @@ def main() -> None:
                 files.check_result(actual, None, "invalid environment boundary")
                 assert actual.stdout == b"invalid environment\ninvalid environment\nrecovered\n\n", actual.stdout
                 checks += 1
-    print(f"Passed {checks} process checks ({len(REJECTED) + 2} rejections; optimization levels {args.opt_levels}; ASan={args.sanitize})")
+    print(f"Passed {checks} process checks (optimization levels {args.opt_levels}; ASan={args.sanitize})")
 
 
 if __name__ == "__main__":

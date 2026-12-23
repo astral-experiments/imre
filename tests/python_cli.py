@@ -386,6 +386,15 @@ print(p is sys.path, paths == sliced == p + ["extra"], "extra" in sys.path)
         refused("run", script, extra={"IMREFLAGS": "--include-module helper"}, message=b"--extension-path")
         assert image.read_bytes() == b"preserved"
 
+        # An unused function's return type is checked, whichever definition comes first.
+        formatter = 'def version(n: int) -> bytes:\n    return b"TZif%d" % n\n'
+        wrong = 'def wrong() -> int:\n    return "bad"\n'
+        for first, second, wrong_line, format_line in ((formatter, wrong, 5, 2), (wrong, formatter, 2, 5)):
+            contract = root / "format_contract.py"
+            contract.write_text(f"{first}\n{second}\nprint(version(3))\n")
+            for scope, line in (("--all-definitions", wrong_line), ("--reachable-only", format_line)):
+                refused("check", contract, scope, message=f"format_contract.py:{line}:12".encode())
+
         # Changing a previously accepted program must never execute stale code.
         ok(script, expected=b"42\n")
         script.write_text("if input() == 'yes':\n    exec(input())\nprint(42)\n")

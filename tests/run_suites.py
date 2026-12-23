@@ -1,4 +1,4 @@
-"""Run independent native suites concurrently, retaining a log for each suite."""
+"""Run independent test scripts concurrently, retaining a log for each suite."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -12,18 +12,8 @@ import time
 from typing import TextIO
 
 
-# These suites share the same ordinary, AddressSanitizer and ThinLTO options.
-# Start the longest ones first to keep the workers busy until near the end.
-NATIVE_SUITES = (
-    "argparse_cli", "containers", "processes", "files", "paths", "exceptions",
-    "differential", "imports", "classes", "text", "tuple_keys",
-    "comprehensions", "fstrings", "calls", "inference", "iterables",
-    "iterator_pipelines", "callables", "json_records", "toml_records",
-    "dataclass_records", "expressions", "floats", "bytes", "matching", "assignments",
-    "truthiness", "loop_else", "unpacking", "primitives", "string_reuse",
-    "decoder_optimizations", "unions", "module_values", "base45", "luhn", "io",
-    "workspaces",
-)
+# Suites that need sockets, clocks or terminals of the host. tests/native.py runs everything else.
+PLATFORM_SUITES = ("socket_tcp", "socketserver_tcp", "time_local", "posix_readiness")
 
 
 def run_suite(command: list[str], output: TextIO, kill_failed_children: bool) -> int:
@@ -48,8 +38,8 @@ def main() -> None:
     parser.add_argument("--log-dir", required=True, type=Path)
     parser.add_argument("--kill-failed-children", action="store_true",
                         help="stop any processes left in a failed suite's process group (POSIX)")
-    parser.add_argument("--suites", nargs="+", default=NATIVE_SUITES,
-                        help="suite names (default: all native differential suites)")
+    parser.add_argument("--suites", nargs="+", default=PLATFORM_SUITES,
+                        help="suite names (default: the platform suites)")
     parser.add_argument("arguments", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     if args.workers < 1:
