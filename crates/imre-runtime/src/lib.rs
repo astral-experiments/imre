@@ -1113,9 +1113,7 @@ pub unsafe extern "C" fn imre_int_binary(a: usize, b: usize, op: u32) -> usize {
 pub unsafe extern "C" fn imre_int_divmod(a: usize, b: usize, fields: *mut [usize; 2]) -> i32 {
     // SAFETY: the caller roots both inputs through the call.
     let (a, b) = unsafe { (Int::borrow(a), Int::borrow(b)) };
-    let pair = if let (Some(x), Some(y)) = (a.as_small(), b.as_small()) {
-        floor_divmod(&x, &y).map(|(q, r)| [Int::from(q), Int::from(r)])
-    } else if let (Some(x), Some(y)) = (a.as_i128(), b.as_i128())
+    let pair = if let (Some(x), Some(y)) = (a.as_i128(), b.as_i128())
         && (x, y) != (i128::MIN, -1)
     {
         // Avoid materializing BigInt digits for the divisor and remainder.

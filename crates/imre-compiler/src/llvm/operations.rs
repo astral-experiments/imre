@@ -768,15 +768,53 @@ impl Emitter<'_, '_> {
             return None;
         }
         let [left, right] = inputs.map(|slot| self.borrow_slot(slot).operand);
+        Some(self.divmod_words(&left, &right))
+    }
+
+    fn divmod_words(&mut self, left: &str, right: &str) -> [Value; 2] {
+        let (small, wide, pack, done) = (self.label(), self.label(), self.label(), self.label());
+        let tags = self.instruction(format!("and i64 {left}, {right}"));
+        let tagged = self.instruction(format!("trunc i64 {tags} to i1"));
+        let nonzero = self.instruction(format!("icmp ne i64 {right}, 1"));
+        let fast = self.instruction(format!("and i1 {tagged}, {nonzero}"));
+        self.branch(&fast, &small, &wide);
+
+        self.start(&small);
+        let x = self.instruction(format!("ashr i64 {left}, 1"));
+        let y = self.instruction(format!("ashr i64 {right}, 1"));
+        let q = self
+            .body
+            .small_division(Binary::FloorDivide, &x, &y, true, None);
+        // MIN_SMALL // -1 fits i64 but needs a heap integer.
+        let overflow = self.instruction(format!("icmp sgt i64 {q}, 4611686018427387903"));
+        self.branch(&overflow, &wide, &pack);
+
+        self.start(&pack);
+        // Recover the signed remainder from the floor quotient. The product
+        // differs from x by less than |y|, so two 63-bit inputs fit in i64.
+        let product = self.instruction(format!("mul nsw i64 {q}, {y}"));
+        let r = self.instruction(format!("sub nsw i64 {x}, {product}"));
+        let immediate = [q, r].map(|raw| self.tag_small(&raw).operand);
+        self.jump(&done);
+
+        self.start(&wide);
         let fields = self.entry_alloca("[2 x i64]");
         self.checked_status(format!(
             "call i32 @imre_int_divmod(i64 {left}, i64 {right}, ptr {fields})"
         ));
         let pair = self.instruction(format!("load [2 x i64], ptr {fields}"));
-        Some([0, 1].map(|index| {
-            let operand = self.instruction(format!("extractvalue [2 x i64] {pair}, {index}"));
+        let words = [0, 1].map(|i| self.instruction(format!("extractvalue [2 x i64] {pair}, {i}")));
+        let exit = self.body.current.clone();
+        self.jump(&done);
+
+        self.start(&done);
+        [0, 1].map(|i| {
+            let operand = self.instruction(format!(
+                "phi i64 [{}, %{pack}], [{}, %{exit}]",
+                immediate[i], words[i]
+            ));
             self.unpack_word(operand, Type::Int)
-        }))
+        })
     }
 
     fn assign_divmod(&mut self, first: &Statement, second: &Statement) -> bool {

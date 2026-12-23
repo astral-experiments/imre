@@ -14646,6 +14646,8 @@ def transform(values: list[int], count: int) -> int:
             );
             assert!(!body.contains("@int_floordiv("));
             assert!(!body.contains("@int_mod("));
+            assert_eq!(body.matches("sdiv i64").count(), 1);
+            assert_eq!(body.matches("srem i64").count(), 1);
         }
     }
 
