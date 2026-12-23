@@ -622,7 +622,7 @@ These are median process wall times from six runs per implementation on
 one AMD EPYC core with CPython 3.14.5. The
 [CI run](https://github.com/astral-experiments/imre/actions/runs/49326656557)
 records input and output hashes, individual samples, and compilation cost
-in its `upstream-python-1` to `-3` artifacts, one for each `--shard`. Timings include startup and I/O.
+in its `upstream-python` artifact. Timings include startup and I/O.
 Compilation took 225 ms for table merges and 250 ms for substring equality.
 On these inputs, the runtime savings repay compilation after two executions
 for table merges and one for substring equality.
