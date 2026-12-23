@@ -5,7 +5,7 @@ from tempfile import TemporaryDirectory
 
 
 def render():
-    parser = ArgumentParser(prog="printer", description="Hello %(prog)s")
+    parser = ArgumentParser("printer", description="Hello %(prog)s")
     group = parser.add_argument_group("format")
     group.add_argument("-m", "--mode", metavar="STYLE", choices=["text", "raw"],
                        help="output %(dest)s (%(metavar)s)")
