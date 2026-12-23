@@ -122,6 +122,35 @@ option. For instance, the CRC32C wheel includes Google's C++ checksum code and
 records the platform C++ runtime as a system library.
 [Build google-crc32c from its upstream project](../examples/google_crc32c/README.md)
 
+## Suggest a stub from C source
+
+If the package supplies a compatible stub, use it. Otherwise, you can
+preview a declaration before building or importing the extension. From
+the repository root, run the following with Python and Clang on your PATH.
+
+```console
+$ python scripts/suggest_extension_stub.py tests/fixtures/scikit_build/native.c
+def popcount(arg0: bytes, /) -> int: ...
+```
+
+The script reads one method table. It recognizes integer return constructors,
+simple `PyArg_ParseTuple` formats (`k` and `y#`), and fixed-arity fast calls
+that use a bytes-or-text helper. An unsupported method stops the script
+before it prints any declarations. Check the suggested types against the
+wrapper before using them. The script doesn't verify ownership or all
+control flow.
+
+Use `--clang` to select a compiler and `-I` to put an SDK directory before
+the checkout's header. For example, [siphashc 2.9.1](https://github.com/WeblateOrg/siphashc/tree/059f5cedf3d6c7d9376c969fac7e2fa66a8e4f63)
+already ships type hints. With an Imre header supporting `METH_FASTCALL`
+and unsigned 64-bit results, the script also infers the positional-only
+marker required by Imre.
+
+```console
+$ python scripts/suggest_extension_stub.py -I "$sdk" "$siphashc/siphashc.c"
+def siphash(key: str | bytes, plaintext: str | bytes, /) -> int: ...
+```
+
 ## Pack an existing static archive
 
 The retainer fixture is a complete extension that keeps a list and calls a Python function. From the root of an Imre checkout, build it with the same compiler version that will build the application. The packing script uses the Python packages `wheel` and `packaging`.
