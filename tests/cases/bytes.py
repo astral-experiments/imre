@@ -62,7 +62,8 @@ print(b"a" + "b")  # error: cannot add `bytes` and `str`
 b"a".split(b"b", sep=None)  # error: multiple values for argument "sep"
 
 #--- bytes_contains_memoryview
-print(memoryview(b"a") in b"abc")  # error: memoryview requires a writable native float array
+from array import array
+print(memoryview(array("f", [1.0])) in b"abc")  # error: bytes membership requires a concrete bytes or integer needle
 
 #--- shadowed_fromhex
 def convert(bytes: int) -> int:

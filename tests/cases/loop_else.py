@@ -45,3 +45,12 @@ while False:
     pass
 else:
     continue  # error: unsupported statement in the Imre subset
+
+#--- wrong_else_assignment_type
+def bad(values: list[int]) -> int:
+    result = 0
+    for value in values:
+        break
+    else:
+        result = "wrong"
+    return result  # error: [invalid-return-type] Return type does not match returned value

@@ -46,3 +46,9 @@ def bad(value: bytes) -> None:
 
 #--- parameterized_isinstance
 print(isinstance([], list[int]))  # error: isinstance requires supported static classes
+
+#--- any_parameter_wrong_return
+from typing import Any
+def bad(value: Any) -> int:
+    return 'wrong'  # error: expected int, got str
+print(bad(3))
