@@ -723,7 +723,6 @@ dependencies = [
  "num-bigint",
  "regex",
  "rpds",
- "ruff_annotate_snippets",
  "ruff_db",
  "ruff_python_ast",
  "ruff_python_codegen",

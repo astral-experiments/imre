@@ -10,7 +10,6 @@ repository = "https://github.com/astral-experiments/imre"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-ruff_annotate_snippets = "=0.0.15"
 toml = { version = "=1.1.8", default-features = false, features = ["std", "parse", "preserve_order"] }
 ruff_python_ast = "=0.0.15"
 ruff_python_codegen = "=0.0.15"

@@ -1,28 +1,15 @@
 //! Exact scalar contracts and return values of simple functions.
 
 use super::{ScalarMatch, Session, concrete_scalar};
-use crate::frontend::phase::Diagnostic;
+use ruff_db::diagnostic::{Annotation, Diagnostic, Span};
+use ruff_db::files::File;
 use ruff_python_ast::helpers::Truthiness;
 use ruff_python_ast::{Expr, Stmt, StmtFunctionDef};
 use ruff_text_size::{Ranged, TextRange};
-use std::path::Path;
 use ty_python_semantic::{HasType, SemanticModel, types::Type};
 
-impl Diagnostic {
-    pub(super) fn with_annotation(
-        self,
-        owner: &SemanticModel<'_>,
-        annotation: &Expr,
-        label: &'static str,
-    ) -> Self {
-        let source = ruff_db::source::source_text(owner.db(), owner.file());
-        self.secondary(
-            Some(Path::new(owner.file_path().as_str())),
-            source.as_str(),
-            annotation,
-            label,
-        )
-    }
+pub(super) fn type_declaration(file: File, annotation: &Expr, label: &'static str) -> Annotation {
+    Annotation::secondary(Span::from(file).with_range(annotation.range())).message(label)
 }
 
 /// These statements cannot run application code or modify another module's namespace.
@@ -203,10 +190,8 @@ impl Session {
             expected.display(db, &env).to_string()
         };
         let actual = layout.map_or_else(|| actual.display(db, &env).to_string(), |t| t.to_string());
-        let text = ruff_db::source::source_text(db, model.file());
-        Some(Diagnostic::exact_type(
-            text.as_str(),
-            operand,
+        Some(crate::frontend::phase::exact_type(
+            Span::from(model.file()).with_range(operand.range()),
             expected,
             actual,
         ))

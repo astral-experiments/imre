@@ -1025,22 +1025,22 @@ impl Pending {
         module: ModuleId,
         function: &ast::StmtFunctionDef,
         signature: &Signature,
-    ) -> Option<Diagnostic> {
+    ) -> Option<Report> {
         let parameter = self.params.iter().position(Option::is_none);
         if parameter.is_none() && self.returns.is_some() {
             return None;
         }
         let source = &graph.modules[module].source;
         let report = if self.used_as_value {
-            Diagnostic::at(
+            Report::at(
                 source,
                 function,
-                "this callable needs a fixed signature. Annotate its parameters and return type or call it directly".to_owned(),
+                "this callable needs a fixed signature. Annotate its parameters and return type or call it directly",
             )
             .classified(Kind::UnsupportedRepresentation)
         } else if let Some(index) = parameter {
             let name = &signature.params[index].name;
-            Diagnostic::at(
+            Report::at(
                 source,
                 function,
                 format!(
@@ -1055,10 +1055,10 @@ impl Pending {
                 },
             )
         } else {
-            Diagnostic::at(
+            Report::at(
                 source,
                 function,
-                "cannot infer function return type. Add a return annotation".to_owned(),
+                "cannot infer function return type. Add a return annotation",
             )
         };
         Some(report.in_module(graph, module))
@@ -1685,7 +1685,7 @@ impl Inference {
         signature: &Signature,
         name: &str,
         graph: &SourceGraph,
-    ) -> Option<Diagnostic> {
+    ) -> Option<Report> {
         let mut conflicts = self.argument_conflicts.borrow_mut();
         signature.params.iter().enumerate()
             .filter(|(_, param)| param.ty == Type::Unrepresented)
@@ -1767,7 +1767,7 @@ impl Inference {
         signatures: &mut HashMap<DefinitionId, Signature>,
         classes: &mut ClassInfo,
         types: &Types,
-    ) -> std::result::Result<(), Diagnostic> {
+    ) -> std::result::Result<(), Report> {
         if classes
             .fields
             .iter()
@@ -2058,24 +2058,24 @@ impl Inference {
                                         .copied()
                                         .find(|(ty, _)| *ty != Type::None)
                                         .unwrap_or(returns[0]);
-                                    Diagnostic::at(
-                                        checker.source,
-                                        &site,
+                                    let mut diagnostic = phase::diagnostic(
                                         format!("incompatible return types in `{}`", function.name),
-                                    )
-                                    .classified(Kind::ReturnType)
-                                    .label(format!("returns `{}`", checker.type_name(other)))
-                                    .secondary(
-                                        None,
-                                        checker.source,
-                                        &prior,
-                                        format!(
-                                            "previously returned `{}`",
-                                            checker.type_name(first)
+                                        Annotation::primary(checker.source.span(&site)).message(
+                                            format!("returns `{}`", checker.type_name(other)),
                                         ),
-                                    )
-                                    .help("return a consistent type on every path")
-                                    .in_module(graph, *module)
+                                    );
+                                    diagnostic.annotate(
+                                        Annotation::secondary(checker.source.span(&prior)).message(
+                                            format!(
+                                                "previously returned `{}`",
+                                                checker.type_name(first)
+                                            ),
+                                        ),
+                                    );
+                                    diagnostic.help("return a consistent type on every path");
+                                    Report::new(diagnostic)
+                                        .classified(Kind::ReturnType)
+                                        .in_module(graph, *module)
                                 });
                                 return Ok(());
                             };

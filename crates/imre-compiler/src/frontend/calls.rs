@@ -573,7 +573,7 @@ pub(super) const UNSUPPORTED_UNPACKING: &str = "argument unpacking is unsupporte
 
 /// Every dispatch route uses a closed signature, including methods reached
 /// through iterable consumers before ordinary call-expression lowering.
-pub(super) fn reject_unpacking(call: &ast::ExprCall, source: &str) -> Result<(), String> {
+pub(super) fn reject_unpacking(call: &ast::ExprCall, source: &phase::Source) -> Result<(), String> {
     if has_unpacking(call) {
         return Err(error(source, call, UNSUPPORTED_UNPACKING));
     }
@@ -1174,23 +1174,20 @@ impl Checker<'_> {
         for (index, parameter) in params.iter().enumerate() {
             if order[index + offset] == usize::MAX {
                 let Some(default) = &parameter.default else {
-                    let mut diagnostic = Diagnostic::at(
-                        self.source,
-                        call,
+                    let mut diagnostic = phase::at(
+                        self.source.span(call),
                         format!("missing required argument {:?}", parameter.name),
                     );
                     if let Some(declaration) = source_signature
                         .and_then(|(sig, skip)| sig.parameter_declaration(index + skip))
                     {
                         let owner = &self.graph.modules[declaration.module];
-                        diagnostic = diagnostic.secondary(
-                            (declaration.module != self.module).then_some(owner.path.as_path()),
-                            &owner.source,
-                            &declaration.annotation,
-                            format!("parameter `{}` declared here", parameter.name),
+                        diagnostic.annotate(
+                            Annotation::secondary(owner.source.span(&declaration.annotation))
+                                .message(format!("parameter `{}` declared here", parameter.name)),
                         );
                     }
-                    return Err(diagnostic.into());
+                    return Err(Report::new(diagnostic).into());
                 };
                 order[index + offset] = values.len();
                 self.record_default_read(default, default_owner, index);

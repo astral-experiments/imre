@@ -1,5 +1,6 @@
 //! Enforces the closed typed subset independently of gradual Python typing.
 
+use ruff_db::diagnostic::Annotation;
 use ruff_python_ast::CmpOp;
 use ruff_python_ast::UnaryOp;
 use ruff_python_ast::visitor::Visitor;
@@ -23,7 +24,7 @@ use crate::types::Types;
 pub(crate) mod phase;
 // Checkers and their expression modules propagate signature dependencies with errors.
 // Terminal-only validation and the graph driver use the standard Result.
-use phase::{Diagnostic, Failure, Kind, Result, TypeDeclaration};
+use phase::{Failure, Kind, Report, Result, TypeDeclaration};
 
 mod annotations;
 pub(crate) use annotations::parameter_annotations;
@@ -248,7 +249,7 @@ impl<'a> ClassInfo<'a> {
         graph: &'a SourceGraph,
         types: &'a Types,
         declarations: &'a mut Classes<'a>,
-    ) -> StdResult<(Self, InitializerDefaults), Diagnostic> {
+    ) -> StdResult<(Self, InitializerDefaults), Report> {
         let mut initializer_defaults = InitializerDefaults::new();
         types.set_exception_declarations(declarations.exception_declarations.clone());
         types.set_value_structs(
@@ -332,9 +333,8 @@ impl<'a> ClassInfo<'a> {
                         let crate::classes::FieldType::Annotation(annotation) = &field.ty else {
                             return Ok(Type::Unrepresented);
                         };
-                        let invalid = |message: &str| {
-                            Diagnostic::at(&module.source, &field.ty, message.to_owned())
-                        };
+                        let invalid =
+                            |message: &str| Report::at(&module.source, &field.ty, message);
                         annotation_in_class(
                             annotation,
                             graph,
@@ -446,7 +446,7 @@ impl<'a> ClassInfo<'a> {
         Ok((classes, initializer_defaults))
     }
 
-    fn validate_fields(&self, graph: &SourceGraph) -> StdResult<(), Diagnostic> {
+    fn validate_fields(&self, graph: &SourceGraph) -> StdResult<(), Report> {
         // Reference counting is sufficient only while no accepted field graph can
         // close a cycle. This concerns storage types, not method signatures.
         if let Some(id) = Self::cyclic_field_root(&self.fields, self.types) {
@@ -599,7 +599,7 @@ pub(crate) fn lower(graph: &SourceGraph) -> StdResult<ir::Module, String> {
 pub(crate) fn lower_with_caller_cache(
     graph: &mut SourceGraph,
     mut cache: Option<&mut CallerCache>,
-) -> StdResult<crate::FixedProgram, Diagnostic> {
+) -> StdResult<crate::FixedProgram, Report> {
     let mut implicit_methods = HashSet::new();
     loop {
         let before = implicit_methods.len();
@@ -624,7 +624,7 @@ fn lower_current(
     graph: &SourceGraph,
     cache: Option<&mut CallerCache>,
     implicit_methods: Option<&mut HashSet<MethodId>>,
-) -> StdResult<Option<crate::FixedProgram>, Diagnostic> {
+) -> StdResult<Option<crate::FixedProgram>, Report> {
     let mut inference = inference::Inference::default();
     lower_graph(graph, cache, implicit_methods, &mut inference)
 }
@@ -645,7 +645,7 @@ fn lower_graph(
     mut cache: Option<&mut CallerCache>,
     implicit_methods: Option<&mut HashSet<MethodId>>,
     inference: &mut inference::Inference,
-) -> StdResult<Option<crate::FixedProgram>, Diagnostic> {
+) -> StdResult<Option<crate::FixedProgram>, Report> {
     let types = Types::default();
     typing::collect_sites(graph, &types);
     namedtuples::collect(graph, &types)?;
@@ -1255,7 +1255,7 @@ fn lower_graph(
         }
         _ => {}
     };
-    let mut validate_calls = |functions: &[ir::Function]| -> StdResult<(), Diagnostic> {
+    let mut validate_calls = |functions: &[ir::Function]| -> StdResult<(), Report> {
         typing::validate_functions(functions, &entry, &types, graph, &callable_definitions)?;
         let mut indirect = Vec::new();
         let mut storage = Ok(());
@@ -1504,7 +1504,7 @@ fn check_entry(
     functions: &[ir::Function],
     entry: &ir::Function,
     operations: EntryOperations,
-) -> StdResult<(), Diagnostic> {
+) -> StdResult<(), Report> {
     if operations.orders_strings && operations.creates_character {
         let mut code_points = Vec::new();
         for function in functions.iter().chain([entry]) {
@@ -1520,7 +1520,7 @@ fn check_entry(
                 .integer(value)
                 .is_none_or(|range| range.min <= 0xdfff && range.max >= 0xd800)
         }) {
-            return Err(Diagnostic::plain(
+            return Err(Report::plain(
                 " Imre: cannot order strings from chr() with possible surrogate values. Exclude code points U+D800 through U+DFFF".to_owned(),
             )
             .with_path(&graph.modules[graph.entry].path)
@@ -1664,7 +1664,7 @@ fn signature(
     class_info: &ClassInfo,
     method: Option<records::MethodContext>,
     inference: &inference::Inference,
-) -> StdResult<Signature, Diagnostic> {
+) -> StdResult<Signature, Report> {
     let classes = class_info.declarations;
     let types = class_info.types;
     let module = defaults.module;
@@ -1682,10 +1682,10 @@ fn signature(
         .map(|context| classes.instance(context.class));
     // The class collector has already resolved method decorators to their descriptor kinds.
     if function.type_params.is_some() || (method.is_none() && !decorators.is_empty()) {
-        return Err(Diagnostic::at(
+        return Err(Report::at(
             source,
             function,
-            "decorators and type parameters are unsupported".to_owned(),
+            "decorators and type parameters are unsupported",
         ));
     }
     let mut params = Vec::new();
@@ -1788,7 +1788,11 @@ fn signature(
                 Some(functools::wrapper_attributes(fields, types))
             }
             _ if default.is_some_and(ast::Expr::is_lambda_expr) => {
-                return Err(Diagnostic::at(source, default.unwrap(), "a lambda cannot be stored as a function default. Pass a named function explicitly".to_owned()));
+                return Err(Report::at(
+                    source,
+                    default.unwrap(),
+                    "a lambda cannot be stored as a function default. Pass a named function explicitly",
+                ));
             }
             _ => capture,
         };
@@ -1810,10 +1814,10 @@ fn signature(
             if let Some(declared) = parameter.annotation()
                 && annotation_in_class(declared, graph, module, classes, types, owner)? != receiver
             {
-                return Err(Diagnostic::at(
+                return Err(Report::at(
                     source,
                     parameter,
-                    "self annotation must name its exact class".to_owned(),
+                    "self annotation must name its exact class",
                 ));
             }
             Some(receiver)
@@ -1924,20 +1928,12 @@ annotation_in_class(value, graph,module,classes,types,owner)
                     // Record the declaration-time identity. Constructor adapters require the
                     // checked initializer and are created by the ordinary call binder.
                     if ty != Type::BuiltinClass && types.constructor_base(ty) != Some(class) {
-                        return Err(Diagnostic::at(
-                            source,
-                            value,
-                            "default requires its exact type".to_owned(),
-                        ));
+                        return Err(Report::at(source, value, "default requires its exact type"));
                     }
                     Ok(records::class_object(graph, &classes.definitions[class]))
                 } else if let Some(default) = fixed_default {
                     if default.ty != ty {
-                        return Err(Diagnostic::at(
-                            source,
-                            value,
-                            "default requires its exact type".to_owned(),
-                        ));
+                        return Err(Report::at(source, value, "default requires its exact type"));
                     }
                     Ok(default)
                 } else {
@@ -2133,8 +2129,8 @@ fn recursive_call_entries(graph: &[HashSet<usize>]) -> HashSet<usize> {
     entries
 }
 
-fn error(source: &str, node: &impl Ranged, message: &str) -> Failure {
-    Diagnostic::at(source, node, message.to_owned()).into()
+fn error(source: &phase::Source, node: &impl Ranged, message: &str) -> Failure {
+    Report::at(source, node, message).into()
 }
 
 fn unsupported_module_member(module: &str, member: &str) -> String {
@@ -2142,7 +2138,7 @@ fn unsupported_module_member(module: &str, member: &str) -> String {
 }
 
 pub(crate) fn diagnostic_message(source: &str, node: &impl Ranged, message: &str) -> String {
-    Diagnostic::at(source, node, message).to_string()
+    Report::unnamed(source, node, message).to_string()
 }
 
 /// Lower a fixed callable after resolving the annotation in its defining scope.
@@ -2208,7 +2204,7 @@ fn annotation_in_class(
     classes: &Classes,
     types: &Types,
     owner: Option<usize>,
-) -> StdResult<Type, Diagnostic> {
+) -> StdResult<Type, Report> {
     annotation_at(
         expression,
         graph,
@@ -2230,7 +2226,7 @@ fn annotation_at(
     types: &Types,
     source: &str,
     owner: Option<usize>,
-) -> StdResult<Type, Diagnostic> {
+) -> StdResult<Type, Report> {
     annotation_with_aliases(
         expression,
         graph,
@@ -2313,21 +2309,21 @@ fn record_constructor_type(
     classes: &Classes,
     types: &Types,
     alias_depth: usize,
-) -> StdResult<Type, Diagnostic> {
+) -> StdResult<Type, Report> {
     let class = &classes.definitions[base];
     let index = class.initializer.ok_or_else(|| {
-        Diagnostic::at(
+        Report::unnamed(
             source,
             expression,
-            "type[T] requires a declared initializer".to_owned(),
+            "type[T] requires a declared initializer",
         )
     })?;
     let params = &class.methods[index].parameters;
     if params.vararg.is_some() || params.kwarg.is_some() || !params.kwonlyargs.is_empty() {
-        return Err(Diagnostic::at(
+        return Err(Report::unnamed(
             source,
             expression,
-            "class factories require positional parameters".to_owned(),
+            "class factories require positional parameters",
         ));
     }
     let origin = class.method_origins[index].module;
@@ -2336,10 +2332,10 @@ fn record_constructor_type(
         .skip(1)
         .map(|p| {
             let annotation = p.annotation().ok_or_else(|| {
-                Diagnostic::at(
+                Report::unnamed(
                     source,
                     expression,
-                    "class factory parameters require exact annotations".to_owned(),
+                    "class factory parameters require exact annotations",
                 )
             })?;
             annotation_with_aliases(
@@ -2364,9 +2360,8 @@ fn annotation_with_aliases(
     types: &Types,
     owner: Option<usize>,
     alias_depth: usize,
-) -> StdResult<Type, Diagnostic> {
-    let invalid_at =
-        |site: &ast::Expr, message: &str| Diagnostic::at(source, site, message.to_owned());
+) -> StdResult<Type, Report> {
+    let invalid_at = |site: &ast::Expr, message: &str| Report::unnamed(source, site, message);
     let invalid = |message: &str| invalid_at(expression, message);
     if alias_depth >= 32 {
         return Err(invalid(
@@ -2921,7 +2916,7 @@ struct Checker<'a> {
     /// Capture only the outer sum of an assignment with a neighboring sum.
     zip_sum_rhs: Option<TextRange>,
     zip_sums: HashMap<usize, zip_sums::Sum>,
-    source: &'a str,
+    source: &'a phase::Source,
     graph: &'a SourceGraph,
     module: ModuleId,
     functions: &'a HashMap<DefinitionId, Signature>,
@@ -3423,12 +3418,12 @@ impl<'a> Checker<'a> {
                 "operand needs a runtime type check",
             ))
         } else {
-            Err(Diagnostic::exact_type(
-                self.source,
-                node,
+            Err(Report::new(phase::exact_type(
+                self.source.span(node),
                 self.type_name(expected),
                 self.type_name(actual),
-            )
+            ))
+            .classified(Kind::ExactType)
             .into())
         }
     }
@@ -8269,25 +8264,26 @@ impl<'a> Checker<'a> {
                 let message = format!("cannot add `{lhs}` and `{rhs}`");
                 let mut diagnostic = match node {
                     ast::AnyNodeRef::ExprBinOp(binary) => {
-                        Diagnostic::at(self.source, &*binary.right, message)
-                            .label(format!("right operand is `{rhs}`"))
-                            .secondary(
-                                None,
-                                self.source,
-                                &*binary.left,
-                                format!("left operand is `{lhs}`"),
-                            )
+                        let mut diagnostic = phase::diagnostic(
+                            message,
+                            Annotation::primary(self.source.span(&*binary.right))
+                                .message(format!("right operand is `{rhs}`")),
+                        );
+                        diagnostic.annotate(
+                            Annotation::secondary(self.source.span(&*binary.left))
+                                .message(format!("left operand is `{lhs}`")),
+                        );
+                        diagnostic
                     }
-                    _ => Diagnostic::at(self.source, node, message),
+                    _ => phase::at(self.source.span(node), message),
                 };
                 if matches!(
                     (left, right),
                     (Type::Str, Type::Int | Type::Float) | (Type::Int | Type::Float, Type::Str)
                 ) {
-                    diagnostic =
-                        diagnostic.help("to concatenate text, convert the number with `str()`");
+                    diagnostic.help("to concatenate text, convert the number with `str()`");
                 }
-                return Err(diagnostic.into());
+                return Err(Report::new(diagnostic).into());
             }
             return Err(error(
                 self.source,
@@ -8511,15 +8507,20 @@ impl<'a> Checker<'a> {
                 // Retain mixed element evidence when the list is later consumed
                 // through a binding, just as for an inferred append.
                 self.unrepresented.borrow_mut().get_or_insert_with(|| {
-                    Diagnostic::at(self.source, value, "incompatible list elements".to_owned())
+                    let mut diagnostic = phase::diagnostic(
+                        "incompatible list elements",
+                        Annotation::primary(self.source.span(value))
+                            .message(format!("this element is `{}`", self.type_name(item.ty))),
+                    );
+                    diagnostic.annotate(
+                        Annotation::secondary(self.source.span(&list.elts[0]))
+                            .message(format!("first element is `{}`", self.type_name(element))),
+                    );
+                    diagnostic.help(
+                        "use one type for all elements, or use a tuple for a fixed set of values",
+                    );
+                    Report::new(diagnostic)
                         .classified(Kind::UnsupportedRepresentation)
-                        .label(format!("this element is `{}`", self.type_name(item.ty)))
-                        .secondary(None,
-                            self.source,
-                            &list.elts[0],
-                            format!("first element is `{}`", self.type_name(element)),
-                        )
-                        .help("use one type for all elements, or use a tuple for a fixed set of values")
                         .into()
                 });
                 element = Type::ObjectValue;
@@ -15371,15 +15372,15 @@ impl<'a> Checker<'a> {
                     }
                     _ => "check for `None` before calling `len()`".to_owned(),
                 };
-                return Err(Diagnostic::at(
-                    self.source,
-                    arg,
-                    "`len()` cannot take `None`".to_owned(),
-                )
-                .classified(Kind::UnsupportedRepresentation)
-                .label(format!("this argument is `{}`", self.type_name(value.ty)))
-                .help(help)
-                .into());
+                let mut diagnostic = phase::diagnostic(
+                    "`len()` cannot take `None`",
+                    Annotation::primary(self.source.span(arg))
+                        .message(format!("this argument is `{}`", self.type_name(value.ty))),
+                );
+                diagnostic.help(help);
+                return Err(Report::new(diagnostic)
+                    .classified(Kind::UnsupportedRepresentation)
+                    .into());
             }
             "print"
                 if (args.len() == 1 || call.arguments.keywords.is_empty())

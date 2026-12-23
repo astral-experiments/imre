@@ -4,9 +4,9 @@ use std::collections::{HashMap, HashSet};
 
 use super::{
     NameLookup, Session, annotation_type, concrete_scalar, contract_initializer, is_builtin_name,
-    name_lookup, resolved_name_definition, with_alias_value,
+    name_lookup, resolved_name_definition, scalar_contracts::type_declaration, with_alias_value,
 };
-use crate::frontend::phase::Diagnostic;
+use ruff_db::diagnostic::Diagnostic;
 use ruff_db::{files::File, parsed::ParsedModuleRef};
 use ruff_python_ast::{
     AnyNodeRef, Expr, ExprSubscript, Stmt, find_node::covering_node, name::Name,
@@ -428,8 +428,9 @@ pub(super) fn value_error<'db>(
         if Session::written_scalar_union_accepts(owner, written, actual) {
             return None;
         }
-        return Session::scalar_contract_error(model, scalar, value, actual, || true)
-            .map(|error| error.with_annotation(owner, written, label));
+        let mut error = Session::scalar_contract_error(model, scalar, value, actual, || true)?;
+        error.annotate(type_declaration(owner.file(), written, label));
+        return Some(error);
     }
     let Expr::Subscript(sub) = annotation else {
         return None;
