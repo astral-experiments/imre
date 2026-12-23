@@ -1184,7 +1184,7 @@ impl Checker<'_> {
                     {
                         let owner = &self.graph.modules[declaration.module];
                         diagnostic = diagnostic.secondary(
-                            Some(&owner.path),
+                            (declaration.module != self.module).then_some(owner.path.as_path()),
                             &owner.source,
                             &declaration.annotation,
                             format!("parameter `{}` declared here", parameter.name),

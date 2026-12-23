@@ -841,6 +841,7 @@ mod tests {
             super::check("def add(x: int, y: int) -> int:\n    return x + y\nprint(add(1))\n")
                 .unwrap_err();
         assert!(error.contains("missing required argument \"y\""), "{error}");
+        assert!(error.contains("1 | def add(x: int, y: int)"), "{error}");
         assert!(error.contains("--- parameter `y` declared here"), "{error}");
         assert!(
             error.contains("3 | print(add(1))\n  |       ^^^^^^"),

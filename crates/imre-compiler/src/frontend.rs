@@ -15850,13 +15850,13 @@ mod tests {
                 "def run():\n    return eval('1')\nprint(run())",
                 ":2:12:",
                 "builtins.eval",
-                "Define",
+                "help: define the operations as Python functions",
             ),
             (
                 "from builtins import exec as run\nrun('pass')",
                 ":2:1:",
                 "builtins.exec",
-                "Define",
+                "help: define the operations as Python functions",
             ),
             (
                 "print(sum([1.0, 2.0]))",
@@ -16017,7 +16017,8 @@ print(choose("x"))
         assert_eq!(report.kind, super::Kind::UnsupportedRepresentation);
         let error = crate::check(source).unwrap_err();
         assert!(
-            error.contains("expected bytes, got str") && error.contains("\"prefix\""),
+            error.contains("expected bytes, got str")
+                && error.contains("separate variable for the new value of `prefix`"),
             "{error}"
         );
     }
