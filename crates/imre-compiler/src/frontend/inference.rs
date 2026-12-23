@@ -2027,7 +2027,7 @@ impl Inference {
                         let returns = checker.inferred_returns.take().unwrap();
                         if !falls_through
                             && !returns.is_empty()
-                            && returns.iter().all(|&ty| ty == document)
+                            && returns.iter().all(|&(ty, _)| ty == document)
                         {
                             let mut pending = self.pending.borrow_mut();
                             pending[signature.id].returns = Some(document);
@@ -2039,20 +2039,44 @@ impl Inference {
                         superseded_returns =
                             !falls_through && !returns.is_empty() && !checker.explicit_return;
                         if falls_through || returns.is_empty() {
-                            returns.push(Type::None);
+                            returns.push((Type::None, function.name.range()));
                         }
                         // A Python result can also hold every concrete returning branch.
-                        let mut ty = if returns.contains(&Type::Unrepresented) {
+                        let mut ty = if returns.iter().any(|&(ty, _)| ty == Type::Unrepresented) {
                             Type::Unrepresented
                         } else {
-                            returns[0]
+                            returns[0].0
                         };
-                        for &other in &returns[1..] {
+                        for &(other, site) in &returns[1..] {
                             let Some(joined) = types
                                 .join_results(ty, other)
                                 .or_else(|| classes.parsers.common_namespace(ty, other))
                             else {
-                                conflicting_returns.get_or_insert((*module, function.range()));
+                                conflicting_returns.get_or_insert_with(|| {
+                                    let (first, prior) = returns
+                                        .iter()
+                                        .copied()
+                                        .find(|(ty, _)| *ty != Type::None)
+                                        .unwrap_or(returns[0]);
+                                    Diagnostic::at(
+                                        checker.source,
+                                        &site,
+                                        format!("incompatible return types in `{}`", function.name),
+                                    )
+                                    .classified(Kind::ReturnType)
+                                    .label(format!("returns `{}`", checker.type_name(other)))
+                                    .secondary(
+                                        None,
+                                        checker.source,
+                                        &prior,
+                                        format!(
+                                            "previously returned `{}`",
+                                            checker.type_name(first)
+                                        ),
+                                    )
+                                    .help("return a consistent type on every path")
+                                    .in_module(graph, *module)
+                                });
                                 return Ok(());
                             };
                             ty = joined;
@@ -2211,16 +2235,8 @@ impl Inference {
                         Failure::Pending { .. } => None,
                     })
                     .collect::<Vec<_>>();
-                if let Some((module, range)) = conflicting_returns {
-                    let mut report = Diagnostic::at(
-                        &graph.modules[module].source,
-                        &range,
-                        "inferred returns require one supported exact or nullable type".to_owned(),
-                    );
-                    report.kind = Kind::ReturnType;
-                    return Err(report
-                        .in_module(graph, module)
-                        .with_following(reports.into_iter()));
+                if let Some(report) = conflicting_returns {
+                    return Err(report.with_following(reports.into_iter()));
                 }
                 if let Some(index) = reports
                     .iter()
@@ -3284,7 +3300,10 @@ print(Reader().read())
         crate::check_file(&file, None).unwrap();
         std::fs::write(&file, mixed.replace("raise SystemExit(13)", "pass")).unwrap();
         let error = crate::check_file(&file, None).unwrap_err();
-        assert!(error.contains("inferred returns"), "{error}");
+        assert!(
+            error.contains("incompatible return types in `select`"),
+            "{error}"
+        );
         let stored = source.replace(
             "def relay(arg: int): return take(arg)\nprint(relay(choose()))",
             "value: int = take(choose())\nprint(value)",

@@ -2930,7 +2930,7 @@ struct Checker<'a> {
     helpers: &'a Helpers,
     globals: &'a ModuleValues,
     inference: Option<&'a inference::Inference>,
-    inferred_returns: Option<Vec<Type>>,
+    inferred_returns: Option<Vec<(Type, TextRange)>>,
     inferred_return_context: Option<Type>,
     return_declaration: Option<phase::TypeDeclaration>,
     /// An explicit return can still escape the enclosing cleanup.
@@ -7948,8 +7948,11 @@ impl<'a> Checker<'a> {
                 self.defer_layout_error(target);
                 self.locals[slot] = Type::Unrepresented;
             }
-            self.coerce(value, self.locals[slot], target)
-                .or_else(|failure| self.widen_inferred_store(target, target, failure))?
+            let expected = self.locals[slot];
+            let actual = value.ty;
+            self.coerce(value, expected, target).or_else(|failure| {
+                self.widen_inferred_store(target, target, expected, actual, failure)
+            })?
         } else if let Some(partial) = self.types.partial_function(value.ty) {
             // Different partials can share a call signature without sharing a capture frame.
             self.coerce(value, partial.callable, target)?
@@ -8141,19 +8144,20 @@ impl<'a> Checker<'a> {
         self.binary_expr(binary.op, left, right, binary)
     }
 
-    fn binary_expr(
+    fn binary_expr<'node>(
         &mut self,
         op: ast::Operator,
         left: Expr,
         right: Expr,
-        node: &impl Ranged,
+        node: impl Into<ast::AnyNodeRef<'node>>,
     ) -> Result<Expr, String> {
+        let node = node.into();
         if matches!(op, ast::Operator::Add | ast::Operator::Mult)
             && [left.ty, right.ty]
                 .into_iter()
                 .any(|ty| matches!(ty, Type::Class(id) if self.decimal_class(id)))
         {
-            return Err(self.unsupported_builtin("Decimal arithmetic", node));
+            return Err(self.unsupported_builtin("Decimal arithmetic", &node));
         }
         if op == ast::Operator::Mod
             && let Some(formatted) = single_dispatch::format_argument(self.types, &left, &right)
@@ -8162,7 +8166,7 @@ impl<'a> Checker<'a> {
         }
         if op == ast::Operator::Mod && left.ty == Type::Bytes {
             return fstrings::bytes_interpolation(left, right).ok_or_else(|| {
-                self.unsupported_builtin("bytes percent formatting (expected a literal with one %s or %b and a bytes operand)", node)
+                self.unsupported_builtin("bytes percent formatting (expected a literal with one %s or %b and a bytes operand)", &node)
             });
         }
         if op == ast::Operator::Mod
@@ -8178,7 +8182,7 @@ impl<'a> Checker<'a> {
             });
         }
         if op == ast::Operator::Pow {
-            let (operation, ty) = self.power_operation(&left, &right, false, node)?;
+            let (operation, ty) = self.power_operation(&left, &right, false, &node)?;
             if let Some(literal) = powers::constant_integer_power(&left, &right) {
                 return Ok(literal);
             }
@@ -8200,13 +8204,14 @@ impl<'a> Checker<'a> {
         Ok(value)
     }
 
-    fn binary_op(
+    fn binary_op<'node>(
         &self,
         op: ast::Operator,
         left: Type,
         right: Type,
-        node: &impl Ranged,
+        node: impl Into<ast::AnyNodeRef<'node>>,
     ) -> Result<(Binary, Type), String> {
+        let node = &node.into();
         if op == ast::Operator::BitXor
             && [left, right]
                 .into_iter()
@@ -8258,6 +8263,32 @@ impl<'a> Checker<'a> {
             }
         }
         if !matches!(left, Type::Int | Type::Float) || !matches!(right, Type::Int | Type::Float) {
+            if op == ast::Operator::Add {
+                let lhs = self.type_name(left);
+                let rhs = self.type_name(right);
+                let message = format!("cannot add `{lhs}` and `{rhs}`");
+                let mut diagnostic = match node {
+                    ast::AnyNodeRef::ExprBinOp(binary) => {
+                        Diagnostic::at(self.source, &*binary.right, message)
+                            .label(format!("right operand is `{rhs}`"))
+                            .secondary(
+                                None,
+                                self.source,
+                                &*binary.left,
+                                format!("left operand is `{lhs}`"),
+                            )
+                    }
+                    _ => Diagnostic::at(self.source, node, message),
+                };
+                if matches!(
+                    (left, right),
+                    (Type::Str, Type::Int | Type::Float) | (Type::Int | Type::Float, Type::Str)
+                ) {
+                    diagnostic =
+                        diagnostic.help("to concatenate text, convert the number with `str()`");
+                }
+                return Err(diagnostic.into());
+            }
             return Err(error(
                 self.source,
                 node,
@@ -8376,11 +8407,15 @@ impl<'a> Checker<'a> {
             return error(
                 self.source,
                 node,
-                &format!(
-                    "{name} cannot execute Python source at runtime. Define the handlers as Python functions and select one by name"
-                ),
-            );
+                &format!("{name} cannot execute Python source at runtime"),
+            )
+            .help("define the operations as Python functions and select one by name");
         }
+        let diagnostic = self.classified_error(
+            Kind::UnsupportedRepresentation,
+            node,
+            &format!("{name} has no fixed native implementation for these operands"),
+        );
         let help = match name {
             "list.index" => "Search explicitly with enumerate() and compare each element",
             "local function argument binding" => {
@@ -8394,13 +8429,9 @@ impl<'a> Checker<'a> {
             }
             "set" => "Use a typed set, for example values: set[int] = set()",
             "conditional result storage" => "Return the same type from both branches",
-            _ => "Rewrite this operation with supported concrete types",
+            _ => return diagnostic,
         };
-        self.classified_error(
-            Kind::UnsupportedRepresentation,
-            node,
-            &format!("{name} has no fixed native implementation for these operands. {help}"),
-        )
+        diagnostic.help(help)
     }
 
     fn unsupported_descriptor(&self, expression: &ast::Expr) -> Option<&'static str> {
@@ -8479,7 +8510,18 @@ impl<'a> Checker<'a> {
             } else if element != item.ty && element != Type::Unrepresented {
                 // Retain mixed element evidence when the list is later consumed
                 // through a binding, just as for an inferred append.
-                self.defer_layout_error(list);
+                self.unrepresented.borrow_mut().get_or_insert_with(|| {
+                    Diagnostic::at(self.source, value, "incompatible list elements".to_owned())
+                        .classified(Kind::UnsupportedRepresentation)
+                        .label(format!("this element is `{}`", self.type_name(item.ty)))
+                        .secondary(None,
+                            self.source,
+                            &list.elts[0],
+                            format!("first element is `{}`", self.type_name(element)),
+                        )
+                        .help("use one type for all elements, or use a tuple for a fixed set of values")
+                        .into()
+                });
                 element = Type::ObjectValue;
                 mixed = false;
             }
@@ -8543,6 +8585,33 @@ impl<'a> Checker<'a> {
             ast::Expr::BinOp(binary) => self.binary_operation(binary),
             _ => self.non_call_expr(expression, base_binding),
         }
+    }
+
+    /// Suggest only an unambiguous single edit to a name already assigned in this scope.
+    fn similar_local(&self, name: &str) -> Option<&str> {
+        if name.chars().count() < 3 {
+            return None;
+        }
+        let mut candidates = self.names.iter().filter_map(|(candidate, slot)| {
+            if !self.assigned.contains(slot) {
+                return None;
+            }
+            let mut a = name.chars();
+            let mut b = candidate.chars();
+            loop {
+                let (x, y) = (a.next(), b.next());
+                if x != y {
+                    let edit = a.as_str() == b.as_str()
+                        || a.as_str().strip_prefix(|c| Some(c) == y) == Some(b.as_str())
+                        || b.as_str().strip_prefix(|c| Some(c) == x) == Some(a.as_str())
+                        || (a.next() == y && b.next() == x && a.as_str() == b.as_str());
+                    return edit.then_some(candidate.as_str());
+                }
+                x?;
+            }
+        });
+        let first = candidates.next()?;
+        candidates.next().is_none().then_some(first)
     }
 
     fn read_name_slot(
@@ -9296,13 +9365,25 @@ impl<'a> Checker<'a> {
                             "this definition cannot be passed as a value. Call it directly",
                         ));
                     }
-                    let reason = match self.graph.name_lookup(self.module, expression, name) {
-                        Some(crate::analysis::NameLookup::Slot) => {
-                            format!("{name:?} may be read before it is assigned")
-                        }
-                        _ => format!("cannot resolve the value of {name:?} at this read"),
-                    };
-                    return Err(error(self.source, expression, &reason));
+                    if self.graph.name_lookup(self.module, expression, name)
+                        == Some(crate::analysis::NameLookup::Slot)
+                    {
+                        return Err(error(
+                            self.source,
+                            expression,
+                            &format!("{name:?} may be read before it is assigned"),
+                        ));
+                    }
+                    let diagnostic = error(
+                        self.source,
+                        expression,
+                        &format!("cannot find `{name}` in this scope"),
+                    );
+                    return Err(if let Some(candidate) = self.similar_local(name) {
+                        diagnostic.help(format!("did you mean `{candidate}`?"))
+                    } else {
+                        diagnostic
+                    });
                 };
                 return self.read_name_slot(expression, name.id.as_str(), slot);
             }
@@ -15274,6 +15355,31 @@ impl<'a> Checker<'a> {
                     && let Some(op) = sys::native_len(value.ty) =>
             {
                 (op, Type::Int)
+            }
+            "len"
+                if let [value] = args.as_slice()
+                    && let [arg] = call.arguments.args.as_ref()
+                    && self
+                        .types
+                        .payload(value.ty)
+                        .and_then(sys::native_len)
+                        .is_some() =>
+            {
+                let help = match arg {
+                    ast::Expr::Name(name) => {
+                        format!("check `{} is not None` before calling `len()`", name.id)
+                    }
+                    _ => "check for `None` before calling `len()`".to_owned(),
+                };
+                return Err(Diagnostic::at(
+                    self.source,
+                    arg,
+                    "`len()` cannot take `None`".to_owned(),
+                )
+                .classified(Kind::UnsupportedRepresentation)
+                .label(format!("this argument is `{}`", self.type_name(value.ty)))
+                .help(help)
+                .into());
             }
             "print"
                 if (args.len() == 1 || call.arguments.keywords.is_empty())

@@ -1214,7 +1214,7 @@ mod tests {
         let diagnostic = lower_with_caller_cache(&mut graph, None).err().unwrap();
         assert_eq!(diagnostic.kind, Kind::UnsupportedRepresentation);
         assert_eq!(
-            diagnostic.to_string(),
+            diagnostic.to_string().lines().next().unwrap(),
             format!(
                 "{}:2:1: Imre: this callable needs a fixed signature. Annotate its parameters and return type or call it directly",
                 provider.canonicalize().unwrap().display()

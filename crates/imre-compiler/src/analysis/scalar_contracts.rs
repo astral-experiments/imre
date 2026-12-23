@@ -5,7 +5,25 @@ use crate::frontend::phase::Diagnostic;
 use ruff_python_ast::helpers::Truthiness;
 use ruff_python_ast::{Expr, Stmt, StmtFunctionDef};
 use ruff_text_size::{Ranged, TextRange};
+use std::path::Path;
 use ty_python_semantic::{HasType, SemanticModel, types::Type};
+
+impl Diagnostic {
+    pub(super) fn with_annotation(
+        self,
+        owner: &SemanticModel<'_>,
+        annotation: &Expr,
+        label: &'static str,
+    ) -> Self {
+        let source = ruff_db::source::source_text(owner.db(), owner.file());
+        self.secondary(
+            Some(Path::new(owner.file_path().as_str())),
+            source.as_str(),
+            annotation,
+            label,
+        )
+    }
+}
 
 /// These statements cannot run application code or modify another module's namespace.
 fn passive(stmt: &Stmt) -> bool {

@@ -1102,11 +1102,27 @@ impl Session {
         input: &imre_ast::indentation::Source<'_>,
         kind: crate::SourceKind,
     ) -> Result<(ParsedModuleRef, HashMap<TextSize, usize>), String> {
+        use crate::frontend::phase::Diagnostic;
+
         if let Some(issue) = input.first_issue(parsed.errors().first()) {
-            return Err(format!("{path}: {issue}"));
+            let end = TextSize::try_from(issue.offset).unwrap();
+            let start = source[..issue.offset].rfind('\n').map_or(0, |i| i + 1);
+            let indent = TextRange::new(TextSize::try_from(start).unwrap(), end);
+            let mut diagnostic = Diagnostic::at(
+                source,
+                &indent,
+                format!("{}: {}", issue.kind, issue.message),
+            );
+            if issue.kind == "TabError" {
+                diagnostic =
+                    diagnostic.help("replace leading tabs with spaces throughout this block");
+            }
+            return Err(diagnostic.with_path(Path::new(path)).to_string());
         }
         if let Some(error) = parsed.errors().first() {
-            return Err(format!("{path}: {error}"));
+            return Err(syntax_error(source, parsed.tokens(), error)
+                .with_path(Path::new(path))
+                .to_string());
         }
         check_scope_syntax(source, parsed.syntax(), None)
             .map_err(|error| format!("{path}:{error}"))?;
@@ -2374,7 +2390,15 @@ impl Session {
                     && let Some(error) =
                         Self::scalar_contract_error(&model, expected, value, actual, || false)
                 {
-                    errors.push((value.start(), error.with_path(path).to_string()));
+                    let mut error = error.with_path(path);
+                    if let Some(annotation) = param.annotation() {
+                        error = error.with_annotation(
+                            &owner_model,
+                            annotation,
+                            "parameter type declared here",
+                        );
+                    }
+                    errors.push((value.start(), error.to_string()));
                 }
             }
             Some(())
@@ -2524,10 +2548,15 @@ impl Session {
                                 .iter()
                                 .any(|r| r.range.contains_range(value.range()))
                         {
+                            let error = error.with_path(path).with_annotation(
+                                &model,
+                                annotation,
+                                "parameter type declared here",
+                            );
                             defaults
                                 .entry(file)
                                 .or_default()
-                                .push((value.start(), error.with_path(path).to_string()));
+                                .push((value.start(), error.to_string()));
                         }
                     }
                     if root.role.program
@@ -3109,7 +3138,8 @@ fn dormant_returns(
         if dead.is_empty() {
             return None;
         }
-        let expected = annotation_type(db, &model, function.returns.as_deref()?);
+        let annotation = function.returns.as_deref()?;
+        let expected = annotation_type(db, &model, annotation);
         explicit_returns(function).into_iter().find_map(|ret| {
             let site = ret.range();
             if !dead.iter().any(|r| r.range.contains_range(site))
@@ -3128,6 +3158,7 @@ fn dormant_returns(
                 |error| {
                     error
                         .with_path(Path::new(file.path(db).as_str()))
+                        .with_annotation(&model, annotation, "return type declared here")
                         .to_string()
                 },
             )
@@ -4635,6 +4666,59 @@ pub(crate) fn check_source_complexity(source: &str) -> Result<(), &'static str> 
             return Err("Imre: source exceeds the syntax complexity limit");
         }
     }
+}
+
+fn syntax_error(
+    source: &str,
+    tokens: &Tokens,
+    error: &ruff_python_parser::ParseError,
+) -> crate::frontend::phase::Diagnostic {
+    use crate::frontend::phase::Diagnostic;
+    use TokenKind::{Lbrace, Lpar, Lsqb, Rbrace, Rpar, Rsqb};
+    use ruff_python_parser::{LexicalErrorType, ParseErrorType};
+
+    let message = format!("SyntaxError: {}", error.error);
+    match error.error {
+        ParseErrorType::ExpectedToken {
+            expected: TokenKind::Colon,
+            found: TokenKind::Newline | TokenKind::EndOfFile,
+        } => {
+            // Insert before trailing whitespace or a comment, not at the newline.
+            if let Some(last) = tokens.iter().rev().find(|t| {
+                t.end() <= error.location.start() && !t.kind().is_trivia() && !t.range().is_empty()
+            }) {
+                return Diagnostic::at(source, &TextRange::empty(last.end()), message)
+                    .label("insert `:` here");
+            }
+        }
+        ParseErrorType::Lexical(LexicalErrorType::Eof) => {
+            // The lexer reports EOF on an empty line. Point to the unmatched opener.
+            let mut depth = 0;
+            for token in tokens.iter().rev() {
+                let close = match token.kind() {
+                    Rbrace | Rpar | Rsqb => {
+                        depth += 1;
+                        continue;
+                    }
+                    Lbrace => Rbrace,
+                    Lpar => Rpar,
+                    Lsqb => Rsqb,
+                    _ => continue,
+                };
+                if depth == 0 {
+                    return Diagnostic::at(
+                        source,
+                        token,
+                        format!("SyntaxError: unclosed {}", token.kind()),
+                    )
+                    .label(format!("missing closing {close}"));
+                }
+                depth -= 1;
+            }
+        }
+        _ => {}
+    }
+    Diagnostic::at(source, &error.location, message)
 }
 
 /// ty retains a snapshot of the scope's flow state for every handler in a try.

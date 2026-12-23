@@ -4,6 +4,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use annotate_snippets::{AnnotationKind, Group, Level, Renderer, Snippet};
 use ruff_text_size::{Ranged, TextRange};
 
 use crate::modules::{DefinitionId, MethodId, ModuleId, SourceGraph};
@@ -37,6 +38,107 @@ struct Position {
     expected_from: Option<TypeDeclaration>,
     line: usize,
     column: usize,
+    excerpt: Excerpt,
+    label: Option<String>,
+    secondary: Option<Secondary>,
+    help: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Secondary {
+    range: TextRange,
+    label: String,
+    /// Nearby labels share the primary excerpt.
+    separate: Option<(Option<PathBuf>, Excerpt)>,
+}
+
+/// Keep only the relevant text from the checked revision, including for virtual files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Excerpt {
+    line: usize,
+    offset: usize,
+    text: String,
+}
+
+impl Excerpt {
+    fn new(source: &str, start: usize) -> Self {
+        // Leave room for the renderer to crop long lines around the underline.
+        let from = source.ceil_char_boundary(start.saturating_sub(512));
+        let to = source.floor_char_boundary((start + 512).min(source.len()));
+        let offset = source[from..start]
+            .rfind('\n')
+            .map_or(from, |i| from + i + 1);
+        let end = source[start..to].find('\n').map_or(to, |i| start + i);
+        Self {
+            line: source[..start]
+                .bytes()
+                .filter(|&byte| byte == b'\n')
+                .count()
+                + 1,
+            offset,
+            text: source[offset..end].trim_end_matches('\r').to_owned(),
+        }
+    }
+
+    fn snippet(&self) -> Snippet<'_, annotate_snippets::Annotation<'_>> {
+        Snippet::source(self.text.as_str()).line_start(self.line)
+    }
+
+    fn span(&self, range: TextRange) -> std::ops::Range<usize> {
+        let start = (range.start().to_usize() - self.offset).min(self.text.len());
+        let line = self.text[start..].split('\n').next().unwrap();
+        start..(start + line.len()).min(range.end().to_usize() - self.offset)
+    }
+
+    fn merge(&mut self, other: &Self, source: &str) -> bool {
+        let start = self.offset.min(other.offset);
+        let end = (self.offset + self.text.len()).max(other.offset + other.text.len());
+        if self.line.abs_diff(other.line) > 3 || end - start > 1024 {
+            return false;
+        }
+        if start != self.offset || end != self.offset + self.text.len() {
+            self.text = source[start..end].to_owned();
+            self.line = self.line.min(other.line);
+            self.offset = start;
+        }
+        true
+    }
+}
+
+impl Position {
+    fn render(&self, f: &mut fmt::Formatter<'_>, path: Option<&Path>) -> fmt::Result {
+        let mut snippet = self.excerpt.snippet().annotation(
+            AnnotationKind::Primary
+                .span(self.excerpt.span(self.range))
+                .label(self.label.as_deref()),
+        );
+        let mut group = Group::with_level(Level::ERROR);
+        if let Some(other) = &self.secondary {
+            let context = |excerpt: &Excerpt| {
+                AnnotationKind::Context
+                    .span(excerpt.span(other.range))
+                    .label(other.label.as_str())
+            };
+            if let Some((owner, excerpt)) = &other.separate {
+                group = group.element(snippet);
+                snippet = excerpt
+                    .snippet()
+                    .path(owner.as_deref().or(path).map(|p| p.to_string_lossy()))
+                    .annotation(context(excerpt));
+            } else {
+                snippet = snippet.annotation(context(&self.excerpt));
+            }
+        }
+        group = group.element(snippet);
+        if let Some(help) = &self.help {
+            group = group.element(Level::HELP.message(help.as_str()));
+        }
+        write!(
+            f,
+            "\n{}",
+            Renderer::plain().cut_indicator("…").render(&[group])
+        )
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -96,18 +198,57 @@ impl<M> Diagnostic<M> {
 
     pub(crate) fn at(source: &str, site: &impl Ranged, message: M) -> Self {
         let range = site.range();
-        let prefix = &source[..usize::from(range.start())];
-        let line = prefix.bytes().filter(|&byte| byte == b'\n').count() + 1;
-        let column = prefix.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+        let start = range.start().to_usize();
+        let excerpt = Excerpt::new(source, start);
+        let column = source[..start].rsplit('\n').next().unwrap().chars().count() + 1;
         Self {
             position: Some(Box::new(Position {
                 range,
                 expected_from: None,
-                line,
+                line: excerpt.line,
                 column,
+                excerpt,
+                label: None,
+                secondary: None,
+                help: None,
             })),
             ..Self::plain(message)
         }
+    }
+
+    pub(crate) fn label(mut self, label: impl Into<String>) -> Self {
+        if let Some(position) = &mut self.position {
+            position.label = Some(label.into());
+        }
+        self
+    }
+
+    pub(crate) fn help(mut self, help: impl Into<String>) -> Self {
+        if let Some(position) = &mut self.position {
+            position.help = Some(help.into());
+        }
+        self
+    }
+
+    pub(crate) fn secondary(
+        mut self,
+        path: Option<&Path>,
+        source: &str,
+        site: &impl Ranged,
+        label: impl Into<String>,
+    ) -> Self {
+        if let Some(position) = &mut self.position {
+            let range = site.range();
+            let other = Excerpt::new(source, range.start().to_usize());
+            let shared = (path.is_none() || path == self.path.as_deref())
+                && position.excerpt.merge(&other, source);
+            position.secondary = Some(Secondary {
+                range,
+                label: label.into(),
+                separate: (!shared).then(|| (path.map(Path::to_owned), other)),
+            });
+        }
+        self
     }
 
     pub(crate) fn classified(mut self, kind: Kind) -> Self {
@@ -198,7 +339,22 @@ impl<M> Diagnostic<M> {
     }
 
     pub(super) fn in_module(self, graph: &SourceGraph, module: ModuleId) -> Self {
-        self.with_path(&graph.modules[module].path)
+        let report = self.with_path(&graph.modules[module].path);
+        let Some(declaration) = report.operand_declaration() else {
+            return report;
+        };
+        let owner = &graph.modules[declaration.module];
+        let label = match report.kind {
+            Kind::ReturnType => "return type declared here",
+            Kind::DeclaredArgument => "parameter type declared here",
+            _ => "type declared here",
+        };
+        report.secondary(
+            Some(&owner.path),
+            &owner.source,
+            &declaration.annotation,
+            label,
+        )
     }
 }
 
@@ -210,7 +366,11 @@ impl<M: fmt::Display> fmt::Display for Diagnostic<M> {
         if let Some(p) = &self.position {
             write!(f, "{}:{}: Imre: ", p.line, p.column)?;
         }
-        self.message.fmt(f)
+        self.message.fmt(f)?;
+        if let Some(position) = &self.position {
+            position.render(f, self.path.as_deref())?;
+        }
+        Ok(())
     }
 }
 
@@ -257,6 +417,13 @@ impl From<&str> for Failure {
 }
 
 impl Failure {
+    pub(super) fn help(self, help: impl Into<String>) -> Self {
+        match self {
+            Self::Diagnostic(report) => report.help(help).into(),
+            pending => pending,
+        }
+    }
+
     pub(super) fn expected_from(
         mut self,
         declaration: Option<TypeDeclaration>,

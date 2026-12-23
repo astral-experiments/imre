@@ -643,8 +643,21 @@ impl<'db> Calls<'db, '_> {
             })
             && !self.changed(&self.model, call, definition)
         {
-            self.errors
-                .push((value.start(), error.with_path(self.path).to_string()));
+            let label = if owner.file() == definition.file(db)
+                && parameter.is_some_and(|(function, _)| {
+                    function
+                        .parameters
+                        .range()
+                        .contains_range(annotation.range())
+                }) {
+                "parameter type declared here"
+            } else {
+                "type declared here"
+            };
+            let error = error
+                .with_path(self.path)
+                .with_annotation(owner, annotation, label);
+            self.errors.push((value.start(), error.to_string()));
             return true;
         }
         false
@@ -685,9 +698,14 @@ impl<'db> Calls<'db, '_> {
         let Some(annotation) = function.returns.as_deref() else {
             return;
         };
-        if let Some(error) =
-            super::stores::value_error(&self.model, &self.model, annotation, value, &[])
-        {
+        if let Some(error) = super::stores::value_error(
+            &self.model,
+            &self.model,
+            annotation,
+            value,
+            &[],
+            "return type declared here",
+        ) {
             self.errors
                 .push((value.start(), error.with_path(self.path).to_string()));
         }

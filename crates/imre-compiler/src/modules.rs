@@ -6636,7 +6636,7 @@ mod native_tests {
             ),
             (
                 "from __future__ import print_function\nprint(annotations)\n",
-                "cannot resolve the value of \"annotations\"",
+                "cannot find `annotations` in this scope",
             ),
         ] {
             let error = crate::compile(source, &options).unwrap_err();
