@@ -739,6 +739,60 @@ impl Emitter<'_, '_> {
         None
     }
 
+    /// The frontend stages divmod's arguments in locals. After scalarization
+    /// the two tuple fields may be adjacent assignments instead. Only combine
+    /// reads of the same unchanged integers, leaving bounded arithmetic inline.
+    fn integer_divmod(
+        &mut self,
+        quotient: &Expr,
+        remainder: &Expr,
+        overwritten: Option<usize>,
+    ) -> Option<[Value; 2]> {
+        let ExprKind::Binary(Binary::FloorDivide, a, b) = &quotient.kind else {
+            return None;
+        };
+        let ExprKind::Binary(Binary::Modulo, x, y) = &remainder.kind else {
+            return None;
+        };
+        let local = |expr: &Expr| match expr.kind {
+            ExprKind::Local(slot) if self.locals[slot] == Type::Int => Some(slot),
+            _ => None,
+        };
+        let inputs = [local(a)?, local(b)?];
+        if inputs != [local(x)?, local(y)?]
+            || overwritten.is_some_and(|slot| inputs.contains(&slot))
+            || [quotient, a, b]
+                .into_iter()
+                .all(|e| self.ranges.integer(e).is_some())
+        {
+            return None;
+        }
+        let [left, right] = inputs.map(|slot| self.borrow_slot(slot).operand);
+        let fields = self.entry_alloca("[2 x i64]");
+        self.checked_status(format!(
+            "call i32 @imre_int_divmod(i64 {left}, i64 {right}, ptr {fields})"
+        ));
+        let pair = self.instruction(format!("load [2 x i64], ptr {fields}"));
+        Some([0, 1].map(|index| {
+            let operand = self.instruction(format!("extractvalue [2 x i64] {pair}, {index}"));
+            self.unpack_word(operand, Type::Int)
+        }))
+    }
+
+    fn assign_divmod(&mut self, first: &Statement, second: &Statement) -> bool {
+        if let (Statement::Assign(q, quotient), Statement::Assign(r, remainder)) = (first, second)
+            && [*q, *r]
+                .into_iter()
+                .all(|slot| self.locals[slot] == Type::Int && self.owns_slot(slot))
+            && let Some([a, b]) = self.integer_divmod(quotient, remainder, Some(*q))
+        {
+            self.store(*q, &a);
+            self.store(*r, &b);
+            return true;
+        }
+        false
+    }
+
     fn fused_statements(&mut self, remaining: &[Statement]) -> usize {
         if self.plain_native {
             return 0;
@@ -747,6 +801,7 @@ impl Emitter<'_, '_> {
         if grouped == 0
             && let [statement, next, ..] = remaining
             && (self.move_cleared_local(statement, next)
+                || self.assign_divmod(statement, next)
                 || self.append_pair(statement, next)
                 || self.guarded_dict_update(statement, next))
         {
