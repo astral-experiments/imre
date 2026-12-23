@@ -775,3 +775,17 @@ def uncalled() -> int:
 
 #--- opcode_unknown_operation
 from _opcode import not_an_opcode_operation  # error: unsupported sealed standard-library export _opcode.not_an_opcode_operation
+
+#--- ready_function_in_cycle
+from pkg.parent import observed
+print(observed)
+#+++ pkg/__init__.py
+
+#+++ pkg/parent.py
+def increment(n: int) -> int:
+    return n + 1
+from . import child
+observed = child.result
+#+++ pkg/child.py
+from .parent import increment
+result = increment(41)

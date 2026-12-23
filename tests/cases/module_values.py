@@ -100,3 +100,12 @@ from library import VALUE  # error: module "library" has no static binding "VALU
 #+++ library.py
 if True:
     VALUE = 1
+
+#--- early_namedtuple_imported
+import library
+#+++ library.py
+from collections import namedtuple
+def early() -> str:
+    return Late("before").value
+VALUE = early()  # error: this statement may read "Late" before its module assignment runs
+Late = namedtuple("Late", "value")
